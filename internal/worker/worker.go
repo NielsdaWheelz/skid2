@@ -4,12 +4,15 @@ package worker
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,11 +61,12 @@ type session struct {
 func New(c Config) (*Worker, error) {
 	var err error
 	if c.CacheDir == "" {
-		if c.CacheDir, err = os.UserCacheDir(); err != nil {
-			return nil, err
-		}
+		c.CacheDir, err = os.UserCacheDir()
 	}
-	if c.CacheDir, err = filepath.Abs(c.CacheDir); err != nil {
+	if err == nil {
+		c.CacheDir, err = filepath.Abs(c.CacheDir)
+	}
+	if err != nil {
 		return nil, err
 	}
 	c.HTTPClient = cmp.Or(c.HTTPClient, http.DefaultClient)
@@ -126,9 +130,9 @@ func (w *Worker) startup() (_ *os.File, err error) {
 	}
 	var pids []int
 	for _, entry := range entries {
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return nil, err
+		data, re := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if re != nil {
+			return nil, re
 		}
 		if pid, _ := strconv.Atoi(strings.TrimSpace(string(data))); pid > 1 && pid != syscall.Getpgrp() {
 			pids = append(pids, pid)
@@ -136,8 +140,8 @@ func (w *Worker) startup() (_ *os.File, err error) {
 	}
 	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
 		for _, pid := range pids {
-			if err := syscall.Kill(-pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
-				return nil, err
+			if ke := syscall.Kill(-pid, sig); ke != nil && !errors.Is(ke, syscall.ESRCH) {
+				return nil, ke
 			}
 		}
 		if sig == syscall.SIGTERM && len(pids) > 0 {
@@ -145,14 +149,9 @@ func (w *Worker) startup() (_ *os.File, err error) {
 		}
 	}
 	boot, err := uuid.NewV7()
-	if err != nil {
-		return nil, err
-	}
 	w.boot = boot.String()
-	if err = errors.Join(os.RemoveAll(dir), os.RemoveAll(filepath.Join(w.root, "attach"))); err != nil {
-		return nil, err
-	}
-	return lock, errors.Join(os.WriteFile(lock.Name(), []byte(w.boot+"\n"), 0600), os.MkdirAll(dir, 0700))
+	err = errors.Join(err, os.RemoveAll(dir), os.RemoveAll(filepath.Join(w.root, "attach")), os.WriteFile(lock.Name(), []byte(w.boot+"\n"), 0600), os.MkdirAll(dir, 0700))
+	return lock, err
 }
 
 func (w *Worker) snapshot() *pb.OpenCommandStreamRequest {
@@ -507,4 +506,87 @@ func (w *Worker) start(ctx context.Context, r *session, c *pb.StartRunCommand) (
 		}
 	})
 	return nil
+}
+
+func validID(s string) bool {
+	return filepath.IsLocal(s) && s != "." && !strings.Contains(s, ":") && s == filepath.Base(s)
+}
+
+func git(ctx context.Context, cwd string, args ...string) *exec.Cmd {
+	return exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", cwd}, args...)...)
+}
+
+func CreateWorktree(ctx context.Context, cwd, id string) (string, error) {
+	if !validID(id) {
+		return "", errors.New("invalid worktree id")
+	}
+	root, err := git(ctx, cwd, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(strings.TrimSpace(string(root)), ".skid-worktrees", id)
+	if b, err := git(ctx, cwd, "worktree", "add", "--detach", dir, "HEAD").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git worktree: %w: %s", err, b)
+	}
+	return dir, nil
+}
+
+const diffLimit = 512 << 10
+
+type diffPrefix []byte
+
+func (b *diffPrefix) Write(data []byte) (int, error) {
+	*b = append(*b, data[:min(len(data), diffLimit+1-len(*b))]...)
+	return len(data), nil
+}
+
+func readDiff(ctx context.Context, cwd string) (*pb.DiffPayload, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	info, err := git(ctx, cwd, "rev-parse", "--is-inside-work-tree", "--revs-only", "HEAD").Output()
+	inside, revision, _ := strings.Cut(string(info), "\n")
+	if err != nil || inside != "true" {
+		if _, ok := errors.AsType[*exec.ExitError](err); ok {
+			err = ctx.Err()
+		}
+		return &pb.DiffPayload{}, err
+	}
+	branch, be := git(ctx, cwd, "branch", "--show-current").Output()
+	status, se := git(ctx, cwd, "status", "--porcelain").Output()
+	cmd := git(ctx, cwd, append([]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}, strings.Fields(revision)...)...)
+	var out diffPrefix
+	cmd.Stdout = &out
+	err = cmd.Run()
+	return &pb.DiffPayload{IsGitRepo: true, Branch: strings.TrimSpace(string(branch)), StatusPorcelain: string(status),
+		Truncated: len(out) > diffLimit, UnifiedDiff: strings.ToValidUTF8(string(out[:min(len(out), diffLimit)]), "")}, errors.Join(be, se, err)
+}
+
+var unsafeFilename = regexp.MustCompile("[^A-Za-z0-9._-]")
+
+func stage(dir string, ord int, uploads []*pb.AttachmentUpload) ([]driver.StagedAttachment, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	var files []driver.StagedAttachment
+	for i, u := range uploads {
+		name, data := unsafeFilename.ReplaceAllString(filepath.Base(u.GetFilename()), ""), u.GetData()
+		if !validID(name) {
+			name = "file"
+		}
+		path := filepath.Join(dir, fmt.Sprintf("%d-%d-%.64s", ord, i, name))
+		if rel, err := filepath.Rel(dir, path); err != nil || !validID(rel) {
+			return nil, errors.New("attachment escapes session directory")
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return nil, err
+		}
+		_, err = f.Write(data)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return nil, err
+		}
+		files = append(files, driver.StagedAttachment{Filename: u.GetFilename(), MimeType: u.GetMimeType(), HostPath: path,
+			SizeBytes: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
+	}
+	return files, nil
 }

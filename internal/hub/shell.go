@@ -51,7 +51,6 @@ func (h *Hub) exitShell(hostID, id string) {
 		}
 	}
 }
-
 func (h *Hub) replaceShells(hostID string, live []*pb.Shell) {
 	for id := range h.shells {
 		h.exitShell(hostID, id)
@@ -67,8 +66,7 @@ func (h *Hub) OpenShell(ctx context.Context, q *pb.OpenShellRequest) (*pb.OpenSh
 	if err := h.guard(ctx, h.st.Read(ctx), "", false); err != nil {
 		return nil, err
 	}
-	id, err := uuid.Parse(q.GetShellId())
-	if err != nil || id.Version() != 7 || id.String() != q.GetShellId() || q.GetHostId() == "" {
+	if id, err := uuid.Parse(q.GetShellId()); err != nil || id.Version() != 7 || id.String() != q.GetShellId() || q.GetHostId() == "" {
 		return nil, RefusalError(invalid, "expected a uuidv7 shell id and host")
 	}
 	cols, rows := min(cmp.Or(q.Cols, 80), 1000), min(cmp.Or(q.Rows, 24), 500)
@@ -97,15 +95,13 @@ func (h *Hub) OpenShell(ctx context.Context, q *pb.OpenShellRequest) (*pb.OpenSh
 	} else if e.info.HostId != q.HostId || e.info.Cwd != q.Cwd || (e.cols != 0 && (e.cols != cols || e.rows != rows)) {
 		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_IDEMPOTENCY_CONFLICT, "shell id reused")
 	}
+	var err error
 	if r != nil {
 		h.mu.Unlock()
 		_, err = h.sendAndWait(ctx, r)
 		h.mu.Lock()
-		if err != nil {
-			return nil, err
-		}
 	}
-	return &pb.OpenShellResponse{Shell: e.info}, nil
+	return &pb.OpenShellResponse{Shell: e.info}, err
 }
 
 func (h *Hub) CloseShell(ctx context.Context, q *pb.CloseShellRequest) (*pb.CloseShellResponse, error) {
@@ -176,8 +172,7 @@ func (h *Hub) CompleteWorkerShell(ctx context.Context, attachID, hostID, bootID 
 
 // Each handler owns one socket and forwards its frames to the other.
 func (v *viewer) relay(ctx context.Context, upgrade func() (*websocket.Conn, error), side int) error {
-	stop := context.AfterFunc(ctx, v.cancel)
-	defer stop()
+	defer context.AfterFunc(ctx, v.cancel)()
 	defer v.cancel()
 	conn, err := upgrade()
 	if err != nil {
@@ -196,12 +191,11 @@ func (v *viewer) relay(ctx context.Context, upgrade func() (*websocket.Conn, err
 	}
 	for {
 		kind, data, err := conn.Read(v.life)
-		if err != nil {
-			return err
+		if err == nil {
+			deadline, cancel := context.WithTimeout(v.life, 5*time.Second)
+			err = peer.Write(deadline, kind, data)
+			cancel()
 		}
-		deadline, cancel := context.WithTimeout(v.life, 5*time.Second)
-		err = peer.Write(deadline, kind, data)
-		cancel()
 		if err != nil {
 			return err
 		}
