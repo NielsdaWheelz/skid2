@@ -1,0 +1,702 @@
+syntax = "proto3";
+
+package skid.v1;
+
+option go_package = "github.com/NielsdaWheelz/skid2/gen/skid/v1;skidv1";
+
+// ============================================================================
+// Client / CLI / MCP / Swift service (unary commands + 1 server-streaming log)
+// ============================================================================
+
+service SkidService {
+  rpc GetSnapshot(GetSnapshotRequest) returns (GetSnapshotResponse);
+  rpc SubscribeEvents(SubscribeEventsRequest) returns (stream SubscribeEventsResponse);
+
+  rpc StartSession(StartSessionRequest) returns (StartSessionResponse);
+  rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  rpc AnswerInteraction(AnswerInteractionRequest) returns (AnswerInteractionResponse);
+  rpc RenameSession(RenameSessionRequest) returns (RenameSessionResponse);
+  rpc CancelTurn(CancelTurnRequest) returns (CancelTurnResponse);
+  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
+
+  rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
+  rpc GetDiff(GetDiffRequest) returns (GetDiffResponse);
+  rpc GetQuota(GetQuotaRequest) returns (GetQuotaResponse);
+  rpc MarkRead(MarkReadRequest) returns (MarkReadResponse);
+}
+
+// ============================================================================
+// Host worker -> Hub service (outbound only; zero bidirectional streaming)
+// ============================================================================
+
+service WorkerService {
+  rpc OpenCommandStream(OpenCommandStreamRequest) returns (stream OpenCommandStreamResponse);
+  rpc ReportEvents(ReportEventsRequest) returns (ReportEventsResponse);
+  rpc ReportQuota(ReportQuotaRequest) returns (ReportQuotaResponse);
+  rpc ReportCommandResult(ReportCommandResultRequest) returns (ReportCommandResultResponse);
+}
+
+// ============================================================================
+// Shared enums & identity (all timestamps are _unix_ms)
+// ============================================================================
+
+enum Provider {
+  PROVIDER_UNSPECIFIED = 0;
+  PROVIDER_CODEX = 1;
+  PROVIDER_CLAUDE = 2;
+  PROVIDER_AGY = 3;
+}
+
+enum SessionPhase {
+  SESSION_PHASE_UNSPECIFIED = 0;
+  SESSION_PHASE_STARTING = 1;
+  SESSION_PHASE_IDLE = 2;
+  SESSION_PHASE_WORKING = 3;
+  SESSION_PHASE_AWAITING_INTERACTION = 4;
+  SESSION_PHASE_CLOSING = 5;
+  SESSION_PHASE_ENDED = 6;
+  SESSION_PHASE_FAILED = 7;
+}
+
+enum TitleMode {
+  TITLE_MODE_UNSPECIFIED = 0;
+  TITLE_MODE_AUTO = 1;
+  TITLE_MODE_MANUAL = 2;
+}
+
+enum DispatchState {
+  DISPATCH_STATE_UNSPECIFIED = 0;
+  DISPATCH_STATE_QUEUED = 1;
+  DISPATCH_STATE_DISPATCHED = 2;
+  DISPATCH_STATE_ACKED = 3;
+  DISPATCH_STATE_AMBIGUOUS = 4;
+  DISPATCH_STATE_REFUSED = 5;
+  DISPATCH_STATE_FAILED = 6;
+}
+
+enum QuotaState {
+  QUOTA_STATE_UNSPECIFIED = 0;
+  QUOTA_STATE_READY = 1;
+  QUOTA_STATE_UNAVAILABLE = 2;
+  QUOTA_STATE_ACCOUNT_CONFLICT = 3;
+}
+
+enum PermissionOptionKind {
+  PERMISSION_OPTION_KIND_UNSPECIFIED = 0;
+  PERMISSION_OPTION_KIND_ALLOW_ONCE = 1;
+  PERMISSION_OPTION_KIND_ALLOW_ALWAYS = 2;
+  PERMISSION_OPTION_KIND_REJECT_ONCE = 3;
+  PERMISSION_OPTION_KIND_REJECT_ALWAYS = 4;
+}
+
+enum MessageRole {
+  MESSAGE_ROLE_UNSPECIFIED = 0;
+  MESSAGE_ROLE_USER = 1;
+  MESSAGE_ROLE_ASSISTANT = 2;
+  MESSAGE_ROLE_THOUGHT = 3;
+  MESSAGE_ROLE_SYSTEM = 4;
+  MESSAGE_ROLE_CHILD_REPORT = 5;
+}
+
+enum ToolCallStatus {
+  TOOL_CALL_STATUS_UNSPECIFIED = 0;
+  TOOL_CALL_STATUS_PENDING = 1;
+  TOOL_CALL_STATUS_IN_PROGRESS = 2;
+  TOOL_CALL_STATUS_COMPLETED = 3;
+  TOOL_CALL_STATUS_FAILED = 4;
+}
+
+enum InteractionDisposition {
+  INTERACTION_DISPOSITION_UNSPECIFIED = 0;
+  INTERACTION_DISPOSITION_PENDING = 1;
+  INTERACTION_DISPOSITION_ACCEPTED = 2;
+  INTERACTION_DISPOSITION_DECLINED = 3;
+  INTERACTION_DISPOSITION_ANSWERED = 4;
+  INTERACTION_DISPOSITION_CANCELLED = 5;
+  INTERACTION_DISPOSITION_EXPIRED = 6;
+}
+
+enum ImageMimeType {
+  IMAGE_MIME_TYPE_UNSPECIFIED = 0;
+  IMAGE_MIME_TYPE_PNG = 1;
+  IMAGE_MIME_TYPE_JPEG = 2;
+  IMAGE_MIME_TYPE_GIF = 3;
+  IMAGE_MIME_TYPE_WEBP = 4;
+}
+
+enum RefusalCode {
+  REFUSAL_CODE_UNSPECIFIED = 0;
+  REFUSAL_CODE_HOST_OFFLINE = 1;
+  REFUSAL_CODE_FUNDING_UNSAFE = 2;
+  REFUSAL_CODE_SETTINGS_MISSING = 3;
+  REFUSAL_CODE_WRITER_IN_USE = 4;
+  REFUSAL_CODE_SESSION_CLOSING = 5;
+  REFUSAL_CODE_SESSION_ENDED = 6;
+  REFUSAL_CODE_STALE_REF = 7;
+  REFUSAL_CODE_INTERACTION_NOT_PENDING = 8;
+  REFUSAL_CODE_HAS_CHILDREN = 9;
+  REFUSAL_CODE_IDEMPOTENCY_CONFLICT = 10;
+  REFUSAL_CODE_INVALID_ARGUMENT = 11;
+  REFUSAL_CODE_UNAUTHORIZED_SCOPE = 12;
+  REFUSAL_CODE_NOT_FOUND = 13;
+}
+
+message SessionRef {
+  string session_id = 1; // uuidv7
+  string run_id = 2;     // uuidv7 of live process incarnation (empty if no live run)
+  uint64 epoch = 3;      // monotonic authority generation
+}
+
+message ExitDisposition {
+  oneof kind {
+    uint32 code = 1;
+    string signal = 2;
+    bool unknown = 3;
+  }
+}
+
+// ============================================================================
+// Sessions, events & interactions
+// ============================================================================
+
+message Session {
+  SessionRef ref = 1;
+  string parent_id = 2;
+  string host_id = 3;
+  Provider provider = 4;
+  string profile_key = 5;
+  string native_id = 6; // vendor chat/thread id (copyable for manual resume)
+  string cwd = 7;
+  string worktree_path = 8;
+  SessionPhase phase = 9;
+  string title = 10; // effective display title
+  TitleMode title_mode = 11;
+  string model = 12;
+  string effort = 13;
+  bool is_orchestrator = 14;
+  bool unread = 15;
+  uint64 read_seq = 16;
+  uint64 last_attention_seq = 17;
+  ExitDisposition last_exit = 18;
+  RefusalCode failure_code = 19;
+  string failure_message = 20;
+  int64 created_at_unix_ms = 21;
+  int64 updated_at_unix_ms = 22;
+  repeated Interaction pending_interactions = 23;
+}
+
+message HostInfo {
+  string host_id = 1;
+  bool online = 2;
+  int64 last_seen_unix_ms = 3;
+  repeated ProfileInfo profiles = 4;
+}
+
+message ProfileInfo {
+  string key = 1;
+  string label = 2;
+  Provider provider = 3;
+  string canonical_home = 4; // EvalSymlinks-resolved provider home on worker
+  string unavailable_reason = 5;
+}
+
+message Interaction {
+  SessionRef ref = 1;
+  string provider_request_id = 2;
+  int64 created_at_unix_ms = 3;
+  oneof kind {
+    PermissionPrompt permission = 4;
+    QuestionPrompt question = 5;
+    PlanExitPrompt plan_exit = 6;
+  }
+}
+
+message PermissionOption {
+  string option_id = 1;
+  string label = 2;
+  PermissionOptionKind option_kind = 3;
+}
+
+message PermissionPrompt {
+  string tool_name = 1;
+  string summary = 2;
+  string raw_input_json = 3; // truncated to 16 KiB at driver edge
+  repeated PermissionOption options = 4;
+}
+
+message QuestionItem {
+  string id = 1;
+  string header = 2;
+  string prompt = 3;
+  bool multi_select = 4;
+  bool allow_other = 5;
+  bool secret = 6;
+  repeated QuestionOption options = 7;
+}
+
+message QuestionOption {
+  string value = 1;
+  string label = 2;
+  string description = 3;
+}
+
+message QuestionPrompt {
+  string message = 1;
+  bool is_blocking = 2;
+  repeated QuestionItem items = 3;
+}
+
+message PlanExitPrompt {
+  string plan_markdown = 1;
+}
+
+message QuestionAnswer {
+  repeated string values = 1;
+}
+
+message QuestionAnswerMap {
+  map<string, QuestionAnswer> answers = 1;
+}
+
+message InteractionAnswer {
+  oneof kind {
+    string permission_option_id = 1;
+    QuestionAnswerMap question_answers = 2;
+    bool approve_plan = 3;
+    bool cancel = 4;
+  }
+}
+
+message SessionEvent {
+  uint64 seq = 1; // 0 for ephemeral in-memory partial deltas
+  uint64 worker_seq = 2; // monotonic per run_id for ReportEvents dedup
+  SessionRef ref = 3;
+  string turn_id = 4;
+  string item_id = 5;
+  int64 ts_unix_ms = 6;
+  oneof payload {
+    StateChangedEvent state_changed = 10;
+    MessageEvent message = 11;
+    ToolCallEvent tool_call = 12;
+    Interaction interaction_opened = 13;
+    InteractionResolvedEvent interaction_resolved = 14;
+    TitleUpdatedEvent title_updated = 15;
+    UsageUpdatedEvent usage_updated = 16;
+    RunExitedEvent run_exited = 17;
+    ErrorEvent error = 18;
+    NativeIdBoundEvent native_id_bound = 19;
+    WorktreeBoundEvent worktree_bound = 20;
+    TurnLifecycleEvent turn_lifecycle = 21;
+  }
+}
+
+message StateChangedEvent {
+  SessionPhase phase = 1;
+  string note = 2;
+}
+
+message MessageEvent {
+  MessageRole role = 1;
+  string text = 2;
+  bool partial = 3;
+}
+
+message ToolCallEvent {
+  string tool_name = 1;
+  ToolCallStatus status = 2;
+  string summary = 3;
+  string detail_json = 4; // truncated to 16 KiB at driver edge
+}
+
+message InteractionResolvedEvent {
+  string provider_request_id = 1;
+  InteractionDisposition disposition = 2;
+  string resolved_by = 3;
+}
+
+message TitleUpdatedEvent {
+  string title = 1;
+  TitleMode mode = 2;
+}
+
+message UsageUpdatedEvent {
+  int64 context_used = 1;
+  int64 context_size = 2;
+  int64 input_tokens = 3;
+  int64 output_tokens = 4;
+  int64 cached_tokens = 5;
+}
+
+message RunExitedEvent {
+  ExitDisposition exit = 1;
+}
+
+message ErrorEvent {
+  RefusalCode code = 1;
+  string message = 2;
+}
+
+message NativeIdBoundEvent {
+  string native_id = 1;
+}
+
+message WorktreeBoundEvent {
+  string worktree_path = 1;
+}
+
+message TurnLifecycleEvent {
+  bool started = 1; // true = turn started, false = turn completed
+}
+
+// ============================================================================
+// Quota
+// ============================================================================
+
+message MeterBalance {
+  oneof kind {
+    double share_percent = 1; // 0..100 remaining
+    double amount = 2;        // >= 0 remaining
+    bool disabled = 3;
+    bool unread = 4;
+  }
+}
+
+message MeterRefill {
+  oneof kind {
+    int64 at_unix_ms = 1;
+    bool none = 2;
+    bool unknown = 3;
+  }
+}
+
+message QuotaMeter {
+  string id = 1;
+  string pool = 2;
+  string pool_tag = 3;
+  uint32 duration_minutes = 4;
+  MeterBalance balance = 5;
+  int64 balance_at_unix_ms = 6;
+  MeterRefill refill = 7;
+  int64 refill_at_unix_ms = 8;
+  optional uint32 usable_percent = 9; // claude fable 2*7d cap
+}
+
+message ProfileQuota {
+  string profile_key = 1;
+  Provider provider = 2;
+  string label = 3;
+  QuotaState state = 4;
+  repeated string conflict_hosts = 5;
+  repeated QuotaMeter meters = 6;
+  string tightest_id = 7;
+  string short_id = 8;
+  string long_id = 9;
+  string manage_url = 10;
+}
+
+// ============================================================================
+// Client RPC messages
+// ============================================================================
+
+message GetSnapshotRequest {
+  bool include_ended = 1;
+  uint32 ended_limit = 2;
+}
+
+message GetSnapshotResponse {
+  uint64 latest_seq = 1;
+  repeated HostInfo hosts = 2;
+  repeated Session sessions = 3;
+  repeated ProfileQuota quotas = 4;
+}
+
+message SubscribeEventsRequest {
+  uint64 after_seq = 1;
+  string session_id = 2; // optional filter; empty = all updates
+}
+
+message ReadCursorUpdate {
+  string session_id = 1;
+  uint64 read_seq = 2;
+  bool unread = 3;
+}
+
+message ResyncRequired {
+  uint64 latest_seq = 1;
+  string reason = 2;
+}
+
+message SubscribeEventsResponse {
+  oneof update {
+    SessionEvent event = 1;
+    Session session_upsert = 2;
+    HostInfo host_updated = 3;
+    ProfileQuota quota_updated = 4;
+    ReadCursorUpdate read_updated = 5;
+    ResyncRequired resync_required = 6;
+  }
+}
+
+message ImageAttachment {
+  ImageMimeType mime_type = 1;
+  bytes data = 2; // <= 4 MiB encoded
+}
+
+message StartSessionRequest {
+  string idempotency_key = 1;
+  string host_id = 2;
+  string profile_key = 3;
+  string cwd = 4;
+  bool create_worktree = 5;
+  repeated string add_dirs = 6;
+  string model = 7;
+  string effort = 8;
+  string initial_prompt = 9;
+  repeated ImageAttachment images = 10;
+  string parent_id = 11; // ignored/verified against token when called by orchestrator session
+  string manual_title = 12;
+  bool is_orchestrator = 13;
+  string resume_native_id = 14; // optional explicit import/resume
+}
+
+message StartSessionResponse {
+  Session session = 1;
+  DispatchState dispatch = 2;
+  RefusalCode refusal_code = 3;
+  string refusal_message = 4;
+}
+
+message SendMessageRequest {
+  string idempotency_key = 1;
+  SessionRef ref = 2;
+  string text = 3;
+  repeated ImageAttachment images = 4;
+}
+
+message SendMessageResponse {
+  DispatchState dispatch = 1;
+  string turn_id = 2;
+  RefusalCode refusal_code = 3;
+  string refusal_message = 4;
+}
+
+message AnswerInteractionRequest {
+  string idempotency_key = 1;
+  SessionRef ref = 2;
+  string provider_request_id = 3;
+  InteractionAnswer answer = 4;
+}
+
+message AnswerInteractionResponse {
+  DispatchState dispatch = 1;
+  RefusalCode refusal_code = 2;
+  string refusal_message = 3;
+}
+
+message RenameSessionRequest {
+  string session_id = 1;
+  string manual_title = 2; // empty = revert to automatic title
+}
+
+message RenameSessionResponse {
+  string title = 1;
+  TitleMode mode = 2;
+  RefusalCode refusal_code = 3;
+  string refusal_message = 4;
+}
+
+message CancelTurnRequest {
+  SessionRef ref = 1;
+}
+
+message CancelTurnResponse {
+  DispatchState dispatch = 1;
+  RefusalCode refusal_code = 2;
+  string refusal_message = 3;
+}
+
+message CloseSessionRequest {
+  string session_id = 1;
+  bool include_children = 2;
+  bool remove_worktree = 3;
+  bool force = 4; // immediately mark ended if host is permanently unreachable
+}
+
+message CloseSessionResponse {
+  repeated string closing_session_ids = 1;
+  RefusalCode refusal_code = 2;
+  string refusal_message = 3;
+}
+
+message GetEventsRequest {
+  string session_id = 1;
+  uint64 after_seq = 2;
+  uint64 before_seq = 3; // optional reverse tail paging
+  uint32 limit = 4;
+}
+
+message GetEventsResponse {
+  repeated SessionEvent events = 1;
+  bool has_more = 2;
+}
+
+message GetDiffRequest {
+  string session_id = 1;
+}
+
+message GetDiffResponse {
+  bool is_git_repo = 1;
+  string branch = 2;
+  string status_porcelain = 3;
+  string unified_diff = 4;
+  bool truncated = 5;
+  RefusalCode refusal_code = 6;
+  string refusal_message = 7;
+}
+
+message GetQuotaRequest {
+  bool force_refresh = 1;
+}
+
+message GetQuotaResponse {
+  repeated ProfileQuota quotas = 1;
+}
+
+message MarkReadRequest {
+  string session_id = 1;
+  uint64 through_seq = 2;
+}
+
+message MarkReadResponse {
+  uint64 read_seq = 1;
+}
+
+// ============================================================================
+// Worker RPC messages
+// ============================================================================
+
+message LiveRunWitness {
+  SessionRef ref = 1;
+  int64 pid = 2; // 0 allowed while pre-spawn funding check runs
+  string start_identity = 3;
+}
+
+message TurnAccepted {
+  string turn_id = 1;
+}
+
+message OpenCommandStreamRequest {
+  string host_id = 1;
+  string worker_boot_id = 2; // fresh uuidv7 per worker process incarnation
+  string worker_version = 3;
+  repeated ProfileInfo profiles = 4;
+  repeated LiveRunWitness live_runs = 5;
+  repeated string recent_command_ids = 6;
+}
+
+message OpenCommandStreamResponse {
+  WorkerCommand command = 1;
+}
+
+message WorkerCommand {
+  string command_id = 1; // deterministic: idempotency_key | "start:<run_id>" | "stop:<run_id>"
+  oneof kind {
+    StartRunCommand start_run = 2;
+    SendInputCommand send_input = 3;
+    CancelTurnCommand cancel_turn = 4;
+    AnswerInteractionCommand answer_interaction = 5;
+    StopRunCommand stop_run = 6;
+    ReadDiffCommand read_diff = 7;
+    RefreshQuotaCommand refresh_quota = 8;
+  }
+}
+
+message StartRunCommand {
+  SessionRef ref = 1;
+  string profile_key = 2;
+  string cwd = 3;
+  bool create_worktree = 4;
+  repeated string add_dirs = 5;
+  string model = 6;
+  string effort = 7;
+  string resume_native_id = 8;
+  string caller_token = 9; // non-empty iff is_orchestrator
+  string mcp_url = 10;     // non-empty iff is_orchestrator
+  string initial_prompt = 11;
+  repeated ImageAttachment images = 12;
+  string initial_message_key = 13;
+}
+
+message SendInputCommand {
+  SessionRef ref = 1;
+  string message_key = 2;
+  string text = 3;
+  repeated ImageAttachment images = 4;
+}
+
+message CancelTurnCommand {
+  SessionRef ref = 1;
+}
+
+message AnswerInteractionCommand {
+  SessionRef ref = 1;
+  string provider_request_id = 2;
+  InteractionAnswer answer = 3;
+}
+
+message StopRunCommand {
+  SessionRef ref = 1;
+  bool remove_worktree = 2;
+  string worktree_path = 3;
+}
+
+message ReadDiffCommand {
+  string cwd = 1;
+}
+
+message RefreshQuotaCommand {
+  string profile_key = 1; // empty = all profiles on host
+}
+
+message ReportEventsRequest {
+  string host_id = 1;
+  string worker_boot_id = 2;
+  repeated SessionEvent events = 3;
+}
+
+message ReportEventsResponse {
+  repeated SessionRef fenced_runs = 1; // stale or writer-colliding runs worker must stop
+}
+
+message HostQuotaReport {
+  string profile_key = 1;
+  string label = 2;
+  Provider provider = 3;
+  string account_id = 4; // canonical sha256; empty if signed out / unread
+  int64 observed_at_unix_ms = 5;
+  repeated QuotaMeter meters = 6;
+}
+
+message ReportQuotaRequest {
+  string host_id = 1;
+  string worker_boot_id = 2;
+  repeated HostQuotaReport reports = 3;
+}
+
+message ReportQuotaResponse {}
+
+message ReportCommandResultRequest {
+  string host_id = 1;
+  string worker_boot_id = 2;
+  string command_id = 3;
+  DispatchState dispatch = 4;
+  RefusalCode error_code = 5;
+  string error_message = 6;
+  oneof result {
+    LiveRunWitness run_started = 7;
+    GetDiffResponse diff = 8;
+    TurnAccepted turn_accepted = 9;
+  }
+}
+
+message ReportCommandResultResponse {}
