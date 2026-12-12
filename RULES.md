@@ -7,9 +7,9 @@ concise engineering laws. anything a linter, compiler, schema, or test can check
 - **delete before optimizing:** question every requirement; eliminate a failure mode at a higher layer rather than writing a protocol to survive it.
 - **highest possible layer:** use vendor structured protocols over screen-scraping, os/network identity over custom auth, and one authoritative store over distributed consensus whenever one authority suffices.
 - **normalize at the boundaries:** vendor quirks, dialects, and dirty formats die inside their adapter and never leak into domain, wire, or ui.
-- **cohesive deep modules:** assign complete operations to the owner of their state, lifecycle, or protocol behind narrow explicit contracts and hidden internals.
+- **cohesive deep modules:** prefer a few deep modules over many shallow wrapper packages; assign complete operations to the owner of their state, lifecycle, or protocol behind narrow explicit contracts and hidden internals.
 - **acyclic construction:** dependencies flow strictly one way from edges/adapters through application services to storage/core; capture fixed dependencies at construction, pass execution choices per call, zero mutable package globals.
-- **functional core, imperative shell:** keep state transitions, guards, and projections pure and deterministic; push all i/o to thin edges.
+- **functional core, imperative shell:** keep state transitions, reducers, and projections pure and deterministic; push all i/o to thin edges.
 - **use real type & storage enforcement:** encode sum types and constraints in schema/codegen (`oneof`, `enum`) and sql (`STRICT`/`CHECK`), never thousands of lines of hand-rolled validator boilerplate.
 - **tla+ for irreducible concurrency ONLY:** formally model cross-process or crash-recovery seams; if a local subsystem needs tla+, simplify the design instead of proving the mess.
 - **deletion-first adversarial review:** every review first asks what can be deleted so entire bug classes vanish; only then fixes bugs in what survives.
@@ -19,11 +19,11 @@ concise engineering laws. anything a linter, compiler, schema, or test can check
 ## [skid]
 
 - **single static go binary:** `CGO_ENABLED=0` (`darwin/arm64`, `linux/amd64`), zero embedded python/node/c/zig runtimes, zero patched upstream binaries.
-- **hard loc cap:** `<= 10,000` nonblank noncomment go prod loc across `cmd/` + `internal/` (excluding `gen/` and `*_test.go`), checked in ci.
+- **hard loc cap:** `<= 5,000` nonblank noncomment go prod loc across `cmd/` + `internal/` (excluding `gen/` and `*_test.go`), checked in ci.
 - **one boss db:** `dev-server` hub owns `hub.sqlite` (`STRICT`, `WAL`, `foreign_keys(1)` enabled per-connection via DSN, dedicated single-writer pool with `_txlock=immediate` + concurrent read pool).
-- **one wire schema:** `proto/skid/v1/skid.proto` (`buf lint` STANDARD + `buf generate`) is the sole wire contract for go and swift; unary rpcs + server-streaming only; zero bidirectional streams, zero hand-rolled wire json structs, zero custom protocol version headers; unix timestamps are `_unix_ms` everywhere.
-- **tailscale auth + scoped agent attribution:** tailscale (`tailscale serve` / `LocalClient.WhoIs`) is the sole machine/user auth boundary (mode-0600 unix socket for local cli/mcp). orchestrator agents authenticate their parent session via a scoped `Authorization: Bearer <SKID_SESSION_TOKEN>` mapped to an active `runs` row; hub derives `parent_id` from that token and rejects cross-subtree mutations.
-- **zero friction, strict billing guard:** bare-host yolo execution across codex, claude, and agy, with a hard pre-turn refusal in `internal/funding` before any first billed turn if paid api/credit billing could fire.
-- **three-lifetime identity:** never conflate `session_id` (durable slot), `run_id` (immutable process incarnation), and `epoch` (monotonic authority generation). all live-run effects bind to `(session_id, run_id, epoch)`.
+- **one wire schema:** `proto/skid/v1/skid.proto` (`buf lint` STANDARD + `buf generate`) is the sole rpc contract for go and swift; unary rpcs + server-streaming only (plus `/v1/shells/{id}/ws` raw byte relay for plain shells); zero bidirectional rpcs, zero hand-rolled wire json structs, zero custom protocol version headers; unix timestamps are `_unix_ms` everywhere.
+- **tailscale auth + uniform session attribution:** tailscale (`tailscale serve` / `LocalClient.WhoIs`) is the sole machine/user auth boundary (mode-0600 unix socket for local cli/mcp). every session run gets a scoped `SKID_SESSION_TOKEN` so any agent can spawn children or message peers cleanly; no orchestrator-vs-worker class split.
+- **zero friction, zero nanny guards:** bare-host yolo execution across codex, claude, and agy; strip `*_API_KEY` / `ANTHROPIC_AUTH_TOKEN` env vars on child spawn (5 lines) and trust the owner's local provider configs.
+- **two-lifetime identity:** never conflate `session_id` (durable slot) with `run_id` (immutable process incarnation). every live-run effect binds to `(session_id, run_id)`.
 - **honest crash semantics:** at-most-once dispatch with client `idempotency_key`; write `dispatched` before wire send; lost receipts settle `ambiguous`, never silent replay.
-- **mandatory ci gates (`scripts/check`):** `go test -race ./...`, `golangci-lint`, `buf lint`, acyclic import check, `sqlite3 :memory: < internal/store/schema.sql`, loc cap check, and opt-in `codex app-server generate-json-schema` drift test.
+- **mandatory ci gates (`scripts/check`):** `go test -race ./...`, `golangci-lint`, `buf lint`, acyclic import check, `sqlite3 :memory: < internal/store/schema.sql`, `<= 5,000` loc cap check, and opt-in `codex app-server generate-json-schema` drift test.

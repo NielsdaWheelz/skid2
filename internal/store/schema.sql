@@ -4,6 +4,7 @@
 --   PRAGMA journal_mode = WAL;
 --   PRAGMA busy_timeout = 5000;
 -- Every table is STRICT; all timestamps are unix milliseconds (_ms).
+-- Plain shells are ephemeral in memory (no SQLite table).
 
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -22,12 +23,10 @@ CREATE TABLE sessions (
     cwd                TEXT NOT NULL CHECK(cwd != ''),
     worktree_path      TEXT NOT NULL DEFAULT '',
     add_dirs_json      TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(add_dirs_json)),
-    is_orchestrator    INTEGER NOT NULL DEFAULT 0 CHECK(is_orchestrator IN (0, 1)),
     phase              TEXT NOT NULL CHECK(phase IN (
                            'starting', 'idle', 'working', 'awaiting_interaction',
                            'closing', 'ended', 'failed'
                        )),
-    epoch              INTEGER NOT NULL DEFAULT 1 CHECK(epoch >= 1),
     title_mode         TEXT NOT NULL DEFAULT 'auto' CHECK(title_mode IN ('auto', 'manual')),
     auto_title         TEXT NOT NULL DEFAULT '',
     manual_title       TEXT NOT NULL DEFAULT '',
@@ -47,7 +46,7 @@ CREATE TABLE sessions (
     CHECK((phase = 'failed') OR (failure_code = '' AND failure_message = ''))
 ) STRICT;
 
--- Authority-independent single-writer exclusion across all callers (human + jarvis + session).
+-- Single-writer exclusion across all callers (human + jarvis + session).
 CREATE UNIQUE INDEX uq_sessions_live_writer
     ON sessions(host_id, provider, canonical_home, native_id)
     WHERE native_id != '' AND phase NOT IN ('ended', 'failed');
@@ -61,11 +60,10 @@ CREATE TABLE runs (
     session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     host_id         TEXT NOT NULL CHECK(host_id != ''),
     worker_boot_id  TEXT NOT NULL CHECK(worker_boot_id != ''),
-    epoch           INTEGER NOT NULL CHECK(epoch >= 1),
     pid             INTEGER CHECK(pid IS NULL OR pid >= 0),
     start_identity  TEXT NOT NULL DEFAULT '',
     active_turn_id  TEXT NOT NULL DEFAULT '',
-    caller_tok_sha  TEXT UNIQUE CHECK(caller_tok_sha IS NULL OR caller_tok_sha != ''),
+    caller_tok_sha  TEXT NOT NULL UNIQUE CHECK(caller_tok_sha != ''),
     phase           TEXT NOT NULL CHECK(phase IN ('starting', 'active', 'closing', 'exited')),
     exit_kind       TEXT CHECK(exit_kind IS NULL OR exit_kind IN ('code', 'signal', 'unknown')),
     exit_code       INTEGER CHECK(exit_code IS NULL OR (exit_code >= 0 AND exit_code <= 255)),
@@ -135,23 +133,24 @@ CREATE INDEX idx_interactions_pending
     WHERE disposition = 'pending';
 
 -- Durable idempotent inbox/outbox for prompts and child_report deliveries.
+-- Uploaded attachments live in host temp files (metadata JSON here, zero blobs in WAL).
 CREATE TABLE messages (
-    idempotency_key TEXT PRIMARY KEY CHECK(idempotency_key != ''),
-    from_actor      TEXT NOT NULL CHECK(from_actor IN ('human', 'jarvis', 'nexus', 'session')),
-    from_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL
-                    CHECK(from_session_id IS NULL OR from_session_id != ''),
-    to_actor        TEXT NOT NULL CHECK(to_actor IN ('session', 'jarvis', 'nexus', 'human')),
-    to_session_id   TEXT REFERENCES sessions(id) ON DELETE CASCADE
-                    CHECK((to_actor = 'session') = (to_session_id IS NOT NULL)),
-    run_id          TEXT REFERENCES runs(run_id) ON DELETE SET NULL
-                    CHECK(run_id IS NULL OR run_id != ''),
-    kind            TEXT NOT NULL CHECK(kind IN ('prompt', 'child_report')),
-    state           TEXT NOT NULL CHECK(state IN ('queued', 'dispatched', 'acked', 'ambiguous', 'refused', 'failed')),
-    body_blob       BLOB NOT NULL,
-    body_sha256     TEXT NOT NULL CHECK(length(body_sha256) = 64),
-    provider_turn   TEXT NOT NULL DEFAULT '',
-    created_at_ms   INTEGER NOT NULL,
-    updated_at_ms   INTEGER NOT NULL
+    idempotency_key  TEXT PRIMARY KEY CHECK(idempotency_key != ''),
+    from_actor       TEXT NOT NULL CHECK(from_actor IN ('human', 'jarvis', 'nexus', 'session')),
+    from_session_id  TEXT REFERENCES sessions(id) ON DELETE SET NULL
+                     CHECK(from_session_id IS NULL OR from_session_id != ''),
+    to_actor         TEXT NOT NULL CHECK(to_actor IN ('session', 'jarvis', 'nexus', 'human')),
+    to_session_id    TEXT REFERENCES sessions(id) ON DELETE CASCADE
+                     CHECK((to_actor = 'session') = (to_session_id IS NOT NULL)),
+    run_id           TEXT REFERENCES runs(run_id) ON DELETE SET NULL
+                     CHECK(run_id IS NULL OR run_id != ''),
+    kind             TEXT NOT NULL CHECK(kind IN ('prompt', 'child_report')),
+    state            TEXT NOT NULL CHECK(state IN ('queued', 'dispatched', 'acked', 'ambiguous', 'refused', 'failed')),
+    body_text        TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(attachments_json)),
+    provider_turn    TEXT NOT NULL DEFAULT '',
+    created_at_ms    INTEGER NOT NULL,
+    updated_at_ms    INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX idx_messages_target_state ON messages(to_session_id, state) WHERE to_session_id IS NOT NULL;

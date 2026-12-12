@@ -19,6 +19,9 @@ service SkidService {
   rpc CancelTurn(CancelTurnRequest) returns (CancelTurnResponse);
   rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse);
 
+  rpc OpenShell(OpenShellRequest) returns (OpenShellResponse);
+  rpc CloseShell(CloseShellRequest) returns (CloseShellResponse);
+
   rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
   rpc GetDiff(GetDiffRequest) returns (GetDiffResponse);
   rpc GetQuota(GetQuotaRequest) returns (GetQuotaResponse);
@@ -26,7 +29,7 @@ service SkidService {
 }
 
 // ============================================================================
-// Host worker -> Hub service (outbound only; zero bidirectional streaming)
+// Host worker -> Hub service (outbound only; zero bidirectional RPCs)
 // ============================================================================
 
 service WorkerService {
@@ -37,7 +40,7 @@ service WorkerService {
 }
 
 // ============================================================================
-// Shared enums & identity (all timestamps are _unix_ms)
+// Shared enums & two-lifetime identity (all timestamps are _unix_ms)
 // ============================================================================
 
 enum Provider {
@@ -116,35 +119,23 @@ enum InteractionDisposition {
   INTERACTION_DISPOSITION_EXPIRED = 6;
 }
 
-enum ImageMimeType {
-  IMAGE_MIME_TYPE_UNSPECIFIED = 0;
-  IMAGE_MIME_TYPE_PNG = 1;
-  IMAGE_MIME_TYPE_JPEG = 2;
-  IMAGE_MIME_TYPE_GIF = 3;
-  IMAGE_MIME_TYPE_WEBP = 4;
-}
-
 enum RefusalCode {
   REFUSAL_CODE_UNSPECIFIED = 0;
   REFUSAL_CODE_HOST_OFFLINE = 1;
-  REFUSAL_CODE_FUNDING_UNSAFE = 2;
-  REFUSAL_CODE_SETTINGS_MISSING = 3;
-  REFUSAL_CODE_WRITER_IN_USE = 4;
-  REFUSAL_CODE_SESSION_CLOSING = 5;
-  REFUSAL_CODE_SESSION_ENDED = 6;
-  REFUSAL_CODE_STALE_REF = 7;
-  REFUSAL_CODE_INTERACTION_NOT_PENDING = 8;
-  REFUSAL_CODE_HAS_CHILDREN = 9;
-  REFUSAL_CODE_IDEMPOTENCY_CONFLICT = 10;
-  REFUSAL_CODE_INVALID_ARGUMENT = 11;
-  REFUSAL_CODE_UNAUTHORIZED_SCOPE = 12;
-  REFUSAL_CODE_NOT_FOUND = 13;
+  REFUSAL_CODE_WRITER_IN_USE = 2;
+  REFUSAL_CODE_SESSION_CLOSING = 3;
+  REFUSAL_CODE_SESSION_ENDED = 4;
+  REFUSAL_CODE_STALE_RUN = 5;
+  REFUSAL_CODE_INTERACTION_NOT_PENDING = 6;
+  REFUSAL_CODE_HAS_CHILDREN = 7;
+  REFUSAL_CODE_IDEMPOTENCY_CONFLICT = 8;
+  REFUSAL_CODE_INVALID_ARGUMENT = 9;
+  REFUSAL_CODE_NOT_FOUND = 10;
 }
 
 message SessionRef {
   string session_id = 1; // uuidv7
   string run_id = 2;     // uuidv7 of live process incarnation (empty if no live run)
-  uint64 epoch = 3;      // monotonic authority generation
 }
 
 message ExitDisposition {
@@ -155,8 +146,15 @@ message ExitDisposition {
   }
 }
 
+message Attachment {
+  string filename = 1;
+  string mime_type = 2; // e.g. image/png, application/pdf, text/csv
+  bytes data = 3;       // <= 4 MiB on upload; omitted in history metadata
+  string host_path = 4; // populated after worker stages file to temp dir
+}
+
 // ============================================================================
-// Sessions, events & interactions
+// Sessions, shells, events & interactions
 // ============================================================================
 
 message Session {
@@ -173,16 +171,25 @@ message Session {
   TitleMode title_mode = 11;
   string model = 12;
   string effort = 13;
-  bool is_orchestrator = 14;
-  bool unread = 15;
-  uint64 read_seq = 16;
-  uint64 last_attention_seq = 17;
-  ExitDisposition last_exit = 18;
-  RefusalCode failure_code = 19;
-  string failure_message = 20;
-  int64 created_at_unix_ms = 21;
-  int64 updated_at_unix_ms = 22;
-  repeated Interaction pending_interactions = 23;
+  bool unread = 14;
+  uint64 read_seq = 15;
+  uint64 last_attention_seq = 16;
+  ExitDisposition last_exit = 17;
+  RefusalCode failure_code = 18;
+  string failure_message = 19;
+  int64 created_at_unix_ms = 20;
+  int64 updated_at_unix_ms = 21;
+  repeated Interaction pending_interactions = 22;
+}
+
+message Shell {
+  string shell_id = 1; // uuidv7, ephemeral (lives while worker holds PTY)
+  string host_id = 2;
+  string cwd = 3;
+  uint32 cols = 4;
+  uint32 rows = 5;
+  bool alive = 6;
+  int64 created_at_unix_ms = 7;
 }
 
 message HostInfo {
@@ -268,7 +275,7 @@ message InteractionAnswer {
 }
 
 message SessionEvent {
-  uint64 seq = 1; // 0 for ephemeral in-memory partial deltas
+  uint64 seq = 1;        // 0 for ephemeral in-memory partial deltas
   uint64 worker_seq = 2; // monotonic per run_id for ReportEvents dedup
   SessionRef ref = 3;
   string turn_id = 4;
@@ -299,6 +306,7 @@ message MessageEvent {
   MessageRole role = 1;
   string text = 2;
   bool partial = 3;
+  repeated Attachment attachments = 4; // metadata only (filename, mime_type, host_path)
 }
 
 message ToolCallEvent {
@@ -407,7 +415,8 @@ message GetSnapshotResponse {
   uint64 latest_seq = 1;
   repeated HostInfo hosts = 2;
   repeated Session sessions = 3;
-  repeated ProfileQuota quotas = 4;
+  repeated Shell shells = 4;
+  repeated ProfileQuota quotas = 5;
 }
 
 message SubscribeEventsRequest {
@@ -432,14 +441,10 @@ message SubscribeEventsResponse {
     Session session_upsert = 2;
     HostInfo host_updated = 3;
     ProfileQuota quota_updated = 4;
-    ReadCursorUpdate read_updated = 5;
-    ResyncRequired resync_required = 6;
+    Shell shell_updated = 5;
+    ReadCursorUpdate read_updated = 6;
+    ResyncRequired resync_required = 7;
   }
-}
-
-message ImageAttachment {
-  ImageMimeType mime_type = 1;
-  bytes data = 2; // <= 4 MiB encoded
 }
 
 message StartSessionRequest {
@@ -452,11 +457,10 @@ message StartSessionRequest {
   string model = 7;
   string effort = 8;
   string initial_prompt = 9;
-  repeated ImageAttachment images = 10;
-  string parent_id = 11; // ignored/verified against token when called by orchestrator session
+  repeated Attachment attachments = 10;
+  string parent_id = 11; // verified against token when called from an agent session
   string manual_title = 12;
-  bool is_orchestrator = 13;
-  string resume_native_id = 14; // optional explicit import/resume
+  string resume_native_id = 13; // optional explicit import/resume
 }
 
 message StartSessionResponse {
@@ -470,7 +474,7 @@ message SendMessageRequest {
   string idempotency_key = 1;
   SessionRef ref = 2;
   string text = 3;
-  repeated ImageAttachment images = 4;
+  repeated Attachment attachments = 4;
 }
 
 message SendMessageResponse {
@@ -528,6 +532,28 @@ message CloseSessionResponse {
   string refusal_message = 3;
 }
 
+message OpenShellRequest {
+  string host_id = 1;
+  string cwd = 2;
+  uint32 cols = 3;
+  uint32 rows = 4;
+}
+
+message OpenShellResponse {
+  Shell shell = 1;
+  RefusalCode refusal_code = 2;
+  string refusal_message = 3;
+}
+
+message CloseShellRequest {
+  string shell_id = 1;
+}
+
+message CloseShellResponse {
+  RefusalCode refusal_code = 1;
+  string refusal_message = 2;
+}
+
 message GetEventsRequest {
   string session_id = 1;
   uint64 after_seq = 2;
@@ -577,7 +603,7 @@ message MarkReadResponse {
 
 message LiveRunWitness {
   SessionRef ref = 1;
-  int64 pid = 2; // 0 allowed while pre-spawn funding check runs
+  int64 pid = 2;
   string start_identity = 3;
 }
 
@@ -591,7 +617,8 @@ message OpenCommandStreamRequest {
   string worker_version = 3;
   repeated ProfileInfo profiles = 4;
   repeated LiveRunWitness live_runs = 5;
-  repeated string recent_command_ids = 6;
+  repeated Shell live_shells = 6;
+  repeated string recent_command_ids = 7;
 }
 
 message OpenCommandStreamResponse {
@@ -608,6 +635,9 @@ message WorkerCommand {
     StopRunCommand stop_run = 6;
     ReadDiffCommand read_diff = 7;
     RefreshQuotaCommand refresh_quota = 8;
+    OpenShellCommand open_shell = 9;
+    AttachShellCommand attach_shell = 10;
+    CloseShellCommand close_shell = 11;
   }
 }
 
@@ -620,18 +650,17 @@ message StartRunCommand {
   string model = 6;
   string effort = 7;
   string resume_native_id = 8;
-  string caller_token = 9; // non-empty iff is_orchestrator
-  string mcp_url = 10;     // non-empty iff is_orchestrator
-  string initial_prompt = 11;
-  repeated ImageAttachment images = 12;
-  string initial_message_key = 13;
+  string caller_token = 9; // scoped SKID_SESSION_TOKEN for every run
+  string initial_prompt = 10;
+  repeated Attachment attachments = 11;
+  string initial_message_key = 12;
 }
 
 message SendInputCommand {
   SessionRef ref = 1;
   string message_key = 2;
   string text = 3;
-  repeated ImageAttachment images = 4;
+  repeated Attachment attachments = 4;
 }
 
 message CancelTurnCommand {
@@ -656,6 +685,22 @@ message ReadDiffCommand {
 
 message RefreshQuotaCommand {
   string profile_key = 1; // empty = all profiles on host
+}
+
+message OpenShellCommand {
+  string shell_id = 1;
+  string cwd = 2;
+  uint32 cols = 3;
+  uint32 rows = 4;
+}
+
+message AttachShellCommand {
+  string shell_id = 1;
+  string attach_id = 2; // worker dials /v1/worker/shells/{attach_id}/ws
+}
+
+message CloseShellCommand {
+  string shell_id = 1;
 }
 
 message ReportEventsRequest {
@@ -696,6 +741,7 @@ message ReportCommandResultRequest {
     LiveRunWitness run_started = 7;
     GetDiffResponse diff = 8;
     TurnAccepted turn_accepted = 9;
+    Shell shell_opened = 10;
   }
 }
 
