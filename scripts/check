@@ -5,6 +5,16 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
 CGO_ENABLED=0 go build ./...
+for d in cmd internal; do
+    if [ -d "$d" ]; then
+        unformatted=$(gofmt -l "$d")
+        if [ -n "$unformatted" ]; then
+            echo "unformatted go files:" >&2
+            echo "$unformatted" >&2
+            exit 1
+        fi
+    fi
+done
 go test -race ./...
 golangci-lint run
 buf lint

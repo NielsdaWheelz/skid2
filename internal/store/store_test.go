@@ -644,3 +644,25 @@ func TestSettleDispatchedAmbiguous(t *testing.T) {
 		}
 	})
 }
+
+func TestBootHighWaterAndClaimedCancellation(t *testing.T) {
+	s := database(t, ":memory:")
+	write(t, s, func(tx *Tx) {
+		for _, boot := range []string{"new", "ancient", "middle"} {
+			row := spec(boot, "")
+			row.WorkerBootID = boot
+			create(t, tx, row)
+		}
+		check(t, tx.OpenInteraction(question("new", "q", true)))
+		_, _, err := tx.ClaimInteractionAnswer("new", "q", "key", strings.Repeat("a", 64))
+		check(t, err)
+		wantError(t, tx.CancelInteraction("new", "q", "cancelled", "worker", 10), ErrInvalidState)
+		check(t, tx.SettleDispatchedAmbiguous(""))
+		wantError(t, tx.CancelInteraction("new", "q", "cancelled", "worker", 11), ErrInvalidState)
+		check(t, tx.CancelInteraction("new", "q", "expired", "worker", 12))
+	})
+	boots, err := s.LatestWorkerBoots()
+	check(t, err)
+	equal(t, len(boots), 1)
+	equal(t, boots["host"], "new")
+}

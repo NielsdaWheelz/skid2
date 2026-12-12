@@ -127,7 +127,7 @@ func (t *Tx) SettleInteraction(key, state, disposition, answerJSON, actor string
 
 func (t *Tx) CancelInteraction(sessionID, providerRequestID, disposition, actor string, at int64) error {
 	return t.change(`UPDATE interactions SET disposition=?1,answer_json=NULL,resolved_by=?2,resolved_at_ms=?3
-		WHERE session_id=?4 AND provider_request_id=?5 AND disposition='pending' AND ?1 IN ('cancelled','expired')`,
+		WHERE session_id=?4 AND provider_request_id=?5 AND disposition='pending' AND ?1 IN ('cancelled','expired') AND (?1='expired' OR dispatch_state IN ('none','failed'))`,
 		disposition, actor, at, sessionID, providerRequestID)
 }
 

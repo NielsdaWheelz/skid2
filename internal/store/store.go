@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -126,6 +127,16 @@ type Tx struct {
 }
 
 func (s *Store) Read(ctx context.Context) Reader { return Reader{ctx, s.reader} }
+
+func (s *Store) LatestWorkerBoots() (map[string]string, error) {
+	var boots map[string]string
+	data, err := value[[]byte](s.reader.QueryRow(`SELECT json_group_object(host_id,boot) FROM (
+		SELECT host_id, max(worker_boot_id) AS boot FROM sessions WHERE worker_boot_id!='' GROUP BY host_id)`))
+	if err == nil {
+		err = json.Unmarshal(data, &boots)
+	}
+	return boots, err
+}
 
 // WriteTx holds the writer lock through fanout. A callback may read committed data,
 // but must not start another write. Return any operation error to roll back the unit.
