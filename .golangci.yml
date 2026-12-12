@@ -1,0 +1,34 @@
+version: "2"
+linters:
+  default: none
+  enable: [errcheck, unused, gochecknoglobals, depguard]
+  exclusions:
+    paths: ['^gen/']
+  settings:
+    depguard:
+      rules:
+        store:
+          files: ['**/internal/store/**']
+          deny:
+            - &driver {pkg: github.com/NielsdaWheelz/skid2/internal/driver}
+            - &hub {pkg: github.com/NielsdaWheelz/skid2/internal/hub}
+            - &worker {pkg: github.com/NielsdaWheelz/skid2/internal/worker}
+            - &server {pkg: github.com/NielsdaWheelz/skid2/internal/server}
+            - &cmd {pkg: github.com/NielsdaWheelz/skid2/cmd}
+        driver:
+          files: ['**/internal/driver/**']
+          deny:
+            - &store {pkg: github.com/NielsdaWheelz/skid2/internal/store}
+            - *hub
+            - *worker
+            - *server
+            - *cmd
+        hub:
+          files: ['**/internal/hub/**']
+          deny: [*driver, *worker, *server, *cmd]
+        worker:
+          files: ['**/internal/worker/**']
+          deny: [*store, *hub, *server, *cmd]
+        server:
+          files: ['**/internal/server/**']
+          deny: [*driver, *worker, *cmd]

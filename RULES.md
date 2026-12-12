@@ -15,6 +15,7 @@ concise engineering laws. anything a linter, compiler, schema, or test can check
 - **deletion-first adversarial review:** every review first asks what can be deleted so entire bug classes vanish; only then fixes bugs in what survives.
 - **doherty <= 400 ms on local ui paint:** measure local interaction separately from cold model boot or network latency; never police keyboard input to fake safety.
 - **small prs, negative loc preferred, docs built to die:** unstructured prose rots fast; schemas, sql, ci checks, and clear code are the durable spec.
+- record only irreducible facts; derive everything else — unless a constraint, historical boundary, or latency budget requires materializing it atomically in the same transaction.
 
 ## [skid]
 

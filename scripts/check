@@ -1,0 +1,73 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+CGO_ENABLED=0 go build ./...
+go test -race ./...
+golangci-lint run
+buf lint
+scripts/gen-proto "$tmp"
+diff -ru gen "$tmp/gen"
+echo 'protobuf lint and generated files ok'
+
+sqlite3 -bail :memory: < internal/store/schema.sql > /dev/null
+# Seed valid rows before trying invalid updates.
+sqlite3 -bail "$tmp/schema.db" > /dev/null <<'SQL'
+.read internal/store/schema.sql
+WITH ids(id) AS (VALUES ('a'), ('b'))
+INSERT INTO sessions(id, idempotency_key, request_sha256, owner_actor, host_id, worker_boot_id,
+                     caller_tok_sha, provider, profile_key, canonical_home, native_id, cwd, phase,
+                     created_at_ms, updated_at_ms)
+SELECT id, id, hex(zeroblob(32)), 'human', 'host', 'boot', id, 'codex', 'profile', '/home',
+       id, '/', 'closing', 1, 1 FROM ids;
+INSERT INTO interactions(session_id, provider_request_id, kind, payload_json, created_at_ms)
+VALUES ('a', 'q', 'permission', '{}', 1);
+INSERT INTO messages(idempotency_key, payload_sha256, to_session_id, kind, state, created_at_ms, updated_at_ms)
+VALUES ('m', hex(zeroblob(32)), 'a', 'prompt', 'queued', 1, 1);
+SQL
+
+reject() {
+    if error=$(sqlite3 -bail "$tmp/schema.db" "PRAGMA foreign_keys=ON; $3" 2>&1); then
+        echo "sqlite accepted $1" >&2
+        exit 1
+    fi
+    case $error in
+        *"$2 constraint failed"*) echo "sqlite rejected $1 ($2)" ;;
+        *) echo "$error" >&2; exit 1 ;;
+    esac
+}
+reject 'duplicate closing writer' UNIQUE "UPDATE sessions SET native_id='a' WHERE id='b'"
+reject 'exit code missing' CHECK "UPDATE sessions SET phase='ended', exit_kind='code' WHERE id='a'"
+reject 'exit code on working session' CHECK "UPDATE sessions SET phase='working', exit_code=0 WHERE id='a'"
+reject 'exit shape on working session' CHECK "UPDATE sessions SET phase='working', exit_kind='code', exit_code=0 WHERE id='a'"
+reject 'failure code on non-failed session' CHECK "UPDATE sessions SET phase='working', failure_code='INTERNAL' WHERE id='a'"
+reject 'unknown parent' 'FOREIGN KEY' "UPDATE sessions SET parent_id='missing' WHERE id='a'"
+reject 'answer on pending interaction' CHECK "UPDATE interactions SET answer_json='{}'"
+reject 'unpaired answer key' CHECK "UPDATE interactions SET answer_idem_key='k'"
+reject 'prompt without target' CHECK "UPDATE messages SET to_session_id=NULL"
+reject 'non-array attachments' CHECK "UPDATE messages SET attachments_json='{}'"
+
+python3 - <<'PY'
+import re
+from pathlib import Path
+
+# Match Go literals first so comment delimiters inside them remain code.
+tokens = re.compile(r"""`[^`]*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*[\s\S]*?\*/""")
+def strip_comment(match):
+    token = match[0]
+    return '\n' * token.count('\n') if token.startswith('/') else token
+
+loc = 0
+for root in ('cmd', 'internal'):
+    if not Path(root).exists():
+        continue
+    for path in Path(root).rglob('*.go'):
+        if not path.is_file() or path.name.endswith('_test.go'):
+            continue
+        code = tokens.sub(strip_comment, path.read_text(encoding='utf-8'))
+        loc += sum(bool(line.strip()) for line in code.split('\n'))
+print(f'production go loc: {loc} / 5000')
+raise SystemExit(loc > 5000)
+PY

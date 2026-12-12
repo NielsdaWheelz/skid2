@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+jar=${TLA2TOOLS_JAR:-"$HOME/.cache/skid-simplification/tla2tools-1.7.4.jar"}
+[ -f "$jar" ] || { echo "missing TLA2TOOLS_JAR: $jar" >&2; exit 1; }
+java=java
+if [ -n "${JAVA_HOME:-}" ]; then
+    java="$JAVA_HOME/bin/java"
+elif [ -x /opt/homebrew/opt/openjdk@21/bin/java ]; then
+    java=/opt/homebrew/opt/openjdk@21/bin/java
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+cp models/*.tla models/*.cfg "$tmp/"
+cd "$tmp"
+
+check() {
+    model=$1 weak=${2:-strong} target=${3:-}
+    sed "s/Weak = \"strong\"/Weak = \"$weak\"/" "$model.cfg" > run.cfg
+    status=0
+    "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 -config run.cfg "$model" > tlc.log 2>&1 || status=$?
+    if [ "$weak" = strong ]; then
+        expect='Model checking completed. No error has been found.'
+        code=0
+        result='0 errors'
+    else
+        expect="Error: Invariant $target is violated."
+        code=12
+        result="violated $target"
+    fi
+    if [ "$status" -ne "$code" ] || ! grep -Fxq "$expect" tlc.log; then
+        cat tlc.log >&2
+        exit 1
+    fi
+    states=$(sed -nE 's/^[0-9,]+ states generated, ([0-9,]+) distinct states found,.*$/\1/p' tlc.log)
+    test -n "$states"
+    echo "$model $weak: $states distinct states, $result"
+}
+
+check SessionDispatch
+check SessionDispatch replay-answer AtMostOnceAnswer
+check SessionDispatch replay-ambiguous NoSilentReplay
+check SessionDispatch resolve-on-claim NoStrandedProviderOnCrash
+check SessionDispatch misclassify-always AllowAlwaysRecordedAccepted
+check SessionDispatch unkeyed-ack OnlyMatchingResultAcks
+check WorkerReconnect
+check WorkerReconnect stale-boot CurrentWorkerOnly
+check WorkerReconnect skip-reap NoDualNativeWriter
+check WorkerReconnect skip-reconcile NoDualNativeWriter
+check WorkerReconnect forget-tombstone NoZombieAfterStop
+check WorkerReconnect split-close NoChildSpawnUnderClosingParent
