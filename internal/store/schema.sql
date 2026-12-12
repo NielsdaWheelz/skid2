@@ -9,7 +9,7 @@
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
 
-CREATE TABLE sessions (
+CREATE TABLE IF NOT EXISTS sessions (
     id                 TEXT PRIMARY KEY CHECK(id != ''), -- uuidv7; immutable process incarnation
     idempotency_key    TEXT NOT NULL UNIQUE CHECK(idempotency_key != ''),
     request_sha256     TEXT NOT NULL CHECK(length(request_sha256) = 64),
@@ -64,15 +64,15 @@ CREATE TABLE sessions (
 ) STRICT;
 
 -- Single-writer exclusion across all callers; stays held through 'closing' until exit confirmed.
-CREATE UNIQUE INDEX uq_sessions_live_writer
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sessions_live_writer
     ON sessions(host_id, provider, canonical_home, native_id)
     WHERE native_id != '' AND phase NOT IN ('ended', 'failed');
 
-CREATE INDEX idx_sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;
-CREATE INDEX idx_sessions_host_phase ON sessions(host_id, phase);
+CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sessions_host_phase ON sessions(host_id, phase);
 
 -- Append-only total-order durable event log (partial=true deltas stay in-memory only).
-CREATE TABLE events (
+CREATE TABLE IF NOT EXISTS events (
     seq             INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     worker_seq      INTEGER CHECK(worker_seq IS NULL OR worker_seq > 0),
@@ -87,14 +87,14 @@ CREATE TABLE events (
     ts_ms           INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX idx_events_session_seq ON events(session_id, seq);
-CREATE UNIQUE INDEX uq_events_worker_seq
+CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_events_worker_seq
     ON events(session_id, worker_seq)
     WHERE worker_seq IS NOT NULL;
 
 -- Pending permissions, structured questions, and plan exits.
 -- dispatch_state is tracked separately from disposition so a hub crash before wire send never strands a provider.
-CREATE TABLE interactions (
+CREATE TABLE IF NOT EXISTS interactions (
     session_id          TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     provider_request_id TEXT NOT NULL CHECK(provider_request_id != ''),
     kind                TEXT NOT NULL CHECK(kind IN ('permission', 'question', 'plan_exit')),
@@ -125,13 +125,13 @@ CREATE TABLE interactions (
     CHECK((answer_idem_key IS NULL) = (answer_sha256 IS NULL))
 ) STRICT;
 
-CREATE INDEX idx_interactions_pending
+CREATE INDEX IF NOT EXISTS idx_interactions_pending
     ON interactions(session_id)
     WHERE disposition = 'pending';
 
 -- Durable idempotent inbox/outbox for prompts and child_report deliveries.
 -- Uploaded attachments live in worker cache dir (metadata array here, zero blobs in WAL).
-CREATE TABLE messages (
+CREATE TABLE IF NOT EXISTS messages (
     idempotency_key  TEXT PRIMARY KEY CHECK(idempotency_key != ''),
     payload_sha256   TEXT NOT NULL CHECK(length(payload_sha256) = 64),
     from_session_id  TEXT REFERENCES sessions(id) ON DELETE SET NULL
@@ -153,10 +153,10 @@ CREATE TABLE messages (
     END)
 ) STRICT;
 
-CREATE INDEX idx_messages_target_state ON messages(to_session_id, state) WHERE to_session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_target_state ON messages(to_session_id, state) WHERE to_session_id IS NOT NULL;
 
 -- Hub-owned quota ledger (zero peer CRDTs, zero file locks; per-meter timestamp merge in Go).
-CREATE TABLE quota_bindings (
+CREATE TABLE IF NOT EXISTS quota_bindings (
     host_id         TEXT NOT NULL CHECK(host_id != ''),
     profile_key     TEXT NOT NULL CHECK(profile_key != ''),
     label           TEXT NOT NULL DEFAULT '',
@@ -166,7 +166,7 @@ CREATE TABLE quota_bindings (
     PRIMARY KEY (host_id, profile_key)
 ) STRICT;
 
-CREATE TABLE quota_accounts (
+CREATE TABLE IF NOT EXISTS quota_accounts (
     provider        TEXT NOT NULL CHECK(provider IN ('codex', 'claude', 'agy')),
     account_id      TEXT NOT NULL CHECK(account_id != ''),
     meters_json     TEXT NOT NULL CHECK(json_valid(meters_json) AND json_type(meters_json) = 'array'),
