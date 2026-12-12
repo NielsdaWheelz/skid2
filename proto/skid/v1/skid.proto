@@ -6,6 +6,7 @@ option go_package = "github.com/NielsdaWheelz/skid2/gen/skid/v1;skidv1";
 
 // ============================================================================
 // Client / CLI / MCP / Swift service (unary commands + 1 server-streaming log)
+// Rejections return Connect errors carrying a typed RefusalDetail.
 // ============================================================================
 
 service SkidService {
@@ -40,7 +41,7 @@ service WorkerService {
 }
 
 // ============================================================================
-// Shared enums & two-lifetime identity (all timestamps are _unix_ms)
+// Shared enums & identity (1 session = 1 run; all timestamps _unix_ms; seqs int64)
 // ============================================================================
 
 enum Provider {
@@ -59,12 +60,6 @@ enum SessionPhase {
   SESSION_PHASE_CLOSING = 5;
   SESSION_PHASE_ENDED = 6;
   SESSION_PHASE_FAILED = 7;
-}
-
-enum TitleMode {
-  TITLE_MODE_UNSPECIFIED = 0;
-  TITLE_MODE_AUTO = 1;
-  TITLE_MODE_MANUAL = 2;
 }
 
 enum DispatchState {
@@ -125,17 +120,23 @@ enum RefusalCode {
   REFUSAL_CODE_WRITER_IN_USE = 2;
   REFUSAL_CODE_SESSION_CLOSING = 3;
   REFUSAL_CODE_SESSION_ENDED = 4;
-  REFUSAL_CODE_STALE_RUN = 5;
-  REFUSAL_CODE_INTERACTION_NOT_PENDING = 6;
-  REFUSAL_CODE_HAS_CHILDREN = 7;
-  REFUSAL_CODE_IDEMPOTENCY_CONFLICT = 8;
-  REFUSAL_CODE_INVALID_ARGUMENT = 9;
-  REFUSAL_CODE_NOT_FOUND = 10;
+  REFUSAL_CODE_INTERACTION_NOT_PENDING = 5;
+  REFUSAL_CODE_HAS_CHILDREN = 6;
+  REFUSAL_CODE_IDEMPOTENCY_CONFLICT = 7;
+  REFUSAL_CODE_INVALID_ARGUMENT = 8;
+  REFUSAL_CODE_NOT_FOUND = 9;
+  REFUSAL_CODE_PERMISSION_DENIED = 10;
+  REFUSAL_CODE_UNAUTHENTICATED = 11;
+  REFUSAL_CODE_PROVIDER_ERROR = 12;
+  REFUSAL_CODE_SPAWN_FAILED = 13;
+  REFUSAL_CODE_LIMIT_EXCEEDED = 14;
+  REFUSAL_CODE_INTERNAL = 15;
 }
 
-message SessionRef {
-  string session_id = 1; // uuidv7
-  string run_id = 2;     // uuidv7 of live process incarnation (empty if no live run)
+// Attached as a Connect error detail on rejected RPCs.
+message RefusalDetail {
+  RefusalCode code = 1;
+  string message = 2;
 }
 
 message ExitDisposition {
@@ -146,11 +147,19 @@ message ExitDisposition {
   }
 }
 
-message Attachment {
+// Upload-only attachment bytes (max 8 files / 12 MiB total per request).
+message AttachmentUpload {
   string filename = 1;
-  string mime_type = 2; // e.g. image/png, application/pdf, text/csv
-  bytes data = 3;       // <= 4 MiB on upload; omitted in history metadata
-  string host_path = 4; // populated after worker stages file to temp dir
+  string mime_type = 2;
+  bytes data = 3;
+}
+
+// Persisted / history attachment metadata (zero raw bytes or host paths on wire).
+message AttachmentMeta {
+  string filename = 1;
+  string mime_type = 2;
+  int64 size_bytes = 3;
+  string sha256 = 4;
 }
 
 // ============================================================================
@@ -158,7 +167,7 @@ message Attachment {
 // ============================================================================
 
 message Session {
-  SessionRef ref = 1;
+  string session_id = 1; // uuidv7; 1 session = 1 immutable run
   string parent_id = 2;
   string host_id = 3;
   Provider provider = 4;
@@ -167,29 +176,28 @@ message Session {
   string cwd = 7;
   string worktree_path = 8;
   SessionPhase phase = 9;
-  string title = 10; // effective display title
-  TitleMode title_mode = 11;
-  string model = 12;
-  string effort = 13;
-  bool unread = 14;
-  uint64 read_seq = 15;
-  uint64 last_attention_seq = 16;
-  ExitDisposition last_exit = 17;
-  RefusalCode failure_code = 18;
-  string failure_message = 19;
-  int64 created_at_unix_ms = 20;
-  int64 updated_at_unix_ms = 21;
-  repeated Interaction pending_interactions = 22;
+  string active_turn_id = 10;
+  string title = 11; // effective title (manual_title if non-empty else auto_title)
+  bool manual_titled = 12;
+  string model = 13;
+  string effort = 14;
+  bool unread = 15;
+  int64 read_seq = 16;
+  int64 last_attention_seq = 17;
+  ExitDisposition exit = 18;
+  RefusalCode failure_code = 19;
+  string failure_message = 20;
+  int64 created_at_unix_ms = 21;
+  int64 updated_at_unix_ms = 22;
+  repeated Interaction pending_interactions = 23;
 }
 
 message Shell {
-  string shell_id = 1; // uuidv7, ephemeral (lives while worker holds PTY)
+  string shell_id = 1; // client-generated uuidv7, ephemeral in worker/hub memory
   string host_id = 2;
   string cwd = 3;
-  uint32 cols = 4;
-  uint32 rows = 5;
-  bool alive = 6;
-  int64 created_at_unix_ms = 7;
+  bool alive = 4;
+  int64 created_at_unix_ms = 5;
 }
 
 message HostInfo {
@@ -208,13 +216,14 @@ message ProfileInfo {
 }
 
 message Interaction {
-  SessionRef ref = 1;
+  string session_id = 1;
   string provider_request_id = 2;
-  int64 created_at_unix_ms = 3;
+  bool is_blocking = 3;
+  int64 created_at_unix_ms = 4;
   oneof kind {
-    PermissionPrompt permission = 4;
-    QuestionPrompt question = 5;
-    PlanExitPrompt plan_exit = 6;
+    PermissionPrompt permission = 5;
+    QuestionPrompt question = 6;
+    PlanExitPrompt plan_exit = 7;
   }
 }
 
@@ -227,7 +236,7 @@ message PermissionOption {
 message PermissionPrompt {
   string tool_name = 1;
   string summary = 2;
-  string raw_input_json = 3; // truncated to 16 KiB at driver edge
+  string raw_input_json = 3; // display copy truncated to 16 KiB at driver edge
   repeated PermissionOption options = 4;
 }
 
@@ -249,8 +258,7 @@ message QuestionOption {
 
 message QuestionPrompt {
   string message = 1;
-  bool is_blocking = 2;
-  repeated QuestionItem items = 3;
+  repeated QuestionItem items = 2;
 }
 
 message PlanExitPrompt {
@@ -275,38 +283,32 @@ message InteractionAnswer {
 }
 
 message SessionEvent {
-  uint64 seq = 1;        // 0 for ephemeral in-memory partial deltas
-  uint64 worker_seq = 2; // monotonic per run_id for ReportEvents dedup
-  SessionRef ref = 3;
+  int64 seq = 1;        // 0 for ephemeral in-memory partial deltas
+  int64 worker_seq = 2; // monotonic per session_id for ReportEvents dedup
+  string session_id = 3;
   string turn_id = 4;
   string item_id = 5;
   int64 ts_unix_ms = 6;
   oneof payload {
-    StateChangedEvent state_changed = 10;
-    MessageEvent message = 11;
-    ToolCallEvent tool_call = 12;
-    Interaction interaction_opened = 13;
-    InteractionResolvedEvent interaction_resolved = 14;
-    TitleUpdatedEvent title_updated = 15;
-    UsageUpdatedEvent usage_updated = 16;
-    RunExitedEvent run_exited = 17;
-    ErrorEvent error = 18;
-    NativeIdBoundEvent native_id_bound = 19;
-    WorktreeBoundEvent worktree_bound = 20;
-    TurnLifecycleEvent turn_lifecycle = 21;
+    MessageEvent message = 10;
+    ToolCallEvent tool_call = 11;
+    Interaction interaction_opened = 12;
+    InteractionResolvedEvent interaction_resolved = 13;
+    TitleUpdatedEvent title_updated = 14;
+    UsageUpdatedEvent usage_updated = 15;
+    SessionExitedEvent session_exited = 16;
+    ErrorEvent error = 17;
+    NativeIdBoundEvent native_id_bound = 18;
+    WorktreeBoundEvent worktree_bound = 19;
+    TurnLifecycleEvent turn_lifecycle = 20;
   }
-}
-
-message StateChangedEvent {
-  SessionPhase phase = 1;
-  string note = 2;
 }
 
 message MessageEvent {
   MessageRole role = 1;
   string text = 2;
   bool partial = 3;
-  repeated Attachment attachments = 4; // metadata only (filename, mime_type, host_path)
+  repeated AttachmentMeta attachments = 4;
 }
 
 message ToolCallEvent {
@@ -324,7 +326,7 @@ message InteractionResolvedEvent {
 
 message TitleUpdatedEvent {
   string title = 1;
-  TitleMode mode = 2;
+  bool manual_titled = 2;
 }
 
 message UsageUpdatedEvent {
@@ -335,7 +337,7 @@ message UsageUpdatedEvent {
   int64 cached_tokens = 5;
 }
 
-message RunExitedEvent {
+message SessionExitedEvent {
   ExitDisposition exit = 1;
 }
 
@@ -363,9 +365,8 @@ message TurnLifecycleEvent {
 message MeterBalance {
   oneof kind {
     double share_percent = 1; // 0..100 remaining
-    double amount = 2;        // >= 0 remaining
-    bool disabled = 3;
-    bool unread = 4;
+    bool disabled = 2;
+    bool unread = 3;
   }
 }
 
@@ -397,9 +398,7 @@ message ProfileQuota {
   repeated string conflict_hosts = 5;
   repeated QuotaMeter meters = 6;
   string tightest_id = 7;
-  string short_id = 8;
-  string long_id = 9;
-  string manage_url = 10;
+  string manage_url = 8;
 }
 
 // ============================================================================
@@ -412,7 +411,7 @@ message GetSnapshotRequest {
 }
 
 message GetSnapshotResponse {
-  uint64 latest_seq = 1;
+  int64 latest_seq = 1;
   repeated HostInfo hosts = 2;
   repeated Session sessions = 3;
   repeated Shell shells = 4;
@@ -420,18 +419,18 @@ message GetSnapshotResponse {
 }
 
 message SubscribeEventsRequest {
-  uint64 after_seq = 1;
+  int64 after_seq = 1;
   string session_id = 2; // optional filter; empty = all updates
 }
 
 message ReadCursorUpdate {
   string session_id = 1;
-  uint64 read_seq = 2;
+  int64 read_seq = 2;
   bool unread = 3;
 }
 
 message ResyncRequired {
-  uint64 latest_seq = 1;
+  int64 latest_seq = 1;
   string reason = 2;
 }
 
@@ -456,45 +455,39 @@ message StartSessionRequest {
   repeated string add_dirs = 6;
   string model = 7;
   string effort = 8;
-  string initial_prompt = 9;
-  repeated Attachment attachments = 10;
-  string parent_id = 11; // verified against token when called from an agent session
+  string initial_prompt = 9;                // dispatched via keyed SendInput after StartRun confirms
+  repeated AttachmentUpload attachments = 10;
+  string parent_id = 11;                    // empty -> derive from token; mismatch -> PERMISSION_DENIED
   string manual_title = 12;
-  string resume_native_id = 13; // optional explicit import/resume
+  string resume_native_id = 13;             // optional explicit vendor thread resume
 }
 
 message StartSessionResponse {
   Session session = 1;
-  DispatchState dispatch = 2;
-  RefusalCode refusal_code = 3;
-  string refusal_message = 4;
+  DispatchState initial_prompt_dispatch = 2; // UNSPECIFIED when initial_prompt is empty
 }
 
 message SendMessageRequest {
   string idempotency_key = 1;
-  SessionRef ref = 2;
+  string session_id = 2;
   string text = 3;
-  repeated Attachment attachments = 4;
+  repeated AttachmentUpload attachments = 4;
 }
 
 message SendMessageResponse {
   DispatchState dispatch = 1;
   string turn_id = 2;
-  RefusalCode refusal_code = 3;
-  string refusal_message = 4;
 }
 
 message AnswerInteractionRequest {
   string idempotency_key = 1;
-  SessionRef ref = 2;
+  string session_id = 2;
   string provider_request_id = 3;
   InteractionAnswer answer = 4;
 }
 
 message AnswerInteractionResponse {
   DispatchState dispatch = 1;
-  RefusalCode refusal_code = 2;
-  string refusal_message = 3;
 }
 
 message RenameSessionRequest {
@@ -504,60 +497,47 @@ message RenameSessionRequest {
 
 message RenameSessionResponse {
   string title = 1;
-  TitleMode mode = 2;
-  RefusalCode refusal_code = 3;
-  string refusal_message = 4;
+  bool manual_titled = 2;
 }
 
 message CancelTurnRequest {
-  SessionRef ref = 1;
+  string session_id = 1;
+  string turn_id = 2; // required when targeting an active Codex turn
 }
 
-message CancelTurnResponse {
-  DispatchState dispatch = 1;
-  RefusalCode refusal_code = 2;
-  string refusal_message = 3;
-}
+message CancelTurnResponse {}
 
 message CloseSessionRequest {
   string session_id = 1;
   bool include_children = 2;
-  bool remove_worktree = 3;
-  bool force = 4; // immediately mark ended if host is permanently unreachable
 }
 
 message CloseSessionResponse {
   repeated string closing_session_ids = 1;
-  RefusalCode refusal_code = 2;
-  string refusal_message = 3;
 }
 
 message OpenShellRequest {
-  string host_id = 1;
-  string cwd = 2;
-  uint32 cols = 3;
-  uint32 rows = 4;
+  string shell_id = 1; // client-generated uuidv7 (idempotency key)
+  string host_id = 2;
+  string cwd = 3;
+  uint32 cols = 4;
+  uint32 rows = 5;
 }
 
 message OpenShellResponse {
   Shell shell = 1;
-  RefusalCode refusal_code = 2;
-  string refusal_message = 3;
 }
 
 message CloseShellRequest {
   string shell_id = 1;
 }
 
-message CloseShellResponse {
-  RefusalCode refusal_code = 1;
-  string refusal_message = 2;
-}
+message CloseShellResponse {}
 
 message GetEventsRequest {
   string session_id = 1;
-  uint64 after_seq = 2;
-  uint64 before_seq = 3; // optional reverse tail paging
+  int64 after_seq = 2;
+  int64 before_seq = 3; // optional reverse tail paging
   uint32 limit = 4;
 }
 
@@ -570,19 +550,19 @@ message GetDiffRequest {
   string session_id = 1;
 }
 
-message GetDiffResponse {
+message DiffPayload {
   bool is_git_repo = 1;
   string branch = 2;
   string status_porcelain = 3;
   string unified_diff = 4;
   bool truncated = 5;
-  RefusalCode refusal_code = 6;
-  string refusal_message = 7;
 }
 
-message GetQuotaRequest {
-  bool force_refresh = 1;
+message GetDiffResponse {
+  DiffPayload diff = 1;
 }
+
+message GetQuotaRequest {}
 
 message GetQuotaResponse {
   repeated ProfileQuota quotas = 1;
@@ -590,21 +570,20 @@ message GetQuotaResponse {
 
 message MarkReadRequest {
   string session_id = 1;
-  uint64 through_seq = 2;
+  int64 through_seq = 2;
 }
 
 message MarkReadResponse {
-  uint64 read_seq = 1;
+  int64 read_seq = 1;
 }
 
 // ============================================================================
 // Worker RPC messages
 // ============================================================================
 
-message LiveRunWitness {
-  SessionRef ref = 1;
+message LiveSessionWitness {
+  string session_id = 1;
   int64 pid = 2;
-  string start_identity = 3;
 }
 
 message TurnAccepted {
@@ -616,7 +595,7 @@ message OpenCommandStreamRequest {
   string worker_boot_id = 2; // fresh uuidv7 per worker process incarnation
   string worker_version = 3;
   repeated ProfileInfo profiles = 4;
-  repeated LiveRunWitness live_runs = 5;
+  repeated LiveSessionWitness live_sessions = 5;
   repeated Shell live_shells = 6;
   repeated string recent_command_ids = 7;
 }
@@ -626,23 +605,22 @@ message OpenCommandStreamResponse {
 }
 
 message WorkerCommand {
-  string command_id = 1; // deterministic: idempotency_key | "start:<run_id>" | "stop:<run_id>"
+  string command_id = 1; // namespaced: start:<sid> | stop:<sid> | msg:<key> | ans:<key> | ...
   oneof kind {
     StartRunCommand start_run = 2;
     SendInputCommand send_input = 3;
     CancelTurnCommand cancel_turn = 4;
     AnswerInteractionCommand answer_interaction = 5;
-    StopRunCommand stop_run = 6;
+    StopSessionCommand stop_session = 6;
     ReadDiffCommand read_diff = 7;
-    RefreshQuotaCommand refresh_quota = 8;
-    OpenShellCommand open_shell = 9;
-    AttachShellCommand attach_shell = 10;
-    CloseShellCommand close_shell = 11;
+    OpenShellCommand open_shell = 8;
+    AttachShellCommand attach_shell = 9;
+    CloseShellCommand close_shell = 10;
   }
 }
 
 message StartRunCommand {
-  SessionRef ref = 1;
+  string session_id = 1;
   string profile_key = 2;
   string cwd = 3;
   bool create_worktree = 4;
@@ -650,41 +628,33 @@ message StartRunCommand {
   string model = 6;
   string effort = 7;
   string resume_native_id = 8;
-  string caller_token = 9; // scoped SKID_SESSION_TOKEN for every run
-  string initial_prompt = 10;
-  repeated Attachment attachments = 11;
-  string initial_message_key = 12;
+  string caller_token = 9; // scoped SKID_SESSION_TOKEN
 }
 
 message SendInputCommand {
-  SessionRef ref = 1;
+  string session_id = 1;
   string message_key = 2;
   string text = 3;
-  repeated Attachment attachments = 4;
+  repeated AttachmentUpload attachments = 4;
 }
 
 message CancelTurnCommand {
-  SessionRef ref = 1;
+  string session_id = 1;
+  string turn_id = 2;
 }
 
 message AnswerInteractionCommand {
-  SessionRef ref = 1;
+  string session_id = 1;
   string provider_request_id = 2;
   InteractionAnswer answer = 3;
 }
 
-message StopRunCommand {
-  SessionRef ref = 1;
-  bool remove_worktree = 2;
-  string worktree_path = 3;
+message StopSessionCommand {
+  string session_id = 1;
 }
 
 message ReadDiffCommand {
   string cwd = 1;
-}
-
-message RefreshQuotaCommand {
-  string profile_key = 1; // empty = all profiles on host
 }
 
 message OpenShellCommand {
@@ -696,7 +666,7 @@ message OpenShellCommand {
 
 message AttachShellCommand {
   string shell_id = 1;
-  string attach_id = 2; // worker dials /v1/worker/shells/{attach_id}/ws
+  string attach_id = 2; // 128-bit CSPRNG, single-use, 10s TTL
 }
 
 message CloseShellCommand {
@@ -707,10 +677,11 @@ message ReportEventsRequest {
   string host_id = 1;
   string worker_boot_id = 2;
   repeated SessionEvent events = 3;
+  repeated string exited_shell_ids = 4; // immediate natural $SHELL exit witness
 }
 
 message ReportEventsResponse {
-  repeated SessionRef fenced_runs = 1; // stale or writer-colliding runs worker must stop
+  repeated string fenced_session_ids = 1; // stale or writer-colliding sessions worker must stop
 }
 
 message HostQuotaReport {
@@ -738,10 +709,9 @@ message ReportCommandResultRequest {
   RefusalCode error_code = 5;
   string error_message = 6;
   oneof result {
-    LiveRunWitness run_started = 7;
-    GetDiffResponse diff = 8;
+    LiveSessionWitness run_started = 7;
+    DiffPayload diff = 8;
     TurnAccepted turn_accepted = 9;
-    Shell shell_opened = 10;
   }
 }
 

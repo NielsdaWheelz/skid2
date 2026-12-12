@@ -13,7 +13,7 @@ clients: skid cli · jarvis/nexus & agent mcp · swift (macos / ios)
                            │ auth: Tailscale Serve / LocalClient.WhoIs
                            ▼
                skid hub (dev-server)
-       1 SQLite WAL DB (7 tables) · event log · mcp · shell ws relay
+       1 SQLite WAL DB (6 tables) · event log · mcp · shell ws relay
                            │
                            │ 1 outbound command stream + unary reports per host
          ┌─────────────────┼─────────────────┐
@@ -31,20 +31,21 @@ do not add any of these to `skid2`. if a requirement seems to demand one, delete
 - no embedded python, node, esbuild, or headless chrome runtimes
 - no multi-boss peer mesh, no crdt quota gossip, no distributed 2pc close or reparenting
 - no custom machine/user auth, qr pairing, or replicated bearer files (tailscale is the auth boundary)
-- no permission ladders, os sandboxes, workspace-trust modals, paternalistic billing-policy crawlers, or skid-owned plan mode (strip `*_API_KEY` env vars on child spawn only)
+- no permission ladders, os sandboxes, workspace-trust modals, paternalistic billing-policy crawlers, or skid-owned plan mode (strip only the 7 provider api-key env vars on child spawn)
 - no vendor-specific promo billing flows in core (e.g. codex credit redemption — use `manage_url`)
+- no active llm title-sampling calls or `.jsonl` file tailers (use pushed native titles, else first prompt / cwd, plus manual rename)
 - no document/ooxml/html/mermaid previews, file explorer, image decoders/resizers, or git-write/pr creation ui (read-only diff + isolated session worktree ONLY)
 - no external unowned chat crawler/preview pool (only skid-owned sessions + explicit `resume_native_id`)
 - no android client unless explicitly added after swift macos + ios ship
 
 ## hard size budget
 
-- entire go repo (`cmd/` + `internal/`, nonblank noncomment prod loc, excluding generated `gen/` and `*_test.go`): **<= 5,000 loc** (target ~4,000), enforced by `scripts/check`.
+- entire go repo (`cmd/` + `internal/`, nonblank noncomment prod loc, excluding generated `gen/` and `*_test.go`): **<= 5,000 loc** (target ~3,500–4,200), enforced by `scripts/check`.
 - if a feature breaks the budget, delete something before merging.
 
 ## living files
 
 - [RULES.md](RULES.md): engineering rules split into `[universal]` and `[skid]`.
 - [SPEC.md](SPEC.md): single unified master spec (built to shrink/die as code ships).
-- [proto/skid/v1/skid.proto](proto/skid/v1/skid.proto): authoritative wire contract.
+- [buf.yaml](buf.yaml) & [proto/skid/v1/skid.proto](proto/skid/v1/skid.proto): authoritative wire contract.
 - [internal/store/schema.sql](internal/store/schema.sql): authoritative hub sqlite schema.
