@@ -2,7 +2,6 @@ package driver
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -18,7 +17,7 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 )
 
-func fake(t *testing.T, script string) Profile {
+func fake(t *testing.T, provider pb.Provider, script string) Profile {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -41,7 +40,7 @@ def expect(method):
 	if err := os.WriteFile(path, []byte(prelude+script+"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	return Profile{Key: "test", Label: "test profile", Binary: path, Home: dir}
+	return Profile{Provider: provider, Key: "test", Label: "test profile", Binary: path, Home: dir}
 }
 func testCtx(t *testing.T) context.Context {
 	t.Helper()
@@ -49,17 +48,26 @@ func testCtx(t *testing.T) context.Context {
 	t.Cleanup(cancel)
 	return ctx
 }
-func next(t *testing.T, h RunHandle) *pb.SessionEvent {
+func eventReader(t *testing.T, h RunHandle) func() *pb.SessionEvent {
 	t.Helper()
-	select {
-	case e, ok := <-h.Events():
-		if !ok {
-			t.Fatalf("event stream ended: %s", h.Stderr())
+	var batch []*pb.SessionEvent
+	return func() *pb.SessionEvent {
+		t.Helper()
+		if len(batch) == 0 {
+			ready := make(chan []*pb.SessionEvent, 1)
+			go func() { ready <- h.NextEvents() }()
+			select {
+			case batch = <-ready:
+				if len(batch) == 0 {
+					t.Fatal("event stream ended")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("event stream stalled")
+			}
 		}
-		return e
-	case <-time.After(3 * time.Second):
-		t.Fatalf("event stream stalled: %s", h.Stderr())
-		return nil
+		event := batch[0]
+		batch = batch[1:]
+		return event
 	}
 }
 func question(m map[string][]string) *pb.InteractionAnswer {
@@ -74,7 +82,7 @@ func permission(id string) *pb.InteractionAnswer {
 }
 
 func TestClaudeStream(t *testing.T) {
-	p := fake(t, `
+	p := fake(t, pb.Provider_PROVIDER_CLAUDE, `
 args = sys.argv[1:]
 for flag, value in [("--input-format","stream-json"), ("--output-format","stream-json"),
                     ("--permission-mode","bypassPermissions"), ("--permission-prompt-tool","stdio"),
@@ -84,7 +92,7 @@ for flag in ["--print","--verbose","--include-partial-messages","--replay-user-m
              "--allow-dangerously-skip-permissions","--resume=native"]:
     assert flag in args, args
 assert [args[i+1] for i, a in enumerate(args) if a == "--add-dir"] == ["/one", "/two"]
-assert "CLAUDECODE" not in os.environ and os.environ["SKID_SESSION_TOKEN"] == "token"
+assert "CLAUDECODE" not in os.environ and os.environ["SKID_SESSION_ID"] == "s"
 assert os.path.samefile(os.environ["CLAUDE_CONFIG_DIR"], os.getcwd())
 init = recv()
 assert init["type"] == "control_request" and init["request"] == {"subtype":"initialize"}
@@ -144,67 +152,61 @@ sys.stdin.read()
 	p.Home = t.TempDir()
 	t.Setenv("CLAUDECODE", "1")
 	ctx := testCtx(t)
-	h, err := Claude.Resume(ctx, ResumeConfig{SessionID: "s", Profile: p, CWD: p.Home, NativeID: "native",
-		Model: "opus", Effort: "high", AddDirs: []string{"/one", "/two"}, CallerToken: "token"})
+	h, err := Open(ctx, StartConfig{SessionID: "s", Profile: p, CWD: p.Home, NativeID: "native",
+		Model: "opus", Effort: "high", AddDirs: []string{"/one", "/two"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = Claude.Close(ctx, h) }()
-	if got := next(t, h).GetNativeIdBound().GetNativeId(); got != "native" {
+	defer func() { _ = h.Close(ctx) }()
+	next := eventReader(t, h)
+	if got := next().GetNativeIdBound().GetNativeId(); got != "native" {
 		t.Fatal(got)
 	}
 	path := filepath.Join(p.Home, "sample")
-	if err := os.WriteFile(path, []byte("image"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	id, err := Claude.SendTurn(ctx, h, TurnInput{Text: "hi", Attachments: []StagedAttachment{
-		{MimeType: "image/png", HostPath: path, SizeBytes: 5}, {HostPath: filepath.Join(p.Home, "notes.txt")},
+	id, err := h.SendTurn(ctx, TurnInput{Text: "hi", Attachments: []StagedAttachment{
+		{MimeType: "image/png", HostPath: path, Data: []byte("image")}, {HostPath: filepath.Join(p.Home, "notes.txt")},
 	}})
 	if err != nil || id == "" {
 		t.Fatal(id, err)
 	}
-	e := next(t, h)
+	e := next()
 	if e.TurnId != id || !e.GetTurnLifecycle().GetStarted() {
 		t.Fatal(e)
 	}
-	e = next(t, h)
+	e = next()
 	if e.WorkerSeq != 0 || e.Seq != 0 || !e.GetMessage().GetPartial() || e.GetMessage().GetRole() != pb.MessageRole_MESSAGE_ROLE_THOUGHT {
 		t.Fatal(e)
 	}
 	for _, want := range []string{"hello", "again"} {
-		if got := next(t, h).GetMessage().GetText(); got != want {
+		if got := next().GetMessage().GetText(); got != want {
 			t.Fatalf("assistant text = %q, want %q", got, want)
 		}
 	}
 	for _, status := range []pb.ToolCallStatus{pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS, pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED} {
-		if e := next(t, h); e.GetToolCall().GetToolName() != "Bash" || e.GetToolCall().GetStatus() != status || e.ItemId != "u" {
+		if e := next(); e.GetToolCall().GetToolName() != "Bash" || e.GetToolCall().GetStatus() != status || e.ItemId != "u" {
 			t.Fatal(e)
 		}
 	}
 	opened := func(id string) *pb.Interaction {
 		t.Helper()
-		e := next(t, h)
+		e := next()
 		i := e.GetInteractionOpened()
 		if i.GetProviderRequestId() != id || !i.GetIsBlocking() {
 			t.Fatal(e)
 		}
 		return i
 	}
-	answer := func(id string, a *pb.InteractionAnswer, d pb.InteractionDisposition) {
+	answer := func(id string, a *pb.InteractionAnswer) {
 		t.Helper()
-		got, err := Claude.Answer(ctx, h, id, a)
-		if got != d || err != nil {
-			t.Fatal(id, got, err)
-		}
-		if e := next(t, h); e.GetInteractionResolved().GetDisposition() != d || e.GetInteractionResolved().GetProviderRequestId() != id {
-			t.Fatal(e)
+		if err := h.Answer(ctx, id, a); err != nil {
+			t.Fatal(id, err)
 		}
 	}
 	q := opened("q").GetQuestion().GetItems()
 	if len(q) != 1 || q[0].GetId() != "choose" || !q[0].GetAllowOther() || !q[0].GetMultiSelect() || q[0].GetOptions()[0].Description != "first" {
 		t.Fatal(q)
 	}
-	answer("q", question(map[string][]string{"choose": {"one", "other"}}), answered)
+	answer("q", question(map[string][]string{"choose": {"one", "other"}}))
 	for _, choice := range []string{"allow_once", "allow_always", "reject_always"} {
 		p := opened(choice).GetPermission()
 		if len(p.GetRawInputJson()) > 16<<10 || len(p.GetRawInputJson()) < 16000 || strings.ToValidUTF8(p.GetRawInputJson(), "") != p.GetRawInputJson() {
@@ -213,38 +215,74 @@ sys.stdin.read()
 		if len(p.Options) != 4 || p.Options[3].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS {
 			t.Fatal(p.Options)
 		}
-		d := accepted
-		if choice == "reject_always" {
-			d = declined
-		}
-		answer(choice, permission(choice), d)
+		answer(choice, permission(choice))
 	}
 	opened("no-input")
-	answer("no-input", permission("allow_once"), accepted)
+	answer("no-input", permission("allow_once"))
 	if got := opened("plan").GetPlanExit().GetPlanMarkdown(); got != "draft" {
 		t.Fatal(got)
 	}
-	answer("plan", &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: false}}, declined)
+	answer("plan", &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: false}})
 	opened("withdrawn")
-	if d := next(t, h).GetInteractionResolved().GetDisposition(); d != cancelled {
+	if d := next().GetInteractionResolved().GetDisposition(); d != pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED {
 		t.Fatal(d)
 	}
-	if _, err := Claude.Answer(ctx, h, "withdrawn", permission("allow_once")); err == nil {
+	if err := h.Answer(ctx, "withdrawn", permission("allow_once")); err == nil {
 		t.Fatal("answered cancelled request")
 	}
-	if err := Claude.Cancel(ctx, h, id); err != nil {
+	if err := h.Cancel(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if u := next(t, h).GetUsageUpdated(); u.GetInputTokens() != 3 || u.GetOutputTokens() != 4 || u.GetCachedTokens() != 1 {
+	if u := next().GetUsageUpdated(); u.GetInputTokens() != 3 || u.GetOutputTokens() != 4 || u.GetCachedTokens() != 1 {
 		t.Fatal(u)
 	}
-	if e := next(t, h); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() || e.TurnId != id {
+	if e := next(); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() || e.TurnId != id {
 		t.Fatal(e)
 	}
 }
 
+func TestClaudeSwitch(t *testing.T) {
+	p := fake(t, pb.Provider_PROVIDER_CLAUDE, `
+def control(expected):
+    req = recv()
+    assert req["type"] == "control_request" and req["request"] == expected, req
+    send({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"success"}})
+control({"subtype":"initialize"})
+for changes in [[], [{"subtype":"set_model","model":"sonnet"},{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}], [], [{"subtype":"set_model","model":None}]]:
+    for change in changes:
+        control(change)
+    req = recv()
+    assert req["type"] == "user"
+    send({"type":"result","subtype":"success","result":"ok"})
+sys.stdin.read()
+`)
+	ctx := testCtx(t)
+	h, err := Open(ctx, StartConfig{Profile: p, Model: "opus", Effort: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close(ctx) }()
+	next := eventReader(t, h)
+	next()
+	for _, m := range []TurnInput{{Text: "first"}, {Text: "switch", Model: "sonnet", Effort: "low"}, {Text: "same", Model: "sonnet", Effort: "low"}, {Text: "reset", Model: "default"}} {
+		id, err := h.SendTurn(ctx, m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := next(); e.TurnId != id || !e.GetTurnLifecycle().GetStarted() {
+			t.Fatal(e)
+		}
+		if e := next(); e.GetMessage().GetText() != "ok" {
+			t.Fatal(e)
+		}
+		if e := next(); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
+			t.Fatal(e)
+		}
+	}
+}
+
 func TestClaudeResumeIdentityMismatch(t *testing.T) {
-	p := fake(t, `
+	p := fake(t, pb.Provider_PROVIDER_CLAUDE, `
 assert "--resume=--name" in sys.argv
 req = recv()
 send({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"success"}})
@@ -253,18 +291,22 @@ send({"type":"system","subtype":"init","session_id":"stranger"})
 sys.stdin.read()
 `)
 	ctx := testCtx(t)
-	h, err := Claude.Resume(ctx, ResumeConfig{Profile: p, NativeID: "--name"})
+	h, err := Open(ctx, StartConfig{Profile: p, NativeID: "--name", CWD: p.Home, Worktree: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = Claude.Close(ctx, h) })
-	if e := next(t, h); e.GetNativeIdBound().GetNativeId() != "--name" {
+	t.Cleanup(func() { _ = h.Close(ctx) })
+	next := eventReader(t, h)
+	if e := next(); e.GetWorktreeBound().GetWorktreePath() != p.Home || e.WorkerSeq != 1 {
 		t.Fatal(e)
 	}
-	if _, err := Claude.SendTurn(ctx, h, TurnInput{Text: "go"}); err != nil {
+	if e := next(); e.GetNativeIdBound().GetNativeId() != "--name" || e.WorkerSeq != 2 {
+		t.Fatal(e)
+	}
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "go"}); err != nil {
 		t.Fatal(err)
 	}
-	if e := next(t, h); e.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
+	if e := next(); e.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
 		t.Fatal(e)
 	}
 }
@@ -285,39 +327,39 @@ func TestClaudeCachedQuota(t *testing.T) {
 		}
 	}
 	for _, dir := range []string{"", filepath.Join(home, ".claude"), t.TempDir()} {
-		p := Profile{Key: "p", Label: "profile", Home: dir}
+		p := Profile{Provider: pb.Provider_PROVIDER_CLAUDE, Key: "p", Label: "profile", Home: dir}
 		path := filepath.Join(home, ".claude.json")
 		if dir != "" && dir != filepath.Join(home, ".claude") {
 			path = filepath.Join(dir, ".config.json")
 		}
 		write(path, config)
-		out, err := Claude.ReadQuota(ctx, p)
-		if err != nil || out.AccountId != fmt.Sprintf("%x", sha256.Sum256([]byte("a"))) || len(out.Meters) != 3 {
+		out, err := ReadQuota(ctx, p)
+		if err != nil || out.State != pb.QuotaState_QUOTA_STATE_READY || out.ManageUrl != "https://claude.ai/settings/usage" || out.TightestId != "7d" || len(out.Meters) != 3 {
 			t.Fatal(out, err)
 		}
 		short, weekly, fable := out.Meters[0], out.Meters[1], out.Meters[2]
-		if short.Id != "5h" || short.BalanceAtUnixMs != 0 || short.RefillAtUnixMs != 123 || short.Refill.GetAtUnixMs() != 1767225600000 {
+		if short.Id != "5h" || short.Balance != nil || short.Refill.GetAtUnixMs() != 1767225600000 {
 			t.Fatal(short)
 		}
-		if weekly.Id != "7d" || weekly.RefillAtUnixMs != 0 || weekly.BalanceAtUnixMs != 123 {
+		if weekly.Id != "7d" || weekly.Refill != nil || weekly.Balance.GetSharePercent() < 18 {
 			t.Fatal(weekly)
 		}
-		if fable.Id != "fable:7d" || !fable.Refill.GetNone() || fable.GetUsablePercent() != 37 || fable.RefillAtUnixMs != 123 {
+		if fable.Id != "fable:7d" || !fable.Refill.GetNone() || fable.GetUsablePercent() != 37 {
 			t.Fatal(fable)
 		}
 		write(path, strings.Replace(config, `"oauthAccount":{"accountUuid":"a"}`, `"oauthAccount":{"accountUuid":"b"}`, 1))
-		if out, err := Claude.ReadQuota(ctx, p); err != nil || len(out.Meters) != 0 {
+		if out, err := ReadQuota(ctx, p); err != nil || len(out.Meters) != 0 || out.State != pb.QuotaState_QUOTA_STATE_UNAVAILABLE {
 			t.Fatal(out, err)
 		}
 	}
-	p := Profile{Home: t.TempDir()}
+	p := Profile{Provider: pb.Provider_PROVIDER_CLAUDE, Home: t.TempDir()}
 	for _, tc := range []struct {
 		weeklyUsed string
 		wantCap    int
 	}{{"0", -1}, {"99.9", 1}, {"50.1", 99}, {"100", 0}} {
 		body := strings.NewReplacer("81.6", tc.weeklyUsed, `"percent":2,`, `"percent":0,`).Replace(config)
 		write(filepath.Join(p.Home, ".claude.json"), body)
-		out, err := Claude.ReadQuota(ctx, p)
+		out, err := ReadQuota(ctx, p)
 		if err != nil || len(out.GetMeters()) != 3 {
 			t.Fatal(out, err)
 		}
@@ -326,12 +368,12 @@ func TestClaudeCachedQuota(t *testing.T) {
 			t.Fatalf("weekly used %s: %v", tc.weeklyUsed, out.Meters[2])
 		}
 	}
-	p = Profile{Home: t.TempDir()}
+	p = Profile{Provider: pb.Provider_PROVIDER_CLAUDE, Home: t.TempDir()}
 	if err := syscall.Mkfifo(filepath.Join(p.Home, ".config.json"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { _, err := Claude.ReadQuota(ctx, p); done <- err }()
+	go func() { _, err := ReadQuota(ctx, p); done <- err }()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -351,7 +393,7 @@ func TestClaudeQuotaPrecedence(t *testing.T) {
 	}
 	for _, custom := range []bool{false, true} {
 		global, config := home, defaultConfig
-		p := Profile{}
+		p := Profile{Provider: pb.Provider_PROVIDER_CLAUDE}
 		if custom {
 			config = t.TempDir()
 			global, p.Home = config, config
@@ -360,7 +402,7 @@ func TestClaudeQuotaPrecedence(t *testing.T) {
 			t.Helper()
 			body := ""
 			if account != "" {
-				body = fmt.Sprintf(`{"oauthAccount":{"accountUuid":%q}}`, account)
+				body = fmt.Sprintf(`{"oauthAccount":{"accountUuid":%q},"cachedUsageUtilization":{"fetchedAtMs":123,"accountUuid":"preferred","utilization":{"limits":[{"kind":"session","percent":50}]}}}`, account)
 			}
 			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 				t.Fatal(err)
@@ -369,13 +411,9 @@ func TestClaudeQuotaPrecedence(t *testing.T) {
 		writeAccount(filepath.Join(global, ".claude.json"), "fallback")
 		for _, account := range []string{"", "preferred"} {
 			writeAccount(filepath.Join(config, ".config.json"), account)
-			want := "fallback"
-			if account != "" {
-				want = account
-			}
-			q, err := Claude.ReadQuota(testCtx(t), p)
-			if err != nil || q.GetAccountId() != fmt.Sprintf("%x", sha256.Sum256([]byte(want))) {
-				t.Fatalf("custom=%v, expected %s: %v, %v", custom, want, q, err)
+			q, err := ReadQuota(testCtx(t), p)
+			if err != nil || (len(q.Meters) == 1) != (account == "preferred") {
+				t.Fatalf("custom=%v, account=%q: %v, %v", custom, account, q, err)
 			}
 		}
 	}
@@ -398,7 +436,7 @@ def update(kind, **fields):
 `
 
 func TestAgyQueueAndNativeErrors(t *testing.T) {
-	p := fake(t, agyHandshake+`
+	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 import sqlite3, signal
 assert sys.argv[9:] == ["--add-dir","/tmp"]
 req = expect("session/new")
@@ -465,48 +503,42 @@ reply(expect("session/close"),{})
 		t.Fatal(err)
 	}
 	ctx := testCtx(t)
-	h, err := Agy.Start(ctx, StartConfig{SessionID: "test", Profile: p, CWD: p.Home, AddDirs: []string{"/tmp"}})
+	h, err := Open(ctx, StartConfig{SessionID: "test", Profile: p, CWD: p.Home, AddDirs: []string{"/tmp"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = Agy.Close(ctx, h) })
-	if id := next(t, h).GetNativeIdBound().GetNativeId(); id != "stock" {
+	t.Cleanup(func() { _ = h.Close(ctx) })
+	next := eventReader(t, h)
+	if id := next().GetNativeIdBound().GetNativeId(); id != "stock" {
 		t.Fatalf("native id %q", id)
 	}
-	if title := next(t, h).GetTitleUpdated().GetTitle(); title != "early" {
+	if title := next().GetTitleUpdated().GetTitle(); title != "early" {
 		t.Fatalf("early title %q", title)
 	}
-	first, err := Agy.SendTurn(ctx, h, TurnInput{Text: "first"})
+	first, err := h.SendTurn(ctx, TurnInput{Text: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if started := next(t, h); started.TurnId != first || !started.GetTurnLifecycle().GetStarted() {
+	if started := next(); started.TurnId != first || !started.GetTurnLifecycle().GetStarted() {
 		t.Fatal(started)
 	}
 	image := filepath.Join(p.Home, "queued.png")
-	if err := os.WriteFile(image, make([]byte, 4<<20), 0600); err != nil {
-		t.Fatal(err)
-	}
-	second, err := Agy.SendTurn(ctx, h, TurnInput{Attachments: []StagedAttachment{
-		{HostPath: image, MimeType: "image/png", SizeBytes: 4 << 20},
+	second, err := h.SendTurn(ctx, TurnInput{Attachments: []StagedAttachment{
+		{HostPath: image, MimeType: "image/png", Data: make([]byte, 4<<20)},
 	}})
 	if err != nil || second == first {
 		t.Fatalf("queued %q: %v", second, err)
 	}
-	req := next(t, h).GetInteractionOpened()
+	req := next().GetInteractionOpened()
 	items := req.GetQuestion().GetItems()
 	if len(items) != 2 || items[0].Id != "q1" || items[0].Options[0].Label != "red" || !items[0].AllowOther || items[1].Id != "sizes" || !items[1].MultiSelect {
 		t.Fatal(items)
 	}
-	d, err := Agy.Answer(ctx, h, req.ProviderRequestId, question(map[string][]string{"q1": {"ochre"}, "sizes": {}}))
-	if err != nil || d != answered {
-		t.Fatalf("form: %v %v", d, err)
-	}
-	if next(t, h).GetInteractionResolved().GetDisposition() != answered {
-		t.Fatal("form not resolved")
+	if err := h.Answer(ctx, req.ProviderRequestId, question(map[string][]string{"q1": {"ochre"}, "sizes": {}})); err != nil {
+		t.Fatal(err)
 	}
 	for i, k := range []string{"allow_once", "allow_always", "reject_once", "reject_always", "unknown"} {
-		req = next(t, h).GetInteractionOpened()
+		req = next().GetInteractionOpened()
 		opts := req.GetPermission().GetOptions()
 		kind := pb.PermissionOptionKind(i + 1)
 		if k == "unknown" {
@@ -515,38 +547,33 @@ reply(expect("session/close"),{})
 		if len(opts) != 5 || opts[i].OptionKind != kind {
 			t.Fatal(opts)
 		}
-		want := accepted
-		if i >= 2 {
-			want = declined
-		}
-		d, err = Agy.Answer(ctx, h, req.ProviderRequestId, permission("opt-"+k))
-		if err != nil || d != want || next(t, h).GetInteractionResolved().GetDisposition() != want {
-			t.Fatalf("answer %s: %v %v", k, d, err)
+		if err := h.Answer(ctx, req.ProviderRequestId, permission("opt-"+k)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if err := Agy.Cancel(ctx, h, first); err != nil {
+	if err := h.Cancel(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	if e := next(t, h); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED || e.ItemId != "cmd" {
+	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED || e.ItemId != "cmd" {
 		t.Fatal(e)
 	}
-	partial := next(t, h)
+	partial := next()
 	if !partial.GetMessage().GetPartial() || partial.WorkerSeq != 0 || partial.Seq != 0 {
 		t.Fatal(partial)
 	}
-	if message := next(t, h); message.GetMessage().GetText() != "ok" || message.GetMessage().GetPartial() || message.ItemId != partial.ItemId {
+	if message := next(); message.GetMessage().GetText() != "ok" || message.GetMessage().GetPartial() || message.ItemId != partial.ItemId {
 		t.Fatal(message)
 	}
-	if end := next(t, h); end.GetTurnLifecycle() == nil || end.GetTurnLifecycle().Started || end.TurnId != first {
+	if end := next(); end.GetTurnLifecycle() == nil || end.GetTurnLifecycle().Started || end.TurnId != first {
 		t.Fatalf("prior native error misattributed: %v", end)
 	}
-	if start := next(t, h); !start.GetTurnLifecycle().GetStarted() || start.TurnId != second {
+	if start := next(); !start.GetTurnLifecycle().GetStarted() || start.TurnId != second {
 		t.Fatal(start)
 	}
-	if failure := next(t, h); failure.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || failure.TurnId != second {
+	if failure := next(); failure.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || failure.TurnId != second {
 		t.Fatal(failure)
 	}
-	if end := next(t, h); end.GetTurnLifecycle() == nil || end.GetTurnLifecycle().Started || end.TurnId != second {
+	if end := next(); end.GetTurnLifecycle() == nil || end.GetTurnLifecycle().Started || end.TurnId != second {
 		t.Fatal(end)
 	}
 }
@@ -554,7 +581,7 @@ reply(expect("session/close"),{})
 func TestAgyFirstTurnNativeError(t *testing.T) {
 	for _, initial := range []string{"missing-db", "missing-steps"} {
 		t.Run(initial, func(t *testing.T) {
-			p := fake(t, agyHandshake+`
+			p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 import sqlite3
 reply(expect("session/new"),{"sessionId":"stock"})
 req = expect("session/prompt")
@@ -574,22 +601,23 @@ reply(expect("session/close"),{})
 				}
 			}
 			ctx := testCtx(t)
-			h, err := Agy.Start(ctx, StartConfig{Profile: p})
+			h, err := Open(ctx, StartConfig{Profile: p})
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = Agy.Close(ctx, h) })
-			if e := next(t, h); e.GetNativeIdBound().GetNativeId() != "stock" {
+			t.Cleanup(func() { _ = h.Close(ctx) })
+			next := eventReader(t, h)
+			if e := next(); e.GetNativeIdBound().GetNativeId() != "stock" {
 				t.Fatal(e)
 			}
-			id, err := Agy.SendTurn(ctx, h, TurnInput{Text: "go"})
+			id, err := h.SendTurn(ctx, TurnInput{Text: "go"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if e := next(t, h); !e.GetTurnLifecycle().GetStarted() || e.TurnId != id {
+			if e := next(); !e.GetTurnLifecycle().GetStarted() || e.TurnId != id {
 				t.Fatal(e)
 			}
-			if e := next(t, h); e.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || e.TurnId != id {
+			if e := next(); e.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || e.TurnId != id {
 				t.Fatal(e)
 			}
 		})
@@ -597,7 +625,7 @@ reply(expect("session/close"),{})
 }
 
 func TestAgyResumeHydration(t *testing.T) {
-	p := fake(t, agyHandshake+`
+	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 req = expect("session/resume")
 assert req["params"] == {"cwd":os.getcwd(),"mcpServers":[],"sessionId":"stock"}
 update("session_info_update",title="")
@@ -609,16 +637,17 @@ update("session_info_update",title=None)
 reply(expect("session/close"),{})
 `)
 	ctx := testCtx(t)
-	h, err := Agy.Resume(ctx, ResumeConfig{SessionID: "new", Profile: p, CWD: p.Home, NativeID: "stock"})
+	h, err := Open(ctx, StartConfig{SessionID: "new", Profile: p, CWD: p.Home, NativeID: "stock"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = Agy.Close(ctx, h) })
-	if e := next(t, h); e.GetNativeIdBound().GetNativeId() != "stock" {
+	t.Cleanup(func() { _ = h.Close(ctx) })
+	next := eventReader(t, h)
+	if e := next(); e.GetNativeIdBound().GetNativeId() != "stock" {
 		t.Fatal(e)
 	}
 	for _, want := range []string{"live", ""} {
-		if e := next(t, h); e.GetTitleUpdated() == nil || e.GetTitleUpdated().Title != want {
+		if e := next(); e.GetTitleUpdated() == nil || e.GetTitleUpdated().Title != want {
 			t.Fatalf("title %q: %v", want, e)
 		}
 	}
@@ -627,7 +656,7 @@ reply(expect("session/close"),{})
 func TestAgyConfigOptions(t *testing.T) {
 	for _, method := range []string{"session/new", "session/resume"} {
 		t.Run(method, func(t *testing.T) {
-			p := fake(t, agyHandshake+`
+			p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 req = expect("`+method+`")
 options = [{"id":"which-model","category":"model","type":"select","currentValue":"old",
             "options":[{"value":"chosen","name":"Chosen"}]},
@@ -643,54 +672,127 @@ while expected:
     req = expect("session/set_config_option")
     params = req["params"]
     assert params == {"sessionId":"stock","configId":params["configId"],"value":expected.pop(params["configId"])}
+    next(o for o in options if o["id"] == params["configId"])["currentValue"] = params["value"]
     reply(req, {"configOptions":options})
 update("session_info_update",title="configured")
+for changes in [[("which-model","new"),("depth","low")],[("which-model","newer"),("depth","high")],[]]:
+    for key,value in changes:
+        req = expect("session/set_config_option")
+        assert req["params"] == {"sessionId":"stock","configId":key,"value":value}
+        reply(req,{})
+    req = expect("session/prompt")
+    reply(req,{"stopReason":"end_turn"})
 reply(expect("session/close"),{})
 `)
 			ctx := testCtx(t)
-			cfg := StartConfig{Profile: p, CWD: p.Home, Model: "chosen", Effort: "high", NativeID: "stock"}
-			var h RunHandle
-			var err error
-			if method == "session/new" {
-				h, err = Agy.Start(ctx, cfg)
-			} else {
-				h, err = Agy.Resume(ctx, ResumeConfig(cfg))
+			cfg := StartConfig{Profile: p, CWD: p.Home, Model: "chosen", Effort: "high"}
+			if method == "session/resume" {
+				cfg.NativeID = "stock"
 			}
+			h, err := Open(ctx, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = Agy.Close(ctx, h) })
-			if e := next(t, h); e.GetNativeIdBound().GetNativeId() != "stock" {
+			t.Cleanup(func() { _ = h.Close(ctx) })
+			next := eventReader(t, h)
+			if e := next(); e.GetNativeIdBound().GetNativeId() != "stock" {
 				t.Fatal(e)
 			}
-			if e := next(t, h); e.GetTitleUpdated().GetTitle() != "configured" {
+			if e := next(); e.GetTitleUpdated().GetTitle() != "configured" {
 				t.Fatal(e)
+			}
+			for _, m := range []TurnInput{{Text: "first", Model: "new", Effort: "low"}, {Text: "second", Model: "newer", Effort: "high"}, {Text: "unchanged", Model: "newer", Effort: "high"}} {
+				id, err := h.SendTurn(ctx, m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if e := next(); e.TurnId != id || !e.GetTurnLifecycle().GetStarted() {
+					t.Fatal(e)
+				}
+				if e := next(); e.TurnId != id || e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
+					t.Fatal(e)
+				}
 			}
 		})
 	}
 }
 
+func TestAgySwitchRefusals(t *testing.T) {
+	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
+reply(expect("session/new"),{"sessionId":"stock","configOptions":[{"id":"m","category":"model","currentValue":"first"},{"id":"e","category":"thought_level","currentValue":"low"}]})
+req=expect("session/set_config_option")
+send({"jsonrpc":"2.0","id":req["id"],"error":{"code":-1,"message":"unknown model"}})
+first=expect("session/prompt")
+expect("session/cancel")
+reply(first,{"stopReason":"cancelled"})
+second=expect("session/prompt")
+assert second["params"]["prompt"][0]["text"] == "second"
+reply(second,{"stopReason":"end_turn"})
+reply(expect("session/close"),{})
+`)
+	ctx := testCtx(t)
+	h, err := Open(ctx, StartConfig{Profile: p, Model: "first", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close(ctx) }()
+	next := eventReader(t, h)
+	next()
+	if _, err := h.SendTurn(ctx, TurnInput{Model: "missing"}); err == nil {
+		t.Fatal("accepted unknown model")
+	}
+	first, err := h.SendTurn(ctx, TurnInput{Text: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := next(); e.TurnId != first || !e.GetTurnLifecycle().GetStarted() {
+		t.Fatalf("failed configuration emitted an event: %v", e)
+	}
+	for _, m := range []TurnInput{{Model: "changed"}, {Effort: "high"}} {
+		_, err := h.SendTurn(ctx, m)
+		if e, ok := errors.AsType[*RefusalError](err); !ok || e.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+			t.Fatalf("active switch = %v", err)
+		}
+	}
+	second, err := h.SendTurn(ctx, TurnInput{Text: "second", Model: "first", Effort: "low"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Cancel(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct {
+		id      string
+		started bool
+	}{{first, false}, {second, true}, {second, false}} {
+		if e := next(); e.TurnId != want.id || e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().Started != want.started {
+			t.Fatal(e)
+		}
+	}
+}
+
 func TestAgyQuota(t *testing.T) {
-	p := fake(t, `
+	t.Setenv("SKID_SESSION_ID", "parent")
+	p := fake(t, pb.Provider_PROVIDER_AGY, `
+assert "SKID_SESSION_ID" not in os.environ
 assert sys.argv[1:] == ["usage","--json"]
 gemini = {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.625,"reset_time":"2026-01-01T00:00:00Z"}
 third_party = {"id":"3p-5h","window":"5h","remaining_fraction":1}
 groups = [{"name":"Gemini Models","buckets":[gemini]}, {"name":"Claude and GPT models","buckets":[third_party]}]
 send({"command":{"data":{"groups":groups}}})
 `)
-	q, err := Agy.ReadQuota(testCtx(t), p)
+	q, err := ReadQuota(testCtx(t), p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectedID := fmt.Sprintf("%x", sha256.Sum256([]byte("agy:"+p.Home)))
-	if q.AccountId != expectedID || len(q.Meters) != 2 || q.ProfileKey != p.Key || q.Provider != pb.Provider_PROVIDER_AGY {
+	if q.State != pb.QuotaState_QUOTA_STATE_READY || q.TightestId != "gemini-weekly" || len(q.Meters) != 2 || q.ProfileKey != p.Key || q.Provider != pb.Provider_PROVIDER_AGY {
 		t.Fatal(q)
 	}
-	a, b := q.Meters[0], q.Meters[1]
+	b, a := q.Meters[0], q.Meters[1]
 	if a.Pool != "gemini" || a.PoolTag != "" || a.DurationMinutes != 10080 || a.Balance.GetSharePercent() != 62.5 || a.Refill.GetAtUnixMs() != 1767225600000 {
 		t.Fatal(a)
 	}
-	if !b.Refill.GetUnknown() || b.RefillAtUnixMs != 0 || b.PoolTag != "3p" || b.DurationMinutes != 300 || b.Balance.GetSharePercent() != 100 {
+	if !b.Refill.GetUnknown() || b.PoolTag != "3p" || b.DurationMinutes != 300 || b.Balance.GetSharePercent() != 100 {
 		t.Fatal(b)
 	}
 }
@@ -709,15 +811,18 @@ expect("initialized")
 
 func TestCodexTurn(t *testing.T) {
 	ctx := testCtx(t)
-	p := fake(t, codexFakeInit+`
+	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
 req = expect("thread/start")
 p = req["params"]
 assert os.path.samefile(p["cwd"], os.getcwd()) and p["model"] == "chosen" and p["approvalPolicy"] == "never" and p["sandbox"] == "danger-full-access"
-assert os.environ["SKID_SESSION_TOKEN"] == "caller"
+assert os.environ["SKID_SESSION_ID"] == "s"
 reply(req, {"thread": {"id": "thread"}})
 req = expect("turn/start")
+assert (req["params"]["model"], req["params"]["effort"]) == ("invalid", "low")
+send({"id":req["id"],"error":{"code":-1,"message":"invalid model"}})
+req = expect("turn/start")
 p = req["params"]
-assert p["threadId"] == "thread" and p["effort"] == "high"
+assert p["threadId"] == "thread" and p["effort"] == "high" and p["model"] == "chosen"
 assert p["input"] == [{"type":"text","text":"read"},{"type":"localImage","path":"/stage/image"},{"type":"text","text":"[attached file: /stage/file]"}]
 reply(req, {"turn":{"id":"turn-A"}})
 def event(method, **p):
@@ -738,79 +843,92 @@ assert req["params"] == {"threadId":"thread","turnId":"turn-A"}
 reply(req,{})
 event("turn/completed", turn={"id":"turn-A"})
 req = expect("turn/start")
+assert (req["params"]["model"], req["params"]["effort"]) == ("another","low")
 event("turn/started", turn={"id":"turn-B"})
 for i in range(256):
     event("item/agentMessage/delta", turnId="turn-B", itemId="fast", delta=str(i))
 event("turn/completed", turn={"id":"turn-B"})
 reply(req, {"turn":{"id":"turn-B"}})
-reply(expect("turn/start"), {"turn":{"id":"turn-C"}})
+req = expect("turn/start")
+assert (req["params"]["model"], req["params"]["effort"]) == ("another","low")
+reply(req, {"turn":{"id":"turn-C"}})
 sys.stdin.read()
 `)
-	h, err := Codex.Start(ctx, StartConfig{SessionID: "s", Profile: p, CWD: p.Home, Model: "chosen", Effort: "high", CallerToken: "caller"})
+	h, err := Open(ctx, StartConfig{SessionID: "s", Profile: p, CWD: p.Home, Model: "chosen", Effort: "high"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = Codex.Close(context.Background(), h) })
-	if e := next(t, h); e.GetNativeIdBound().GetNativeId() != "thread" || e.WorkerSeq != 1 {
+	t.Cleanup(func() { _ = h.Close(context.Background()) })
+	next := eventReader(t, h)
+	if e := next(); e.GetNativeIdBound().GetNativeId() != "thread" || e.WorkerSeq != 1 {
 		t.Fatal(e)
 	}
 	var refusal *RefusalError
-	if err := Codex.Cancel(ctx, h, ""); !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+	if err := h.Cancel(ctx, ""); !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
 		t.Fatalf("idle cancel = %v", err)
+	}
+	if _, err := h.SendTurn(ctx, TurnInput{Model: "invalid", Effort: "low"}); err == nil {
+		t.Fatal("accepted invalid model")
 	}
 	input := TurnInput{Text: "read", Attachments: []StagedAttachment{
 		{MimeType: "image/png", HostPath: "/stage/image"}, {MimeType: "image/svg+xml", HostPath: "/stage/file"},
 	}}
-	if id, err := Codex.SendTurn(ctx, h, input); err != nil || id != "turn-A" {
-		t.Fatalf("%s %v %s", id, err, h.Stderr())
+	if id, err := h.SendTurn(ctx, input); err != nil || id != "turn-A" {
+		t.Fatal(id, err)
 	}
-	if e := next(t, h); !e.GetTurnLifecycle().GetStarted() || e.TurnId != "turn-A" || e.WorkerSeq != 2 {
+	if e := next(); !e.GetTurnLifecycle().GetStarted() || e.TurnId != "turn-A" || e.WorkerSeq != 2 {
 		t.Fatal(e)
 	}
-	if e := next(t, h); !e.GetMessage().GetPartial() || e.WorkerSeq != 0 || e.Seq != 0 || e.ItemId != "msg" {
+	if e := next(); !e.GetMessage().GetPartial() || e.WorkerSeq != 0 || e.Seq != 0 || e.ItemId != "msg" {
 		t.Fatal(e)
 	}
-	if e := next(t, h); e.GetMessage().GetText() != "hello" || e.WorkerSeq != 3 {
+	if e := next(); e.GetMessage().GetText() != "hello" || e.WorkerSeq != 3 {
 		t.Fatal(e)
 	}
-	if e := next(t, h); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS || e.ItemId != "cmd" {
+	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS || e.ItemId != "cmd" {
 		t.Fatal(e)
 	}
-	if e := next(t, h); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED || len(e.GetToolCall().GetDetailJson()) != 16<<10 {
+	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED || len(e.GetToolCall().GetDetailJson()) != 16<<10 {
 		t.Fatal(e)
 	}
-	if e := next(t, h); e.GetTitleUpdated().GetTitle() != "new title" {
+	if e := next(); e.GetTitleUpdated().GetTitle() != "new title" {
 		t.Fatal(e)
 	}
-	if e := next(t, h); e.GetUsageUpdated().GetContextUsed() != 9 || e.GetUsageUpdated().GetCachedTokens() != 3 {
+	if e := next(); e.GetUsageUpdated().GetContextUsed() != 9 || e.GetUsageUpdated().GetCachedTokens() != 3 {
 		t.Fatal(e)
 	}
-	if id, err := Codex.SendTurn(ctx, h, TurnInput{Text: "also this"}); err != nil || id != "turn-A" {
-		t.Fatal(id, err, h.Stderr())
+	for _, m := range []TurnInput{{Model: "invalid"}, {Effort: "low"}} {
+		_, err := h.SendTurn(ctx, m)
+		if !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+			t.Fatalf("active switch = %v", err)
+		}
 	}
-	if err := Codex.Cancel(ctx, h, ""); err != nil {
-		t.Fatal(err, h.Stderr())
+	if id, err := h.SendTurn(ctx, TurnInput{Text: "also this", Model: "chosen", Effort: "high"}); err != nil || id != "turn-A" {
+		t.Fatal(id, err)
 	}
-	if e := next(t, h); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
+	if err := h.Cancel(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if e := next(); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
 		t.Fatal(e)
 	}
-	if id, err := Codex.SendTurn(ctx, h, TurnInput{Text: "again"}); err != nil || id != "turn-B" {
-		t.Fatal(id, err, h.Stderr())
+	if id, err := h.SendTurn(ctx, TurnInput{Text: "again", Model: "another", Effort: "low"}); err != nil || id != "turn-B" {
+		t.Fatal(id, err)
 	}
 	// Neither the unread event backlog nor a late receipt may affect the next turn.
-	if id, err := Codex.SendTurn(ctx, h, TurnInput{Text: "next"}); err != nil || id != "turn-C" {
-		t.Fatal(id, err, h.Stderr())
+	if id, err := h.SendTurn(ctx, TurnInput{Text: "next"}); err != nil || id != "turn-C" {
+		t.Fatal(id, err)
 	}
-	if e := next(t, h); e.TurnId != "turn-B" || !e.GetTurnLifecycle().GetStarted() {
+	if e := next(); e.TurnId != "turn-B" || !e.GetTurnLifecycle().GetStarted() {
 		t.Fatal(e)
 	}
 	for i := range 256 {
-		e := next(t, h)
+		e := next()
 		if e.WorkerSeq != 0 || e.GetMessage().GetText() != strconv.Itoa(i) {
 			t.Fatal(e)
 		}
 	}
-	if e := next(t, h); e.TurnId != "turn-B" || e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
+	if e := next(); e.TurnId != "turn-B" || e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
 		t.Fatal(e)
 	}
 
@@ -818,19 +936,19 @@ sys.stdin.read()
 
 func TestCodexResumeError(t *testing.T) {
 	ctx := testCtx(t)
-	p := fake(t, codexFakeInit+`
+	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
 req=expect("thread/resume")
 assert req["params"]["threadId"] == "empty" and req["params"]["approvalPolicy"] == "never"
 send({"id":req["id"],"error":{"code":-32600,"message":"thread has no turns"}})
 `)
-	if _, err := Codex.Resume(ctx, ResumeConfig{SessionID: "new", Profile: p, CWD: p.Home, NativeID: "empty"}); err == nil || !strings.Contains(err.Error(), "-32600") {
+	if _, err := Open(ctx, StartConfig{SessionID: "new", Profile: p, CWD: p.Home, NativeID: "empty"}); err == nil || !strings.Contains(err.Error(), "-32600") {
 		t.Fatal(err)
 	}
 }
 
 func TestCodexInteractions(t *testing.T) {
 	ctx := testCtx(t)
-	p := fake(t, codexFakeInit+`
+	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
 reply(expect("thread/resume"), {"thread":{"id":"t"}})
 def ask(i,method,**p):
     send({"id":i,"method":method,"params":dict(threadId="t",**p)})
@@ -855,6 +973,7 @@ assert response(94)=={"answers":{"q":{"answers":["x"]}}}
 rule={"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"deny","host":"example.test"}}}
 ask(95,"item/commandExecution/requestApproval",availableDecisions=["acceptForSession",rule],command="pwd")
 assert response(95)=={"decision":rule}
+send({"method":"serverRequest/resolved","params":{"threadId":"t","requestId":95}})
 ask(96,"item/permissions/requestApproval",permissions={"network":{"enabled":True}})
 assert response(96)=={"scope":"session","permissions":{"network":{"enabled":True}}}
 ask(97,"item/fileChange/requestApproval")
@@ -862,63 +981,61 @@ send({"method":"serverRequest/resolved","params":{"threadId":"t","requestId":97}
 send({"method":"thread/name/updated","params":{"threadId":"t","threadName":"done"}})
 sys.stdin.read()
 `)
-	h, err := Codex.Resume(ctx, ResumeConfig{SessionID: "run", Profile: p, CWD: p.Home, NativeID: "t"})
+	h, err := Open(ctx, StartConfig{SessionID: "run", Profile: p, CWD: p.Home, NativeID: "t"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = Codex.Close(context.Background(), h) })
-	if e := next(t, h); e.GetNativeIdBound().GetNativeId() != "t" {
+	t.Cleanup(func() { _ = h.Close(context.Background()) })
+	next := eventReader(t, h)
+	if e := next(); e.GetNativeIdBound().GetNativeId() != "t" {
 		t.Fatal(e)
 	}
 	open := func(id string) *pb.Interaction {
 		t.Helper()
-		e := next(t, h)
+		e := next()
 		if e.GetInteractionOpened().GetProviderRequestId() != id {
 			t.Fatal(e)
 		}
 		return e.GetInteractionOpened()
 	}
-	answer := func(id string, a *pb.InteractionAnswer, want pb.InteractionDisposition) {
+	answer := func(id string, a *pb.InteractionAnswer) {
 		t.Helper()
-		if d, err := Codex.Answer(ctx, h, id, a); err != nil || d != want {
-			t.Fatal(id, d, err, h.Stderr())
-		}
-		if e := next(t, h); e.GetInteractionResolved().GetDisposition() != want {
-			t.Fatal(e)
+		if err := h.Answer(ctx, id, a); err != nil {
+			t.Fatal(err)
 		}
 	}
 	open("91")
-	answer("91", question(nil), answered)
+	answer("91", question(nil))
 	open("92")
-	answer("92", &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}}, cancelled)
+	answer("92", &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}})
 	if q := open("93").GetQuestion(); len(q.GetItems()) != 1 || q.Items[0].Id != "port" {
 		t.Fatal(q)
 	}
-	answer("93", question(map[string][]string{"port": {"7"}}), answered)
+	answer("93", question(map[string][]string{"port": {"7"}}))
 	i := open("94")
 	q := i.GetQuestion().GetItems()[0]
 	if i.IsBlocking || !q.Secret || !q.AllowOther || q.Prompt != "which?" || q.Options[0].Description != "desc" {
 		t.Fatal(i)
 	}
-	answer("94", question(map[string][]string{"q": {"x"}}), answered)
+	answer("94", question(map[string][]string{"q": {"x"}}))
 	opts := open("95").GetPermission().GetOptions()
 	if len(opts) != 2 || opts[0].OptionId != "acceptForSession" ||
 		opts[0].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS ||
 		opts[1].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS {
 		t.Fatal(opts)
 	}
-	answer("95", permission(opts[1].OptionId), declined)
+	answer("95", permission(opts[1].OptionId))
 	open("96")
-	answer("96", permission("session"), accepted)
+	answer("96", permission("session"))
 	open("97")
-	if e := next(t, h); e.GetInteractionResolved().GetProviderRequestId() != "97" {
+	if e := next(); e.GetInteractionResolved().GetProviderRequestId() != "97" {
 		t.Fatal(e)
 	}
 	var refusal *RefusalError
-	if _, err := Codex.Answer(ctx, h, "97", permission("accept")); !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
+	if err := h.Answer(ctx, "97", permission("accept")); !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
 		t.Fatal("withdrew file approval but accepted a late answer")
 	}
-	if e := next(t, h); e.GetTitleUpdated().GetTitle() != "done" {
+	if e := next(); e.GetTitleUpdated().GetTitle() != "done" {
 		t.Fatal(e)
 	}
 }
@@ -932,16 +1049,16 @@ func TestCodexQuota(t *testing.T) {
 			if named {
 				data = `{"rateLimits":{},"rateLimitsByLimitId":{"codex":` + windows + `},"accountId":"seat"}`
 			}
-			p := fake(t, codexFakeInit+`
+			p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
 reply(expect('account/read'),{'account':{'type':'chatgpt'}})
 reply(expect('account/rateLimits/read'),`+data+`)
 sys.stdin.read()
 `)
-			out, err := Codex.ReadQuota(testCtx(t), p)
+			out, err := ReadQuota(testCtx(t), p)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if out.AccountId != fmt.Sprintf("%x", sha256.Sum256([]byte("seat"))) || len(out.Meters) != 1 {
+			if out.State != pb.QuotaState_QUOTA_STATE_READY || out.TightestId != "codex:primary" || out.ManageUrl != "https://chatgpt.com/codex/settings/usage" || len(out.Meters) != 1 {
 				t.Fatal(out)
 			}
 			m := out.Meters[0]
@@ -952,17 +1069,19 @@ sys.stdin.read()
 	}
 }
 
-func TestProviderFor(t *testing.T) {
-	for _, want := range []backend{Codex, Claude, Agy} {
-		if p, err := ProviderFor(pb.Provider(want)); err != nil || p != want {
-			t.Fatalf("provider %d = %v, %v", want, p, err)
-		}
-	}
+func TestUnknownProvider(t *testing.T) {
 	for _, invalid := range []pb.Provider{-1, 0, 12345} {
-		p, err := ProviderFor(invalid)
-		var refusal *RefusalError
-		if p != nil || !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
-			t.Fatalf("provider %d = %v, %v", invalid, p, err)
+		p := Profile{Provider: invalid}
+		h, openErr := Open(t.Context(), StartConfig{Profile: p})
+		q, quotaErr := ReadQuota(t.Context(), p)
+		if h != nil || q != nil {
+			t.Fatalf("unexpected handle or quota for %v", invalid)
+		}
+		for _, err := range []error{openErr, quotaErr} {
+			var refusal *RefusalError
+			if !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+				t.Fatalf("provider %d = %v", invalid, err)
+			}
 		}
 	}
 }
@@ -970,12 +1089,23 @@ func TestProviderFor(t *testing.T) {
 func TestEnvironmentAndDisplay(t *testing.T) {
 	keys := strings.Fields("OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY")
 	keep := []string{"CLAUDECODE=yes", "STRIPE_API_KEY=keep", "GOOGLE_API_KEY_EXTRA=keep", "PATH=/bin"}
-	env := slices.Clone(keep)
 	for _, key := range keys {
-		env = append(env, key+"=unused")
+		t.Setenv(key, "unused")
 	}
-	if got := StripProviderAPIKeys(env); !slices.Equal(got, keep) {
-		t.Fatalf("env = %q", got)
+	for _, entry := range keep {
+		k, v, _ := strings.Cut(entry, "=")
+		t.Setenv(k, v)
+	}
+	cmd := command(t.Context(), pb.Provider_PROVIDER_CODEX, StartConfig{}, "fixture")
+	for _, entry := range keep {
+		if !slices.Contains(cmd.Env, entry) {
+			t.Fatalf("missing %s", entry)
+		}
+	}
+	for _, key := range keys {
+		if slices.Contains(cmd.Env, key+"=unused") {
+			t.Fatalf("leaked %s", key)
+		}
 	}
 	text := strings.Repeat("a", (16<<10)-1)
 	if got := truncate16K(text + "Ω"); got != text {
@@ -992,8 +1122,8 @@ sys.stderr.flush()`,
 		`print('Open this URL: https://example.test/auth', flush=True)`,
 		`send({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"sign in"}})`,
 	} {
-		p := fake(t, "req = expect('initialize')\n"+script+"\nsys.stdin.read()")
-		_, err := Agy.Start(testCtx(t), StartConfig{Profile: p})
+		p := fake(t, pb.Provider_PROVIDER_AGY, "req = expect('initialize')\n"+script+"\nsys.stdin.read()")
+		_, err := Open(testCtx(t), StartConfig{Profile: p})
 		var refusal *RefusalError
 		if !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 			t.Fatalf("open = %v (%s)", err, script)
@@ -1008,9 +1138,10 @@ func TestRunCleanup(t *testing.T) {
 	}
 	t.Setenv("STRIPE_API_KEY", "retained")
 	t.Setenv("SKID_SESSION_TOKEN", "stale")
-	p := fake(t, `
+	t.Setenv("SKID_SESSION_ID", "stale")
+	p := fake(t, pb.Provider_PROVIDER_CLAUDE, `
 import fcntl, signal, subprocess, uuid
-assert "SKID_SESSION_TOKEN" not in os.environ
+assert "SKID_SESSION_TOKEN" not in os.environ and os.environ["SKID_SESSION_ID"] == "owner"
 ids = [arg.split("=",1)[1] for arg in sys.argv[1:] if arg.startswith("--session-id=")]
 assert len(ids) == 1 and uuid.UUID(ids[0]).version == 4
 keys = "OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY".split()
@@ -1028,24 +1159,22 @@ send({'type':'control_response','response':{'subtype':'success','request_id':req
 sys.stdin.read()
 signal.pause()
 `)
-	h, err := Claude.Start(testCtx(t), StartConfig{SessionID: "owner", Profile: p})
+	h, err := Open(testCtx(t), StartConfig{SessionID: "owner", Profile: p})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = Claude.Close(context.Background(), h) })
-	e := next(t, h)
+	t.Cleanup(func() { _ = h.Close(context.Background()) })
+	next := eventReader(t, h)
+	e := next()
 	wantID, err := os.ReadFile(filepath.Join(p.Home, "expected-id"))
 	if err != nil || e.GetNativeIdBound().GetNativeId() != string(wantID) || e.WorkerSeq != 1 || e.SessionId != "owner" {
 		t.Fatalf("binding = %v", e)
 	}
-	if err := Claude.Close(testCtx(t), h); err != nil {
+	if err := h.Close(testCtx(t)); err != nil {
 		t.Fatal(err)
 	}
-	if exit := next(t, h); exit.WorkerSeq != 2 || exit.GetSessionExited().GetExit().GetSignal() == "" {
+	if exit := next(); exit.WorkerSeq != 2 || exit.GetSessionExited().GetReason() != "signal "+syscall.SIGKILL.String() || exit.GetSessionExited().GetOk() {
 		t.Fatalf("exit = %v", exit)
-	}
-	if s := h.Stderr(); len(s) != 32<<10 || !strings.HasSuffix(s, "last") {
-		t.Fatalf("stderr tail = %d bytes", len(s))
 	}
 	lock, err := os.Open(filepath.Join(p.Home, "descendant.lock"))
 	if err != nil {

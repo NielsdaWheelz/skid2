@@ -3,12 +3,10 @@ package driver
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,28 +19,40 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 )
 
-func claudeUUID() string { return uuid.Must(uuid.NewRandomFromReader(rand.Reader)).String() }
-
 func claudeControl(id, subtype string, body object) object {
-	req := object{}
-	maps.Copy(req, body)
-	req["subtype"] = subtype
-	return object{"type": "control_request", "request_id": id, "request": req}
+	body["subtype"] = subtype
+	return object{"type": "control_request", "request_id": id, "request": body}
 }
 
-func claudeCancel(ctx context.Context, r *run, _ string) error {
-	return r.write(ctx, claudeControl(r.nextID(), "interrupt", nil))
-}
-
-func claudeSend(ctx context.Context, r *run, blocks []object) (string, error) {
-	id := claudeUUID()
-	r.update(func() { r.queued = append(r.queued, id) })
-	err := r.write(ctx, object{"type": "user", "uuid": id, "message": object{"role": "user", "content": blocks}})
-	if err != nil {
-		r.update(func() { r.queued = slices.DeleteFunc(r.queued, func(s string) bool { return s == id }) })
-		id = ""
+func claudeSend(ctx context.Context, r *run, m TurnInput, blocks []object, _ string) (string, error) {
+	if m.Model != "" && m.Model != r.Model {
+		var model any
+		if m.Model != "default" {
+			model = m.Model
+		}
+		if _, err := r.call(ctx, "set_model", object{"model": model}, nil); err != nil {
+			return "", err
+		}
+		r.Model = m.Model
 	}
-	return id, err
+	if m.Effort != "" && m.Effort != r.Effort {
+		if _, err := r.call(ctx, "apply_flag_settings", object{"settings": object{"effortLevel": m.Effort}}, nil); err != nil {
+			return "", err
+		}
+		r.Effort = m.Effort
+	}
+	id := uuid.NewString()
+	r.mu.Lock()
+	r.queued = append(r.queued, id)
+	r.mu.Unlock()
+	err := r.writeFrame(ctx, object{"type": "user", "uuid": id, "message": object{"role": "user", "content": blocks}})
+	if err != nil {
+		r.mu.Lock()
+		r.queued = slices.DeleteFunc(r.queued, func(s string) bool { return s == id })
+		r.mu.Unlock()
+		return "", err
+	}
+	return id, nil
 }
 
 func claudeFrame(r *run, m object) {
@@ -59,14 +69,14 @@ func claudeFrame(r *run, m object) {
 	}
 	switch kind {
 	case "control_cancel_request":
-		r.resolved(requestKey(reqID), cancelled)
+		r.resolved(requestKey(reqID), pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
 	case "system":
-		if id := str(m["session_id"]); m["subtype"] == "init" && id != "" && id != r.native {
-			r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.native))
+		if id := str(m["session_id"]); m["subtype"] == "init" && id != "" && id != r.NativeID {
+			r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.NativeID))
 			r.halt()
 		}
 		if title, ok := m["title"].(string); ok && m["subtype"] == "session_title_changed" {
-			r.title(title)
+			r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: title}}})
 		}
 	case "control_request":
 		if permission {
@@ -81,7 +91,7 @@ func claudeFrame(r *run, m object) {
 		if partial {
 			blocks = []any{obj(m["event"])["delta"]}
 		}
-		texts := make([]string, 0, 1)
+		var texts []string
 		for _, v := range blocks {
 			b := obj(v)
 			switch strings.TrimSuffix(str(b["type"]), "_delta") {
@@ -99,7 +109,11 @@ func claudeFrame(r *run, m object) {
 				r.tool(r.active, id, name, "", b["input"], pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			case "tool_result":
 				id := str(b["tool_use_id"])
-				r.tool(r.active, id, r.toolNames[id], "", b["content"], toolStatus(false, b["is_error"] == true))
+				status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
+				if b["is_error"] == true {
+					status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
+				}
+				r.tool(r.active, id, r.toolNames[id], "", b["content"], status)
 			}
 		}
 		if !partial && len(texts) > 0 {
@@ -113,10 +127,10 @@ func claudeFrame(r *run, m object) {
 			r.message(r.active, item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
 		}
 		if u := obj(m["usage"]); u != nil {
-			r.usage(r.active, &pb.UsageUpdatedEvent{
+			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{
 				InputTokens: int64(num(u["input_tokens"])), OutputTokens: int64(num(u["output_tokens"])),
 				CachedTokens: int64(num(u["cache_read_input_tokens"])),
-			})
+			}}})
 		}
 		r.lastText = ""
 		clear(r.toolNames)
@@ -147,12 +161,12 @@ func claudeAsk(r *run, id string, req object) {
 			always["updatedPermissions"] = suggestions
 		}
 		r.permission(id, p, []permissionChoice{
-			choice("allow_once", "allow once", "allow_once", allow), choice("allow_always", "allow always", "allow_always", always),
-			choice("reject_once", "reject once", "reject_once", deny), choice("reject_always", "reject always", "reject_always", deny),
+			{"allow_once", "allow once", "allow_once", allow}, {"allow_always", "allow always", "allow_always", always},
+			{"reject_once", "reject once", "reject_once", deny}, {"reject_always", "reject always", "reject_always", deny},
 		}, deny)
 		return
 	}
-	r.ask(id, i, deny, func(a *pb.InteractionAnswer) (object, pb.InteractionDisposition, error) {
+	r.ask(id, i, deny, func(a *pb.InteractionAnswer) (object, error) {
 		plan, hasPlan := a.GetKind().(*pb.InteractionAnswer_ApprovePlan)
 		switch {
 		case i.GetQuestion() != nil && a.GetQuestionAnswers() != nil:
@@ -160,23 +174,23 @@ func claudeAsk(r *run, id string, req object) {
 			for _, q := range i.GetQuestion().Items {
 				values := a.GetQuestionAnswers().Answers[q.Id].GetValues()
 				if len(values) == 0 {
-					return nil, 0, fmt.Errorf("missing answer for %q", q.Id)
+					return nil, fmt.Errorf("missing answer for %q", q.Id)
 				}
 				answers[q.Prompt] = strings.Join(values, ", ")
 			}
 			input["answers"] = answers
-			return allow, answered, nil
+			return allow, nil
 		case i.GetPlanExit() != nil && hasPlan:
-			if plan.ApprovePlan {
-				return allow, accepted, nil
+			if !plan.ApprovePlan {
+				return deny, nil
 			}
-			return deny, declined, nil
+			return allow, nil
 		}
-		return nil, 0, errors.New("invalid claude interaction answer")
+		return nil, errors.New("invalid claude interaction answer")
 	})
 }
 
-func claudeQuota(ctx context.Context, p Profile) (*pb.HostQuotaReport, error) {
+func claudeQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
 	home, homeErr := os.UserHomeDir()
 	if err := ctx.Err(); err != nil || (p.Home == "" && homeErr != nil) {
 		return nil, cmp.Or(err, homeErr)
@@ -189,23 +203,19 @@ func claudeQuota(ctx context.Context, p Profile) (*pb.HostQuotaReport, error) {
 	if info, err := os.Stat(local); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 		path = local
 	}
-	data, err := readRegular(path, 8<<20)
-	var config object
-	switch {
-	case err != nil:
+	data, err := ReadRegular(path, 8<<20, "claude config exceeds 8 MiB")
+	if err != nil {
 		return nil, err
-	case len(data) > 8<<20:
-		return nil, errors.New("claude config exceeds 8 MiB")
 	}
+	var config object
 	if err := json.Unmarshal(data, &config); err != nil {
 		return nil, err
 	}
 	account := str(obj(config["oauthAccount"])["accountUuid"])
-	out := report(p, pb.Provider_PROVIDER_CLAUDE, account)
 	cache := obj(config["cachedUsageUtilization"])
 	at := int64(num(cache["fetchedAtMs"]))
-	if account == "" || account != str(cache["accountUuid"]) || at <= 0 || at > out.ObservedAtUnixMs {
-		return out, nil
+	if account == "" || account != str(cache["accountUuid"]) || at <= 0 || at > time.Now().UnixMilli() {
+		return nil, nil
 	}
 	meters := map[string]*pb.QuotaMeter{
 		"session": {Id: "5h", DurationMinutes: 300}, "weekly_all": {Id: "7d", DurationMinutes: 10080},
@@ -224,24 +234,14 @@ func claudeQuota(ctx context.Context, p Profile) (*pb.HostQuotaReport, error) {
 		}
 		counts[m]++
 		if used, ok := row["percent"].(float64); ok && used >= 0 && used <= 100 {
-			m.Balance, m.BalanceAtUnixMs = &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: 100 - used}}, at
+			m.Balance = &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: 100 - used}}
 		}
 		if reset, exists := row["resets_at"]; exists && reset == nil {
-			m.Refill, m.RefillAtUnixMs = &pb.MeterRefill{Kind: &pb.MeterRefill_None{None: true}}, at
+			m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_None{None: true}}
 		} else if t, err := time.Parse(time.RFC3339, str(reset)); err == nil {
-			m.Refill, m.RefillAtUnixMs = &pb.MeterRefill{Kind: &pb.MeterRefill_AtUnixMs{AtUnixMs: t.UnixMilli()}}, at
+			m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_AtUnixMs{AtUnixMs: t.UnixMilli()}}
 		}
 	}
-	weekly, fable := meters["weekly_all"], meters["weekly_scoped"]
-	out.Meters = slices.DeleteFunc([]*pb.QuotaMeter{meters["session"], weekly, fable}, func(m *pb.QuotaMeter) bool {
-		return counts[m] != 1 || (m.Refill == nil && m.Balance == nil)
-	})
-	capPercent := 2 * weekly.GetBalance().GetSharePercent()
-	if counts[weekly] == 1 && weekly.Balance != nil && fable.GetBalance().GetSharePercent() > capPercent {
-		fable.UsablePercent = new(uint32)
-		if capPercent > 0 {
-			*fable.UsablePercent = max(1, min(99, uint32(math.Round(capPercent))))
-		}
-	}
-	return out, nil
+	maps.DeleteFunc(meters, func(_ string, m *pb.QuotaMeter) bool { return counts[m] != 1 || (m.Refill == nil && m.Balance == nil) })
+	return slices.Collect(maps.Values(meters)), nil
 }

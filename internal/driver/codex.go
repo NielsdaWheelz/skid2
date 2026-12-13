@@ -12,31 +12,31 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 )
 
-func codexOpen(ctx context.Context, r *run, resume string) error {
-	method, params := "thread/start", object{"cwd": r.cfg.CWD, "approvalPolicy": "never", "sandbox": "danger-full-access"}
-	if resume != "" {
-		method, params["threadId"] = "thread/resume", resume
+func codexOpen(ctx context.Context, r *run, c StartConfig) error {
+	method, params := "thread/start", object{"cwd": c.CWD, "approvalPolicy": "never", "sandbox": "danger-full-access"}
+	if c.NativeID != "" {
+		method, params["threadId"] = "thread/resume", c.NativeID
 	}
-	if r.cfg.Model != "" {
-		params["model"] = r.cfg.Model
+	if c.Model != "" {
+		params["model"] = c.Model
 	}
-	if len(r.cfg.AddDirs) > 0 {
-		params["runtimeWorkspaceRoots"] = append([]string{r.cfg.CWD}, r.cfg.AddDirs...)
+	if len(c.AddDirs) > 0 {
+		params["runtimeWorkspaceRoots"] = append([]string{c.CWD}, c.AddDirs...)
 	}
 	_, err := r.call(ctx, method, params, nil, func(result object) error { return r.bind(str(obj(result["thread"])["id"])) })
 	return err
 }
 
-func codexSend(ctx context.Context, r *run, blocks []object) (string, error) {
-	params := object{"threadId": r.native, "input": blocks}
-	if active := r.activeID(); active != "" {
+func codexSend(ctx context.Context, r *run, m TurnInput, blocks []object, active string) (string, error) {
+	params := object{"threadId": r.NativeID, "input": blocks}
+	if active != "" {
 		params["expectedTurnId"] = active
 		result, err := r.call(ctx, "turn/steer", params, nil)
 		return str(result["turnId"]), err
 	}
-	if r.cfg.Effort != "" {
-		params["effort"] = r.cfg.Effort
-	}
+	model, effort := cmp.Or(m.Model, r.Model), cmp.Or(m.Effort, r.Effort)
+	params["model"], params["effort"] = model, effort
+	maps.DeleteFunc(params, func(_ string, v any) bool { return v == "" })
 	// Install the turn ID before the reader observes a subsequent completion.
 	result, err := r.call(ctx, "turn/start", params, nil, func(result object) error {
 		id := str(obj(result["turn"])["id"])
@@ -48,22 +48,16 @@ func codexSend(ctx context.Context, r *run, blocks []object) (string, error) {
 		}
 		return nil
 	})
-	return str(obj(result["turn"])["id"]), err
-}
-
-func codexCancel(ctx context.Context, r *run, turn string) error {
-	turn = cmp.Or(turn, r.activeID())
-	if turn == "" {
-		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "no turn to interrupt"}
+	if err == nil {
+		r.Model, r.Effort = model, effort
 	}
-	_, err := r.call(ctx, "turn/interrupt", object{"threadId": r.native, "turnId": turn}, nil)
-	return err
+	return str(obj(result["turn"])["id"]), err
 }
 
 func codexFrame(r *run, m object) {
 	method, p, id := str(m["method"]), obj(m["params"]), m["id"]
 	// Native subagents have their own threads. Their turn IDs cannot steer this run.
-	if thread := str(p["threadId"]); id == nil && r.native != "" && thread != "" && thread != r.native && method != "serverRequest/resolved" {
+	if thread := str(p["threadId"]); id == nil && r.NativeID != "" && thread != "" && thread != r.NativeID && method != "serverRequest/resolved" {
 		return
 	}
 	turn, item := str(p["turnId"]), str(p["itemId"])
@@ -94,16 +88,21 @@ func codexFrame(r *run, m object) {
 		case slices.Contains([]string{"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
 			"webSearch", "imageView", "imageGeneration", "functionCallOutput", "sleep"}, kind):
 			name := cmp.Or(str(it["tool"]), str(it["name"]), kind)
-			failed := slices.Contains([]string{"failed", "declined", "interrupted"}, str(it["status"])) || it["success"] == false || it["failure"] != nil
-			r.tool(turn, id, name, str(it["command"]), it, toolStatus(started, failed))
+			status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
+			if started {
+				status = pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS
+			} else if slices.Contains([]string{"failed", "declined", "interrupted"}, str(it["status"])) || it["success"] == false || it["failure"] != nil {
+				status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
+			}
+			r.tool(turn, id, name, str(it["command"]), it, status)
 		}
 	case "thread/name/updated":
-		r.title(str(p["threadName"]))
+		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: str(p["threadName"])}}})
 	case "thread/tokenUsage/updated":
 		u := obj(p["tokenUsage"])
 		total, last := obj(u["total"]), obj(u["last"])
-		r.usage(turn, &pb.UsageUpdatedEvent{ContextUsed: int64(num(last["totalTokens"])), ContextSize: int64(num(u["modelContextWindow"])),
-			InputTokens: int64(num(total["inputTokens"])), OutputTokens: int64(num(total["outputTokens"])), CachedTokens: int64(num(total["cachedInputTokens"]))})
+		r.emit(&pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(last["totalTokens"])), ContextSize: int64(num(u["modelContextWindow"])),
+			InputTokens: int64(num(total["inputTokens"])), OutputTokens: int64(num(total["outputTokens"])), CachedTokens: int64(num(total["cachedInputTokens"]))}}})
 	case "serverRequest/resolved":
 		r.resolved(requestKey(p["requestId"]), pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
 	case "mcpServer/elicitation/request":
@@ -117,15 +116,15 @@ func codexFrame(r *run, m object) {
 		}
 	case "item/tool/requestUserInput":
 		interaction := &pb.Interaction{IsBlocking: p["isBlocking"] != false, Kind: &pb.Interaction_Question{Question: questionItems(arr(p["questions"]))}}
-		r.ask(id, interaction, object{"answers": object{}}, func(a *pb.InteractionAnswer) (object, pb.InteractionDisposition, error) {
+		r.ask(id, interaction, object{"answers": object{}}, func(a *pb.InteractionAnswer) (object, error) {
 			answers := object{}
 			if a.GetQuestionAnswers() == nil {
-				return nil, 0, errors.New("expected question answers")
+				return nil, errors.New("expected question answers")
 			}
 			for key, ans := range a.GetQuestionAnswers().Answers {
 				answers[key] = object{"answers": append([]string{}, ans.GetValues()...)}
 			}
-			return object{"answers": answers}, answered, nil
+			return object{"answers": answers}, nil
 		})
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
 		codexApproval(r, id, method, p)
@@ -141,10 +140,10 @@ func codexApproval(r *run, id any, method string, p object) {
 		deny := object{"permissions": object{}, "scope": "turn"}
 		grant := p["permissions"]
 		r.permission(id, prompt, []permissionChoice{
-			choice("turn", "allow this turn", "allow_once", object{"permissions": grant, "scope": "turn"}),
-			choice("strict", "allow with strict automatic review", "allow_once", object{"permissions": grant, "scope": "turn", "strictAutoReview": true}),
-			choice("session", "allow this session", "allow_always", object{"permissions": grant, "scope": "session"}),
-			choice("decline", "decline", "reject_once", deny),
+			{"turn", "allow this turn", "allow_once", object{"permissions": grant, "scope": "turn"}},
+			{"strict", "allow with strict automatic review", "allow_once", object{"permissions": grant, "scope": "turn", "strictAutoReview": true}},
+			{"session", "allow this session", "allow_always", object{"permissions": grant, "scope": "session"}},
+			{"decline", "decline", "reject_once", deny},
 		}, deny)
 		return
 	}
@@ -166,58 +165,52 @@ func codexApproval(r *run, id any, method string, p object) {
 		offered = append(offered, "cancel")
 	}
 	var choices []permissionChoice
-	kinds := map[string]string{"accept": "allow_once", "acceptForSession": "allow_always", "decline": "reject_once", "cancel": "reject_once"}
+	kinds := map[string]string{"accept": "allow_once", "acceptForSession": "allow_always"}
 	for index, decision := range offered {
 		key := str(decision)
 		label, kind := key, kinds[key]
 		if key == "" {
 			key, label = fmt.Sprint(index), jsonText(decision)
 			rule := obj(obj(obj(decision)["applyNetworkPolicyAmendment"])["network_policy_amendment"])
-			if rule["action"] == "allow" || obj(decision)["acceptWithExecpolicyAmendment"] != nil {
+			kind = map[string]string{"allow": "allow_always", "deny": "reject_always"}[str(rule["action"])]
+			if obj(decision)["acceptWithExecpolicyAmendment"] != nil {
 				kind = "allow_always"
-			} else if rule["action"] == "deny" {
-				kind = "reject_always"
 			}
 		}
-		choices = append(choices, choice(key, label, kind, object{"decision": decision}))
+		choices = append(choices, permissionChoice{key, label, kind, object{"decision": decision}})
 	}
 	r.permission(id, prompt, choices, object{"decision": "cancel"})
 }
 
-func codexQuota(ctx context.Context, p Profile) (*pb.HostQuotaReport, error) {
-	handle, err := spawn(ctx, Codex, StartConfig{Profile: p}, "", false)
+func codexQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
+	handle, err := spawn(ctx, StartConfig{Profile: p}, false)
 	if err != nil {
 		return nil, err
 	}
 	r := handle.(*run)
 	defer r.stop()
 	login, err := r.call(ctx, "account/read", object{"refreshToken": false}, nil)
-	if err != nil {
+	if account, ok := login["account"]; err != nil || (ok && account == nil) {
 		return nil, err
-	}
-	if account, ok := login["account"]; ok && account == nil {
-		return report(p, pb.Provider_PROVIDER_CODEX, ""), nil
 	}
 	limits, err := r.call(ctx, "account/rateLimits/read", object{}, nil)
 	if err != nil {
 		return nil, err
 	}
-	account := cmp.Or(str(limits["accountId"]), str(obj(login["workspaceRouting"])["chatgptAccountId"]),
-		str(login["userId"]), str(obj(login["account"])["id"]))
-	out := report(p, pb.Provider_PROVIDER_CODEX, account)
+	var meters []*pb.QuotaMeter
 	buckets := obj(limits["rateLimitsByLimitId"])
 	if len(buckets) == 0 {
 		b := obj(limits["rateLimits"])
 		buckets = object{cmp.Or(str(b["limitId"]), "codex"): b}
 	}
-	for _, pool := range slices.Sorted(maps.Keys(buckets)) {
+	for pool, bucket := range buckets {
 		for _, slot := range []string{"primary", "secondary"} {
-			w := obj(obj(buckets[pool])[slot])
+			w := obj(obj(bucket)[slot])
 			if minutes := num(w["windowDurationMins"]); minutes > 0 && w["usedPercent"] != nil {
-				out.Meters = append(out.Meters, meter(pool+":"+slot, pool, uint32(minutes),
-					100-num(w["usedPercent"]), out.ObservedAtUnixMs, int64(num(w["resetsAt"]))*1000))
+				meters = append(meters, meter(pool+":"+slot, pool, uint32(minutes),
+					100-num(w["usedPercent"]), int64(num(w["resetsAt"]))*1000))
 			}
 		}
 	}
-	return out, nil
+	return meters, nil
 }

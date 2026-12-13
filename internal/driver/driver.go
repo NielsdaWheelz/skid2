@@ -6,13 +6,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +24,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 )
 
@@ -33,65 +35,42 @@ type Profile struct {
 }
 
 type StartConfig struct {
-	SessionID, CWD, Model, Effort, CallerToken, NativeID string
-	Profile                                              Profile
-	AddDirs                                              []string
+	SessionID, CWD, Model, Effort, NativeID string
+	Profile                                 Profile
+	AddDirs                                 []string
+	Worktree                                bool
 }
 
-// ResumeConfig requires NativeID. Start ignores it.
-type ResumeConfig StartConfig
-
 type StagedAttachment struct {
-	Filename, MimeType, HostPath, SHA256 string
-	SizeBytes                            int64
+	MimeType, HostPath string
+	Data               []byte
 }
 
 type TurnInput struct {
-	Text        string
-	Attachments []StagedAttachment
+	Text, Model, Effort string
+	Attachments         []StagedAttachment
 }
 
-// Events is ordered. A consumer that subscribes drains it through closure.
+// NextEvents waits for an ordered batch. A nil batch signals end of stream.
 type RunHandle interface {
-	SessionID() string
 	PID() int
-	Events() <-chan *pb.SessionEvent
-	Stderr() string
+	NextEvents() []*pb.SessionEvent
 	Done() <-chan struct{}
+	SendTurn(context.Context, TurnInput) (string, error)
+	Cancel(context.Context, string) error
+	Answer(context.Context, string, *pb.InteractionAnswer) error
+	Close(context.Context) error
 }
 
-// The worker serializes commands per handle. Each subprocess reads independently.
-type Provider interface {
-	Start(context.Context, StartConfig) (RunHandle, error)
-	Resume(context.Context, ResumeConfig) (RunHandle, error)
-	SendTurn(context.Context, RunHandle, TurnInput) (string, error)
-	Cancel(context.Context, RunHandle, string) error
-	Answer(context.Context, RunHandle, string, *pb.InteractionAnswer) (pb.InteractionDisposition, error)
-	ReadQuota(context.Context, Profile) (*pb.HostQuotaReport, error)
-	Close(context.Context, RunHandle) error
-}
-
-type backend pb.Provider
-
-const (
-	Codex     backend = backend(pb.Provider_PROVIDER_CODEX)
-	Claude    backend = backend(pb.Provider_PROVIDER_CLAUDE)
-	Agy       backend = backend(pb.Provider_PROVIDER_AGY)
-	accepted          = pb.InteractionDisposition_INTERACTION_DISPOSITION_ACCEPTED
-	declined          = pb.InteractionDisposition_INTERACTION_DISPOSITION_DECLINED
-	answered          = pb.InteractionDisposition_INTERACTION_DISPOSITION_ANSWERED
-	cancelled         = pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED
-)
-
-func ProviderFor(p pb.Provider) (Provider, error) {
-	if b := backend(p); b == Codex || b == Claude || b == Agy {
-		return b, nil
+func (p Profile) Validate() error {
+	if p.Provider < pb.Provider_PROVIDER_CODEX || p.Provider > pb.Provider_PROVIDER_AGY {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, fmt.Sprintf("unknown provider %d", p.Provider)}
 	}
-	return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, fmt.Sprintf("unknown provider %d", p)}
+	return nil
 }
 
-func implementation[T any](b backend, codex, claude, agy T) T {
-	return [...]T{Codex: codex, Claude: claude, Agy: agy}[b]
+func implementation[T any](b pb.Provider, codex, claude, agy T) T {
+	return [...]T{pb.Provider_PROVIDER_CODEX: codex, pb.Provider_PROVIDER_CLAUDE: claude, pb.Provider_PROVIDER_AGY: agy}[b]
 }
 
 type RefusalError struct {
@@ -101,71 +80,77 @@ type RefusalError struct {
 
 func (e *RefusalError) Error() string { return e.Message }
 
-// Preserve typed provider refusals and caller cancellation at the public boundary.
-func refusal(err error, code pb.RefusalCode) error {
-	if _, typed := errors.AsType[*RefusalError](err); err == nil || typed || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+// ErrorCode classifies a driver failure for events and command receipts.
+func ErrorCode(err error) pb.RefusalCode {
+	if e, ok := errors.AsType[*RefusalError](err); ok {
+		return e.Code
+	}
+	return pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
+}
+
+func Open(ctx context.Context, c StartConfig) (RunHandle, error) {
+	return spawn(ctx, c, true)
+}
+
+func (r *run) SendTurn(ctx context.Context, m TurnInput) (string, error) {
+	b := r.Profile.Provider
+	r.promptMu.Lock()
+	defer r.promptMu.Unlock()
+	r.mu.Lock()
+	active, model, effort := r.active, r.Model, r.Effort
+	r.mu.Unlock()
+	if b != pb.Provider_PROVIDER_CLAUDE && active != "" && ((m.Model != "" && m.Model != model) || (m.Effort != "" && m.Effort != effort)) {
+		name := implementation(b, "codex", "claude", "agy")
+		return "", &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "cannot change model or effort during an active " + name + " turn"}
+	}
+	return implementation(b, codexSend, claudeSend, agySend)(ctx, r, m, inputBlocks(m, b), active)
+}
+
+func (r *run) Cancel(ctx context.Context, id string) error {
+	r.promptMu.Lock()
+	defer r.promptMu.Unlock()
+	r.mu.Lock()
+	active := r.active
+	r.mu.Unlock()
+	switch r.Profile.Provider {
+	case pb.Provider_PROVIDER_CODEX:
+		if id = cmp.Or(id, active); id == "" {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "no turn to interrupt"}
+		}
+		_, err := r.call(ctx, "turn/interrupt", object{"threadId": r.NativeID, "turnId": id}, nil)
 		return err
+	case pb.Provider_PROVIDER_CLAUDE:
+		return r.writeFrame(ctx, claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{}))
+	default: // agy
+		if id != "" && active != id {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy turn is no longer active"}
+		}
+		return r.writeFrame(ctx, object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": r.NativeID}})
 	}
-	return &RefusalError{code, err.Error()}
 }
 
-func (b backend) Start(ctx context.Context, c StartConfig) (RunHandle, error) {
-	return spawn(ctx, b, c, "", true)
-}
-
-func (b backend) Resume(ctx context.Context, c ResumeConfig) (RunHandle, error) {
-	if c.NativeID == "" {
-		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "resume requires a native id"}
-	}
-	return spawn(ctx, b, StartConfig(c), c.NativeID, true)
-}
-
-func (b backend) SendTurn(ctx context.Context, h RunHandle, m TurnInput) (string, error) {
-	blocks, err := inputBlocks(m, b)
-	if err != nil {
-		return "", refusal(err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-	}
-	id, err := implementation(b, codexSend, claudeSend, agySend)(ctx, h.(*run), blocks)
-	return id, refusal(err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
-}
-
-func (b backend) Cancel(ctx context.Context, h RunHandle, id string) error {
-	return refusal(implementation(b, codexCancel, claudeCancel, agyCancel)(ctx, h.(*run), id), pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
-}
-
-func (b backend) ReadQuota(ctx context.Context, p Profile) (*pb.HostQuotaReport, error) {
-	q, err := implementation(b, codexQuota, claudeQuota, agyQuota)(ctx, p)
-	return q, refusal(err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
-}
-
-func (b backend) Close(ctx context.Context, h RunHandle) error {
-	r := h.(*run)
-	if b == Agy {
+func (r *run) Close(ctx context.Context) error {
+	if r.Profile.Provider == pb.Provider_PROVIDER_AGY {
 		r.closing.Store(true)
 		closeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-		_, _ = r.call(closeCtx, "session/close", object{"sessionId": r.native}, nil)
+		_, _ = r.call(closeCtx, "session/close", object{"sessionId": r.NativeID}, nil)
 		cancel()
 	}
 	r.stop()
 	return nil
 }
 
-func StripProviderAPIKeys(env []string) []string { return stripEnv(env, "") }
-
-func stripEnv(env []string, extra string) []string {
-	keys := strings.Fields(extra + " OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY")
-	return slices.DeleteFunc(slices.Clone(env), func(s string) bool { key, _, _ := strings.Cut(s, "="); return slices.Contains(keys, key) })
-}
-
-func command(ctx context.Context, b backend, c StartConfig, args ...string) *exec.Cmd {
+func command(ctx context.Context, b pb.Provider, c StartConfig, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, cmp.Or(c.Profile.Binary, implementation(b, "codex", "claude", "agy")), args...)
 	cmd.Dir = c.CWD
-	cmd.Env = stripEnv(cmd.Environ(), "SKID_SESSION_TOKEN "+implementation(b, "", "CLAUDECODE", ""))
-	if b == Agy {
+	unset := strings.Fields("SKID_SESSION_ID SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY " +
+		"ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY " + implementation(b, "", "CLAUDECODE", ""))
+	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(s string) bool { key, _, _ := strings.Cut(s, "="); return slices.Contains(unset, key) })
+	if b == pb.Provider_PROVIDER_AGY {
 		cmd.Env = append(cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "BROWSER=/usr/bin/false")
 	}
 	homeKey := implementation(b, "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME")
-	for key, value := range map[string]string{homeKey: c.Profile.Home, "SKID_SESSION_TOKEN": c.CallerToken} {
+	for key, value := range map[string]string{homeKey: c.Profile.Home, "SKID_SESSION_ID": c.SessionID} {
 		if value != "" {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
@@ -176,12 +161,12 @@ func command(ctx context.Context, b backend, c StartConfig, args ...string) *exe
 	return cmd
 }
 
-func args(b backend, c StartConfig, identityFlag string) []string {
+func args(b pb.Provider, c StartConfig, identityFlag string) []string {
 	var a []string
 	switch b {
-	case Codex:
+	case pb.Provider_PROVIDER_CODEX:
 		return []string{"app-server", "--listen", "stdio://"}
-	case Claude:
+	case pb.Provider_PROVIDER_CLAUDE:
 		a = strings.Fields("--print --input-format stream-json --output-format stream-json --verbose " +
 			"--include-partial-messages --replay-user-messages --permission-mode bypassPermissions " +
 			"--allow-dangerously-skip-permissions --permission-prompt-tool stdio")
@@ -191,7 +176,7 @@ func args(b backend, c StartConfig, identityFlag string) []string {
 				a = append(a, opt[0], opt[1])
 			}
 		}
-	case Agy:
+	case pb.Provider_PROVIDER_AGY:
 		a = strings.Fields("acp --stdio --dangerously-skip-permissions --include-default-customizations=false")
 		if c.Profile.Home != "" {
 			a = append(a, "--gemini-dir", filepath.Join(c.Profile.Home, ".gemini"), "--app-data-dir", "antigravity-cli")
@@ -212,8 +197,8 @@ func num(v any) float64           { f, _ := strconv.ParseFloat(fmt.Sprint(v), 64
 func jsonText(v any) string       { b, _ := json.Marshal(v); return string(b) }
 func truncate16K(s string) string { return strings.ToValidUTF8(s[:min(len(s), 16<<10)], "") }
 
-// readRegular returns at most maxBytes+1, so callers can recognize oversized files.
-func readRegular(path string, maxBytes int64) ([]byte, error) {
+// ReadRegular rejects non-regular files and files larger than maxBytes.
+func ReadRegular(path string, maxBytes int64, tooLarge string) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -222,10 +207,14 @@ func readRegular(path string, maxBytes int64) ([]byte, error) {
 	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	return io.ReadAll(io.LimitReader(f, maxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New(tooLarge)
+	}
+	return data, err
 }
 
-func inputBlocks(msg TurnInput, provider backend) ([]object, error) {
+func inputBlocks(msg TurnInput, provider pb.Provider) []object {
 	var blocks []object
 	if msg.Text != "" || len(msg.Attachments) == 0 {
 		blocks = append(blocks, object{"type": "text", "text": msg.Text})
@@ -234,120 +223,84 @@ func inputBlocks(msg TurnInput, provider backend) ([]object, error) {
 		block := object{"type": "text", "text": "[attached file: " + a.HostPath + "]"}
 		image := slices.Contains([]string{"image/png", "image/jpeg", "image/gif", "image/webp"}, a.MimeType)
 		switch {
-		case image && provider == Codex:
+		case image && provider == pb.Provider_PROVIDER_CODEX:
 			block = object{"type": "localImage", "path": a.HostPath}
-		case image && a.SizeBytes <= 4<<20:
-			b, err := readRegular(a.HostPath, 4<<20)
-			if err != nil {
-				return nil, err
-			}
-			if len(b) <= 4<<20 {
-				data := base64.StdEncoding.EncodeToString(b)
-				block = object{"type": "image", "mimeType": a.MimeType, "data": data}
-				if provider == Claude {
-					block = object{"type": "image", "source": object{"type": "base64", "media_type": a.MimeType, "data": data}}
-				}
+		case image && len(a.Data) <= 4<<20:
+			data := base64.StdEncoding.EncodeToString(a.Data)
+			block = object{"type": "image", "mimeType": a.MimeType, "data": data}
+			if provider == pb.Provider_PROVIDER_CLAUDE {
+				block = object{"type": "image", "source": object{"type": "base64", "media_type": a.MimeType, "data": data}}
 			}
 		}
 		blocks = append(blocks, block)
 	}
-	return blocks, nil
+	return blocks
 }
 
-type stderrLog struct {
-	mu      sync.Mutex
-	data    []byte
-	refusal *RefusalError
-	onLogin func()
-}
-
-func (s *stderrLog) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.onLogin != nil {
-		tail := s.data[max(0, len(s.data)-24):]
-		if len(s.data) <= 24 {
-			tail = append([]byte{'\n'}, tail...)
-		}
-		for _, line := range bytes.Split(append(tail, p...), []byte{'\n'})[1:] {
-			s.checkLogin(line)
-		}
-	}
-	const limit = 32 << 10
-	s.data = append(s.data, p[max(0, len(p)-limit):]...)
-	s.data = s.data[max(0, len(s.data)-limit):]
-	return len(p), nil
-}
-
-// checkLogin receives bytes starting at a line boundary, including partial lines.
-func (s *stderrLog) checkLogin(line []byte) {
-	if s.onLogin != nil && (bytes.HasPrefix(line, []byte("Open the following link")) || bytes.HasPrefix(line, []byte("Open this URL"))) {
-		s.refusal = &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "agy requires sign-in"}
-		s.onLogin()
-		s.onLogin = nil
-	}
-}
-
-func (s *stderrLog) refusalErr() *RefusalError {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.refusal
-}
-
-type pendingRequest struct {
-	id     any
-	cancel object
-	encode func(*pb.InteractionAnswer) (object, pb.InteractionDisposition, error)
-}
+type answerFunc func(*pb.InteractionAnswer) (object, error)
 
 type run struct {
-	backend
-	agyState
+	StartConfig
+	// promptMu orders prompt writes, cancellation and advancement independently of scan.
+	promptMu sync.Mutex
+	work     sync.WaitGroup
+	queue    []agyPrompt
+	options  map[string]*agyOption
+	closing  atomic.Bool
+	text     strings.Builder
+	role     pb.MessageRole
+	item     string
+
 	toolNames  map[string]string
-	queued     []string // Claude user UUIDs awaiting a model turn.
+	queued     []string // pb.Provider_PROVIDER_CLAUDE user UUIDs awaiting a model turn.
 	lastText   string
-	cfg        StartConfig
 	cmd        *exec.Cmd
-	log        stderrLog
 	done, read chan struct{}
 	life       context.Context
 	halt       context.CancelFunc
 
+	counter atomic.Uint64
 	stdin   *json.Encoder
 	writes  chan struct{}
-	counter atomic.Uint64
 	calls   sync.Map // request id to reply handler
 	// mu orders notifications, asynchronous replies, answers and their events.
-	mu                            sync.Mutex
-	native, active, lastCompleted string
-	opening                       bool
-	earlyTitle                    *string
-	pending                       map[string]*pendingRequest
-	seq                           int64
-	queueEvents                   []*pb.SessionEvent
-	events                        chan *pb.SessionEvent
-	wake                          chan struct{}
+	mu                    sync.Mutex
+	active, lastCompleted string
+	opening               bool
+	earlyTitle            *string
+	pending               map[string]answerFunc
+	seq                   int64
+	events                chan []*pb.SessionEvent
 }
 
-func spawn(ctx context.Context, b backend, c StartConfig, native string, session bool) (RunHandle, error) {
-	if err := ctx.Err(); err != nil {
+func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) {
+	b := c.Profile.Provider
+	if err := cmp.Or(ctx.Err(), c.Profile.Validate()); err != nil {
 		return nil, err
 	}
-	identityFlag := "--resume=" + native
-	if b == Claude && native == "" {
-		native = claudeUUID()
-		identityFlag = "--session-id=" + native
+	identityFlag := "--resume=" + c.NativeID
+	if b == pb.Provider_PROVIDER_CLAUDE && c.NativeID == "" {
+		c.NativeID = uuid.NewString()
+		identityFlag = "--session-id=" + c.NativeID
 	}
 	life, halt := context.WithCancel(context.Background())
 	cmd := command(life, b, c, args(b, c, identityFlag)...)
-	r := &run{backend: b, cfg: c, cmd: cmd, native: native, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
-		writes: make(chan struct{}, 1), wake: make(chan struct{}, 1), pending: make(map[string]*pendingRequest), toolNames: make(map[string]string)}
-	if b == Agy {
-		r.log.onLogin = halt
-		r.configIDs = map[string]chan string{"model": make(chan string, 1), "thought_level": make(chan string, 1)}
-	}
+	r := &run{StartConfig: c, cmd: cmd, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
+		events: make(chan []*pb.SessionEvent, 1), writes: make(chan struct{}, 1), pending: make(map[string]answerFunc), toolNames: make(map[string]string)}
 	out, feed := io.Pipe()
-	cmd.Stdout, cmd.Stderr = feed, &r.log
+	cmd.Stdout = feed
+	if b == pb.Provider_PROVIDER_AGY {
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		cmd.Stdout = io.MultiWriter(&loginSniffer{ctx, cancel, "\n"}, feed)
+		cmd.Stderr = &loginSniffer{ctx, cancel, "\n"}
+		r.Model, r.Effort = "", "" // ACP advertises which settings are already in effect.
+		r.options = map[string]*agyOption{
+			"model":         {applied: &r.Model, configReady: make(chan struct{})},
+			"thought_level": {applied: &r.Effort, configReady: make(chan struct{})},
+		}
+	}
 	in, err := cmd.StdinPipe()
 	if err == nil {
 		cmd.Cancel = func() error { _ = in.Close(); return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
@@ -358,6 +311,9 @@ func spawn(ctx context.Context, b backend, c StartConfig, native string, session
 		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
 	}
 	r.stdin = json.NewEncoder(in)
+	if c.Worktree {
+		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: c.CWD}}})
+	}
 
 	go func() { r.scan(out); _ = out.Close(); close(r.read) }()
 	go func() {
@@ -372,110 +328,65 @@ func spawn(ctx context.Context, b backend, c StartConfig, native string, session
 		r.work.Wait()
 		r.mu.Lock()
 		clear(r.pending)
-		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Exit: ExitDisposition(cmd.ProcessState)}}})
-		close(r.wake)
+		state := cmd.ProcessState
+		reason := fmt.Sprintf("exit %d", state.ExitCode())
+		if status := state.Sys().(syscall.WaitStatus); status.Signaled() {
+			reason = fmt.Sprintf("signal %s", status.Signal())
+		}
+		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: state.Success(), Reason: reason}}})
+		close(r.events)
 		close(r.done)
 		r.mu.Unlock()
 	}()
 	switch b {
-	case Agy:
+	case pb.Provider_PROVIDER_AGY:
 		caps := object{"elicitation": object{"form": object{}}}
 		_, err = r.call(ctx, "initialize", object{"protocolVersion": 1, "clientCapabilities": caps}, nil)
-	case Claude:
-		_, err = r.call(ctx, "initialize", nil, nil, func(object) error { return r.bind(r.native) })
-	case Codex:
+	case pb.Provider_PROVIDER_CLAUDE:
+		_, err = r.call(ctx, "initialize", object{}, nil, func(object) error { return r.bind(r.NativeID) })
+	case pb.Provider_PROVIDER_CODEX:
 		optOut := []string{"turn/diff/updated", "item/fileChange/outputDelta", "item/fileChange/patchUpdated"}
 		init := object{"clientInfo": object{"name": "skid", "version": "1"}, "capabilities": object{"experimentalApi": true, "optOutNotificationMethods": optOut}}
 		if _, err = r.call(ctx, "initialize", init, nil); err == nil {
-			err = r.write(ctx, object{"method": "initialized"})
+			err = r.writeFrame(ctx, object{"method": "initialized"})
 		}
 	}
 	if open := implementation(b, codexOpen, nil, agyOpen); err == nil && session && open != nil {
-		err = open(ctx, r, native)
+		err = open(ctx, r, c)
 	}
-	r.log.mu.Lock()
-	r.log.onLogin = nil
-	r.log.mu.Unlock()
-	if e := r.log.refusalErr(); e != nil {
-		err = e
-	}
-	if err != nil {
+	if err = cmp.Or(context.Cause(ctx), err); err != nil {
 		r.stop()
-		return nil, refusal(err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
+		return nil, err
 	}
 	return r, nil
 }
 
-func ExitDisposition(s *os.ProcessState) *pb.ExitDisposition {
-	if s != nil {
-		status := s.Sys().(syscall.WaitStatus)
-		switch code := s.ExitCode(); {
-		case status.Signaled():
-			return &pb.ExitDisposition{Kind: &pb.ExitDisposition_Signal{Signal: status.Signal().String()}}
-		case status.Exited() && code >= 0 && code <= 255:
-			return &pb.ExitDisposition{Kind: &pb.ExitDisposition_Code{Code: uint32(code)}}
-		}
-	}
-	return &pb.ExitDisposition{Kind: &pb.ExitDisposition_Unknown{Unknown: true}}
-}
-
-// update orders state changes with inbound frames. Its callback must not block on I/O.
-func (r *run) update(f func()) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	f()
-}
-
-func (r *run) stop()             { r.halt(); <-r.done }
-func (r *run) SessionID() string { return r.cfg.SessionID }
-func (r *run) PID() int          { return r.cmd.Process.Pid }
-func (r *run) Stderr() string {
-	r.log.mu.Lock()
-	defer r.log.mu.Unlock()
-	return string(r.log.data)
-}
-
-func (r *run) Done() <-chan struct{} { return r.done }
-func (r *run) activeID() string      { r.mu.Lock(); defer r.mu.Unlock(); return r.active }
-func (r *run) nextID() string        { return strconv.FormatUint(r.counter.Add(1), 10) }
-func (r *run) Events() <-chan *pb.SessionEvent {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.events == nil {
-		r.events = make(chan *pb.SessionEvent, 64)
-		go r.deliver()
-	}
-	return r.events
-}
-
-func (r *run) deliver() {
-	defer close(r.events)
-	for range r.wake {
-		var batch []*pb.SessionEvent
-		r.update(func() { batch, r.queueEvents = r.queueEvents, nil })
-		for _, e := range batch {
-			r.events <- e
-		}
-	}
-}
+func (r *run) stop()                          { r.halt(); <-r.done }
+func (r *run) PID() int                       { return r.cmd.Process.Pid }
+func (r *run) Done() <-chan struct{}          { return r.done }
+func (r *run) NextEvents() []*pb.SessionEvent { return <-r.events }
 
 func (r *run) emit(e *pb.SessionEvent) {
 	if !e.GetMessage().GetPartial() {
 		r.seq++
 		e.WorkerSeq = r.seq
 	}
-	e.SessionId, e.TsUnixMs = r.SessionID(), time.Now().UnixMilli()
-	r.queueEvents = append(r.queueEvents, e)
-	if len(r.queueEvents) == 1 {
-		r.wake <- struct{}{}
+	e.SessionId, e.TsUnixMs = r.SessionID, time.Now().UnixMilli()
+	// The slot holds every event since the last read. Producers own mu, so
+	// taking its contents guarantees space to put the extended batch back.
+	var batch []*pb.SessionEvent
+	select {
+	case batch = <-r.events:
+	default:
 	}
+	r.events <- append(batch, e)
 }
 
 func (r *run) bind(id string) error {
-	if id == "" || (r.native != "" && r.native != id) || (r.backend == Agy && filepath.Base(id) != id) {
+	if id == "" || (r.NativeID != "" && r.NativeID != id) || (r.Profile.Provider == pb.Provider_PROVIDER_AGY && filepath.Base(id) != id) {
 		return fmt.Errorf("invalid native session id %q", id)
 	}
-	r.native = id
+	r.NativeID = id
 	r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: id}}})
 	return nil
 }
@@ -496,38 +407,16 @@ func (r *run) message(turn, item, text string, role pb.MessageRole, partial bool
 	r.emit(&pb.SessionEvent{TurnId: turn, ItemId: item, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: text, Role: role, Partial: partial}}})
 }
 
-func toolStatus(started, failed bool) pb.ToolCallStatus {
-	switch {
-	case started:
-		return pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS
-	case failed:
-		return pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
-	}
-	return pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
-}
-
 func (r *run) tool(turn, item, name, summary string, detail any, status pb.ToolCallStatus) {
 	event := &pb.ToolCallEvent{ToolName: name, Summary: summary, DetailJson: truncate16K(jsonText(detail)), Status: status}
 	r.emit(&pb.SessionEvent{TurnId: turn, ItemId: item, Payload: &pb.SessionEvent_ToolCall{ToolCall: event}})
 }
 
-func (r *run) title(s string) {
-	r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: s}}})
-}
-
-func (r *run) usage(turn string, u *pb.UsageUpdatedEvent) {
-	r.emit(&pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: u}})
-}
-
 func (r *run) fail(err error) {
-	code := pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
-	if e, ok := errors.AsType[*RefusalError](err); ok {
-		code = e.Code
-	}
-	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Code: code, Message: err.Error()}}})
+	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Code: ErrorCode(err), Message: err.Error()}}})
 }
 
-func (r *run) write(ctx context.Context, m object) error {
+func (r *run) writeFrame(ctx context.Context, frame object, prepare ...func() (object, error)) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -536,12 +425,16 @@ func (r *run) write(ctx context.Context, m object) error {
 	case r.writes <- struct{}{}:
 	}
 	defer func() { <-r.writes }()
-	if err := ctx.Err(); err != nil {
+	err := ctx.Err()
+	if err == nil && len(prepare) > 0 {
+		frame, err = prepare[0]()
+	}
+	if err != nil {
 		return err
 	}
 	// Cancellation can truncate a frame. Stop the process before reusing its stdin.
 	stop := context.AfterFunc(ctx, r.halt)
-	err := r.stdin.Encode(m)
+	err = r.stdin.Encode(frame)
 	stop()
 	if err != nil {
 		r.halt()
@@ -549,13 +442,13 @@ func (r *run) write(ctx context.Context, m object) error {
 	return err
 }
 
-func (r *run) reply(frame object) { go func() { _ = r.write(r.life, frame) }() }
+func (r *run) reply(frame object) { go func() { _ = r.writeFrame(r.life, frame) }() }
 
 // written is used by session/prompt, whose write and reply have different lifetimes.
 func (r *run) call(ctx context.Context, method string, params object, written chan<- error, after ...func(object) error) (object, error) {
-	id := r.nextID()
+	id := strconv.FormatUint(r.counter.Add(1), 10)
 	frame := object{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
-	if r.backend == Claude {
+	if r.Profile.Provider == pb.Provider_PROVIDER_CLAUDE {
 		frame = claudeControl(id, method, params)
 	}
 	ready, fault := make(chan struct{}), error(io.EOF)
@@ -568,11 +461,10 @@ func (r *run) call(ctx context.Context, method string, params object, written ch
 		close(ready)
 	})
 	defer r.calls.Delete(id)
-	err := r.write(ctx, frame)
-	cancelled := ctx.Done()
+	err := r.writeFrame(ctx, frame)
 	if written != nil {
 		written <- err
-		cancelled = nil
+		ctx = context.WithoutCancel(ctx)
 	}
 	if err != nil {
 		return nil, err
@@ -580,7 +472,7 @@ func (r *run) call(ctx context.Context, method string, params object, written ch
 	select {
 	case <-ready:
 	case <-r.read:
-	case <-cancelled:
+	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	return result, fault
@@ -589,18 +481,10 @@ func (r *run) call(ctx context.Context, method string, params object, written ch
 func (r *run) scan(out io.Reader) {
 	s := bufio.NewScanner(out)
 	s.Buffer(make([]byte, 64<<10), 32<<20) // replayed image inputs can exceed the initial buffer
-	if r.backend == Agy {
-		s.Split(func(data []byte, eof bool) (int, []byte, error) {
-			r.log.mu.Lock()
-			r.log.checkLogin(data)
-			r.log.mu.Unlock()
-			return bufio.ScanLines(data, eof)
-		})
-	}
 	var err error
 	for s.Scan() {
 		line := bytes.TrimSpace(s.Bytes())
-		if len(line) == 0 || line[0] != '{' {
+		if !bytes.HasPrefix(line, []byte("{")) {
 			continue
 		}
 		var m object
@@ -609,15 +493,19 @@ func (r *run) scan(out io.Reader) {
 		if err = d.Decode(&m); err != nil {
 			break
 		}
-		r.update(func() { r.dispatch(m) })
+		r.dispatch(m)
 	}
 	if err := errors.Join(err, s.Err()); err != nil {
-		r.update(func() { r.fail(err) })
+		r.mu.Lock()
+		r.fail(err)
+		r.mu.Unlock()
 		r.halt()
 	}
 }
 
 func (r *run) dispatch(m object) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	id, body, fault := m["id"], obj(m["result"]), m["error"]
 	if m["type"] == "control_response" {
 		res := obj(m["response"])
@@ -626,14 +514,14 @@ func (r *run) dispatch(m object) {
 			fault = res["error"]
 		}
 	} else if id == nil || m["method"] != nil {
-		implementation(r.backend, codexFrame, claudeFrame, agyFrame)(r, m)
+		implementation(r.Profile.Provider, codexFrame, claudeFrame, agyFrame)(r, m)
 		return
 	}
 	if cb, ok := r.calls.LoadAndDelete(fmt.Sprint(id)); ok {
 		var err error
 		if fault != nil {
 			code := pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
-			if r.backend == Agy && num(obj(fault)["code"]) == -32000 {
+			if r.Profile.Provider == pb.Provider_PROVIDER_AGY && num(obj(fault)["code"]) == -32000 {
 				code = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED
 			}
 			err = &RefusalError{code, jsonText(fault)}
@@ -655,14 +543,28 @@ func requestKey(id any) string {
 	return fmt.Sprint(id)
 }
 
-func (r *run) ask(id any, i *pb.Interaction, cancel object, encode func(*pb.InteractionAnswer) (object, pb.InteractionDisposition, error)) {
-	i.ProviderRequestId, i.SessionId, i.CreatedAtUnixMs = requestKey(id), r.SessionID(), time.Now().UnixMilli()
-	r.pending[i.ProviderRequestId] = &pendingRequest{id, cancel, encode}
+func (r *run) ask(id any, i *pb.Interaction, cancel object, encode answerFunc) {
+	key := requestKey(id)
+	i.ProviderRequestId, i.SessionId, i.CreatedAtUnixMs = key, r.SessionID, time.Now().UnixMilli()
+	r.pending[key] = func(a *pb.InteractionAnswer) (object, error) {
+		response := cancel
+		if !a.GetCancel() {
+			var err error
+			if response, err = encode(a); err != nil {
+				return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, err.Error()}
+			}
+		}
+		delete(r.pending, key)
+		if r.Profile.Provider == pb.Provider_PROVIDER_CLAUDE {
+			return object{"type": "control_response", "response": object{"subtype": "success", "request_id": id, "response": response}}, nil
+		}
+		return object{"jsonrpc": "2.0", "id": id, "result": response}, nil
+	}
 	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
 }
 
 func (r *run) resolved(id string, d pb.InteractionDisposition) {
-	if _, ok := r.pending[id]; !ok {
+	if r.pending[id] == nil {
 		return
 	}
 	delete(r.pending, id)
@@ -670,68 +572,39 @@ func (r *run) resolved(id string, d pb.InteractionDisposition) {
 	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: e}})
 }
 
-func (b backend) Answer(ctx context.Context, h RunHandle, id string, a *pb.InteractionAnswer) (pb.InteractionDisposition, error) {
-	r := h.(*run)
-	r.mu.Lock()
-	p := r.pending[id]
-	expired := &RefusalError{pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING, "interaction is no longer pending"}
-	if p == nil {
-		r.mu.Unlock()
-		return 0, expired
-	}
-	res, d, err := p.cancel, cancelled, error(nil)
-	if !a.GetCancel() {
-		res, d, err = p.encode(a)
-	}
-	r.mu.Unlock()
-	if err != nil {
-		return 0, refusal(err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-	}
-	frame := object{"jsonrpc": "2.0", "id": p.id, "result": res}
-	if b == Claude {
-		frame = object{"type": "control_response", "response": object{"subtype": "success", "request_id": p.id, "response": res}}
-	}
-	if err = r.write(ctx, frame); err != nil {
-		return 0, refusal(err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.pending[id] != p {
-		return 0, expired
-	}
-	r.resolved(id, d)
-	return d, nil
+func (r *run) Answer(ctx context.Context, id string, a *pb.InteractionAnswer) error {
+	// Claim the request only when its reply owns stdin. A provider may announce
+	// resolution as soon as it reads the reply, before the write itself returns.
+	return r.writeFrame(ctx, nil, func() (object, error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if respond := r.pending[id]; respond != nil {
+			return respond(a)
+		}
+		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING, "interaction is no longer pending"}
+	})
 }
 
 type permissionChoice struct {
-	option      *pb.PermissionOption
-	reply       object
-	disposition pb.InteractionDisposition
-}
-
-func choice(id, label, kind string, reply object) permissionChoice {
-	raw := pb.PermissionOptionKind_value["PERMISSION_OPTION_KIND_"+strings.ToUpper(kind)]
-	k := cmp.Or(pb.PermissionOptionKind(raw), pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE)
-	d := cmp.Or(map[string]pb.InteractionDisposition{"allow_once": accepted, "allow_always": accepted}[kind], declined)
-	if reply["decision"] == "cancel" {
-		d = cancelled
-	}
-	return permissionChoice{&pb.PermissionOption{OptionId: id, Label: label, OptionKind: k}, reply, d}
+	id, label, kind string
+	reply           object
 }
 
 func (r *run) permission(id any, p *pb.PermissionPrompt, choices []permissionChoice, cancel object) {
 	p.RawInputJson = truncate16K(p.RawInputJson)
 	for _, c := range choices {
-		p.Options = append(p.Options, c.option)
+		raw := pb.PermissionOptionKind_value["PERMISSION_OPTION_KIND_"+strings.ToUpper(c.kind)]
+		kind := cmp.Or(pb.PermissionOptionKind(raw), pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE)
+		p.Options = append(p.Options, &pb.PermissionOption{OptionId: c.id, Label: c.label, OptionKind: kind})
 	}
 	i := &pb.Interaction{IsBlocking: true, Kind: &pb.Interaction_Permission{Permission: p}}
-	r.ask(id, i, cancel, func(a *pb.InteractionAnswer) (object, pb.InteractionDisposition, error) {
+	r.ask(id, i, cancel, func(a *pb.InteractionAnswer) (object, error) {
 		for _, c := range choices {
-			if c.option.OptionId == a.GetPermissionOptionId() {
-				return c.reply, c.disposition, nil
+			if c.id == a.GetPermissionOptionId() {
+				return c.reply, nil
 			}
 		}
-		return nil, 0, fmt.Errorf("unknown permission option %q", a.GetPermissionOptionId())
+		return nil, fmt.Errorf("unknown permission option %q", a.GetPermissionOptionId())
 	})
 }
 
@@ -756,9 +629,10 @@ func questionItems(questions []any) *pb.QuestionPrompt {
 }
 
 func (r *run) form(id any, schema object, message string) {
-	q := &pb.QuestionPrompt{Message: message}
+	prompt := &pb.QuestionPrompt{Message: message}
 	props := obj(schema["properties"])
-	companion := func(key string) bool { return r.backend == Agy && obj(props[key+"_other"])["type"] == "string" }
+	agy := r.Profile.Provider == pb.Provider_PROVIDER_AGY
+	companion := func(key string) bool { return agy && obj(props[key+"_other"])["type"] == "string" }
 	items := map[string]*pb.QuestionItem{}
 	for _, key := range slices.Sorted(maps.Keys(props)) {
 		if base, ok := strings.CutSuffix(key, "_other"); ok && props[base] != nil && companion(base) {
@@ -769,79 +643,103 @@ func (r *run) form(id any, schema object, message string) {
 		if item.MultiSelect {
 			p = obj(p["items"])
 		}
-		for i, v := range arr(p["enum"]) {
-			label := str(v)
-			if names := arr(p["enumNames"]); i < len(names) {
-				label = str(names[i])
-			}
-			item.Options = append(item.Options, &pb.QuestionOption{Value: str(v), Label: label})
+		values := arr(p["enum"])
+		labels := slices.Clone(values)
+		copy(labels, arr(p["enumNames"]))
+		for i, v := range values {
+			item.Options = append(item.Options, &pb.QuestionOption{Value: str(v), Label: str(labels[i])})
 		}
 		for _, v := range append(arr(p["oneOf"]), arr(p["anyOf"])...) {
 			item.Options = append(item.Options, questionOption(obj(v)))
 		}
-		items[key] = item
 		item.AllowOther = companion(key) || len(item.Options) == 0
-		q.Items = append(q.Items, item)
+		items[key] = item
+		prompt.Items = append(prompt.Items, item)
 	}
-	i := &pb.Interaction{IsBlocking: true, Kind: &pb.Interaction_Question{Question: q}}
-	r.ask(id, i, object{"action": "cancel"}, func(a *pb.InteractionAnswer) (object, pb.InteractionDisposition, error) {
+	i := &pb.Interaction{IsBlocking: true, Kind: &pb.Interaction_Question{Question: prompt}}
+	r.ask(id, i, object{"action": "cancel"}, func(a *pb.InteractionAnswer) (object, error) {
 		if schema == nil || a.GetQuestionAnswers() == nil {
-			return nil, 0, errors.New("expected a form and its answers")
+			return nil, errors.New("expected a form and its answers")
 		}
 		content := object{}
 		for key, answer := range a.GetQuestionAnswers().Answers {
 			item, values := items[key], answer.GetValues()
 			if item == nil || (!item.MultiSelect && len(values) != 1) {
-				return nil, 0, fmt.Errorf("invalid form value for %q", key)
+				return nil, fmt.Errorf("invalid form value for %q", key)
 			}
-			kind := str(obj(props[key])["type"])
-			custom, selected := []string{}, []string{}
+			// ACP models free text with a second "_other" property.
+			selected, other := []string{}, []string{}
 			for _, v := range values {
-				known := slices.ContainsFunc(item.Options, func(o *pb.QuestionOption) bool { return o.Value == v })
-				switch {
-				case companion(key) && len(item.Options) > 0 && !known:
-					custom = append(custom, v)
-				case item.MultiSelect:
+				if item.AllowOther && len(item.Options) > 0 && !slices.ContainsFunc(item.Options, func(o *pb.QuestionOption) bool { return o.Value == v }) {
+					other = append(other, v)
+				} else {
 					selected = append(selected, v)
-				case kind == "boolean" || kind == "integer" || kind == "number":
-					scalar := map[string]any{"boolean": new(bool), "integer": new(int64), "number": new(float64)}[kind]
-					if json.Unmarshal([]byte(v), scalar) != nil || strings.TrimSpace(v) == "null" {
-						return nil, 0, fmt.Errorf("invalid %s for %s", kind, key)
-					}
-					content[key] = scalar
-				default:
-					content[key] = v
 				}
+			}
+			if len(other) > 0 {
+				content[key+"_other"] = strings.Join(other, ", ")
 			}
 			if item.MultiSelect {
 				content[key] = selected
-			}
-			if len(custom) > 0 {
-				content[key+"_other"] = strings.Join(custom, ", ")
+			} else if len(selected) > 0 {
+				kind := str(obj(props[key])["type"])
+				scalar := map[string]any{"boolean": new(bool), "integer": new(int64), "number": new(float64)}[kind]
+				content[key] = selected[0]
+				if scalar != nil {
+					if strings.TrimSpace(selected[0]) == "null" || json.Unmarshal([]byte(selected[0]), scalar) != nil {
+						return nil, fmt.Errorf("invalid %s for %s", kind, key)
+					}
+					content[key] = scalar
+				}
 			}
 		}
-		return object{"action": "accept", "content": content}, answered, nil
+		return object{"action": "accept", "content": content}, nil
 	})
 }
 
-func report(p Profile, provider pb.Provider, account string) *pb.HostQuotaReport {
-	r := &pb.HostQuotaReport{ProfileKey: p.Key, Label: p.Label, Provider: provider, ObservedAtUnixMs: time.Now().UnixMilli()}
-	if account != "" {
-		r.AccountId = fmt.Sprintf("%x", sha256.Sum256([]byte(account)))
+func ReadQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
 	}
-	return r
+	b := p.Provider
+	meters, err := implementation(b, codexQuota, claudeQuota, agyQuota)(ctx, p)
+	q := &pb.ProfileQuota{ProfileKey: p.Key, Label: p.Label, Provider: b, Meters: meters,
+		ManageUrl: implementation(b, "https://chatgpt.com/codex/settings/usage", "https://claude.ai/settings/usage", ""),
+		State:     pb.QuotaState_QUOTA_STATE_UNAVAILABLE}
+	slices.SortFunc(meters, func(x, y *pb.QuotaMeter) int { return cmp.Compare(x.Id, y.Id) })
+	tightest, capPercent := math.Inf(1), 100.0
+	for _, m := range meters {
+		q.State = pb.QuotaState_QUOTA_STATE_READY
+		if m.Balance == nil {
+			continue
+		}
+		v := m.Balance.GetSharePercent()
+		if b == pb.Provider_PROVIDER_CLAUDE && m.Id == "7d" {
+			capPercent = 2 * v
+		}
+		if b == pb.Provider_PROVIDER_CLAUDE && m.Id == "fable:7d" && capPercent < v {
+			v = capPercent
+			m.UsablePercent = new(uint32)
+			if v > 0 {
+				*m.UsablePercent = uint32(max(1, min(99, math.Round(v))))
+			}
+		}
+		if v < tightest {
+			q.TightestId, tightest = m.Id, v
+		}
+	}
+	return q, err
 }
 
-func meter(id, pool string, minutes uint32, remaining float64, observed, reset int64) *pb.QuotaMeter {
-	tag := pool
-	if pool == "gemini" || pool == "codex" {
-		tag = ""
-	}
-	m := &pb.QuotaMeter{Id: id, Pool: pool, PoolTag: tag, DurationMinutes: minutes, BalanceAtUnixMs: observed,
+func meter(id, pool string, minutes uint32, remaining float64, reset int64) *pb.QuotaMeter {
+	m := &pb.QuotaMeter{Id: id, Pool: pool, DurationMinutes: minutes,
 		Balance: &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: max(0, min(100, remaining))}},
 		Refill:  &pb.MeterRefill{Kind: &pb.MeterRefill_Unknown{Unknown: true}}}
+	if pool != "gemini" && pool != "codex" {
+		m.PoolTag = pool
+	}
 	if reset > 0 {
-		m.RefillAtUnixMs, m.Refill.Kind = observed, &pb.MeterRefill_AtUnixMs{AtUnixMs: reset}
+		m.Refill.Kind = &pb.MeterRefill_AtUnixMs{AtUnixMs: reset}
 	}
 	return m
 }

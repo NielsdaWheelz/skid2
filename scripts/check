@@ -27,15 +27,11 @@ sqlite3 -bail :memory: < internal/store/schema.sql > /dev/null
 sqlite3 -bail "$tmp/schema.db" > /dev/null <<'SQL'
 .read internal/store/schema.sql
 WITH ids(id) AS (VALUES ('a'), ('b'))
-INSERT INTO sessions(id, idempotency_key, request_sha256, owner_actor, host_id, worker_boot_id,
-                     caller_tok_sha, provider, profile_key, canonical_home, native_id, cwd, phase,
-                     created_at_ms, updated_at_ms)
-SELECT id, id, hex(zeroblob(32)), 'human', 'host', 'boot', id, 'codex', 'profile', '/home',
-       id, '/', 'closing', 1, 1 FROM ids;
-INSERT INTO interactions(session_id, provider_request_id, kind, payload_json, created_at_ms)
-VALUES ('a', 'q', 'permission', '{}', 1);
-INSERT INTO messages(idempotency_key, payload_sha256, to_session_id, kind, state, created_at_ms, updated_at_ms)
-VALUES ('m', hex(zeroblob(32)), 'a', 'prompt', 'queued', 1, 1);
+INSERT INTO sessions(id, host_id, provider, profile_key, native_id, cwd, lifecycle, created_at_ms, updated_at_ms)
+SELECT id, 'host', 'codex', 'profile', id, '/', 'closing', 1, 1 FROM ids;
+INSERT INTO events(session_id, worker_seq, kind, event_json, ts_ms) VALUES ('a', 1, 'message', '{}', 1);
+INSERT INTO pending_interactions(session_id, provider_request_id, payload_json, created_at_ms)
+VALUES ('a', 'q', '{}', 1);
 SQL
 
 reject() {
@@ -49,15 +45,12 @@ reject() {
     esac
 }
 reject 'duplicate closing writer' UNIQUE "UPDATE sessions SET native_id='a' WHERE id='b'"
-reject 'exit code missing' CHECK "UPDATE sessions SET phase='ended', exit_kind='code' WHERE id='a'"
-reject 'exit code on working session' CHECK "UPDATE sessions SET phase='working', exit_code=0 WHERE id='a'"
-reject 'exit shape on working session' CHECK "UPDATE sessions SET phase='working', exit_kind='code', exit_code=0 WHERE id='a'"
-reject 'failure code on non-failed session' CHECK "UPDATE sessions SET phase='working', failure_code='INTERNAL' WHERE id='a'"
+reject 'end_reason on non-terminal session' CHECK "UPDATE sessions SET end_reason='done' WHERE id='a'"
 reject 'unknown parent' 'FOREIGN KEY' "UPDATE sessions SET parent_id='missing' WHERE id='a'"
-reject 'answer on pending interaction' CHECK "UPDATE interactions SET answer_json='{}'"
-reject 'unpaired answer key' CHECK "UPDATE interactions SET answer_idem_key='k'"
-reject 'prompt without target' CHECK "UPDATE messages SET to_session_id=NULL"
-reject 'non-array attachments' CHECK "UPDATE messages SET attachments_json='{}'"
+reject 'self parent' CHECK "UPDATE sessions SET parent_id=id WHERE id='a'"
+reject 'duplicate worker_seq' UNIQUE "INSERT INTO events(session_id,worker_seq,kind,event_json,ts_ms) VALUES ('a',1,'message','{}',2)"
+reject 'invalid interaction json' CHECK "UPDATE pending_interactions SET payload_json='oops'"
+reject 'empty pending_report' CHECK "INSERT INTO pending_reports(to_session_id,body_text) VALUES ('a','')"
 
 python3 - <<'PY'
 import re
@@ -69,7 +62,7 @@ def strip_comment(match):
     token = match[0]
     return '\n' * token.count('\n') if token.startswith('/') else token
 
-loc = 0
+packages = {}
 for root in ('cmd', 'internal'):
     if not Path(root).exists():
         continue
@@ -77,7 +70,10 @@ for root in ('cmd', 'internal'):
         if not path.is_file() or path.name.endswith('_test.go'):
             continue
         code = tokens.sub(strip_comment, path.read_text(encoding='utf-8'))
-        loc += sum(bool(line.strip()) for line in code.split('\n'))
-print(f'production go loc: {loc} / 5000')
-raise SystemExit(loc > 5000)
+        packages[path.parent] = packages.get(path.parent, 0) + sum(bool(line.strip()) for line in code.split('\n'))
+for package, lines in sorted(packages.items()):
+    print(f'{package}: {lines}')
+loc = sum(packages.values())
+print(f'production go loc: {loc} / 3500')
+raise SystemExit(loc > 3500)
 PY

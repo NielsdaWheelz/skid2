@@ -56,10 +56,6 @@ const (
 	// SkidServiceCloseSessionProcedure is the fully-qualified name of the SkidService's CloseSession
 	// RPC.
 	SkidServiceCloseSessionProcedure = "/skid.v1.SkidService/CloseSession"
-	// SkidServiceOpenShellProcedure is the fully-qualified name of the SkidService's OpenShell RPC.
-	SkidServiceOpenShellProcedure = "/skid.v1.SkidService/OpenShell"
-	// SkidServiceCloseShellProcedure is the fully-qualified name of the SkidService's CloseShell RPC.
-	SkidServiceCloseShellProcedure = "/skid.v1.SkidService/CloseShell"
 	// SkidServiceGetEventsProcedure is the fully-qualified name of the SkidService's GetEvents RPC.
 	SkidServiceGetEventsProcedure = "/skid.v1.SkidService/GetEvents"
 	// SkidServiceGetDiffProcedure is the fully-qualified name of the SkidService's GetDiff RPC.
@@ -74,9 +70,6 @@ const (
 	// WorkerServiceReportEventsProcedure is the fully-qualified name of the WorkerService's
 	// ReportEvents RPC.
 	WorkerServiceReportEventsProcedure = "/skid.v1.WorkerService/ReportEvents"
-	// WorkerServiceReportQuotaProcedure is the fully-qualified name of the WorkerService's ReportQuota
-	// RPC.
-	WorkerServiceReportQuotaProcedure = "/skid.v1.WorkerService/ReportQuota"
 	// WorkerServiceReportCommandResultProcedure is the fully-qualified name of the WorkerService's
 	// ReportCommandResult RPC.
 	WorkerServiceReportCommandResultProcedure = "/skid.v1.WorkerService/ReportCommandResult"
@@ -92,8 +85,6 @@ type SkidServiceClient interface {
 	RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error)
 	CancelTurn(context.Context, *connect.Request[v1.CancelTurnRequest]) (*connect.Response[v1.CancelTurnResponse], error)
 	CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error)
-	OpenShell(context.Context, *connect.Request[v1.OpenShellRequest]) (*connect.Response[v1.OpenShellResponse], error)
-	CloseShell(context.Context, *connect.Request[v1.CloseShellRequest]) (*connect.Response[v1.CloseShellResponse], error)
 	GetEvents(context.Context, *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error)
 	GetDiff(context.Context, *connect.Request[v1.GetDiffRequest]) (*connect.Response[v1.GetDiffResponse], error)
 	GetQuota(context.Context, *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error)
@@ -159,18 +150,6 @@ func NewSkidServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(skidServiceMethods.ByName("CloseSession")),
 			connect.WithClientOptions(opts...),
 		),
-		openShell: connect.NewClient[v1.OpenShellRequest, v1.OpenShellResponse](
-			httpClient,
-			baseURL+SkidServiceOpenShellProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("OpenShell")),
-			connect.WithClientOptions(opts...),
-		),
-		closeShell: connect.NewClient[v1.CloseShellRequest, v1.CloseShellResponse](
-			httpClient,
-			baseURL+SkidServiceCloseShellProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("CloseShell")),
-			connect.WithClientOptions(opts...),
-		),
 		getEvents: connect.NewClient[v1.GetEventsRequest, v1.GetEventsResponse](
 			httpClient,
 			baseURL+SkidServiceGetEventsProcedure,
@@ -208,8 +187,6 @@ type skidServiceClient struct {
 	renameSession     *connect.Client[v1.RenameSessionRequest, v1.RenameSessionResponse]
 	cancelTurn        *connect.Client[v1.CancelTurnRequest, v1.CancelTurnResponse]
 	closeSession      *connect.Client[v1.CloseSessionRequest, v1.CloseSessionResponse]
-	openShell         *connect.Client[v1.OpenShellRequest, v1.OpenShellResponse]
-	closeShell        *connect.Client[v1.CloseShellRequest, v1.CloseShellResponse]
 	getEvents         *connect.Client[v1.GetEventsRequest, v1.GetEventsResponse]
 	getDiff           *connect.Client[v1.GetDiffRequest, v1.GetDiffResponse]
 	getQuota          *connect.Client[v1.GetQuotaRequest, v1.GetQuotaResponse]
@@ -256,16 +233,6 @@ func (c *skidServiceClient) CloseSession(ctx context.Context, req *connect.Reque
 	return c.closeSession.CallUnary(ctx, req)
 }
 
-// OpenShell calls skid.v1.SkidService.OpenShell.
-func (c *skidServiceClient) OpenShell(ctx context.Context, req *connect.Request[v1.OpenShellRequest]) (*connect.Response[v1.OpenShellResponse], error) {
-	return c.openShell.CallUnary(ctx, req)
-}
-
-// CloseShell calls skid.v1.SkidService.CloseShell.
-func (c *skidServiceClient) CloseShell(ctx context.Context, req *connect.Request[v1.CloseShellRequest]) (*connect.Response[v1.CloseShellResponse], error) {
-	return c.closeShell.CallUnary(ctx, req)
-}
-
 // GetEvents calls skid.v1.SkidService.GetEvents.
 func (c *skidServiceClient) GetEvents(ctx context.Context, req *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error) {
 	return c.getEvents.CallUnary(ctx, req)
@@ -296,8 +263,6 @@ type SkidServiceHandler interface {
 	RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error)
 	CancelTurn(context.Context, *connect.Request[v1.CancelTurnRequest]) (*connect.Response[v1.CancelTurnResponse], error)
 	CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error)
-	OpenShell(context.Context, *connect.Request[v1.OpenShellRequest]) (*connect.Response[v1.OpenShellResponse], error)
-	CloseShell(context.Context, *connect.Request[v1.CloseShellRequest]) (*connect.Response[v1.CloseShellResponse], error)
 	GetEvents(context.Context, *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error)
 	GetDiff(context.Context, *connect.Request[v1.GetDiffRequest]) (*connect.Response[v1.GetDiffResponse], error)
 	GetQuota(context.Context, *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error)
@@ -359,18 +324,6 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(skidServiceMethods.ByName("CloseSession")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceOpenShellHandler := connect.NewUnaryHandler(
-		SkidServiceOpenShellProcedure,
-		svc.OpenShell,
-		connect.WithSchema(skidServiceMethods.ByName("OpenShell")),
-		connect.WithHandlerOptions(opts...),
-	)
-	skidServiceCloseShellHandler := connect.NewUnaryHandler(
-		SkidServiceCloseShellProcedure,
-		svc.CloseShell,
-		connect.WithSchema(skidServiceMethods.ByName("CloseShell")),
-		connect.WithHandlerOptions(opts...),
-	)
 	skidServiceGetEventsHandler := connect.NewUnaryHandler(
 		SkidServiceGetEventsProcedure,
 		svc.GetEvents,
@@ -413,10 +366,6 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 			skidServiceCancelTurnHandler.ServeHTTP(w, r)
 		case SkidServiceCloseSessionProcedure:
 			skidServiceCloseSessionHandler.ServeHTTP(w, r)
-		case SkidServiceOpenShellProcedure:
-			skidServiceOpenShellHandler.ServeHTTP(w, r)
-		case SkidServiceCloseShellProcedure:
-			skidServiceCloseShellHandler.ServeHTTP(w, r)
 		case SkidServiceGetEventsProcedure:
 			skidServiceGetEventsHandler.ServeHTTP(w, r)
 		case SkidServiceGetDiffProcedure:
@@ -466,14 +415,6 @@ func (UnimplementedSkidServiceHandler) CloseSession(context.Context, *connect.Re
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.CloseSession is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) OpenShell(context.Context, *connect.Request[v1.OpenShellRequest]) (*connect.Response[v1.OpenShellResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.OpenShell is not implemented"))
-}
-
-func (UnimplementedSkidServiceHandler) CloseShell(context.Context, *connect.Request[v1.CloseShellRequest]) (*connect.Response[v1.CloseShellResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.CloseShell is not implemented"))
-}
-
 func (UnimplementedSkidServiceHandler) GetEvents(context.Context, *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetEvents is not implemented"))
 }
@@ -494,7 +435,6 @@ func (UnimplementedSkidServiceHandler) MarkRead(context.Context, *connect.Reques
 type WorkerServiceClient interface {
 	OpenCommandStream(context.Context, *connect.Request[v1.OpenCommandStreamRequest]) (*connect.ServerStreamForClient[v1.OpenCommandStreamResponse], error)
 	ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error)
-	ReportQuota(context.Context, *connect.Request[v1.ReportQuotaRequest]) (*connect.Response[v1.ReportQuotaResponse], error)
 	ReportCommandResult(context.Context, *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error)
 }
 
@@ -521,12 +461,6 @@ func NewWorkerServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(workerServiceMethods.ByName("ReportEvents")),
 			connect.WithClientOptions(opts...),
 		),
-		reportQuota: connect.NewClient[v1.ReportQuotaRequest, v1.ReportQuotaResponse](
-			httpClient,
-			baseURL+WorkerServiceReportQuotaProcedure,
-			connect.WithSchema(workerServiceMethods.ByName("ReportQuota")),
-			connect.WithClientOptions(opts...),
-		),
 		reportCommandResult: connect.NewClient[v1.ReportCommandResultRequest, v1.ReportCommandResultResponse](
 			httpClient,
 			baseURL+WorkerServiceReportCommandResultProcedure,
@@ -540,7 +474,6 @@ func NewWorkerServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 type workerServiceClient struct {
 	openCommandStream   *connect.Client[v1.OpenCommandStreamRequest, v1.OpenCommandStreamResponse]
 	reportEvents        *connect.Client[v1.ReportEventsRequest, v1.ReportEventsResponse]
-	reportQuota         *connect.Client[v1.ReportQuotaRequest, v1.ReportQuotaResponse]
 	reportCommandResult *connect.Client[v1.ReportCommandResultRequest, v1.ReportCommandResultResponse]
 }
 
@@ -554,11 +487,6 @@ func (c *workerServiceClient) ReportEvents(ctx context.Context, req *connect.Req
 	return c.reportEvents.CallUnary(ctx, req)
 }
 
-// ReportQuota calls skid.v1.WorkerService.ReportQuota.
-func (c *workerServiceClient) ReportQuota(ctx context.Context, req *connect.Request[v1.ReportQuotaRequest]) (*connect.Response[v1.ReportQuotaResponse], error) {
-	return c.reportQuota.CallUnary(ctx, req)
-}
-
 // ReportCommandResult calls skid.v1.WorkerService.ReportCommandResult.
 func (c *workerServiceClient) ReportCommandResult(ctx context.Context, req *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error) {
 	return c.reportCommandResult.CallUnary(ctx, req)
@@ -568,7 +496,6 @@ func (c *workerServiceClient) ReportCommandResult(ctx context.Context, req *conn
 type WorkerServiceHandler interface {
 	OpenCommandStream(context.Context, *connect.Request[v1.OpenCommandStreamRequest], *connect.ServerStream[v1.OpenCommandStreamResponse]) error
 	ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error)
-	ReportQuota(context.Context, *connect.Request[v1.ReportQuotaRequest]) (*connect.Response[v1.ReportQuotaResponse], error)
 	ReportCommandResult(context.Context, *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error)
 }
 
@@ -591,12 +518,6 @@ func NewWorkerServiceHandler(svc WorkerServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(workerServiceMethods.ByName("ReportEvents")),
 		connect.WithHandlerOptions(opts...),
 	)
-	workerServiceReportQuotaHandler := connect.NewUnaryHandler(
-		WorkerServiceReportQuotaProcedure,
-		svc.ReportQuota,
-		connect.WithSchema(workerServiceMethods.ByName("ReportQuota")),
-		connect.WithHandlerOptions(opts...),
-	)
 	workerServiceReportCommandResultHandler := connect.NewUnaryHandler(
 		WorkerServiceReportCommandResultProcedure,
 		svc.ReportCommandResult,
@@ -609,8 +530,6 @@ func NewWorkerServiceHandler(svc WorkerServiceHandler, opts ...connect.HandlerOp
 			workerServiceOpenCommandStreamHandler.ServeHTTP(w, r)
 		case WorkerServiceReportEventsProcedure:
 			workerServiceReportEventsHandler.ServeHTTP(w, r)
-		case WorkerServiceReportQuotaProcedure:
-			workerServiceReportQuotaHandler.ServeHTTP(w, r)
 		case WorkerServiceReportCommandResultProcedure:
 			workerServiceReportCommandResultHandler.ServeHTTP(w, r)
 		default:
@@ -628,10 +547,6 @@ func (UnimplementedWorkerServiceHandler) OpenCommandStream(context.Context, *con
 
 func (UnimplementedWorkerServiceHandler) ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.ReportEvents is not implemented"))
-}
-
-func (UnimplementedWorkerServiceHandler) ReportQuota(context.Context, *connect.Request[v1.ReportQuotaRequest]) (*connect.Response[v1.ReportQuotaResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.ReportQuota is not implemented"))
 }
 
 func (UnimplementedWorkerServiceHandler) ReportCommandResult(context.Context, *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error) {

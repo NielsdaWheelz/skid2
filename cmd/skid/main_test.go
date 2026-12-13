@@ -14,7 +14,6 @@ import (
 	"time"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
-	"github.com/coder/websocket"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -48,7 +47,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	}
 
 	cfg := filepath.Join(dir, "test.json")
-	body, err := json.Marshal(map[string]any{"cache_dir": dir, "unix": socket, "db": filepath.Join(dir, "fresh", "state.db"), "local_worker_host_id": "lab", "host_id": "lab"})
+	body, err := json.Marshal(map[string]any{"cache_dir": dir, "unix": socket, "db": filepath.Join(dir, "fresh", "state.db"), "host_id": "lab"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +64,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	}
 	command := func(args ...string) *exec.Cmd {
 		c := exec.CommandContext(ctx, exe, args...)
-		c.Env = append(os.Environ(), "SKID_TEST_BINARY=1", "GORACE=atexit_sleep_ms=0", "HOME="+dir, "PATH="+dir, "SHELL=/bin/sh", "SKID_SESSION_TOKEN=")
+		c.Env = append(os.Environ(), "SKID_TEST_BINARY=1", "GORACE=atexit_sleep_ms=0", "HOME="+dir, "PATH="+dir, "SKID_SESSION_ID=parent")
 		return c
 	}
 	daemon := func(args ...string) {
@@ -140,30 +139,6 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	if err := protojson.Unmarshal(run("quota"), new(pb.GetQuotaResponse)); err != nil {
 		t.Fatal(err)
 	}
-	var opened pb.OpenShellResponse
-	if err := protojson.Unmarshal(run("shell", "open", "--host", "lab", "--cwd", dir), &opened); err != nil || !opened.GetShell().GetAlive() {
-		t.Fatalf("open shell %v: %v", &opened, err)
-	}
-	client, url := endpoint(socket, "", "")
-	shell, _, err := websocket.Dial(ctx, url+"/v1/shells/"+opened.Shell.ShellId+"/ws", &websocket.DialOptions{HTTPClient: client})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = shell.CloseNow() }()
-	if err := shell.Write(ctx, websocket.MessageBinary, []byte("printf 'skid-%s\\n' attached\n")); err != nil {
-		t.Fatal(err)
-	}
-	var frames bytes.Buffer
-	for !strings.Contains(frames.String(), "skid-attached") {
-		_, data, err := shell.Read(ctx)
-		if err != nil {
-			t.Fatalf("shell output %q: %v", frames.String(), err)
-		}
-		frames.Write(data)
-	}
-	run("shell", "close", opened.Shell.ShellId)
-	wait(func() bool { return len(snapshot().Shells) == 0 })
-
 	mc := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
 	session, err := mc.Connect(ctx, &mcp.CommandTransport{Command: command("mcp", "--hub", "unix://"+socket)}, nil)
 	if err != nil {

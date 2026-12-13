@@ -12,49 +12,62 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	_ "modernc.org/sqlite"
 )
 
+// Keep just enough bytes to recognize a sign-in prompt split across writes.
+type loginSniffer struct {
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	tail   string
+}
+
+func (s *loginSniffer) Write(p []byte) (int, error) {
+	if s.ctx.Err() == nil {
+		const prefix = "\nOpen the following link"
+		line := s.tail + string(p)
+		if strings.Contains(line, prefix) || strings.Contains(line, "\nOpen this URL") {
+			s.cancel(&RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "agy requires sign-in"})
+		}
+		s.tail = strings.Clone(line[max(0, len(line)-len(prefix)+1):])
+	}
+	return len(p), nil
+}
+
 type agyPrompt struct {
 	id      string
 	content []object
 }
 
-type agyState struct {
-	// promptMu orders prompt writes, cancellation and advancement independently of scan.
-	promptMu  sync.Mutex
-	work      sync.WaitGroup
-	queue     []agyPrompt
-	configIDs map[string]chan string
-	closing   atomic.Bool
-	text      strings.Builder
-	role      pb.MessageRole
-	item      string
+type agyOption struct {
+	id          string
+	applied     *string
+	configReady chan struct{} // closed once the provider advertises this category
 }
 
-func agyOpen(ctx context.Context, r *run, resume string) error {
+func agyOpen(ctx context.Context, r *run, c StartConfig) error {
 	if _, err := r.call(ctx, "authenticate", object{"methodId": "oauth-personal"}, nil); err != nil {
 		return err
 	}
-	method, params := "session/new", object{"cwd": r.cfg.CWD, "mcpServers": []object{}}
-	if resume != "" {
-		method, params["sessionId"] = "session/resume", resume
+	method, params := "session/new", object{"cwd": r.CWD, "mcpServers": []object{}}
+	if c.NativeID != "" {
+		method, params["sessionId"] = "session/resume", c.NativeID
 	}
 	// Bind at the reply's wire position. The next frame may explicitly clear the title.
 	_, err := r.call(ctx, method, params, nil, func(reply object) error {
-		if err := r.bind(cmp.Or(str(reply["sessionId"]), resume)); err != nil {
+		if err := r.bind(cmp.Or(str(reply["sessionId"]), c.NativeID)); err != nil {
 			return err
 		}
+		if title := str(reply["title"]); title != "" && r.earlyTitle == nil {
+			r.earlyTitle = &title
+		}
 		if r.earlyTitle != nil {
-			r.title(*r.earlyTitle)
-		} else if title := str(reply["title"]); title != "" {
-			r.title(title)
+			r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: *r.earlyTitle}}})
 		}
 		r.opening, r.earlyTitle = false, nil
 		return r.config(reply)
@@ -62,37 +75,55 @@ func agyOpen(ctx context.Context, r *run, resume string) error {
 	if err != nil {
 		return err
 	}
-	for _, setting := range [][2]string{{"model", r.cfg.Model}, {"thought_level", r.cfg.Effort}} {
-		if setting[1] == "" {
+	return agySetConfig(ctx, r, c.Model, c.Effort)
+}
+
+func agySetConfig(ctx context.Context, r *run, model, effort string) error {
+	for _, setting := range [][2]string{{"model", model}, {"thought_level", effort}} {
+		category, value := setting[0], setting[1]
+		o := r.options[category]
+		if value == "" {
 			continue
 		}
 		select {
-		case id := <-r.configIDs[setting[0]]:
-			params := object{"sessionId": r.native, "configId": id, "value": setting[1]}
-			if _, err := r.call(ctx, "session/set_config_option", params, nil, r.config); err != nil {
-				return err
-			}
+		case <-o.configReady:
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-r.life.Done():
 			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "agy session closed during setup"}
 		case <-time.After(time.Second):
-			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy did not advertise " + setting[0]}
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy did not advertise " + category}
+		}
+		r.mu.Lock()
+		id, applied := o.id, *o.applied
+		r.mu.Unlock()
+		if value == applied {
+			continue
+		}
+		params := object{"sessionId": r.NativeID, "configId": id, "value": value}
+		if _, err := r.call(ctx, "session/set_config_option", params, nil, func(reply object) error {
+			*o.applied = value
+			return r.config(reply)
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (s *agyState) config(m object) error {
+// Both response callbacks and option notifications run under r.mu.
+func (r *run) config(m object) error {
 	for _, raw := range arr(m["configOptions"]) {
-		o := obj(raw)
-		if slot, id := s.configIDs[str(o["category"])], str(o["id"]); slot != nil && id != "" {
-			// Replace a buffered id without racing the startup reader.
-			select {
-			case <-slot:
-			default:
+		option := obj(raw)
+		o, id := r.options[str(option["category"])], str(option["id"])
+		if o != nil && id != "" {
+			if o.id == "" {
+				close(o.configReady)
 			}
-			slot <- id
+			o.id = id
+			if value, ok := option["currentValue"].(string); ok {
+				*o.applied = value
+			}
 		}
 	}
 	return nil
@@ -101,7 +132,7 @@ func (s *agyState) config(m object) error {
 func agyFrame(r *run, m object) {
 	params := obj(m["params"])
 	session := str(params["sessionId"])
-	if obj(params["_meta"])["isReplay"] == true || (r.native != "" && session != "" && session != r.native) {
+	if obj(params["_meta"])["isReplay"] == true || (r.NativeID != "" && session != "" && session != r.NativeID) {
 		return
 	}
 	switch str(m["method"]) {
@@ -116,7 +147,7 @@ func agyFrame(r *run, m object) {
 			o := obj(entry)
 			id := str(o["optionId"])
 			selected := object{"outcome": object{"outcome": "selected", "optionId": id}}
-			options = append(options, choice(id, str(o["name"]), str(o["kind"]), selected))
+			options = append(options, permissionChoice{id, str(o["name"]), str(o["kind"]), selected})
 		}
 		r.permission(m["id"], p, options, object{"outcome": object{"outcome": "cancelled"}})
 	case "session/update":
@@ -127,13 +158,13 @@ func agyFrame(r *run, m object) {
 		case "session_info_update":
 			v, ok := u["title"]
 			title, valid := v.(string)
-			if !ok || (!valid && v != nil) || (r.opening && r.native != "" && title == "") {
+			if !ok || (!valid && v != nil) || (r.opening && r.NativeID != "" && title == "") {
 				return
 			}
 			if r.opening {
 				r.earlyTitle = &title
 			} else {
-				r.title(title)
+				r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: title}}})
 			}
 		case "agent_message_chunk", "agent_thought_chunk":
 			text := str(obj(u["content"])["text"])
@@ -144,23 +175,23 @@ func agyFrame(r *run, m object) {
 			if kind == "agent_thought_chunk" {
 				role = pb.MessageRole_MESSAGE_ROLE_THOUGHT
 			}
-			if r.agyState.text.Len() == 0 || role != r.agyState.role {
+			if r.text.Len() == 0 || role != r.role {
 				agyFlush(r)
-				r.agyState.item, r.agyState.role = r.nextID(), role
+				r.item, r.role = strconv.FormatUint(r.counter.Add(1), 10), role
 			}
-			r.agyState.text.WriteString(text)
-			r.message(r.active, r.agyState.item, text, role, true)
+			r.text.WriteString(text)
+			r.message(r.active, r.item, text, role, true)
 		case "tool_call", "tool_call_update":
 			agyFlush(r)
-			status := pb.ToolCallStatus_value["TOOL_CALL_STATUS_"+strings.ToUpper(str(u["status"]))]
+			nameStatus := strings.ToUpper(str(u["status"]))
 			if u["status"] == "cancelled" {
-				status = int32(pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED)
+				nameStatus = "FAILED"
 			}
-			status = cmp.Or(status, int32(pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS))
+			status := cmp.Or(pb.ToolCallStatus(pb.ToolCallStatus_value["TOOL_CALL_STATUS_"+nameStatus]), pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			name := cmp.Or(str(u["name"]), str(u["kind"]))
-			r.tool(r.active, str(u["toolCallId"]), name, str(u["title"]), u, pb.ToolCallStatus(status))
+			r.tool(r.active, str(u["toolCallId"]), name, str(u["title"]), u, status)
 		case "usage_update":
-			r.usage(r.active, &pb.UsageUpdatedEvent{ContextUsed: int64(num(u["used"])), ContextSize: int64(num(u["size"]))})
+			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(u["used"])), ContextSize: int64(num(u["size"]))}}})
 		}
 	default:
 		r.unsupported(m)
@@ -168,26 +199,27 @@ func agyFrame(r *run, m object) {
 }
 
 func agyFlush(r *run) {
-	s := &r.agyState
-	if s.text.Len() > 0 {
-		r.message(r.active, s.item, s.text.String(), s.role, false)
-		s.text.Reset()
+	if r.text.Len() > 0 {
+		r.message(r.active, r.item, r.text.String(), r.role, false)
+		r.text.Reset()
 	}
 }
 
-func agySend(ctx context.Context, r *run, blocks []object) (string, error) {
-	p := agyPrompt{id: r.nextID(), content: blocks}
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	if err := ctx.Err(); err != nil {
+func agySend(ctx context.Context, r *run, m TurnInput, blocks []object, active string) (string, error) {
+	p := agyPrompt{id: strconv.FormatUint(r.counter.Add(1), 10), content: blocks}
+	switch {
+	case ctx.Err() != nil:
+		return "", ctx.Err()
+	case r.closing.Load() || r.life.Err() != nil:
+		return "", &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "agy session is closing"}
+	case active != "":
+		r.queue = append(r.queue, p)
+		return p.id, nil
+	}
+	if err := agySetConfig(ctx, r, m.Model, m.Effort); err != nil {
 		return "", err
 	}
-	if r.closing.Load() || r.life.Err() != nil {
-		return "", &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "agy session is closing"}
-	}
-	if r.activeID() != "" {
-		r.agyState.queue = append(r.agyState.queue, p)
-	} else if err := agyStartPrompt(ctx, r, p); err != nil {
+	if err := agyStartPrompt(ctx, r, p); err != nil {
 		return "", err
 	}
 	return p.id, nil
@@ -195,13 +227,14 @@ func agySend(ctx context.Context, r *run, blocks []object) (string, error) {
 
 // promptMu is held until the prompt has been written. scan never takes it.
 func agyStartPrompt(ctx context.Context, r *run, p agyPrompt) error {
-	r.update(func() { r.turn(p.id, true) })
-	path := filepath.Join(cmp.Or(r.cfg.Profile.Home, os.Getenv("HOME")), ".gemini", "antigravity-cli", "conversations", r.native+".db")
-	prior := agyStep(path, "SELECT coalesce(max(idx), -1) FROM steps")
+	r.mu.Lock()
+	r.turn(p.id, true)
+	r.mu.Unlock()
 	written := make(chan error, 1)
 	r.work.Go(func() {
-		params := object{"sessionId": r.native, "prompt": p.content}
-		reply, err := r.call(ctx, "session/prompt", params, written)
+		path := filepath.Join(cmp.Or(r.Profile.Home, os.Getenv("HOME")), ".gemini", "antigravity-cli", "conversations", r.NativeID+".db")
+		prior := agyStep(path, "SELECT coalesce(max(idx), -1) FROM steps")
+		reply, err := r.call(ctx, "session/prompt", object{"sessionId": r.NativeID, "prompt": p.content}, written)
 		stop := str(reply["stopReason"])
 		const terminal = "SELECT step_type FROM steps WHERE idx > ? AND step_type IN (15, 17) ORDER BY idx DESC LIMIT 1"
 		if stop == "end_turn" && prior >= -1 && agyStep(path, terminal, prior) == 17 {
@@ -244,17 +277,8 @@ func agyStep(path, query string, args ...any) int64 {
 	return -2
 }
 
-func agyCancel(ctx context.Context, r *run, turn string) error {
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	if turn != "" && r.activeID() != turn {
-		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy turn is no longer active"}
-	}
-	return r.write(ctx, object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": r.native}})
-}
-
-func agyQuota(ctx context.Context, p Profile) (*pb.HostQuotaReport, error) {
-	cmd := command(ctx, Agy, StartConfig{Profile: p}, "usage", "--json")
+func agyQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
+	cmd := command(ctx, pb.Provider_PROVIDER_AGY, StartConfig{Profile: p}, "usage", "--json")
 	out, err := cmd.Output()
 	if cmd.Process != nil {
 		_ = cmd.Cancel()
@@ -266,21 +290,11 @@ func agyQuota(ctx context.Context, p Profile) (*pb.HostQuotaReport, error) {
 	if err := json.Unmarshal(out, &frame); err != nil {
 		return nil, err
 	}
-	data := obj(obj(frame["command"])["data"])
-	groups := arr(data["groups"])
+	groups := arr(obj(obj(frame["command"])["data"])["groups"])
 	if groups == nil {
 		return nil, errors.New("agy usage omitted quota groups")
 	}
-	account := str(data["email"])
-	if account == "" {
-		home, err := filepath.Abs(cmp.Or(p.Home, os.Getenv("HOME")))
-		if err != nil {
-			return nil, err
-		}
-		canonical, _ := filepath.EvalSymlinks(home)
-		account = "agy:" + cmp.Or(canonical, home)
-	}
-	q := report(p, pb.Provider_PROVIDER_AGY, account)
+	var meters []*pb.QuotaMeter
 	for _, group := range groups {
 		for _, entry := range arr(obj(group)["buckets"]) {
 			b := obj(entry)
@@ -288,12 +302,11 @@ func agyQuota(ctx context.Context, p Profile) (*pb.HostQuotaReport, error) {
 			pool := strings.TrimSuffix(id, "-"+window)
 			duration := map[string]uint32{"5h": 300, "weekly": 10080}[window]
 			fraction, valid := b["remaining_fraction"].(float64)
-			if !valid || duration == 0 || id == "" {
-				continue
+			if valid && duration > 0 && id != "" {
+				reset, _ := time.Parse(time.RFC3339, str(b["reset_time"]))
+				meters = append(meters, meter(id, pool, duration, fraction*100, reset.UnixMilli()))
 			}
-			reset, _ := time.Parse(time.RFC3339, str(b["reset_time"]))
-			q.Meters = append(q.Meters, meter(id, pool, duration, fraction*100, q.ObservedAtUnixMs, reset.UnixMilli()))
 		}
 	}
-	return q, nil
+	return meters, nil
 }

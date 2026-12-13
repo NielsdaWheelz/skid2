@@ -39,14 +39,18 @@ check() {
 }
 
 check SessionDispatch
-check SessionDispatch replay-answer AtMostOnceAnswer
-check SessionDispatch replay-ambiguous NoSilentReplay
-check SessionDispatch resolve-on-claim NoStrandedProviderOnCrash
+check SessionDispatch ignore-stale RetryClearsStaleRow
+check SessionDispatch double-answer AtMostOnceAnswer
+check SessionDispatch early-drain DrainedWhenReady
+check SessionDispatch keep-report AtMostOnceReport
+check SessionDispatch keep-interaction ResolutionDeletes
 check SessionDispatch misclassify-always AllowAlwaysRecordedAccepted
-check SessionDispatch unkeyed-ack OnlyMatchingResultAcks
 check WorkerReconnect
+check WorkerReconnect active-only-close StartingCanClose
+check WorkerReconnect revive-start ReconciledStartFailed
 check WorkerReconnect stale-boot CurrentWorkerOnly
 check WorkerReconnect skip-reap NoDualNativeWriter
-check WorkerReconnect skip-reconcile NoDualNativeWriter
+check WorkerReconnect forget-opening NoDualNativeWriter
+check WorkerReconnect skip-stop-wait NoDualNativeWriter
 check WorkerReconnect forget-tombstone NoZombieAfterStop
 check WorkerReconnect split-close NoChildSpawnUnderClosingParent

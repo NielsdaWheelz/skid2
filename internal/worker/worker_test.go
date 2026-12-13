@@ -14,30 +14,36 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
-	"github.com/coder/websocket"
-	"github.com/creack/pty"
 )
 
 type fakeHandle struct {
-	id     string
-	seq    int64
-	events chan *pb.SessionEvent
-	done   chan struct{}
+	fakeProvider
+	beforeClose func()
+	id          string
+	seq         int64
+	events      chan *pb.SessionEvent
+	done        chan struct{}
 }
 
-func (h *fakeHandle) SessionID() string               { return h.id }
-func (h *fakeHandle) PID() int                        { return os.Getpid() }
-func (h *fakeHandle) Events() <-chan *pb.SessionEvent { return h.events }
-func (h *fakeHandle) Done() <-chan struct{}           { return h.done }
-func (h *fakeHandle) Stderr() string                  { return "" }
+func (h *fakeHandle) PID() int { return os.Getpid() }
+func (h *fakeHandle) NextEvents() []*pb.SessionEvent {
+	e, ok := <-h.events
+	if !ok {
+		return nil
+	}
+	return []*pb.SessionEvent{e}
+}
+func (h *fakeHandle) Done() <-chan struct{} { return h.done }
 func (h *fakeHandle) emit(e *pb.SessionEvent) {
 	h.seq++
 	e.WorkerSeq, e.TsUnixMs, e.SessionId = h.seq, time.Now().UnixMilli(), h.id
@@ -45,46 +51,57 @@ func (h *fakeHandle) emit(e *pb.SessionEvent) {
 }
 
 type fakeProvider struct {
-	sent chan driver.TurnInput
+	sent    chan driver.TurnInput
+	sendErr error
 }
 
-func (p fakeProvider) Start(_ context.Context, c driver.StartConfig) (driver.RunHandle, error) {
-	return &fakeHandle{id: c.SessionID, events: make(chan *pb.SessionEvent, 16), done: make(chan struct{})}, nil
+func (p fakeProvider) Open(_ context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+	return &fakeHandle{fakeProvider: p, id: c.SessionID, events: make(chan *pb.SessionEvent, 16), done: make(chan struct{})}, nil
 }
-func (p fakeProvider) Resume(ctx context.Context, c driver.ResumeConfig) (driver.RunHandle, error) {
-	return p.Start(ctx, driver.StartConfig(c))
-}
-func (p fakeProvider) Cancel(context.Context, driver.RunHandle, string) error { return nil }
-func (p fakeProvider) SendTurn(_ context.Context, handle driver.RunHandle, msg driver.TurnInput) (string, error) {
-	if p.sent != nil {
-		p.sent <- msg
+
+func (h *fakeHandle) Cancel(context.Context, string) error { return nil }
+func (h *fakeHandle) SendTurn(_ context.Context, msg driver.TurnInput) (string, error) {
+	if h.sent != nil {
+		h.sent <- msg
 	}
-	h := handle.(*fakeHandle)
+	if h.sendErr != nil {
+		return "", h.sendErr
+	}
 	for _, started := range []bool{true, false} {
 		h.emit(&pb.SessionEvent{TurnId: "turn", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: started}}})
 	}
 	return "turn", nil
 }
-func (p fakeProvider) ReadQuota(_ context.Context, profile driver.Profile) (*pb.HostQuotaReport, error) {
-	return &pb.HostQuotaReport{ProfileKey: profile.Key, Provider: profile.Provider, AccountId: strings.Repeat("a", 64), ObservedAtUnixMs: time.Now().UnixMilli()}, nil
-}
-func (p fakeProvider) Close(_ context.Context, handle driver.RunHandle) error {
-	h := handle.(*fakeHandle)
-	h.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Exit: &pb.ExitDisposition{Kind: &pb.ExitDisposition_Code{}}}}})
+func (h *fakeHandle) Close(context.Context) error {
+	if h.beforeClose != nil {
+		h.beforeClose()
+	}
+	select {
+	case <-h.done:
+		return nil
+	default:
+	}
+	h.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true, Reason: "exit 0"}}})
 	close(h.events)
 	close(h.done)
 	return nil
 }
-func (p fakeProvider) Answer(context.Context, driver.RunHandle, string, *pb.InteractionAnswer) (pb.InteractionDisposition, error) {
-	return pb.InteractionDisposition_INTERACTION_DISPOSITION_ANSWERED, nil
+func (h *fakeHandle) Answer(context.Context, string, *pb.InteractionAnswer) error {
+	return nil
 }
 
-func newTestWorker(t *testing.T, p driver.Provider, url string) *Worker {
+type opener interface {
+	Open(context.Context, driver.StartConfig) (driver.RunHandle, error)
+}
+
+func newTestWorker(t *testing.T, p opener, url string) *worker {
 	t.Helper()
 	profile := driver.Profile{Key: "test", Home: t.TempDir(), Provider: pb.Provider_PROVIDER_CODEX}
-	w, err := New(Config{HostID: "laptop", HubURL: url, CacheDir: t.TempDir(), WorkerVersion: "test", Profiles: []driver.Profile{profile},
-		Providers: map[pb.Provider]driver.Provider{profile.Provider: p}})
-	if err != nil {
+	w := &worker{
+		host: "laptop", root: filepath.Join(t.TempDir(), "skid"), open: p.Open, client: skidv1connect.NewWorkerServiceClient(http.DefaultClient, url),
+		profiles: map[string]driver.Profile{profile.Key: profile}, info: []*pb.ProfileInfo{{Key: profile.Key, Provider: profile.Provider}}, runs: map[string]*session{},
+	}
+	if err := os.MkdirAll(filepath.Join(w.root, "pgids"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	return w
@@ -99,18 +116,18 @@ func TestHubWorkerPeer(t *testing.T) {
 	ctx, done := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer done()
 	w := newTestWorker(t, fakeProvider{}, url)
-	if err := w.Run(ctx); !errors.Is(err, context.Canceled) {
+	if err := w.run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
 
 type fakeHub struct {
 	skidv1connect.UnimplementedWorkerServiceHandler
-	streams  chan *pb.OpenCommandStreamRequest
-	commands chan *pb.WorkerCommand
-	results  chan *pb.ReportCommandResultRequest
-	events   chan *pb.ReportEventsRequest
-	quotas   chan *pb.ReportQuotaRequest
+	streams   chan *pb.OpenCommandStreamRequest
+	commands  chan *pb.WorkerCommand
+	results   chan *pb.ReportCommandResultRequest
+	events    chan *pb.ReportEventsRequest
+	ackEvents <-chan struct{}
 }
 
 func (h *fakeHub) OpenCommandStream(ctx context.Context, req *connect.Request[pb.OpenCommandStreamRequest], s *connect.ServerStream[pb.OpenCommandStreamResponse]) error {
@@ -135,11 +152,10 @@ func (h *fakeHub) ReportCommandResult(_ context.Context, r *connect.Request[pb.R
 }
 func (h *fakeHub) ReportEvents(_ context.Context, r *connect.Request[pb.ReportEventsRequest]) (*connect.Response[pb.ReportEventsResponse], error) {
 	h.events <- r.Msg
+	if h.ackEvents != nil {
+		<-h.ackEvents
+	}
 	return connect.NewResponse(&pb.ReportEventsResponse{}), nil
-}
-func (h *fakeHub) ReportQuota(_ context.Context, r *connect.Request[pb.ReportQuotaRequest]) (*connect.Response[pb.ReportQuotaResponse], error) {
-	h.quotas <- r.Msg
-	return connect.NewResponse(&pb.ReportQuotaResponse{}), nil
 }
 func next[T any](t *testing.T, c <-chan T) T {
 	t.Helper()
@@ -154,7 +170,7 @@ func next[T any](t *testing.T, c <-chan T) T {
 
 func TestWorkerReconnectAndAttachments(t *testing.T) {
 	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 4), commands: make(chan *pb.WorkerCommand, 16), results: make(chan *pb.ReportCommandResultRequest, 16),
-		events: make(chan *pb.ReportEventsRequest, 16), quotas: make(chan *pb.ReportQuotaRequest, 16)}
+		events: make(chan *pb.ReportEventsRequest, 16)}
 	_, handler := skidv1connect.NewWorkerServiceHandler(h)
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -162,7 +178,7 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 	w := newTestWorker(t, p, server.URL)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- w.Run(ctx) }()
+	go func() { done <- w.run(ctx) }()
 	defer func() {
 		cancel()
 		if err := next(t, done); !errors.Is(err, context.Canceled) {
@@ -170,13 +186,14 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 		}
 	}()
 	first := next(t, h.streams)
-	command := func(c *pb.WorkerCommand, want pb.DispatchState) {
+	command := func(c *pb.WorkerCommand, want pb.RefusalCode) *pb.ReportCommandResultRequest {
 		t.Helper()
 		h.commands <- c
 		r := next(t, h.results)
-		if r.CommandId != c.CommandId || r.Dispatch != want || r.WorkerBootId != first.WorkerBootId {
+		if r.CommandId != c.CommandId || r.ErrorCode != want || r.WorkerBootId != first.WorkerBootId {
 			t.Fatalf("report %v", r)
 		}
+		return r
 	}
 	start := func(id string) *pb.WorkerCommand {
 		return &pb.WorkerCommand{CommandId: "start:" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test"}}}
@@ -184,46 +201,95 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 	stop := func(id string) *pb.WorkerCommand {
 		return &pb.WorkerCommand{CommandId: "stop:" + id, Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: id}}}
 	}
-	acked, refused := pb.DispatchState_DISPATCH_STATE_ACKED, pb.DispatchState_DISPATCH_STATE_REFUSED
-	command(start("run"), acked)
-	// Reconciliation can request this witness after its original result has aged out.
-	w.mu.Lock()
-	delete(w.results, "start:run")
-	w.recent = slices.DeleteFunc(w.recent, func(id string) bool { return id == "start:run" })
-	w.mu.Unlock()
-	command(start("run"), acked)
-	if q := next(t, h.quotas); q.WorkerBootId != first.WorkerBootId || q.Reports[0].ProfileKey != "test" {
-		t.Fatal(q)
+	initial := start("run")
+	initial.GetStartRun().InitialPrompt = "first"
+	initial.GetStartRun().Attachments = []*pb.AttachmentUpload{{Filename: "../../escape?", Data: []byte("payload")}, {Filename: "..", Data: []byte("fallback")}}
+	if res := command(initial, 0); res.GetTurnId() != "turn" {
+		t.Fatal(res)
 	}
-	send := &pb.WorkerCommand{CommandId: "msg:m", Kind: &pb.WorkerCommand_SendInput{SendInput: &pb.SendInputCommand{SessionId: "run", Attachments: []*pb.AttachmentUpload{
-		{Filename: "../../escape?", Data: []byte("payload")}, {Filename: "..", Data: []byte("fallback")}}}}}
-	command(send, acked)
-	files := next(t, p.sent).Attachments
+	m := next(t, p.sent)
+	if m.Text != "first" || len(m.Attachments) != 2 {
+		t.Fatal(m)
+	}
+	files := m.Attachments
 	for i, name := range []string{"1-0-escape", "1-1-file"} {
 		if files[i].HostPath != filepath.Join(w.root, "attach", "run", name) {
 			t.Fatal(files)
 		}
 		b, err := os.ReadFile(files[i].HostPath)
-		if err != nil || !bytes.Equal(b, send.GetSendInput().Attachments[i].Data) {
+		if err != nil || !bytes.Equal(b, initial.GetStartRun().Attachments[i].Data) || !bytes.Equal(files[i].Data, b) {
 			t.Fatalf("staged %q %v", b, err)
 		}
 	}
 	h.commands <- nil
 	rec := next(t, h.streams)
-	if len(rec.LiveSessions) != 1 || rec.LiveSessions[0].SessionId != "run" || rec.WorkerBootId != first.WorkerBootId || !slices.Contains(rec.RecentCommandIds, send.CommandId) {
+	if !slices.Equal(rec.LiveSessionIds, []string{"run"}) || rec.WorkerBootId != first.WorkerBootId {
 		t.Fatal(rec)
 	}
-	command(send, acked) // replay reports the original result without repeating the side effect
-	command(stop("gone"), acked)
-	command(start("gone"), refused)
-	command(start("../escape"), refused)
-	command(stop("run"), acked)
+	send := &pb.WorkerCommand{CommandId: "send", Kind: &pb.WorkerCommand_SendInput{SendInput: &pb.SendInputCommand{SessionId: "run", Text: "next", Model: "other", Effort: "low"}}}
+	if res := command(send, 0); res.GetTurnId() != "turn" {
+		t.Fatal(res)
+	}
+	if m := next(t, p.sent); m.Model != "other" || m.Effort != "low" || m.Text != "next" {
+		t.Fatal(m)
+	}
+	command(stop("gone"), 0)
+	command(start("gone"), pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
+	command(start("../escape"), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+	command(stop("run"), 0)
 	if _, err := os.Stat(filepath.Dir(files[0].HostPath)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging cleanup: %v", err)
 	}
 	if len(p.sent) != 0 {
 		t.Fatal("replayed input")
 	}
+}
+
+// Once stop is acknowledged the hub may finish the session with reason "stopped".
+func TestStopReceiptWaitsForExitReport(t *testing.T) {
+	ack := make(chan struct{})
+	release := sync.OnceFunc(func() { close(ack) })
+	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 2), events: make(chan *pb.ReportEventsRequest, 1), ackEvents: ack}
+	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	defer release()
+	w := newTestWorker(t, fakeProvider{}, server.URL)
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "start:s", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", ProfileKey: "test"}}})
+	next(t, h.results)
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:s", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "s"}}})
+	if event := next(t, h.events).Events[0]; event.GetSessionExited().GetReason() != "exit 0" {
+		t.Fatal(event)
+	}
+	select {
+	case result := <-h.results:
+		t.Fatalf("receipt before exit was acknowledged: %v", result)
+	case <-time.After(75 * time.Millisecond):
+	}
+	release()
+	if result := next(t, h.results); result.CommandId != "stop:s" || result.ErrorCode != 0 {
+		t.Fatal(result)
+	}
+	w.wg.Wait()
+}
+
+func connectWorker(t *testing.T, w *worker) {
+	t.Helper()
+	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 1)}
+	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	w.client = skidv1connect.NewWorkerServiceClient(srv.Client(), srv.URL)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := next(t, done); !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	})
+	next(t, h.streams)
 }
 
 func TestWorkerStartupReapsPriorGroup(t *testing.T) {
@@ -249,16 +315,12 @@ func TestWorkerStartupReapsPriorGroup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(w.root, "pgids", "abandoned"), []byte(strconv.Itoa(cmd.Process.Pid)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := w.startup()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lock.Close() }()
+	connectWorker(t, w)
 	data, err := os.ReadFile(filepath.Join(w.root, "worker.lock"))
 	if err != nil || string(data) != w.boot+"\n" {
 		t.Fatalf("boot lock %q, %v", data, err)
 	}
-	if _, err := w.startup(); !errors.Is(err, syscall.EWOULDBLOCK) {
+	if err := w.run(t.Context()); !errors.Is(err, syscall.EWOULDBLOCK) {
 		t.Fatalf("duplicate worker: %v", err)
 	}
 	if err := next(t, wait); err == nil || !cmd.ProcessState.Sys().(syscall.WaitStatus).Signaled() {
@@ -319,134 +381,6 @@ func TestDiffAndWorktree(t *testing.T) {
 	}
 }
 
-func TestShellRingReplay(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	t.Setenv("SKID_SESSION_TOKEN", "private-token")
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
-	defer cancel()
-	connections := make(chan *websocket.Conn, 4)
-	h := &fakeHub{events: make(chan *pb.ReportEventsRequest, 1)}
-	path, service := skidv1connect.NewWorkerServiceHandler(h)
-	mux := http.NewServeMux()
-	mux.Handle(path, service)
-	w := newTestWorker(t, fakeProvider{}, "")
-	mux.HandleFunc("/v1/worker/shells/{aid}/ws", func(rw http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Skid-Worker-Boot-Id") != w.boot {
-			t.Error("missing worker boot id")
-		}
-		conn, err := websocket.Accept(rw, r, nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		conn.SetReadLimit(ringSize)
-		connections <- conn
-		<-ctx.Done()
-		_ = conn.CloseNow()
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	defer cancel()
-	w.HubURL = server.URL
-	w.client = skidv1connect.NewWorkerServiceClient(server.Client(), server.URL)
-	lock, err := w.startup()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lock.Close() }()
-	if err := w.openShell(ctx, &pb.OpenShellCommand{ShellId: "shell", Cwd: t.TempDir()}); err != nil {
-		t.Fatal(err)
-	}
-	value, _ := w.shells.Load("shell")
-	s := value.(*shell)
-	defer func() {
-		s.cancel()
-		<-s.done
-		cancel()
-		w.wg.Wait()
-	}()
-	attach := func(id string) *websocket.Conn {
-		t.Helper()
-		if err := w.attach(s, id)(); err != nil {
-			t.Fatal(err)
-		}
-		return next(t, connections)
-	}
-	send := func(c *websocket.Conn, kind websocket.MessageType, text string) {
-		t.Helper()
-		if err := c.Write(ctx, kind, []byte(text)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	until := func(c *websocket.Conn, marker string) string {
-		t.Helper()
-		var data strings.Builder
-		for !strings.Contains(data.String(), marker) {
-			_, b, err := c.Read(ctx)
-			if err != nil {
-				t.Fatalf("waiting for %q after %d bytes: %v", marker, data.Len(), err)
-			}
-			data.Write(b)
-		}
-		return data.String()
-	}
-	stale := w.attach(s, "stale")
-	first := attach("first")
-	if err := stale(); err == nil {
-		t.Fatal("superseded dial reclaimed the viewer")
-	}
-	send(first, websocket.MessageText, `{"rows":499,"cols":1200}`)
-	send(first, websocket.MessageBinary, "stty size; printf 'token=%s\\n' \"$"+"{SKID_SESSION_TOKEN-unset}\"\n")
-	if data := until(first, "token=unset"); !strings.Contains(data, "499 1000") {
-		t.Fatalf("resize: %q", data)
-	}
-	send(first, websocket.MessageBinary, "printf 'old-marker\\n'; head -c 72000 /dev/zero | tr '\\000' x; printf '\\nend%03d\\n' 123\n")
-	until(first, "end123")
-	second := attach("second")
-	data := until(second, "end123")
-	if !strings.Contains(data, strings.Repeat("x", 60000)) || strings.Contains(data, "old-marker") {
-		t.Fatalf("invalid replay (%d bytes)", len(data))
-	}
-	for {
-		if _, _, err := first.Read(ctx); err != nil {
-			break
-		}
-	}
-	send(second, websocket.MessageBinary, "exit\n")
-	if report := next(t, h.events); !slices.Equal(report.ExitedShellIds, []string{"shell"}) {
-		t.Fatal(report)
-	}
-}
-
-func TestMasterCloseWithInheritedSlave(t *testing.T) {
-	cmd := exec.Command("/bin/sh", "-c", "sleep 10 & wait")
-	master, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); _ = cmd.Wait() }()
-	master, err = pollable(master)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pty.Setsize(master, &pty.Winsize{Cols: 120, Rows: 45}); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { _, err := master.Read(make([]byte, 1)); done <- err }()
-	select {
-	case err := <-done:
-		t.Fatalf("read returned before close: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	if err := master.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := next(t, done); !errors.Is(err, os.ErrClosed) {
-		t.Fatal(err)
-	}
-}
-
 type blockedStart struct {
 	fakeProvider
 	entered   chan struct{}
@@ -454,12 +388,12 @@ type blockedStart struct {
 	release   chan struct{}
 }
 
-func (p blockedStart) Start(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+func (p blockedStart) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
 	close(p.entered)
 	<-ctx.Done()
 	close(p.cancelled)
 	<-p.release
-	return p.fakeProvider.Start(ctx, c)
+	return p.fakeProvider.Open(ctx, c)
 }
 func TestStopDuringStart(t *testing.T) {
 	p := blockedStart{entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})}
@@ -468,16 +402,8 @@ func TestStopDuringStart(t *testing.T) {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	w := newTestWorker(t, p, server.URL)
-	lock, err := w.startup()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lock.Close() }()
 	w.command(t.Context(), &pb.WorkerCommand{CommandId: "start:late", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "late", ProfileKey: "test"}}})
 	next(t, p.entered)
-	if q := w.snapshot(); len(q.LiveSessions) != 0 {
-		t.Fatalf("pending start advertised a live process: %v", q.LiveSessions)
-	}
 	done := make(chan struct{})
 	go func() {
 		w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:late", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "late"}}})
@@ -491,19 +417,19 @@ func TestStopDuringStart(t *testing.T) {
 		if r.CommandId == "start:late" && r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED {
 			t.Fatal(r)
 		}
-		if r.CommandId == "stop:late" && r.Dispatch != pb.DispatchState_DISPATCH_STATE_ACKED {
+		if r.CommandId == "stop:late" && (r.ErrorCode != 0 || r.ErrorMessage != "") {
 			t.Fatal(r)
 		}
 	}
 	w.wg.Wait()
-	if len(w.snapshot().LiveSessions) > 0 {
+	if len(w.registration().LiveSessionIds) > 0 {
 		t.Fatalf("published a stopped session")
 	}
 }
 
 func TestShutdownDuringStart(t *testing.T) {
 	p := blockedStart{entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})}
-	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 1), commands: make(chan *pb.WorkerCommand, 1), quotas: make(chan *pb.ReportQuotaRequest, 1)}
+	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 1), commands: make(chan *pb.WorkerCommand, 1)}
 	_, handler := skidv1connect.NewWorkerServiceHandler(h)
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -511,7 +437,7 @@ func TestShutdownDuringStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- w.Run(ctx) }()
+	go func() { done <- w.run(ctx) }()
 	next(t, h.streams)
 	h.commands <- &pb.WorkerCommand{CommandId: "start:late", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "late", ProfileKey: "test"}}}
 	next(t, p.entered)
@@ -529,79 +455,149 @@ func TestShutdownDuringStart(t *testing.T) {
 	}
 }
 
-type quotaFailure struct {
-	fakeProvider
-	reads chan int
-}
-
-func (p quotaFailure) ReadQuota(ctx context.Context, profile driver.Profile) (*pb.HostQuotaReport, error) {
-	if <-p.reads == 1 {
-		return nil, errors.New("provider temporarily unavailable")
-	}
-	return p.fakeProvider.ReadQuota(ctx, profile)
-}
-func TestQuotaFailurePreservesBinding(t *testing.T) {
-	p := quotaFailure{reads: make(chan int, 2)}
-	p.reads <- 0
-	p.reads <- 1
-	h := &fakeHub{quotas: make(chan *pb.ReportQuotaRequest, 2)}
+func TestFailedInitialTurnCleansUp(t *testing.T) {
+	p := fakeProvider{sendErr: errors.New("prompt refused"), sent: make(chan driver.TurnInput, 1)}
+	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 2), events: make(chan *pb.ReportEventsRequest, 2)}
 	_, handler := skidv1connect.NewWorkerServiceHandler(h)
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	w := newTestWorker(t, p, server.URL)
-	ctx, cancel := context.WithCancel(t.Context())
-	w.wg.Go(func() { w.quotaLoop(ctx) })
-	defer func() { cancel(); w.wg.Wait() }()
-	w.refresh <- 0
-	first := next(t, h.quotas)
-	if len(first.Reports) != 1 || first.Reports[0].AccountId == "" {
-		t.Fatal(first)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	w := newTestWorker(t, p, srv.URL)
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "start", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "failed", ProfileKey: "test", Attachments: []*pb.AttachmentUpload{{Filename: "file", Data: []byte("attachment")}}}}})
+	result := next(t, h.results)
+	if result.ErrorCode != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || result.GetTurnId() != "" || !strings.Contains(result.ErrorMessage, "prompt refused") {
+		t.Fatal(result)
 	}
-	w.refresh <- 0
-	if second := next(t, h.quotas); len(second.Reports) != 0 {
-		t.Fatalf("transient failure overwrote binding: %v", second)
-	}
-}
-
-func TestOpenShellRetriesSameCommandID(t *testing.T) {
-	t.Setenv("SHELL", "/bin/sh")
-	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 4), events: make(chan *pb.ReportEventsRequest, 1)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	w := newTestWorker(t, fakeProvider{}, server.URL)
-	lock, err := w.startup()
-	if err != nil {
+	if _, err := os.Stat(filepath.Dir(next(t, p.sent).Attachments[0].HostPath)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
-	defer func() { _ = lock.Close() }()
-	dir := filepath.Join(t.TempDir(), "cwd")
-	c := &pb.WorkerCommand{CommandId: "shell-open:s", Kind: &pb.WorkerCommand_OpenShell{OpenShell: &pb.OpenShellCommand{ShellId: "s", Cwd: dir}}}
-	w.command(t.Context(), c)
-	if r := next(t, h.results); r.Dispatch != pb.DispatchState_DISPATCH_STATE_FAILED {
-		t.Fatal(r)
-	}
-	if slices.Contains(w.snapshot().RecentCommandIds, c.CommandId) {
-		t.Fatal("cached failed shell open")
-	}
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	w.command(t.Context(), c)
-	if r := next(t, h.results); r.Dispatch != pb.DispatchState_DISPATCH_STATE_ACKED {
-		t.Fatal(r)
-	}
-	w.command(t.Context(), &pb.WorkerCommand{CommandId: "shell-close:s", Kind: &pb.WorkerCommand_CloseShell{CloseShell: &pb.CloseShellCommand{ShellId: "s"}}})
 	w.wg.Wait()
+	if len(w.registration().LiveSessionIds) > 0 {
+		t.Fatal("failed start still live")
+	}
 }
-func TestAttachEmptyRing(t *testing.T) {
-	w := newTestWorker(t, fakeProvider{}, "")
-	s := &shell{life: t.Context(), detach: func() {}}
-	_ = w.attach(s, "empty")
-	defer s.detach()
-	_, _ = s.Write([]byte("first"))
-	if b := next(t, s.out); string(b) != "first" {
-		t.Fatalf("unexpected first frame %q", b)
+
+type lateResume struct {
+	blockedStart
+	closing, releaseClose, replacement chan struct{}
+}
+
+func (p lateResume) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+	if c.SessionID == "old" {
+		h, err := p.blockedStart.Open(ctx, c)
+		h.(*fakeHandle).beforeClose = func() { close(p.closing); <-p.releaseClose }
+		return h, err
+	}
+	close(p.replacement)
+	return nil, errors.New("replacement observed")
+}
+
+func TestRegistrationFencesUnpublishedResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := lateResume{
+			blockedStart: blockedStart{entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})},
+			closing:      make(chan struct{}), releaseClose: make(chan struct{}), replacement: make(chan struct{}),
+		}
+		w := newTestWorker(t, p, "")
+		releaseOpen := sync.OnceFunc(func() { close(p.release) })
+		releaseClose := sync.OnceFunc(func() { close(p.releaseClose) })
+		defer releaseOpen()
+		defer releaseClose()
+		start := func(id string) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.start(t.Context(), &pb.WorkerCommand{Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test", ResumeNativeId: "same"}}})
+		}
+		start("old")
+		next(t, p.entered)
+		if ids := w.registration().LiveSessionIds; len(ids) != 0 {
+			t.Fatalf("unpublished resume advertised as live: %v", ids)
+		}
+		next(t, p.cancelled)
+		start("cancelled")
+		w.mu.Lock()
+		waiting := w.runs["cancelled"]
+		w.mu.Unlock()
+		w.stop(t.Context(), "cancelled", "")
+		next(t, waiting.done)
+		start("new")
+		checkBlocked := func() {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case <-p.replacement:
+				t.Fatal("replacement entered provider before the omitted writer closed")
+			default:
+			}
+		}
+		checkBlocked()
+		releaseOpen()
+		next(t, p.closing)
+		checkBlocked()
+		releaseClose()
+		next(t, p.replacement)
+		w.wg.Wait()
+	})
+}
+
+type blockingClose struct {
+	fakeProvider
+	entered, release chan struct{}
+	starts           chan string
+}
+
+func (p blockingClose) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+	p.starts <- c.NativeID
+	h, err := p.fakeProvider.Open(ctx, c)
+	if c.SessionID == "old" {
+		h.(*fakeHandle).beforeClose = func() { close(p.entered); <-p.release }
+	}
+	return h, err
+}
+
+func TestReconnectStopsBeforeResume(t *testing.T) {
+	p := blockingClose{entered: make(chan struct{}), release: make(chan struct{}), starts: make(chan string, 2)}
+	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 2), commands: make(chan *pb.WorkerCommand, 5), results: make(chan *pb.ReportCommandResultRequest, 5), events: make(chan *pb.ReportEventsRequest, 5)}
+	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	w := newTestWorker(t, p, srv.URL)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- w.run(ctx) }()
+	defer func() {
+		cancel()
+		if err := next(t, done); !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	next(t, h.streams)
+	start := func(id string) {
+		h.commands <- &pb.WorkerCommand{CommandId: "start:" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test", ResumeNativeId: "same"}}}
+	}
+	start("old")
+	next(t, p.starts)
+	next(t, h.results)
+	h.commands <- nil
+	if s := next(t, h.streams); !slices.Equal(s.LiveSessionIds, []string{"old"}) {
+		t.Fatal(s)
+	}
+	h.commands <- &pb.WorkerCommand{CommandId: "stop:old", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "old"}}}
+	start("new")
+	next(t, p.entered)
+	select {
+	case <-p.starts:
+		close(p.release)
+		t.Fatal("resumed while old writer was closing")
+	case <-time.After(75 * time.Millisecond):
+	}
+	close(p.release)
+	if native := next(t, p.starts); native != "same" {
+		t.Fatal(native)
+	}
+	for range 2 {
+		if r := next(t, h.results); r.ErrorMessage != "" || r.ErrorCode != 0 {
+			t.Fatal(r)
+		}
 	}
 }
 
@@ -614,13 +610,13 @@ func (h processHandle) PID() int { return h.pid }
 
 type processProvider struct{ fakeProvider }
 
-func (p processProvider) Start(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+func (p processProvider) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
 	cmd := exec.Command("sleep", "30")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	h, err := p.fakeProvider.Start(ctx, c)
+	h, err := p.fakeProvider.Open(ctx, c)
 	return processHandle{h.(*fakeHandle), cmd.Process.Pid}, err
 }
 
@@ -628,18 +624,14 @@ func TestReapJournalAfterWorkerCrash(t *testing.T) {
 	if cache := os.Getenv("SKID_PR4_CRASH_CACHE"); cache != "" {
 		w := newTestWorker(t, processProvider{}, "")
 		w.root = filepath.Join(cache, "skid")
-		lock, err := w.startup()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = lock.Close() }()
+		connectWorker(t, w)
 		w.command(t.Context(), &pb.WorkerCommand{CommandId: "start:crash", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "crash", ProfileKey: "test"}}})
 		<-t.Context().Done()
 		return
 	}
 	w := newTestWorker(t, fakeProvider{}, "")
 	peer := exec.Command(os.Args[0], "-test.run=^TestReapJournalAfterWorkerCrash$")
-	peer.Env = append(os.Environ(), "SKID_PR4_CRASH_CACHE="+w.CacheDir)
+	peer.Env = append(os.Environ(), "SKID_PR4_CRASH_CACHE="+filepath.Dir(w.root))
 	if err := peer.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -661,11 +653,7 @@ func TestReapJournalAfterWorkerCrash(t *testing.T) {
 	if err := syscall.Kill(-pid, 0); err != nil {
 		t.Fatalf("group did not survive worker: %v", err)
 	}
-	lock, err := w.startup()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lock.Close() }()
+	connectWorker(t, w)
 	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
 		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
 			return

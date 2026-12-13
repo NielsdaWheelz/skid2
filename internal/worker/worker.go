@@ -1,14 +1,12 @@
-// Package worker owns the provider and shell processes on one host.
+// Package worker owns the provider processes on one host.
 package worker
 
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,146 +26,68 @@ import (
 	"github.com/google/uuid"
 )
 
-type Config struct {
-	HostID, WorkerVersion, HubURL, CacheDir string
-	HTTPClient                              *http.Client
-	Profiles                                []driver.Profile
-	Providers                               map[pb.Provider]driver.Provider
-}
-
-type Worker struct {
-	Config
-	boot, root string
-	client     skidv1connect.WorkerServiceClient
-	profiles   map[string]driver.Profile
-	info       []*pb.ProfileInfo
-	refresh    chan time.Duration
-	wg         sync.WaitGroup
-	mu         sync.Mutex
-	runs       map[string]*session // nil is a stop tombstone
-	shells     sync.Map
-	results    map[string]*pb.ReportCommandResultRequest // nil while executing
-	recent     []string
+type worker struct {
+	host, boot, root string
+	open             func(context.Context, driver.StartConfig) (driver.RunHandle, error)
+	client           skidv1connect.WorkerServiceClient
+	profiles         map[string]driver.Profile
+	info             []*pb.ProfileInfo
+	wg               sync.WaitGroup
+	mu               sync.Mutex
+	runs             map[string]*session // nil is a stop tombstone
 }
 
 type session struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	jobs    chan func()
-	p       driver.Provider
-	h       driver.RunHandle
-	ordinal int
+	ctx              context.Context
+	cancel           context.CancelFunc
+	jobs             chan *pb.WorkerCommand
+	h                driver.RunHandle
+	ordinal          int
+	dir              string
+	published        atomic.Bool // the handle is journaled and may be advertised
+	done, eventsDone chan struct{}
+	stopKeys         []string // guarded by w.mu
 }
 
-func New(c Config) (*Worker, error) {
-	var err error
-	if c.CacheDir == "" {
-		c.CacheDir, err = os.UserCacheDir()
-	}
-	if err == nil {
-		c.CacheDir, err = filepath.Abs(c.CacheDir)
+// Run serves the validated, uniquely keyed profiles from the command configuration.
+func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, cache string, profiles []driver.Profile) error {
+	cache, err := filepath.Abs(cache)
+	if err == nil && host == "" {
+		host, err = os.Hostname()
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
-	c.HTTPClient = cmp.Or(c.HTTPClient, http.DefaultClient)
-	w := &Worker{Config: c, root: filepath.Join(c.CacheDir, "skid"), refresh: make(chan time.Duration, 1),
-		profiles: map[string]driver.Profile{}, runs: map[string]*session{}, results: map[string]*pb.ReportCommandResultRequest{},
-		client: skidv1connect.NewWorkerServiceClient(c.HTTPClient, c.HubURL, connect.WithReadMaxBytes(16<<20))}
-	for _, p := range c.Profiles {
-		if _, err := driver.ProviderFor(p.Provider); err != nil || p.Key == "" || w.profiles[p.Key].Key != "" {
-			return nil, fmt.Errorf("invalid or duplicate profile %q", p.Key)
-		}
-		if p.Home = cmp.Or(p.Home, os.Getenv([...]string{"", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"}[p.Provider])); p.Home == "" {
-			base, err := os.UserHomeDir()
-			if err != nil {
-				return nil, err
-			}
-			p.Home = filepath.Join(base, [...]string{"", ".codex", ".claude", ""}[p.Provider])
-		}
+	w := &worker{client: client, host: host, open: driver.Open, root: filepath.Join(cache, "skid"), profiles: map[string]driver.Profile{}, runs: map[string]*session{}}
+	for _, p := range profiles {
 		info := &pb.ProfileInfo{Key: p.Key, Label: p.Label, Provider: p.Provider}
-		if p.Home, err = filepath.Abs(p.Home); err == nil {
-			p.Home, err = filepath.EvalSymlinks(p.Home)
-		}
-		if err != nil {
+		if _, err := os.Stat(p.Home); err != nil {
 			info.UnavailableReason = err.Error()
 		}
-		info.CanonicalHome = p.Home
 		w.profiles[p.Key], w.info = p, append(w.info, info)
 	}
-	return w, nil
+	return w.run(ctx)
 }
 
-func (w *Worker) provider(p driver.Profile) driver.Provider {
-	fallback, _ := driver.ProviderFor(p.Provider)
-	return cmp.Or(w.Providers[p.Provider], fallback)
-}
-
-func (w *Worker) record(id string, pid int) (func(), error) {
-	path := filepath.Join(w.root, "pgids", id)
-	return func() { _ = os.Remove(path) }, os.WriteFile(path, []byte(strconv.Itoa(pid)), 0600)
-}
-
-func (w *Worker) startup() (_ *os.File, err error) {
-	dir := filepath.Join(w.root, "pgids")
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(filepath.Join(w.root, "worker.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if err != nil {
-			_ = lock.Close()
-		}
-	}()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var pids []int
-	for _, entry := range entries {
-		data, re := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if re != nil {
-			return nil, re
-		}
-		if pid, _ := strconv.Atoi(strings.TrimSpace(string(data))); pid > 1 && pid != syscall.Getpgrp() {
-			pids = append(pids, pid)
-		}
-	}
-	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
-		for _, pid := range pids {
-			if ke := syscall.Kill(-pid, sig); ke != nil && !errors.Is(ke, syscall.ESRCH) {
-				return nil, ke
-			}
-		}
-		if sig == syscall.SIGTERM && len(pids) > 0 {
-			time.Sleep(150 * time.Millisecond)
-		}
-	}
-	boot, err := uuid.NewV7()
-	w.boot = boot.String()
-	err = errors.Join(err, os.RemoveAll(dir), os.RemoveAll(filepath.Join(w.root, "attach")), os.WriteFile(lock.Name(), []byte(w.boot+"\n"), 0600), os.MkdirAll(dir, 0700))
-	return lock, err
-}
-
-func (w *Worker) snapshot() *pb.OpenCommandStreamRequest {
+func (w *worker) registration() *pb.OpenCommandStreamRequest {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	q := &pb.OpenCommandStreamRequest{HostId: w.HostID, WorkerBootId: w.boot, WorkerVersion: w.WorkerVersion, Profiles: w.info, RecentCommandIds: slices.Clone(w.recent)}
+	q := &pb.OpenCommandStreamRequest{HostId: w.host, WorkerBootId: w.boot, Profiles: w.info}
 	for id, r := range w.runs {
-		if r != nil && r.h != nil && r.h.PID() > 0 {
-			q.LiveSessions = append(q.LiveSessions, &pb.LiveSessionWitness{SessionId: id, Pid: int64(r.h.PID())})
+		if r == nil {
+			continue
 		}
+		if r.published.Load() {
+			select {
+			case <-r.h.Done():
+			default:
+				q.LiveSessionIds = append(q.LiveSessionIds, id)
+				continue
+			}
+		}
+		// The hub can release this omitted writer as soon as it sees the inventory.
+		r.cancel()
 	}
-	w.shells.Range(func(_, v any) bool {
-		q.LiveShells = append(q.LiveShells, v.(*shell).info)
-		return true
-	})
 	return q
 }
 
@@ -186,346 +107,305 @@ func retry(ctx context.Context, call func(*time.Duration) error) error {
 	return ctx.Err()
 }
 
-func (w *Worker) Run(ctx context.Context) error {
-	lock, err := w.startup()
+func (w *worker) run(ctx context.Context) error {
+	dir := filepath.Join(w.root, "pgids")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(w.root, "worker.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = lock.Close() }()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var pids []int
+	for _, entry := range entries {
+		data, re := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if re != nil {
+			return re
+		}
+		if pid, _ := strconv.Atoi(strings.TrimSpace(string(data))); pid > 1 && pid != syscall.Getpgrp() {
+			pids = append(pids, pid)
+		}
+	}
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
+		for _, pid := range pids {
+			if ke := syscall.Kill(-pid, sig); ke != nil && !errors.Is(ke, syscall.ESRCH) {
+				return ke
+			}
+		}
+		if sig == syscall.SIGTERM && len(pids) > 0 {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	boot, err := uuid.NewV7()
+	w.boot = boot.String()
+	err = errors.Join(err, os.RemoveAll(dir), os.RemoveAll(filepath.Join(w.root, "attach")), os.WriteFile(lock.Name(), []byte(w.boot+"\n"), 0600), os.MkdirAll(dir, 0700))
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
-	w.wg.Go(func() { w.quotaLoop(ctx) })
+
 	err = retry(ctx, func(delay *time.Duration) error {
-		stream, err := w.client.OpenCommandStream(ctx, connect.NewRequest(w.snapshot()))
+		stream, err := w.client.OpenCommandStream(ctx, connect.NewRequest(w.registration()))
 		if err != nil {
 			return err
-		}
-		select {
-		case w.refresh <- 0:
-		default:
 		}
 		for stream.Receive() {
 			*delay = initialDelay
 			w.command(ctx, stream.Msg().Command)
 		}
 		_ = stream.Close()
-		if stream.Err() == nil {
-			*delay = initialDelay
-		}
 		return cmp.Or(stream.Err(), io.EOF)
 	})
 	cancel()
-	w.mu.Lock()
-	var liveIDs []string
-	for id, r := range w.runs {
-		if r != nil {
-			liveIDs = append(liveIDs, id)
-		}
-	}
-	w.mu.Unlock()
-	for _, id := range liveIDs {
-		w.command(ctx, &pb.WorkerCommand{Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: id}}})
-	}
 	w.wg.Wait()
 	return err
 }
 
-func (w *Worker) quotaLoop(ctx context.Context) {
-	timer := time.NewTimer(5 * time.Minute)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case delay := <-w.refresh:
-			timer.Reset(delay)
-			continue
-		case <-timer.C:
-		}
-		qctx, cancel := context.WithTimeout(ctx, time.Minute)
-		q := &pb.ReportQuotaRequest{HostId: w.HostID, WorkerBootId: w.boot}
-		for _, p := range w.profiles {
-			if p.Home != "" {
-				if r, err := w.provider(p).ReadQuota(qctx, p); err == nil && r != nil {
-					q.Reports = append(q.Reports, r)
-				}
-			}
-		}
-		_, _ = w.client.ReportQuota(qctx, connect.NewRequest(q))
-		cancel()
-		timer.Reset(5 * time.Minute)
-	}
-}
-
-// A report keeps its payload and boot across transient disconnects. Partial messages are expendable.
-func (w *Worker) deliver(ctx context.Context, msg any) {
+// Durable events keep their sequence numbers across reconnects.
+func (w *worker) deliver(ctx context.Context, events []*pb.SessionEvent) {
+	q := connect.NewRequest(&pb.ReportEventsRequest{HostId: w.host, WorkerBootId: w.boot, Events: events})
 	_ = retry(ctx, func(_ *time.Duration) error {
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		switch q := msg.(type) {
-		case *pb.ReportCommandResultRequest:
-			_, err := w.client.ReportCommandResult(attempt, connect.NewRequest(q))
-			return err
-		case *pb.ReportEventsRequest:
-			q.HostId, q.WorkerBootId = w.HostID, w.boot
-			reply, err := w.client.ReportEvents(attempt, connect.NewRequest(q))
-			if err == nil {
-				for _, id := range reply.Msg.FencedSessionIds {
-					w.command(ctx, &pb.WorkerCommand{Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: id}}})
-				}
-			}
-			if len(q.Events) > 0 && !slices.ContainsFunc(q.Events, func(e *pb.SessionEvent) bool { return !e.GetMessage().GetPartial() }) {
-				return nil
-			}
-			return err
-		}
-		return nil
-	})
-}
-
-func refused(code pb.RefusalCode, msg string) error {
-	return &driver.RefusalError{Code: code, Message: msg}
-}
-
-func (w *Worker) command(ctx context.Context, c *pb.WorkerCommand) {
-	start, stop, key := c.GetStartRun(), c.GetStopSession(), c.GetCommandId()
-	if key == "" && stop == nil {
-		return
-	}
-	id := cmp.Or(start.GetSessionId(), stop.GetSessionId(), c.GetSendInput().GetSessionId(), c.GetAnswerInteraction().GetSessionId(), c.GetCancelTurn().GetSessionId())
-	w.mu.Lock()
-	if cached, found := w.results[key]; key != "" && found {
-		w.mu.Unlock()
-		if cached != nil {
-			w.wg.Go(func() { w.deliver(ctx, cached) })
-		}
-		return
-	}
-	if key != "" {
-		w.results[key] = nil
-	}
-	r, known := w.runs[id]
-	if start != nil && !known && validID(id) {
-		r = &session{jobs: make(chan func(), 64)}
-		r.ctx, r.cancel = context.WithCancel(ctx)
-		w.runs[id] = r
-		w.wg.Go(func() {
-			for job := range r.jobs {
-				job()
-			}
-		})
-	}
-	if stop != nil {
-		w.runs[id] = r
-		if r != nil {
-			r.cancel()
-		}
-	}
-	res := &pb.ReportCommandResultRequest{CommandId: key, HostId: w.HostID, WorkerBootId: w.boot, Dispatch: pb.DispatchState_DISPATCH_STATE_ACKED}
-	dir := filepath.Join(w.root, "attach", id)
-	var dial func() error
-	if a := c.GetAttachShell(); a != nil {
-		v, _ := w.shells.Load(a.ShellId)
-		s, _ := v.(*shell)
-		dial = w.attach(s, a.AttachId)
-	}
-	run := func() {
-		var err error
-		if id != "" && stop == nil && (start == nil || validID(id)) && (r == nil || r.ctx.Err() != nil) {
-			err = refused(pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, "session ended")
-		} else {
-			switch v := c.Kind.(type) {
-			case *pb.WorkerCommand_StartRun:
-				if !validID(id) {
-					err = refused(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid session id")
-				} else if !known {
-					err = w.start(ctx, r, v.StartRun)
-				}
-				if err == nil {
-					res.Result = &pb.ReportCommandResultRequest_RunStarted{RunStarted: &pb.LiveSessionWitness{SessionId: id, Pid: int64(r.h.PID())}}
-				}
-			case *pb.WorkerCommand_StopSession:
-				if r != nil {
-					if r.h != nil {
-						select {
-						case <-r.h.Done():
-						default:
-							err = r.p.Close(context.WithoutCancel(ctx), r.h)
-						}
-					}
-					if err == nil {
-						err = os.RemoveAll(dir)
-					}
-				}
-			case *pb.WorkerCommand_SendInput:
-				r.ordinal++
-				files, se := stage(dir, r.ordinal, v.SendInput.Attachments)
-				if se != nil {
-					err = se
-				} else {
-					var turn string
-					turn, err = r.p.SendTurn(r.ctx, r.h, driver.TurnInput{Text: v.SendInput.Text, Attachments: files})
-					res.Result = &pb.ReportCommandResultRequest_TurnAccepted{TurnAccepted: &pb.TurnAccepted{TurnId: turn}}
-				}
-			case *pb.WorkerCommand_AnswerInteraction:
-				_, err = r.p.Answer(r.ctx, r.h, v.AnswerInteraction.ProviderRequestId, v.AnswerInteraction.Answer)
-			case *pb.WorkerCommand_CancelTurn:
-				err = r.p.Cancel(r.ctx, r.h, v.CancelTurn.TurnId)
-			case *pb.WorkerCommand_ReadDiff:
-				d, de := readDiff(ctx, v.ReadDiff.Cwd)
-				res.Result, err = &pb.ReportCommandResultRequest_Diff{Diff: d}, de
-			case *pb.WorkerCommand_OpenShell:
-				if _, ok := w.shells.Load(v.OpenShell.ShellId); !ok {
-					err = w.openShell(ctx, v.OpenShell)
-				}
-			case *pb.WorkerCommand_CloseShell:
-				if v, ok := w.shells.Load(v.CloseShell.ShellId); ok {
-					s := v.(*shell)
-					s.cancel()
-					<-s.done
-				}
-			case *pb.WorkerCommand_AttachShell:
-				err = dial()
-			default:
-				err = refused(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "unknown command")
+		reply, err := w.client.ReportEvents(attempt, q)
+		if err == nil {
+			for _, id := range reply.Msg.FencedSessionIds {
+				w.stop(ctx, id, "")
 			}
 		}
-		w.mu.Lock()
-		if r != nil && w.runs[id] == r && ((start != nil && !known && err != nil) || (stop != nil && (err == nil || ctx.Err() != nil))) {
-			r.cancel()
-			close(r.jobs)
-			w.runs[id] = nil
-		}
-		if key != "" {
-			if err != nil {
-				res.Dispatch, res.ErrorCode, res.ErrorMessage = pb.DispatchState_DISPATCH_STATE_FAILED, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, err.Error()
-				if e, ok := errors.AsType[*driver.RefusalError](err); ok {
-					res.Dispatch, res.ErrorCode = pb.DispatchState_DISPATCH_STATE_REFUSED, e.Code
-				}
-			}
-			if err != nil && (c.GetOpenShell() != nil || stop != nil) {
-				delete(w.results, key)
-				w.wg.Go(func() {
-					attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-					defer cancel()
-					_, _ = w.client.ReportCommandResult(attempt, connect.NewRequest(res))
-				})
-			} else {
-				w.results[key] = res
-				w.recent = append(w.recent, key)
-				if len(w.recent) > 256 {
-					delete(w.results, w.recent[0])
-					w.recent = w.recent[1:]
-				}
-				w.wg.Go(func() { w.deliver(ctx, res) })
-			}
-		}
-		w.mu.Unlock()
-	}
-	if r != nil {
-		r.jobs <- run
-	}
-	w.mu.Unlock()
-	if r == nil {
-		if c.GetOpenShell() != nil || c.GetCloseShell() != nil {
-			run()
-		} else {
-			w.wg.Go(run)
-		}
-	}
-}
-
-func (w *Worker) start(ctx context.Context, r *session, c *pb.StartRunCommand) (err error) {
-	p := w.profiles[c.ProfileKey]
-	if p.Home == "" {
-		return refused(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "profile unavailable")
-	}
-	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, AddDirs: c.AddDirs,
-		Model: c.Model, Effort: c.Effort, NativeID: c.ResumeNativeId, CallerToken: c.CallerToken}
-	if c.CreateWorktree {
-		if cfg.CWD, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId); err != nil {
-			return err
-		}
-	}
-	r.p = w.provider(p)
-	var h driver.RunHandle
-	if cfg.NativeID == "" {
-		h, err = r.p.Start(r.ctx, cfg)
-	} else {
-		h, err = r.p.Resume(r.ctx, driver.ResumeConfig(cfg))
-	}
-	var unrecord func()
-	if err == nil && (h == nil || h.PID() <= 0) {
-		err = errors.New("provider returned no live process")
-	}
-	if err == nil {
-		unrecord, err = w.record(c.SessionId, h.PID())
-	}
-	w.mu.Lock()
-	if r.ctx.Err() != nil {
-		err = refused(pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, "session ended")
-	}
-	if err == nil {
-		r.h = h
-	}
-	w.mu.Unlock()
-	if err != nil {
-		if h != nil && r.p.Close(context.WithoutCancel(ctx), h) == nil && unrecord != nil {
-			unrecord()
+		if !slices.ContainsFunc(events, func(e *pb.SessionEvent) bool { return !e.GetMessage().GetPartial() }) {
+			return nil
 		}
 		return err
+	})
+}
+
+func (w *worker) report(ctx context.Context, key string, turn string, diff *pb.DiffPayload, err error) {
+	if key == "" {
+		return
+	}
+	res := &pb.ReportCommandResultRequest{CommandId: key, HostId: w.host, WorkerBootId: w.boot}
+	switch {
+	case err != nil:
+		res.ErrorCode, res.ErrorMessage = driver.ErrorCode(err), err.Error()
+	case diff != nil:
+		res.Result = &pb.ReportCommandResultRequest_Diff{Diff: diff}
+	case turn != "":
+		res.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: turn}
 	}
 	w.wg.Go(func() {
-		<-h.Done()
-		unrecord()
-		w.command(ctx, &pb.WorkerCommand{Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: c.SessionId}}})
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_, _ = w.client.ReportCommandResult(attempt, connect.NewRequest(res))
 	})
+}
+
+func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
+	key := c.GetCommandId()
+	if stop := c.GetStopSession(); stop != nil {
+		w.stop(ctx, stop.SessionId, key)
+		return
+	}
+	if key == "" {
+		return
+	}
+	if d := c.GetReadDiff(); d != nil {
+		w.wg.Go(func() { diff, err := readDiff(ctx, d.Cwd); w.report(ctx, key, "", diff, err) })
+		return
+	}
+	start := c.GetStartRun()
+	id := cmp.Or(start.GetSessionId(), c.GetSendInput().GetSessionId(), c.GetAnswerInteraction().GetSessionId(), c.GetCancelTurn().GetSessionId())
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r, known := w.runs[id]
+	switch {
+	case !validID(id):
+		w.report(ctx, key, "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "invalid session id"})
+	case start != nil && !known:
+		w.start(ctx, c)
+	case r == nil || r.ctx.Err() != nil || start != nil:
+		w.report(ctx, key, "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session unavailable"})
+	default:
+		select {
+		case r.jobs <- c:
+		default:
+			w.report(ctx, key, "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED, Message: "session queue full"})
+		}
+	}
+}
+
+func (w *worker) stop(ctx context.Context, id, key string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r := w.runs[id]; r != nil {
+		r.cancel()
+		if key != "" {
+			r.stopKeys = append(r.stopKeys, key)
+		}
+	} else {
+		w.runs[id] = nil // stop can precede start
+		w.report(ctx, key, "", nil, nil)
+	}
+}
+
+// Called under w.mu. The run owns all provider operations after registration.
+func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
+	id := cmd.GetStartRun().SessionId
+	var wait []<-chan struct{}
+	for _, other := range w.runs {
+		if other != nil && other.ctx.Err() != nil {
+			wait = append(wait, other.done)
+		}
+	}
+	r := &session{dir: filepath.Join(w.root, "attach", id), jobs: make(chan *pb.WorkerCommand, 64), done: make(chan struct{})}
+	r.ctx, r.cancel = context.WithCancel(ctx)
+	w.runs[id] = r
 	w.wg.Go(func() {
-		if c.CreateWorktree {
-			e := &pb.SessionEvent{SessionId: c.SessionId, WorkerSeq: 1, TsUnixMs: time.Now().UnixMilli(),
-				Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: cfg.CWD}}}
-			w.deliver(ctx, &pb.ReportEventsRequest{Events: []*pb.SessionEvent{e}})
+		err := w.runSession(ctx, r, cmd, wait)
+		r.cancel()
+		var closeErr error
+		if r.h != nil {
+			closeErr = r.h.Close(context.WithoutCancel(ctx))
 		}
-		events := h.Events()
-		for first := range events {
-			batch := []*pb.SessionEvent{first}
-			for range len(events) {
-				batch = append(batch, <-events)
-			}
-			for _, e := range batch {
-				if c.CreateWorktree && e.WorkerSeq > 0 {
-					e.WorkerSeq++
-				}
-				if turn := e.GetTurnLifecycle(); turn != nil && !turn.Started {
-					select {
-					case w.refresh <- time.Second:
-					default:
-					}
-				}
-			}
-			w.deliver(ctx, &pb.ReportEventsRequest{Events: batch})
+		closeErr = errors.Join(closeErr, os.RemoveAll(r.dir))
+		if r.eventsDone != nil {
+			<-r.eventsDone
+		}
+		close(r.done)
+		w.mu.Lock()
+		w.runs[id] = nil
+		close(r.jobs)
+		w.mu.Unlock()
+		for _, key := range r.stopKeys {
+			w.report(ctx, key, "", nil, closeErr)
+		}
+		if err != nil {
+			w.report(ctx, cmd.CommandId, "", nil, errors.Join(err, closeErr))
+		}
+		for job := range r.jobs {
+			w.report(ctx, job.CommandId, "", nil, r.ctx.Err())
 		}
 	})
-	return nil
+}
+
+func (r *session) execute(c *pb.WorkerCommand) (string, error) {
+	input := c.GetSendInput()
+	if start := c.GetStartRun(); start != nil {
+		if start.InitialPrompt == "" && len(start.Attachments) == 0 {
+			return "", nil
+		}
+		input = &pb.SendInputCommand{Text: start.InitialPrompt, Attachments: start.Attachments}
+	}
+	if err := r.ctx.Err(); err != nil {
+		return "", err
+	}
+	if a := c.GetAnswerInteraction(); a != nil {
+		return "", r.h.Answer(r.ctx, a.ProviderRequestId, a.Answer)
+	}
+	if cancel := c.GetCancelTurn(); cancel != nil {
+		return "", r.h.Cancel(r.ctx, cancel.TurnId)
+	}
+	r.ordinal++
+	msg := driver.TurnInput{Text: input.Text, Model: input.Model, Effort: input.Effort}
+	for i, upload := range input.Attachments {
+		name := unsafeFilename.ReplaceAllString(filepath.Base(upload.GetFilename()), "")
+		if !validID(name) {
+			name = "file"
+		}
+		path := filepath.Join(r.dir, fmt.Sprintf("%d-%d-%.64s", r.ordinal, i, name))
+		if err := os.WriteFile(path, upload.GetData(), 0600); err != nil {
+			return "", err
+		}
+		msg.Attachments = append(msg.Attachments, driver.StagedAttachment{MimeType: upload.GetMimeType(), HostPath: path, Data: upload.GetData()})
+	}
+	return r.h.SendTurn(r.ctx, msg)
+}
+
+func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerCommand, wait []<-chan struct{}) error {
+	for _, ch := range wait {
+		select {
+		case <-ch:
+		case <-r.ctx.Done():
+			return r.ctx.Err()
+		}
+	}
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	c := cmd.GetStartRun()
+	p := w.profiles[c.ProfileKey]
+	if p.Home == "" {
+		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
+	}
+	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, AddDirs: c.AddDirs, Model: c.Model, Effort: c.Effort, NativeID: c.ResumeNativeId}
+	err := os.MkdirAll(r.dir, 0700)
+	if err == nil && c.CreateWorktree {
+		cfg.CWD, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId)
+	}
+	if err == nil {
+		r.h, err = w.open(r.ctx, cfg)
+	}
+	if r.ctx.Err() != nil {
+		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session ended"}
+	}
+	if err != nil {
+		return err
+	}
+	journal := filepath.Join(w.root, "pgids", c.SessionId)
+	if err := os.WriteFile(journal, []byte(strconv.Itoa(r.h.PID())), 0600); err != nil {
+		return err
+	}
+	r.published.Store(true)
+	w.wg.Go(func() {
+		<-r.h.Done()
+		_ = os.Remove(journal)
+		r.cancel()
+	})
+	r.eventsDone = make(chan struct{})
+	w.wg.Go(func() {
+		defer close(r.eventsDone)
+		for batch := r.h.NextEvents(); batch != nil; batch = r.h.NextEvents() {
+			for part := range slices.Chunk(batch, 64) {
+				w.deliver(ctx, part)
+			}
+		}
+	})
+	for job := cmd; ; {
+		turn, err := r.execute(job)
+		if job == cmd && err != nil {
+			return err
+		}
+		w.report(ctx, job.CommandId, turn, nil, err)
+		select {
+		case job = <-r.jobs:
+		case <-r.ctx.Done():
+			return nil
+		}
+	}
 }
 
 func validID(s string) bool {
 	return filepath.IsLocal(s) && s != "." && !strings.Contains(s, ":") && s == filepath.Base(s)
 }
 
-func git(ctx context.Context, cwd string, args ...string) *exec.Cmd {
-	return exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", cwd}, args...)...)
-}
-
 func CreateWorktree(ctx context.Context, cwd, id string) (string, error) {
 	if !validID(id) {
 		return "", errors.New("invalid worktree id")
 	}
-	root, err := git(ctx, cwd, "rev-parse", "--show-toplevel").Output()
+	root, err := exec.CommandContext(ctx, "git", "-C", cwd, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return "", err
 	}
 	dir := filepath.Join(strings.TrimSpace(string(root)), ".skid-worktrees", id)
-	if b, err := git(ctx, cwd, "worktree", "add", "--detach", dir, "HEAD").CombinedOutput(); err != nil {
+	if b, err := exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "add", "--detach", dir, "HEAD").CombinedOutput(); err != nil {
 		return "", fmt.Errorf("git worktree: %w: %s", err, b)
 	}
 	return dir, nil
@@ -543,7 +423,10 @@ func (b *diffPrefix) Write(data []byte) (int, error) {
 func readDiff(ctx context.Context, cwd string) (*pb.DiffPayload, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	info, err := git(ctx, cwd, "rev-parse", "--is-inside-work-tree", "--revs-only", "HEAD").Output()
+	git := func(args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", cwd}, args...)...)
+	}
+	info, err := git("rev-parse", "--is-inside-work-tree", "--revs-only", "HEAD").Output()
 	inside, revision, _ := strings.Cut(string(info), "\n")
 	if err != nil || inside != "true" {
 		if _, ok := errors.AsType[*exec.ExitError](err); ok {
@@ -551,9 +434,9 @@ func readDiff(ctx context.Context, cwd string) (*pb.DiffPayload, error) {
 		}
 		return &pb.DiffPayload{}, err
 	}
-	branch, be := git(ctx, cwd, "branch", "--show-current").Output()
-	status, se := git(ctx, cwd, "status", "--porcelain").Output()
-	cmd := git(ctx, cwd, append([]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}, strings.Fields(revision)...)...)
+	branch, be := git("branch", "--show-current").Output()
+	status, se := git("status", "--porcelain").Output()
+	cmd := git(append([]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}, strings.Fields(revision)...)...)
 	var out diffPrefix
 	cmd.Stdout = &out
 	err = cmd.Run()
@@ -562,31 +445,3 @@ func readDiff(ctx context.Context, cwd string) (*pb.DiffPayload, error) {
 }
 
 var unsafeFilename = regexp.MustCompile("[^A-Za-z0-9._-]")
-
-func stage(dir string, ord int, uploads []*pb.AttachmentUpload) ([]driver.StagedAttachment, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	var files []driver.StagedAttachment
-	for i, u := range uploads {
-		name, data := unsafeFilename.ReplaceAllString(filepath.Base(u.GetFilename()), ""), u.GetData()
-		if !validID(name) {
-			name = "file"
-		}
-		path := filepath.Join(dir, fmt.Sprintf("%d-%d-%.64s", ord, i, name))
-		if rel, err := filepath.Rel(dir, path); err != nil || !validID(rel) {
-			return nil, errors.New("attachment escapes session directory")
-		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return nil, err
-		}
-		_, err = f.Write(data)
-		if err = errors.Join(err, f.Close()); err != nil {
-			return nil, err
-		}
-		files = append(files, driver.StagedAttachment{Filename: u.GetFilename(), MimeType: u.GetMimeType(), HostPath: path,
-			SizeBytes: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
-	}
-	return files, nil
-}
