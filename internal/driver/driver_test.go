@@ -113,7 +113,7 @@ for tag in [{"isReplay":True}, {"parent_tool_use_id":"parent"}, {"agent_id":"sub
         send(dict(frame, **tag))
 send({"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"hmm"}}})
 send({"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"text","text":"again"},
-      {"type":"tool_use","id":"u","name":"Bash","input":{"command":"true"}}]}})
+      {"type":"tool_use","id":"u","name":"Bash","input":{"command":"  echo\n\t"+"λ"*80, "description":"fallback"}}]}})
 send({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u","content":"ok"}]}})
 send({"type":"control_request","request_id":"unknown","request":{"subtype":"future_extension"}})
 res = recv()["response"]
@@ -183,7 +183,9 @@ sys.stdin.read()
 		}
 	}
 	for _, status := range []pb.ToolCallStatus{pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS, pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED} {
-		if e := next(); e.GetToolCall().GetToolName() != "Bash" || e.GetToolCall().GetStatus() != status || e.ItemId != "u" {
+		e := next()
+		call := e.GetToolCall()
+		if call.GetToolName() != "Bash" || call.GetSummary() != "echo "+strings.Repeat("λ", 77) || call.GetStatus() != status || e.ItemId != "u" {
 			t.Fatal(e)
 		}
 	}

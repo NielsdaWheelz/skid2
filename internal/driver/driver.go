@@ -251,7 +251,7 @@ type run struct {
 	role     pb.MessageRole
 	item     string
 
-	toolNames  map[string]string
+	tools      map[string][2]string
 	queued     []string // pb.Provider_PROVIDER_CLAUDE user UUIDs awaiting a model turn.
 	lastText   string
 	cmd        *exec.Cmd
@@ -286,7 +286,7 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	life, halt := context.WithCancel(context.Background())
 	cmd := command(life, b, c, args(b, c, identityFlag)...)
 	r := &run{StartConfig: c, cmd: cmd, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
-		events: make(chan []*pb.SessionEvent, 1), writes: make(chan struct{}, 1), pending: make(map[string]answerFunc), toolNames: make(map[string]string)}
+		events: make(chan []*pb.SessionEvent, 1), writes: make(chan struct{}, 1), pending: make(map[string]answerFunc), tools: make(map[string][2]string)}
 	out, feed := io.Pipe()
 	cmd.Stdout = feed
 	if b == pb.Provider_PROVIDER_AGY {

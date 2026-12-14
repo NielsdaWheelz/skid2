@@ -2,8 +2,15 @@ package server
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -48,8 +55,8 @@ func newHTTPHub(t *testing.T, allowed []string, whoIs func(context.Context, stri
 	return srv, st
 }
 
-func TestServeUnixAndTCP(t *testing.T) {
-	t.Chdir(t.TempDir())
+func serveUnixAndTCP(t *testing.T, cfg Config) string {
+	t.Helper()
 	unix, err := net.Listen("unix", "hub.sock")
 	if err != nil {
 		t.Fatal(err)
@@ -71,21 +78,103 @@ func TestServeUnixAndTCP(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, h, Config{TailscaleSocket: "absent.sock"}, unix, tcp) }()
+	go func() { done <- Serve(ctx, h, cfg, unix, tcp) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Error(err)
 		}
 	})
+	return tcp.Addr().String()
+}
+
+func TestServeUnixAndTCP(t *testing.T) {
+	t.Chdir(t.TempDir())
+	addr := serveUnixAndTCP(t, Config{TailscaleSocket: "absent.sock", TLSDomain: " . "})
 	local := &http.Client{Transport: UnixTransport("hub.sock")}
 	t.Cleanup(local.CloseIdleConnections)
 	req := connect.NewRequest(&pb.GetSnapshotRequest{})
-	if _, err := rpc.NewSkidServiceClient(local, "http://unix").GetSnapshot(ctx, req); err != nil {
+	if _, err := rpc.NewSkidServiceClient(local, "http://unix").GetSnapshot(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rpc.NewSkidServiceClient(http.DefaultClient, "http://"+tcp.Addr().String()).GetSnapshot(ctx, req); connect.CodeOf(err) != connect.CodeUnauthenticated {
+	if _, err := rpc.NewSkidServiceClient(http.DefaultClient, "http://"+addr).GetSnapshot(t.Context(), req); connect.CodeOf(err) != connect.CodeUnauthenticated {
 		t.Fatalf("tcp request without tailnet identity: %v", err)
+	}
+}
+
+func testCertPair(t *testing.T, names ...string) ([]byte, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: names, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(7 * 24 * time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pair) {
+		t.Fatal("invalid test certificate")
+	}
+	return append(pair, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...), roots
+}
+
+func TestTailscaleTLS(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const domain, wrong = "hub.example.ts.net", "wrong.example.ts.net"
+	// Both names verify on the client, so only the server can reject the wrong SNI.
+	pair, roots := testCertPair(t, domain, wrong)
+	var fetches atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /localapi/v0/cert/"+domain, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("type") != "pair" {
+			t.Errorf("unexpected cert query: %s", r.URL.RawQuery)
+		}
+		fetches.Add(1)
+		_, _ = w.Write(pair)
+	})
+	mux.HandleFunc("GET /localapi/v0/whois", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"UserProfile":{"LoginName":"me"}}`)
+	})
+	socket, err := net.Listen("unix", "tailscaled.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := &http.Server{Handler: mux}
+	go func() { _ = daemon.Serve(socket) }()
+	t.Cleanup(func() { _ = daemon.Close() })
+	addr := serveUnixAndTCP(t, Config{TLSDomain: " " + domain + ". ", AllowedLogins: []string{"me"}, TailscaleSocket: "tailscaled.sock"})
+	for range 2 {
+		client := &http.Client{Transport: &http.Transport{
+			ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{ServerName: domain, RootCAs: roots},
+		}}
+		res, err := client.Post("https://"+addr+rpc.SkidServiceGetSnapshotProcedure, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		client.CloseIdleConnections()
+		if res.Proto != "HTTP/2.0" || res.StatusCode != http.StatusOK {
+			t.Fatalf("snapshot: %s %s", res.Proto, res.Status)
+		}
+	}
+	if fetches.Load() != 1 {
+		t.Fatalf("certificate fetched %d times", fetches.Load())
+	}
+	if conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: wrong, RootCAs: roots}); err == nil {
+		_ = conn.Close()
+		t.Fatal("TLS handshake accepted the wrong SNI")
+	}
+	local := &http.Client{Transport: UnixTransport("hub.sock")}
+	t.Cleanup(local.CloseIdleConnections)
+	if _, err := rpc.NewSkidServiceClient(local, "http://unix").GetSnapshot(t.Context(), connect.NewRequest(&pb.GetSnapshotRequest{})); err != nil {
+		t.Fatal(err)
 	}
 }
 

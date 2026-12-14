@@ -55,6 +55,15 @@ func claudeSend(ctx context.Context, r *run, m TurnInput, blocks []object, _ str
 	return id, nil
 }
 
+func claudeToolSummary(input object) string {
+	for _, key := range []string{"command", "file_path", "path", "pattern", "query", "url", "description", "prompt"} {
+		if s := strings.Join(strings.Fields(str(input[key])), " "); s != "" {
+			return strings.ToValidUTF8(s[:min(len(s), 160)], "")
+		}
+	}
+	return ""
+}
+
 func claudeFrame(r *run, m object) {
 	kind, item, reqID := str(m["type"]), str(m["uuid"]), str(m["request_id"])
 	req := obj(m["request"])
@@ -105,15 +114,17 @@ func claudeFrame(r *run, m object) {
 				r.message(r.active, item, str(b["thinking"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, partial)
 			case "tool_use":
 				id, name := str(b["id"]), str(b["name"])
-				r.toolNames[id] = name
-				r.tool(r.active, id, name, "", b["input"], pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
+				summary := claudeToolSummary(obj(b["input"]))
+				r.tools[id] = [2]string{name, summary}
+				r.tool(r.active, id, name, summary, b["input"], pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			case "tool_result":
 				id := str(b["tool_use_id"])
 				status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
 				if b["is_error"] == true {
 					status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 				}
-				r.tool(r.active, id, r.toolNames[id], "", b["content"], status)
+				t := r.tools[id]
+				r.tool(r.active, id, t[0], t[1], b["content"], status)
 			}
 		}
 		if !partial && len(texts) > 0 {
@@ -133,7 +144,7 @@ func claudeFrame(r *run, m object) {
 			}}})
 		}
 		r.lastText = ""
-		clear(r.toolNames)
+		clear(r.tools)
 		if r.active != "" {
 			r.turn(r.active, false)
 		}

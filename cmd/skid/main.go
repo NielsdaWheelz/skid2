@@ -250,7 +250,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	command, args := f.Arg(0), f.Args()[1:]
 	textFlags := map[string]string{
-		"hub": "db listen", "worker": "host", "start": "host profile cwd model effort title resume parent", "send": "model effort", "answer": "option",
+		"hub": "db listen tls-domain", "worker": "host", "start": "host profile cwd model effort title resume parent", "send": "model effort", "answer": "option",
 	}
 	boolFlags := map[string]string{"ls": "all", "start": "worktree", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children"}
 	s, b := map[string]string{}, map[string]*bool{}
@@ -304,7 +304,7 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("unexpected arguments: %v", f.Args())
 	}
 	target := cmp.Or(*url, cfg.Hub)
-	cfg.Unix, cfg.DB, cfg.Listen = cmp.Or(*socket, cfg.Unix), cmp.Or(s["db"], cfg.DB), cmp.Or(s["listen"], cfg.Listen)
+	cfg.Unix, cfg.DB, cfg.Listen, cfg.TLSDomain = cmp.Or(*socket, cfg.Unix), cmp.Or(s["db"], cfg.DB), cmp.Or(s["listen"], cfg.Listen), cmp.Or(s["tls-domain"], cfg.TLSDomain)
 	needsSocket := cfg.Unix == "" && (target == "" || command == "hub")
 	if needsSocket || (command == "hub" && cfg.DB == "") || (command == "worker" && cfg.CacheDir == "") {
 		cache, err := os.UserCacheDir()

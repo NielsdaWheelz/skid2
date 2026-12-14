@@ -4,6 +4,7 @@ package server
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -30,6 +32,7 @@ import (
 type Config struct {
 	AllowedLogins   []string `json:"allowed_logins"`
 	TailscaleSocket string   `json:"tailscale_socket"`
+	TLSDomain       string   `json:"tls_domain"`
 }
 
 func UnixTransport(path string) *http.Transport {
@@ -38,24 +41,69 @@ func UnixTransport(path string) *http.Transport {
 	}}
 }
 
+func tailscaleClient(socketPath string, timeout time.Duration) *http.Client {
+	socketPath = cmp.Or(socketPath, os.Getenv("TAILSCALE_SOCKET"), "/var/run/tailscale/tailscaled.sock")
+	return &http.Client{Transport: UnixTransport(socketPath), Timeout: timeout}
+}
+
+func tailscaleGet(ctx context.Context, client *http.Client, resource string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled.sock/localapi/v0/"+resource, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode != http.StatusOK {
+		return nil, errors.New(res.Status)
+	}
+	return io.ReadAll(io.LimitReader(res.Body, 1<<20))
+}
+
 func DefaultWhoIs(socketPath string) func(context.Context, string) (string, error) {
-	client := &http.Client{Timeout: 5 * time.Second, Transport: UnixTransport(cmp.Or(socketPath, os.Getenv("TAILSCALE_SOCKET"), "/var/run/tailscale/tailscaled.sock"))}
+	client := tailscaleClient(socketPath, 5*time.Second)
 	return func(ctx context.Context, addr string) (string, error) {
-		location := &url.URL{Scheme: "http", Host: "local-tailscaled.sock", Path: "/localapi/v0/whois", RawQuery: "addr=" + url.QueryEscape(addr)}
-		req := &http.Request{Method: http.MethodGet, URL: location}
-		res, err := client.Do(req.WithContext(ctx))
+		data, err := tailscaleGet(ctx, client, "whois?addr="+url.QueryEscape(addr))
 		if err != nil {
 			return "", err
 		}
-		defer func() { _ = res.Body.Close() }()
-		if res.StatusCode != http.StatusOK {
-			return "", errors.New(res.Status)
-		}
-		var who struct {
-			UserProfile struct{ LoginName string }
-		}
-		err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&who)
+		var who struct{ UserProfile struct{ LoginName string } }
+		err = json.Unmarshal(data, &who)
 		return who.UserProfile.LoginName, err
+	}
+}
+
+func tailscaleCert(socketPath, domain string) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	client := tailscaleClient(socketPath, 15*time.Second)
+	resource := "cert/" + url.PathEscape(domain) + "?type=pair"
+	var mu sync.Mutex
+	var cached *tls.Certificate
+	var fetchedAt time.Time
+	return func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if chi.ServerName != "" && !strings.EqualFold(strings.TrimSuffix(chi.ServerName, "."), domain) {
+			return nil, errors.New("unexpected TLS server name")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		now := time.Now()
+		if cached != nil && now.Add(24*time.Hour).Before(cached.Leaf.NotAfter) && now.Sub(fetchedAt) < 12*time.Hour {
+			return cached, nil
+		}
+		pair, err := tailscaleGet(chi.Context(), client, resource)
+		var cert tls.Certificate
+		if err == nil {
+			cert, err = tls.X509KeyPair(pair, pair)
+		}
+		if err != nil {
+			if cached != nil && time.Now().Before(cached.Leaf.NotAfter) {
+				return cached, nil
+			}
+			return nil, err
+		}
+		cached, fetchedAt = &cert, now
+		return cached, nil
 	}
 }
 
@@ -66,10 +114,18 @@ func Serve(ctx context.Context, h *hub.Hub, cfg Config, listeners ...net.Listene
 	go h.RunQuota(ctx)
 	p := new(http.Protocols)
 	p.SetHTTP1(true)
+	p.SetHTTP2(true)
 	p.SetUnencryptedHTTP2(true)
 	handler := newHandler(h, cfg.AllowedLogins, DefaultWhoIs(cfg.TailscaleSocket))
 	s := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }, Protocols: p}
+	var tlsConfig *tls.Config
+	if domain := strings.TrimSuffix(strings.TrimSpace(cfg.TLSDomain), "."); domain != "" {
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: tailscaleCert(cfg.TailscaleSocket, domain)}
+	}
 	for _, ln := range listeners {
+		if tlsConfig != nil && ln.Addr().Network() != "unix" {
+			ln = tls.NewListener(ln, tlsConfig)
+		}
 		go func() { stop(s.Serve(ln)) }()
 	}
 	<-ctx.Done()

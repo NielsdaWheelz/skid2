@@ -8,7 +8,8 @@ public enum ConnectionState: Sendable, Equatable {
 
 public struct SkidNotice: Sendable, Equatable {
     public enum Kind: Sendable, Equatable {
-        case interactionOpened
+        case interactionOpened(Skid_V1_Interaction)
+        case turnCompleted
         case error(String)
         case sessionExited(ok: Bool, reason: String)
     }
@@ -27,11 +28,17 @@ public struct SkidNotice: Sendable, Equatable {
     public private(set) var quotas: [Skid_V1_ProfileQuota] = []
     public private(set) var latestSeq: Int64 = 0
     public private(set) var selectedSessionID: String?
+    public private(set) var selectedInitialReadSeq: Int64?
     public private(set) var selectedEvents: [Skid_V1_SessionEvent] = []
     public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
     public private(set) var isLoadingHistory = false
     public var isForeground = true {
-        didSet { if isForeground && !oldValue { markReadIfNeeded() } }
+        didSet {
+            if isForeground && !oldValue {
+                captureUnreadBoundary()
+                markReadIfNeeded()
+            }
+        }
     }
 
     @ObservationIgnored public var onNotice: (@MainActor (SkidNotice) -> Void)?
@@ -51,17 +58,23 @@ public struct SkidNotice: Sendable, Equatable {
         self.reconnectDelay = reconnectDelay
     }
 
+    public var orderedPartials: [(role: Skid_V1_MessageRole, text: String)] {
+        func order(_ role: Skid_V1_MessageRole) -> (Int, Int) {
+            switch role {
+            case .thought: (0, 0)
+            case .assistant: (1, 0)
+            default: (2, role.rawValue)
+            }
+        }
+        return selectedPartials.filter { !$0.value.isEmpty }
+            .sorted { order($0.key) < order($1.key) }
+            .map { ($0.key, $0.value) }
+    }
+
     public var activeSessions: [Skid_V1_Session] {
         sessions.values.filter { $0.phase != .ended && $0.phase != .failed }.sorted {
             if $0.updatedAtUnixMs != $1.updatedAtUnixMs { return $0.updatedAtUnixMs > $1.updatedAtUnixMs }
             if $0.createdAtUnixMs != $1.createdAtUnixMs { return $0.createdAtUnixMs > $1.createdAtUnixMs }
-            return $0.sessionID < $1.sessionID
-        }
-    }
-
-    public var settledSessions: [Skid_V1_Session] {
-        sessions.values.filter { $0.phase == .ended || $0.phase == .failed }.sorted {
-            if $0.updatedAtUnixMs != $1.updatedAtUnixMs { return $0.updatedAtUnixMs > $1.updatedAtUnixMs }
             return $0.sessionID < $1.sessionID
         }
     }
@@ -74,11 +87,6 @@ public struct SkidNotice: Sendable, Equatable {
         sessions.values.filter { !$0.parentID.isEmpty && $0.parentID == id }.sorted {
             ($0.createdAtUnixMs, $0.sessionID) < ($1.createdAtUnixMs, $1.sessionID)
         }
-    }
-
-    public func siblings(of id: String) -> [Skid_V1_Session] {
-        guard let parentID = sessions[id]?.parentID, !parentID.isEmpty else { return [] }
-        return children(of: parentID).filter { $0.sessionID != id }
     }
 
     public func nextAttentionSessionID() -> String? {
@@ -117,14 +125,8 @@ public struct SkidNotice: Sendable, Equatable {
                         if let id = selectedSessionID {
                             if sessions[id] != nil {
                                 startHistoryLoad(id: id, forwardOnly: oldestLoadedComplete && !selectedEvents.isEmpty)
-                                markReadIfNeeded()
                             } else {
-                                selectionGen &+= 1
-                                historyTask?.cancel()
-                                markReadTask?.cancel()
-                                selectedEvents.removeAll()
-                                oldestLoadedComplete = false
-                                isLoadingHistory = false
+                                selectSession(nil)
                             }
                         }
                     case .hostUpdated(let host): hosts[host.hostID] = host
@@ -180,7 +182,8 @@ public struct SkidNotice: Sendable, Equatable {
         let session = sessions[event.sessionID]
         let kind: SkidNotice.Kind
         switch event.payload {
-        case .interactionOpened: kind = .interactionOpened
+        case .interactionOpened(let interaction): kind = .interactionOpened(interaction)
+        case .turnLifecycle(let turn) where !turn.started: kind = .turnCompleted
         case .error(let error): kind = .error(error.message)
         case .sessionExited(let exit) where session?.phase != .closing: kind = .sessionExited(ok: exit.ok, reason: exit.reason)
         default: return
@@ -191,6 +194,8 @@ public struct SkidNotice: Sendable, Equatable {
     public func selectSession(_ id: String?) {
         guard selectedSessionID != id else { return }
         selectedSessionID = id
+        selectedInitialReadSeq = nil
+        captureUnreadBoundary()
         selectionGen &+= 1
         historyTask?.cancel()
         markReadTask?.cancel()
@@ -261,6 +266,12 @@ public struct SkidNotice: Sendable, Equatable {
             }
             merged.append(contentsOf: rest)
             selectedEvents = merged
+        }
+    }
+
+    private func captureUnreadBoundary() {
+        if let id = selectedSessionID, let s = sessions[id], s.unread, s.readSeq > 0 {
+            selectedInitialReadSeq = s.readSeq
         }
     }
 

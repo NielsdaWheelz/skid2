@@ -28,6 +28,7 @@ if [ "$(uname -s)" = Darwin ]; then
     done
     buf generate --template macos/buf.gen.yaml --output "$tmp"
     diff -ru macos/Sources/SkidCore/Gen "$tmp/macos/Sources/SkidCore/Gen"
+    swift build --package-path macos --product SkidApp --only-use-versions-from-resolved-file
     SKID_SWIFT_WIRE=1 go test -race -count=1 -run TestSwiftWire ./internal/server
 fi
 

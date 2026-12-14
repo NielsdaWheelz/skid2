@@ -65,7 +65,9 @@ import Testing
     #expect(store.hosts["laptop"]?.online == true)
     #expect(store.latestSeq == 17)
     #expect(store.sessions["a"]?.unread == true)
+    #expect(store.sessions["a"]?.readSeq == 0)
     store.selectSession("a")
+    #expect(store.selectedInitialReadSeq == nil)
     try await waitUntil { !store.isLoadingHistory && store.selectedEvents.count == 15 && store.sessions["a"]?.unread == false }
     #expect(store.selectedEvents.map(\.seq) == Array(1...15))
     #expect(store.sessions["a"]?.readSeq == 17)
@@ -75,6 +77,8 @@ import Testing
     try await waitUntil { store.selectedPartials[.assistant] == "hello" }
     try await report(message(0, "thinking", item: "t0", role: .thought))
     try await waitUntil { store.selectedPartials[.thought] == "thinking" }
+    #expect(store.orderedPartials.map(\.role) == [.thought, .assistant])
+    #expect(store.orderedPartials.map(\.text) == ["thinking", "hello"])
     store.isForeground = false
     try await report(message(18, "hello", item: "u3"))
     try await waitUntil {
@@ -83,10 +87,13 @@ import Testing
     #expect(store.selectedPartials[.thought] == "thinking")
     store.isForeground = true
     try await waitUntil { store.sessions["a"]?.unread == false }
+    #expect(store.selectedInitialReadSeq == 17)
     try await report(message(0, "hmm", item: "t1", role: .thought))
     try await waitUntil { store.selectedPartials[.thought] == "thinkinghmm" }
     try await report(event(19, .turnLifecycle(.with { $0.started = false })))
     try await waitUntil { store.selectedPartials.isEmpty && store.selectedEvents.last?.seq == 19 }
+    #expect(notices == [SkidNotice(seq: 19, sessionID: "a", sessionTitle: "session a", kind: .turnCompleted)])
+    notices.removeAll()
 
     // Commit inside a proven disconnect, while A can still accept worker events.
     try await post("drop")
@@ -117,13 +124,16 @@ import Testing
     try await report(event(26, .sessionExited(.with { $0.reason = "stopped" }), id: "b"))
     try await waitUntil { store.sessions["b"]?.phase == .ended }
     #expect(notices == [
-        SkidNotice(seq: 23, sessionID: "a", sessionTitle: "session a", kind: .interactionOpened),
+        SkidNotice(seq: 23, sessionID: "a", sessionTitle: "session a", kind: .interactionOpened(opened)),
         SkidNotice(seq: 24, sessionID: "a", sessionTitle: "session a", kind: .error("live error")),
         SkidNotice(seq: 25, sessionID: "a", sessionTitle: "session a", kind: .sessionExited(ok: true, reason: "done")),
     ])
 
+    _ = try await store.client.markRead(.with { $0.sessionID = "b"; $0.throughSeq = 16 })
+    try await waitUntil { store.sessions["b"]?.readSeq == 16 && store.sessions["b"]?.unread == true }
     try await post("arm")
     store.selectSession("b")
+    #expect(store.selectedInitialReadSeq == 16)
     store.selectSession("a")
     try await post("older-a")
     #expect(store.isLoadingHistory)
