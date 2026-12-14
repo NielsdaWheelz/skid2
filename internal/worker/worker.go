@@ -345,7 +345,7 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	if p.Home == "" {
 		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
 	}
-	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, AddDirs: c.AddDirs, Model: c.Model, Effort: c.Effort, NativeID: c.ResumeNativeId}
+	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort, NativeID: c.ResumeNativeId}
 	err := os.MkdirAll(r.dir, 0700)
 	if err == nil && c.CreateWorktree {
 		cfg.CWD, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId)

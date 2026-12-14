@@ -37,7 +37,6 @@ type Profile struct {
 type StartConfig struct {
 	SessionID, CWD, Model, Effort, NativeID string
 	Profile                                 Profile
-	AddDirs                                 []string
 	Worktree                                bool
 }
 
@@ -162,12 +161,11 @@ func command(ctx context.Context, b pb.Provider, c StartConfig, args ...string) 
 }
 
 func args(b pb.Provider, c StartConfig, identityFlag string) []string {
-	var a []string
 	switch b {
 	case pb.Provider_PROVIDER_CODEX:
 		return []string{"app-server", "--listen", "stdio://"}
 	case pb.Provider_PROVIDER_CLAUDE:
-		a = strings.Fields("--print --input-format stream-json --output-format stream-json --verbose " +
+		a := strings.Fields("--print --input-format stream-json --output-format stream-json --verbose " +
 			"--include-partial-messages --replay-user-messages --permission-mode bypassPermissions " +
 			"--allow-dangerously-skip-permissions --permission-prompt-tool stdio")
 		a = append(a, identityFlag)
@@ -176,16 +174,14 @@ func args(b pb.Provider, c StartConfig, identityFlag string) []string {
 				a = append(a, opt[0], opt[1])
 			}
 		}
-	case pb.Provider_PROVIDER_AGY:
-		a = strings.Fields("acp --stdio --dangerously-skip-permissions --include-default-customizations=false")
+		return a
+	default:
+		a := strings.Fields("acp --stdio --dangerously-skip-permissions --include-default-customizations=false")
 		if c.Profile.Home != "" {
 			a = append(a, "--gemini-dir", filepath.Join(c.Profile.Home, ".gemini"), "--app-data-dir", "antigravity-cli")
 		}
+		return a
 	}
-	for _, d := range c.AddDirs {
-		a = append(a, "--add-dir", d)
-	}
-	return a
 }
 
 type object = map[string]any

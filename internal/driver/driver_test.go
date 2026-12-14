@@ -91,7 +91,6 @@ for flag, value in [("--input-format","stream-json"), ("--output-format","stream
 for flag in ["--print","--verbose","--include-partial-messages","--replay-user-messages",
              "--allow-dangerously-skip-permissions","--resume=native"]:
     assert flag in args, args
-assert [args[i+1] for i, a in enumerate(args) if a == "--add-dir"] == ["/one", "/two"]
 assert "CLAUDECODE" not in os.environ and os.environ["SKID_SESSION_ID"] == "s"
 assert os.path.samefile(os.environ["CLAUDE_CONFIG_DIR"], os.getcwd())
 init = recv()
@@ -153,7 +152,7 @@ sys.stdin.read()
 	t.Setenv("CLAUDECODE", "1")
 	ctx := testCtx(t)
 	h, err := Open(ctx, StartConfig{SessionID: "s", Profile: p, CWD: p.Home, NativeID: "native",
-		Model: "opus", Effort: "high", AddDirs: []string{"/one", "/two"}})
+		Model: "opus", Effort: "high"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,9 +421,9 @@ func TestClaudeQuotaPrecedence(t *testing.T) {
 }
 
 const agyHandshake = `
-assert sys.argv[1:7] == ["acp","--stdio","--dangerously-skip-permissions",
-                         "--include-default-customizations=false","--gemini-dir",os.path.join(os.environ["HOME"],".gemini")]
-assert sys.argv[7:9] == ["--app-data-dir","antigravity-cli"]
+assert sys.argv[1:] == ["acp","--stdio","--dangerously-skip-permissions",
+                        "--include-default-customizations=false","--gemini-dir",os.path.join(os.environ["HOME"],".gemini"),
+                        "--app-data-dir","antigravity-cli"]
 assert os.environ["BROWSER"] == "/usr/bin/false" and os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
 print("literal text: Open the following link", file=sys.stderr, flush=True)
 req = expect("initialize")
@@ -440,7 +439,6 @@ def update(kind, **fields):
 func TestAgyQueueAndNativeErrors(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 import sqlite3, signal
-assert sys.argv[9:] == ["--add-dir","/tmp"]
 req = expect("session/new")
 assert req["params"] == {"cwd":os.getcwd(), "mcpServers":[]}
 update("session_info_update",title="early")
@@ -505,7 +503,7 @@ reply(expect("session/close"),{})
 		t.Fatal(err)
 	}
 	ctx := testCtx(t)
-	h, err := Open(ctx, StartConfig{SessionID: "test", Profile: p, CWD: p.Home, AddDirs: []string{"/tmp"}})
+	h, err := Open(ctx, StartConfig{SessionID: "test", Profile: p, CWD: p.Home})
 	if err != nil {
 		t.Fatal(err)
 	}

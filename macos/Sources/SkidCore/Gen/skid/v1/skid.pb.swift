@@ -1498,8 +1498,6 @@ public nonisolated struct Skid_V1_StartSessionRequest: Sendable {
 
   public var createWorktree: Bool = false
 
-  public var addDirs: [String] = []
-
   public var model: String = String()
 
   public var effort: String = String()
@@ -1949,8 +1947,6 @@ public nonisolated struct Skid_V1_StartRunCommand: Sendable {
   public var cwd: String = String()
 
   public var createWorktree: Bool = false
-
-  public var addDirs: [String] = []
 
   public var model: String = String()
 
@@ -4316,7 +4312,7 @@ nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, Sw
 
 nonisolated extension Skid_V1_StartSessionRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".StartSessionRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{4}\u{2}host_id\0\u{3}profile_key\0\u{1}cwd\0\u{3}create_worktree\0\u{3}add_dirs\0\u{1}model\0\u{1}effort\0\u{3}initial_prompt\0\u{1}attachments\0\u{3}parent_id\0\u{3}manual_title\0\u{3}resume_native_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{4}\u{2}host_id\0\u{3}profile_key\0\u{1}cwd\0\u{3}create_worktree\0\u{2}\u{2}model\0\u{1}effort\0\u{3}initial_prompt\0\u{1}attachments\0\u{3}parent_id\0\u{3}manual_title\0\u{3}resume_native_id\0\u{b}add_dirs\0\u{c}\u{6}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4328,7 +4324,6 @@ nonisolated extension Skid_V1_StartSessionRequest: SwiftProtobuf.Message, SwiftP
       case 3: try { try decoder.decodeSingularStringField(value: &self.profileKey) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.cwd) }()
       case 5: try { try decoder.decodeSingularBoolField(value: &self.createWorktree) }()
-      case 6: try { try decoder.decodeRepeatedStringField(value: &self.addDirs) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.model) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.effort) }()
       case 9: try { try decoder.decodeSingularStringField(value: &self.initialPrompt) }()
@@ -4353,9 +4348,6 @@ nonisolated extension Skid_V1_StartSessionRequest: SwiftProtobuf.Message, SwiftP
     }
     if self.createWorktree != false {
       try visitor.visitSingularBoolField(value: self.createWorktree, fieldNumber: 5)
-    }
-    if !self.addDirs.isEmpty {
-      try visitor.visitRepeatedStringField(value: self.addDirs, fieldNumber: 6)
     }
     if !self.model.isEmpty {
       try visitor.visitSingularStringField(value: self.model, fieldNumber: 7)
@@ -4386,7 +4378,6 @@ nonisolated extension Skid_V1_StartSessionRequest: SwiftProtobuf.Message, SwiftP
     if lhs.profileKey != rhs.profileKey {return false}
     if lhs.cwd != rhs.cwd {return false}
     if lhs.createWorktree != rhs.createWorktree {return false}
-    if lhs.addDirs != rhs.addDirs {return false}
     if lhs.model != rhs.model {return false}
     if lhs.effort != rhs.effort {return false}
     if lhs.initialPrompt != rhs.initialPrompt {return false}
@@ -5299,7 +5290,7 @@ nonisolated extension Skid_V1_WorkerCommand: SwiftProtobuf.Message, SwiftProtobu
 
 nonisolated extension Skid_V1_StartRunCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".StartRunCommand"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{3}profile_key\0\u{1}cwd\0\u{3}create_worktree\0\u{3}add_dirs\0\u{1}model\0\u{1}effort\0\u{3}resume_native_id\0\u{3}initial_prompt\0\u{1}attachments\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{3}profile_key\0\u{1}cwd\0\u{3}create_worktree\0\u{2}\u{2}model\0\u{1}effort\0\u{3}resume_native_id\0\u{3}initial_prompt\0\u{1}attachments\0\u{b}add_dirs\0\u{c}\u{5}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5311,7 +5302,6 @@ nonisolated extension Skid_V1_StartRunCommand: SwiftProtobuf.Message, SwiftProto
       case 2: try { try decoder.decodeSingularStringField(value: &self.profileKey) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.cwd) }()
       case 4: try { try decoder.decodeSingularBoolField(value: &self.createWorktree) }()
-      case 5: try { try decoder.decodeRepeatedStringField(value: &self.addDirs) }()
       case 6: try { try decoder.decodeSingularStringField(value: &self.model) }()
       case 7: try { try decoder.decodeSingularStringField(value: &self.effort) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.resumeNativeID) }()
@@ -5334,9 +5324,6 @@ nonisolated extension Skid_V1_StartRunCommand: SwiftProtobuf.Message, SwiftProto
     }
     if self.createWorktree != false {
       try visitor.visitSingularBoolField(value: self.createWorktree, fieldNumber: 4)
-    }
-    if !self.addDirs.isEmpty {
-      try visitor.visitRepeatedStringField(value: self.addDirs, fieldNumber: 5)
     }
     if !self.model.isEmpty {
       try visitor.visitSingularStringField(value: self.model, fieldNumber: 6)
@@ -5361,7 +5348,6 @@ nonisolated extension Skid_V1_StartRunCommand: SwiftProtobuf.Message, SwiftProto
     if lhs.profileKey != rhs.profileKey {return false}
     if lhs.cwd != rhs.cwd {return false}
     if lhs.createWorktree != rhs.createWorktree {return false}
-    if lhs.addDirs != rhs.addDirs {return false}
     if lhs.model != rhs.model {return false}
     if lhs.effort != rhs.effort {return false}
     if lhs.resumeNativeID != rhs.resumeNativeID {return false}

@@ -3397,7 +3397,6 @@ type StartSessionRequest struct {
 	ProfileKey     string                 `protobuf:"bytes,3,opt,name=profile_key,json=profileKey,proto3" json:"profile_key,omitempty"`
 	Cwd            string                 `protobuf:"bytes,4,opt,name=cwd,proto3" json:"cwd,omitempty"`
 	CreateWorktree bool                   `protobuf:"varint,5,opt,name=create_worktree,json=createWorktree,proto3" json:"create_worktree,omitempty"`
-	AddDirs        []string               `protobuf:"bytes,6,rep,name=add_dirs,json=addDirs,proto3" json:"add_dirs,omitempty"`
 	Model          string                 `protobuf:"bytes,7,opt,name=model,proto3" json:"model,omitempty"`
 	Effort         string                 `protobuf:"bytes,8,opt,name=effort,proto3" json:"effort,omitempty"`
 	InitialPrompt  string                 `protobuf:"bytes,9,opt,name=initial_prompt,json=initialPrompt,proto3" json:"initial_prompt,omitempty"`
@@ -3465,13 +3464,6 @@ func (x *StartSessionRequest) GetCreateWorktree() bool {
 		return x.CreateWorktree
 	}
 	return false
-}
-
-func (x *StartSessionRequest) GetAddDirs() []string {
-	if x != nil {
-		return x.AddDirs
-	}
-	return nil
 }
 
 func (x *StartSessionRequest) GetModel() string {
@@ -4811,7 +4803,6 @@ type StartRunCommand struct {
 	ProfileKey     string                 `protobuf:"bytes,2,opt,name=profile_key,json=profileKey,proto3" json:"profile_key,omitempty"`
 	Cwd            string                 `protobuf:"bytes,3,opt,name=cwd,proto3" json:"cwd,omitempty"`
 	CreateWorktree bool                   `protobuf:"varint,4,opt,name=create_worktree,json=createWorktree,proto3" json:"create_worktree,omitempty"`
-	AddDirs        []string               `protobuf:"bytes,5,rep,name=add_dirs,json=addDirs,proto3" json:"add_dirs,omitempty"`
 	Model          string                 `protobuf:"bytes,6,opt,name=model,proto3" json:"model,omitempty"`
 	Effort         string                 `protobuf:"bytes,7,opt,name=effort,proto3" json:"effort,omitempty"`
 	ResumeNativeId string                 `protobuf:"bytes,8,opt,name=resume_native_id,json=resumeNativeId,proto3" json:"resume_native_id,omitempty"`
@@ -4877,13 +4868,6 @@ func (x *StartRunCommand) GetCreateWorktree() bool {
 		return x.CreateWorktree
 	}
 	return false
-}
-
-func (x *StartRunCommand) GetAddDirs() []string {
-	if x != nil {
-		return x.AddDirs
-	}
-	return nil
 }
 
 func (x *StartRunCommand) GetModel() string {
@@ -5690,14 +5674,13 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\fread_updated\x18\x06 \x01(\v2\x19.skid.v1.ReadCursorUpdateH\x00R\vreadUpdated\x12B\n" +
 	"\x0fresync_required\x18\a \x01(\v2\x17.skid.v1.ResyncRequiredH\x00R\x0eresyncRequired\x12:\n" +
 	"\bsnapshot\x18\b \x01(\v2\x1c.skid.v1.GetSnapshotResponseH\x00R\bsnapshotB\b\n" +
-	"\x06update\"\xa1\x03\n" +
+	"\x06update\"\x96\x03\n" +
 	"\x13StartSessionRequest\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12\x1f\n" +
 	"\vprofile_key\x18\x03 \x01(\tR\n" +
 	"profileKey\x12\x10\n" +
 	"\x03cwd\x18\x04 \x01(\tR\x03cwd\x12'\n" +
-	"\x0fcreate_worktree\x18\x05 \x01(\bR\x0ecreateWorktree\x12\x19\n" +
-	"\badd_dirs\x18\x06 \x03(\tR\aaddDirs\x12\x14\n" +
+	"\x0fcreate_worktree\x18\x05 \x01(\bR\x0ecreateWorktree\x12\x14\n" +
 	"\x05model\x18\a \x01(\tR\x05model\x12\x16\n" +
 	"\x06effort\x18\b \x01(\tR\x06effort\x12%\n" +
 	"\x0einitial_prompt\x18\t \x01(\tR\rinitialPrompt\x12;\n" +
@@ -5705,7 +5688,7 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	" \x03(\v2\x19.skid.v1.AttachmentUploadR\vattachments\x12\x1b\n" +
 	"\tparent_id\x18\v \x01(\tR\bparentId\x12!\n" +
 	"\fmanual_title\x18\f \x01(\tR\vmanualTitle\x12(\n" +
-	"\x10resume_native_id\x18\r \x01(\tR\x0eresumeNativeId\"[\n" +
+	"\x10resume_native_id\x18\r \x01(\tR\x0eresumeNativeIdJ\x04\b\x06\x10\aR\badd_dirs\"[\n" +
 	"\x14StartSessionResponse\x12*\n" +
 	"\asession\x18\x01 \x01(\v2\x10.skid.v1.SessionR\asession\x12\x17\n" +
 	"\aturn_id\x18\x02 \x01(\tR\x06turnId\"\xb2\x01\n" +
@@ -5791,21 +5774,20 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x12answer_interaction\x18\x05 \x01(\v2!.skid.v1.AnswerInteractionCommandH\x00R\x11answerInteraction\x12@\n" +
 	"\fstop_session\x18\x06 \x01(\v2\x1b.skid.v1.StopSessionCommandH\x00R\vstopSession\x127\n" +
 	"\tread_diff\x18\a \x01(\v2\x18.skid.v1.ReadDiffCommandH\x00R\breadDiffB\x06\n" +
-	"\x04kind\"\xe3\x02\n" +
+	"\x04kind\"\xd8\x02\n" +
 	"\x0fStartRunCommand\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1f\n" +
 	"\vprofile_key\x18\x02 \x01(\tR\n" +
 	"profileKey\x12\x10\n" +
 	"\x03cwd\x18\x03 \x01(\tR\x03cwd\x12'\n" +
-	"\x0fcreate_worktree\x18\x04 \x01(\bR\x0ecreateWorktree\x12\x19\n" +
-	"\badd_dirs\x18\x05 \x03(\tR\aaddDirs\x12\x14\n" +
+	"\x0fcreate_worktree\x18\x04 \x01(\bR\x0ecreateWorktree\x12\x14\n" +
 	"\x05model\x18\x06 \x01(\tR\x05model\x12\x16\n" +
 	"\x06effort\x18\a \x01(\tR\x06effort\x12(\n" +
 	"\x10resume_native_id\x18\b \x01(\tR\x0eresumeNativeId\x12%\n" +
 	"\x0einitial_prompt\x18\t \x01(\tR\rinitialPrompt\x12;\n" +
 	"\vattachments\x18\n" +
-	" \x03(\v2\x19.skid.v1.AttachmentUploadR\vattachments\"\xb0\x01\n" +
+	" \x03(\v2\x19.skid.v1.AttachmentUploadR\vattachmentsJ\x04\b\x05\x10\x06R\badd_dirs\"\xb0\x01\n" +
 	"\x10SendInputCommand\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +

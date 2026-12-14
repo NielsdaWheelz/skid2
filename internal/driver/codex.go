@@ -20,9 +20,6 @@ func codexOpen(ctx context.Context, r *run, c StartConfig) error {
 	if c.Model != "" {
 		params["model"] = c.Model
 	}
-	if len(c.AddDirs) > 0 {
-		params["runtimeWorkspaceRoots"] = append([]string{c.CWD}, c.AddDirs...)
-	}
 	_, err := r.call(ctx, method, params, nil, func(result object) error { return r.bind(str(obj(result["thread"])["id"])) })
 	return err
 }

@@ -4,7 +4,6 @@ import SwiftUI
 @MainActor @Observable final class NewSessionForm {
     var request = Skid_V1_StartSessionRequest()
     let draft = SessionDraft()
-    var addDirs = ""
     private(set) var provider: Skid_V1_Provider?
 
     func select(in hosts: [String: Skid_V1_HostInfo], hostID: String? = nil, profileKey: String? = nil) {
@@ -111,7 +110,6 @@ struct NewSessionView: View {
                     TextField("resume native id", text: $form.request.resumeNativeID).onChange(of: form.request.resumeNativeID) {
                         if !form.request.resumeNativeID.isEmpty { form.request.createWorktree = false }
                     }
-                    TextField("add dirs (comma-separated)", text: $form.addDirs)
                 }
                 Section("initial prompt") {
                     ComposerTextView(draft: draft, text: draft.text, onSubmit: start)
@@ -136,7 +134,6 @@ struct NewSessionView: View {
         request.cwd = request.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         request.resumeNativeID = request.resumeNativeID.trimmingCharacters(in: .whitespacesAndNewlines)
         request.manualTitle = sanitizeTitleInput(request.manualTitle)
-        request.addDirs = form.addDirs.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         request.model = draft.stagedModel
         request.effort = draft.stagedEffort
         model.start(request, draft: draft, provider: profile.provider)

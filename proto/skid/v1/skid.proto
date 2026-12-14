@@ -413,7 +413,8 @@ message StartSessionRequest {
   string profile_key = 3;
   string cwd = 4;
   bool create_worktree = 5;
-  repeated string add_dirs = 6;
+  reserved 6;
+  reserved "add_dirs";
   string model = 7;
   string effort = 8;
   string initial_prompt = 9;
@@ -549,7 +550,8 @@ message StartRunCommand {
   string profile_key = 2;
   string cwd = 3;
   bool create_worktree = 4;
-  repeated string add_dirs = 5;
+  reserved 5;
+  reserved "add_dirs";
   string model = 6;
   string effort = 7;
   string resume_native_id = 8;

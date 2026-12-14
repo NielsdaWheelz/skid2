@@ -677,7 +677,7 @@ func (h *Hub) StartSession(ctx context.Context, req *connect.Request[pb.StartSes
 	if err != nil {
 		return nil, mapped(err)
 	}
-	run := &pb.StartRunCommand{SessionId: id, ProfileKey: q.ProfileKey, Cwd: q.Cwd, CreateWorktree: q.CreateWorktree, AddDirs: q.AddDirs, Model: q.Model, Effort: q.Effort, ResumeNativeId: q.ResumeNativeId, InitialPrompt: q.InitialPrompt, Attachments: q.Attachments}
+	run := &pb.StartRunCommand{SessionId: id, ProfileKey: q.ProfileKey, Cwd: q.Cwd, CreateWorktree: q.CreateWorktree, Model: q.Model, Effort: q.Effort, ResumeNativeId: q.ResumeNativeId, InitialPrompt: q.InitialPrompt, Attachments: q.Attachments}
 	cmd := &pb.WorkerCommand{CommandId: "start:" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: run}}
 	res, err := h.sendAndWait(ctx, id, cmd, func(c *change, s *pb.Session, res *pb.ReportCommandResultRequest) (err error) {
 		out.Session, out.TurnId = s, res.GetTurnId()
