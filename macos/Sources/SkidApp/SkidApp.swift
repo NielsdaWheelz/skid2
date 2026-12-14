@@ -4,14 +4,32 @@ import SwiftUI
 // The standalone 6.4 toolchain ships the State property wrapper but omits the SDK's same-named macro plugin.
 typealias ViewState<Value> = SwiftUI.State<Value>
 
-@MainActor @Observable final class AppModel {
-    var hubURL: String
-    var localHostID: String { didSet { UserDefaults.standard.set(localHostID, forKey: "localHostID") } }
-    var terminalAppPath: String { didSet { UserDefaults.standard.set(terminalAppPath, forKey: "terminalAppPath") } }
-    var localEditorTemplate: String { didSet { UserDefaults.standard.set(localEditorTemplate, forKey: "localEditorTemplate") } }
-    var remoteEditorTemplate: String { didSet { UserDefaults.standard.set(remoteEditorTemplate, forKey: "remoteEditorTemplate") } }
+@MainActor @Observable final class AppModel: NSObject, NSApplicationDelegate {
+    var hubURL = (ProcessInfo.processInfo.environment["SKID_HUB_URL"] ?? UserDefaults.standard.string(forKey: "hubURL") ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
     private(set) var store: SkidStore?
     let notifications = NotificationController()
+    @ObservationIgnored private var drafts: [String: SessionDraft] = [:]
+    @ObservationIgnored private var inFlightControl: Set<String> = []
+    var inFlightAnswers: Set<String> = []
+    var answerFailures: [String: ActionFailure] = [:]
+    var questionDrafts: [String: [String: QuestionDraftValue]] = [:]
+    var lastAnsweredSessionID: String?
+    var newSession: NewSessionForm?
+    var sessionAlert: SessionAlert?
+    var renameTitle = ""
+    var selectedSession: Skid_V1_Session? { store?.selectedSessionID.flatMap { store?.sessions[$0] } }
+    var activeDraft: SessionDraft? {
+        if let newSession { return newSession.draft }
+        guard let session = selectedSession, session.isOpen || session.canResume else { return nil }
+        return draft(for: session.sessionID)
+    }
+    func draft(for id: String) -> SessionDraft {
+        if let draft = drafts[id] { return draft }
+        let draft = SessionDraft()
+        drafts[id] = draft
+        return draft
+    }
     @ObservationIgnored private var runTask: Task<Void, Never>?
     var isQuickSearchPresented = false
     private(set) var findCommand: (id: Int, delta: Int?) = (0, nil)
@@ -21,43 +39,32 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     var expandedFinishedParents: Set<String> = []
     private(set) var invalidURL = false
 
-    init() {
-        let defaults = UserDefaults.standard
-        hubURL = (ProcessInfo.processInfo.environment["SKID_HUB_URL"] ?? defaults.string(forKey: "hubURL") ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        localHostID = defaults.string(forKey: "localHostID") ?? ProcessInfo.processInfo.hostName
-        terminalAppPath = defaults.string(forKey: "terminalAppPath") ?? "/Applications/Ghostty.app"
-        localEditorTemplate = defaults.string(forKey: "localEditorTemplate") ?? ""
-        remoteEditorTemplate = defaults.string(forKey: "remoteEditorTemplate") ?? ""
-        if !hubURL.isEmpty { connect(urlString: hubURL, save: false) }
-    }
-
     func connect(urlString: String, save: Bool = true) {
-        guard let url = httpURL(urlString) else {
-            invalidURL = true
-            return
-        }
+        let url = httpURL(urlString)
+        invalidURL = url == nil
+        guard let url else { return }
         disconnect()
         hubURL = url.absoluteString
-        invalidURL = false
         if save { UserDefaults.standard.set(hubURL, forKey: "hubURL") }
         let store = SkidStore(client: SkidClient(baseURL: url))
         store.isForeground = NSApplication.shared.isActive
         self.store = store
-        store.onNotice = { [weak self, weak store] notice in
-            guard let self, let store, self.store === store else { return }
-            self.notifications.post(notice: notice, store: store)
-        }
-        store.onSessionsChanged = notifications.syncSessions
+        store.onNotice = notifications.post
+        store.onSessionsChanged = { [weak self] sessions in self?.syncSessions(sessions) }
         runTask = Task { await store.run() }
     }
 
     func disconnect() {
+        store?.onNotice = nil
         store?.onSessionsChanged = nil
-        notifications.clear()
         runTask?.cancel()
         runTask = nil
         store = nil
+        newSession = nil
+        sessionAlert = nil
+        drafts.removeAll()
+        inFlightControl.removeAll()
+        syncSessions([:])
         expandedFinishedParents.removeAll()
         showSettled = false
     }
@@ -67,12 +74,18 @@ typealias ViewState<Value> = SwiftUI.State<Value>
                          selectedID: store?.selectedSessionID, expandedFinishedParents: expandedFinishedParents)
     }
 
-    func jumpNextAttention() { if let id = store?.nextAttentionSessionID() { store?.selectSession(id) } }
-    func jumpParent() {
-        if let id = store?.selectedSessionID, let parent = store?.parent(of: id) { store?.selectSession(parent.sessionID) }
+    func selectSession(_ id: String?) {
+        if id != nil { newSession = nil }
+        guard id != store?.selectedSessionID else { return }
+        lastAnsweredSessionID = nil
+        sessionAlert = nil
+        store?.selectSession(id)
     }
-    func jumpFirstChild() {
-        if let id = store?.selectedSessionID, let child = store?.children(of: id).first { store?.selectSession(child.sessionID) }
+
+    func jumpNextAttention() {
+        let waiting = lastAnsweredSessionID.flatMap { answered in store?.activeSessions.first { $0.sessionID != answered && $0.phase == .awaitingInteraction } }
+        if let id = waiting?.sessionID ?? store?.nextAttentionSessionID() { selectSession(id) }
+        else { activeDraft?.showNote("nothing waiting on you") }
     }
     func jumpSibling(delta: Int) {
         guard let store, let id = store.selectedSessionID, let parent = store.sessions[id]?.parentID, !parent.isEmpty else { return }
@@ -88,32 +101,89 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     private func step(_ ids: [String], delta: Int) {
         guard !ids.isEmpty else { return }
         let index = store?.selectedSessionID.flatMap { ids.firstIndex(of: $0) } ?? (delta > 0 ? -1 : 0)
-        store?.selectSession(ids[(index + ids.count + delta) % ids.count])
+        selectSession(ids[(index + ids.count + delta) % ids.count])
+    }
+
+    func control(_ action: ActionKind, _ s: Skid_V1_Session, children: Bool = false) {
+        let id = s.sessionID, key = "\(id):\(action)", title = renameTitle
+        guard let store, store.selectedSessionID == id, inFlightControl.insert(key).inserted else { return }
+        let draft = draft(for: id)
+        draft.failure = nil
+        Task {
+            defer { if self.store === store { inFlightControl.remove(key) } }
+            do {
+                switch action {
+                case .rename: _ = try await store.client.renameSession(.with { $0.sessionID = id; $0.manualTitle = sanitizeTitleInput(title) })
+                case .close: _ = try await store.client.closeSession(.with { $0.sessionID = id; $0.includeChildren = children })
+                case .cancel: _ = try await store.client.cancelTurn(.with { $0.sessionID = id })
+                default: return
+                }
+            } catch {
+                guard self.store === store else { return }
+                if action == .cancel, s.provider == .codex, case SkidError.refusal(.invalidArgument, "no turn to interrupt") = error { return }
+                if action == .close, case SkidError.refusal(.hasChildren, _) = error, store.selectedSessionID == s.sessionID {
+                    sessionAlert = .close(s, children: true)
+                } else { draft.failure = s.failure(error, action: action, store: store) }
+            }
+        }
     }
 }
 
-@MainActor private final class AppDelegate: NSObject, NSApplicationDelegate {
-    let model = AppModel()
+extension Skid_V1_Session {
+    @MainActor func failure(_ error: Error, action: ActionKind, store: SkidStore) -> ActionFailure {
+        describeError(error, action: action, hostID: hostID, provider: provider,
+                      profileKey: profileKey, nativeID: nativeID, sessions: store.sessions)
+    }
+}
+
+enum SessionAlert { case rename(Skid_V1_Session), close(Skid_V1_Session, children: Bool) }
+
+
+extension AppModel {
     func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        model.notifications.start(model: model)
+        notifications.start(model: self)
+        if !hubURL.isEmpty { connect(urlString: hubURL, save: false) }
         NSApp.activate()
     }
-    func applicationDidBecomeActive(_ notification: Notification) { model.store?.isForeground = true }
-    func applicationDidResignActive(_ notification: Notification) { model.store?.isForeground = false }
-    func applicationWillTerminate(_ notification: Notification) { model.disconnect() }
+    func applicationDidBecomeActive(_ notification: Notification) { store?.isForeground = true }
+    func applicationDidResignActive(_ notification: Notification) { store?.isForeground = false }
+    func applicationWillTerminate(_ notification: Notification) { disconnect() }
 }
 
 @main struct SkidApp: App {
     @Environment(\.openWindow) private var openWindow
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @NSApplicationDelegateAdaptor(AppModel.self) private var appModel
     var body: some Scene {
-        @Bindable var model = delegate.model
+        @Bindable var model = appModel
+        let title = if case .close(let session, _) = model.sessionAlert { "Close " + session.displayTitle + "?" } else { "Rename Session" }
         Window("Skid", id: "main") {
             NavigationSplitView {
                 SidebarView(model: model).navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
             } detail: {
                 FeedView(model: model)
+            }
+            .toolbar {
+                Button { model.startNewSession() } label: { Label("New Session", systemImage: "plus") }
+                    .disabled(model.store?.connection != .connected || model.isQuickSearchPresented)
+            }
+            .alert(title, item: $model.sessionAlert) { alert in
+                switch alert {
+                case .rename(let session):
+                    TextField("automatic title", text: $model.renameTitle)
+                    Button("Rename") { model.control(.rename, session) }
+                case .close(let session, let children):
+                    Button(children ? "Close with children" : "Close Session", role: .destructive) {
+                        model.control(.close, session, children: children)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { alert in
+                if case .close(let session, let children) = alert {
+                    if children { Text("closing this session will also close its live child sessions.") }
+                    else if session.hasActiveTurn { Text("closing this session will interrupt its active turn.") }
+                    else { Text("this will close the session on its host.") }
+                }
             }
             .onAppear { model.notifications.openMainWindow = { [openWindow] in openWindow(id: "main") } }
             .inspector(isPresented: $model.showInspector) { InspectorPlaceholderView(model: model) }
@@ -131,36 +201,86 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 
 private struct SkidCommands: Commands {
     let model: AppModel
+    private func shortcut(_ title: String, _ key: KeyEquivalent, _ modifiers: EventModifiers = .command,
+                          enabled: Bool = true, _ action: @escaping () -> Void) -> some View {
+        Button(title, action: action).keyboardShortcut(key, modifiers: modifiers).disabled(!enabled)
+    }
     var body: some Commands {
+        let session = model.selectedSession
+        let browsing = !model.isQuickSearchPresented && model.newSession == nil
+        let draft = model.activeDraft
+        let card = model.answerableCard
+        let primary = model.primaryAnswer
+        let canEdit = browsing && session?.isOpen == true
+        let shifted: EventModifiers = [.command, .shift], option: EventModifiers = [.command, .option]
+        let connected = model.store?.connection == .connected && !model.isQuickSearchPresented
+        CommandGroup(replacing: .newItem) {
+            shortcut("New Session", "n", enabled: connected) { model.startNewSession() }
+            shortcut("New Child Session", "n", shifted, enabled: connected && canEdit) { model.startNewSession(parentID: session?.sessionID) }
+        }
         CommandMenu("Skid") {
-            Button("Next Attention") { model.jumpNextAttention() }.keyboardShortcut("j")
-            Button("Find Session…") { model.isQuickSearchPresented = true }.keyboardShortcut("k")
+            shortcut("Attach Files…", "a", shifted, enabled: !model.isQuickSearchPresented && draft?.inFlight == false) { draft.map(pickAttachments) }
+            shortcut("Stop Turn", ".", enabled: browsing && session?.hasActiveTurn == true) { if let session { model.control(.cancel, session) } }
+            shortcut("Rename Session…", "r", shifted, enabled: canEdit) {
+                guard let session else { return }
+                model.renameTitle = session.manualTitled ? session.title : ""
+                model.sessionAlert = .rename(session)
+            }
+            shortcut("Close Session", ".", shifted, enabled: canEdit) {
+                guard let session, let store = model.store else { return }
+                let children = liveDescendantCount(of: session.sessionID, in: store.sessions) > 0
+                if session.phase == .idle && !children { model.control(.close, session) }
+                else { model.sessionAlert = .close(session, children: children) }
+            }
+            shortcut("Copy Native ID", "c", shifted, enabled: browsing && session?.nativeID.isEmpty == false) {
+                guard let session else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(session.nativeID, forType: .string)
+                model.draft(for: session.sessionID).showNote("copied native id")
+            }
+            ForEach(0..<4) { index in
+                let options = card?.permission.options ?? []
+                shortcut("Answer Option \(index + 1)", KeyEquivalent(Character(String(index + 1))),
+                         enabled: options.indices.contains(index)) {
+                    model.answer(.permissionOptionID(options[index].optionID), to: card)
+                }
+            }
+            shortcut("Submit Answer / Approve Plan", .return, enabled: primary != nil) {
+                model.answer(primary, to: card)
+            }
+            Divider()
+            shortcut("Next Attention", "j") { model.jumpNextAttention() }
+            shortcut("Find Session…", "k") { model.newSession = nil; model.isQuickSearchPresented = true }
             Group {
-                Button("Find in Session…") { model.requestFind() }.keyboardShortcut("f")
-                Button("Find Next") { model.requestFind(move: 1) }.keyboardShortcut("g")
-                Button("Find Previous") { model.requestFind(move: -1) }.keyboardShortcut("g", modifiers: [.shift, .command])
-            }.disabled(model.isQuickSearchPresented || model.store?.selectedSessionID == nil)
+                shortcut("Find in Session…", "f") { model.requestFind() }
+                shortcut("Find Next", "g") { model.requestFind(move: 1) }
+                shortcut("Find Previous", "g", shifted) { model.requestFind(move: -1) }
+            }.disabled(!browsing || session == nil)
             Divider()
-            Button("Next Session") { model.stepSession(delta: 1) }.keyboardShortcut("]", modifiers: [.shift, .command])
-            Button("Previous Session") { model.stepSession(delta: -1) }.keyboardShortcut("[", modifiers: [.shift, .command])
+            shortcut("Next Session", "]", shifted) { model.stepSession(delta: 1) }
+            shortcut("Previous Session", "[", shifted) { model.stepSession(delta: -1) }
             Divider()
-            Button("Parent Session") { model.jumpParent() }.keyboardShortcut(.upArrow, modifiers: [.option, .command])
-            Button("First Child") { model.jumpFirstChild() }.keyboardShortcut(.downArrow, modifiers: [.option, .command])
-            Button("Previous Sibling") { model.jumpSibling(delta: -1) }.keyboardShortcut(.leftArrow, modifiers: [.option, .command])
-            Button("Next Sibling") { model.jumpSibling(delta: 1) }.keyboardShortcut(.rightArrow, modifiers: [.option, .command])
+            shortcut("Parent Session", .upArrow, option) { if let id = session?.parentID, model.store?.sessions[id] != nil { model.selectSession(id) } }
+            shortcut("First Child", .downArrow, option) { if let session, let child = model.store?.children(of: session.sessionID).first { model.selectSession(child.sessionID) } }
+            shortcut("Previous Sibling", .leftArrow, option) { model.jumpSibling(delta: -1) }
+            shortcut("Next Sibling", .rightArrow, option) { model.jumpSibling(delta: 1) }
         }
     }
 }
 
 private struct SettingsView: View {
+    @AppStorage("localHostID") private var localHostID = ProcessInfo.processInfo.hostName
+    @AppStorage("terminalAppPath") private var terminalAppPath = "/Applications/Ghostty.app"
+    @AppStorage("localEditorTemplate") private var localEditorTemplate = ""
+    @AppStorage("remoteEditorTemplate") private var remoteEditorTemplate = ""
     @Bindable var model: AppModel
     var body: some View {
         Form {
             TextField("Hub URL", text: $model.hubURL)
-            TextField("This Mac host name", text: $model.localHostID)
-            TextField("Terminal app path", text: $model.terminalAppPath)
-            TextField("Local editor URL template", text: $model.localEditorTemplate)
-            TextField("Remote editor URL template", text: $model.remoteEditorTemplate)
+            TextField("This Mac host name", text: $localHostID)
+            TextField("Terminal app path", text: $terminalAppPath)
+            TextField("Local editor URL template", text: $localEditorTemplate)
+            TextField("Remote editor URL template", text: $remoteEditorTemplate)
             if model.invalidURL { Text("enter a full http or https hub url.").font(.caption) }
             Button("Save and reconnect") { model.connect(urlString: model.hubURL) }.keyboardShortcut(.defaultAction)
         }.formStyle(.grouped).frame(width: 480)

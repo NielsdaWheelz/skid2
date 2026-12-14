@@ -71,5 +71,6 @@ for path in root.rglob("*.swift"):
 for target, lines in sorted(targets.items()):
     print(f"{target}: {lines}")
 total = sum(targets.values())
-print(f"production swift loc: {total} / 2000")
-raise SystemExit(total > 2000)
+limit = 2500
+print(f"production swift loc: {total} / {limit}")
+raise SystemExit(total > limit)

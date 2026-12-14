@@ -30,7 +30,13 @@ public struct SkidNotice: Sendable, Equatable {
     public private(set) var selectedSessionID: String?
     public private(set) var selectedInitialReadSeq: Int64?
     public private(set) var eventsVersion: UInt64 = 0
-    public private(set) var selectedEvents: [Skid_V1_SessionEvent] = []
+    public private(set) var selectedEvents: [Skid_V1_SessionEvent] = [] {
+        didSet {
+            selectedFeedItems = buildFeedItems(orderedEvents: selectedEvents)
+            eventsVersion &+= 1
+        }
+    }
+    public private(set) var selectedFeedItems: [FeedItem] = []
     public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
     public private(set) var isLoadingHistory = false
     public var isForeground = true {
@@ -61,20 +67,17 @@ public struct SkidNotice: Sendable, Equatable {
     }
 
     public var orderedPartials: [(role: Skid_V1_MessageRole, text: String)] {
-        func order(_ role: Skid_V1_MessageRole) -> (Int, Int) {
-            switch role {
-            case .thought: (0, 0)
-            case .assistant: (1, 0)
-            default: (2, role.rawValue)
-            }
-        }
+        let priority: [Skid_V1_MessageRole: Int] = [.thought: 0, .assistant: 1]
+        func order(_ role: Skid_V1_MessageRole) -> (Int, Int) { (priority[role] ?? 2, role.rawValue) }
         return selectedPartials.filter { !$0.value.isEmpty }
             .sorted { order($0.key) < order($1.key) }
             .map { ($0.key, $0.value) }
     }
 
+    public var waitingCount: Int { sessions.values.count { $0.phase == .awaitingInteraction } }
+
     public var activeSessions: [Skid_V1_Session] {
-        sessions.values.filter { $0.phase != .ended && $0.phase != .failed }.sorted {
+        sessions.values.filter { !$0.isTerminal }.sorted {
             if $0.updatedAtUnixMs != $1.updatedAtUnixMs { return $0.updatedAtUnixMs > $1.updatedAtUnixMs }
             if $0.createdAtUnixMs != $1.createdAtUnixMs { return $0.createdAtUnixMs > $1.createdAtUnixMs }
             return $0.sessionID < $1.sessionID
@@ -95,7 +98,14 @@ public struct SkidNotice: Sendable, Equatable {
         let active = activeSessions
         let candidates = active.filter { $0.phase == .awaitingInteraction } + active.filter { $0.unread && $0.phase != .awaitingInteraction }
         guard let index = candidates.firstIndex(where: { $0.sessionID == selectedSessionID }) else { return candidates.first?.sessionID }
+        guard candidates.count > 1 else { return nil }
         return candidates[(index + 1) % candidates.count].sessionID
+    }
+
+    public func acceptStarted(_ session: Skid_V1_Session) {
+        guard sessions[session.sessionID] == nil else { return }
+        sessions[session.sessionID] = session
+        onSessionsChanged?(sessions)
     }
 
     public func run() async {
@@ -140,7 +150,7 @@ public struct SkidNotice: Sendable, Equatable {
                     case .sessionUpsert(let session):
                         sessions[session.sessionID] = session
                         if session.sessionID == selectedSessionID {
-                            if session.phase == .ended || session.phase == .failed { selectedPartials.removeAll() }
+                            if session.isTerminal { selectedPartials.removeAll() }
                             if session.unread { markReadIfNeeded() }
                         }
                         onSessionsChanged?(sessions)
@@ -203,7 +213,6 @@ public struct SkidNotice: Sendable, Equatable {
         selectionGen &+= 1
         historyTask?.cancel()
         markReadTask?.cancel()
-        eventsVersion &+= 1
         selectedEvents = []
         selectedPartials = [:]
         oldestLoadedComplete = false
@@ -255,24 +264,12 @@ public struct SkidNotice: Sendable, Equatable {
         delay = min(delay * 2, .seconds(5))
     }
 
-    private func mergeSelectedEvents(_ incoming: [Skid_V1_SessionEvent]) {
-        guard let first = incoming.first, let last = incoming.last else { return }
-        eventsVersion &+= 1
-        if first.seq > (selectedEvents.last?.seq ?? 0) {
-            selectedEvents.append(contentsOf: incoming)
-        } else if let oldest = selectedEvents.first, last.seq < oldest.seq {
-            selectedEvents.insert(contentsOf: incoming, at: 0)
-        } else {
-            var merged: [Skid_V1_SessionEvent] = []
-            var rest = selectedEvents[...]
-            for event in incoming {
-                while let old = rest.first, old.seq < event.seq { merged.append(rest.removeFirst()) }
-                if rest.first?.seq == event.seq { rest.removeFirst() }
-                merged.append(event)
-            }
-            merged.append(contentsOf: rest)
-            selectedEvents = merged
-        }
+    func mergeSelectedEvents(_ page: [Skid_V1_SessionEvent]) {
+        guard let first = page.first, let last = page.last else { return }
+        // A hub page contains every durable event for this session between its two cursors.
+        let lower = selectedEvents.lastIndex { $0.seq < first.seq }.map { $0 + 1 } ?? 0
+        let upper = selectedEvents[lower...].firstIndex { $0.seq > last.seq } ?? selectedEvents.endIndex
+        selectedEvents.replaceSubrange(lower..<upper, with: page)
     }
 
     private func captureUnreadBoundary() {

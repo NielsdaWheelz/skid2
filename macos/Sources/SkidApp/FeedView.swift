@@ -11,10 +11,15 @@ struct FeedView: View {
                         .lineLimit(1).padding(6).frame(maxWidth: .infinity)
                     Divider()
                 }
-                if let id = store.selectedSessionID {
-                    let events = store.selectedEvents
-                    TranscriptView(model: model, store: store, sessionID: id, events: events,
-                                   items: buildFeedItems(events: events)).id(id)
+                if let form = model.newSession {
+                    NewSessionView(model: model, store: store, form: form).id(ObjectIdentifier(form))
+                } else if let session = model.selectedSession {
+                    VStack(spacing: 0) {
+                        TranscriptView(model: model, store: store, sessionID: session.sessionID)
+                        Divider()
+                        InteractionDock(model: model, session: session).frame(maxWidth: 700)
+                        ComposerBar(model: model, store: store, session: session)
+                    }.id(session.sessionID)
                 } else {
                     Text("select a session").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -35,8 +40,8 @@ private struct TranscriptView: View {
     let model: AppModel
     let store: SkidStore
     let sessionID: String
-    let events: [Skid_V1_SessionEvent]
-    let items: [FeedItem]
+    private var events: [Skid_V1_SessionEvent] { store.selectedEvents }
+    private var items: [FeedItem] { store.selectedFeedItems }
     @ViewState private var visibleLimit = 300
     @ViewState private var isNearBottom = true
     @ViewState private var expandedWorkRuns: Set<Int64> = []
@@ -130,9 +135,15 @@ private struct TranscriptView: View {
                             }
                             .font(.caption).foregroundStyle(.secondary)
                         }
-                        FeedRow(item: item, store: store, query: query, active: match?.itemID == item.id ? match : nil,
+                        FeedRow(item: item, model: model, query: query, active: match?.itemID == item.id ? match : nil,
                                 expandedWorkRuns: $expandedWorkRuns, expandedSteps: $expandedSteps)
                     }.id(item.id)
+                }
+                ForEach(store.sessions[sessionID]?.pendingInteractions ?? [], id: \.providerRequestID) { prompt in
+                    if case .planExit(let plan) = prompt.kind, !plan.planMarkdown.isEmpty,
+                       !items.contains(where: { $0.planRequestID == prompt.providerRequestID }) {
+                        MarkdownView(text: plan.planMarkdown)
+                    }
                 }
                 LiveTailView(store: store, sessionID: sessionID, startMs: turn?.turnLifecycle.started == true ? turn?.tsUnixMs : nil,
                              followTail: followTail)
@@ -172,7 +183,7 @@ private struct TranscriptView: View {
 
 private struct FeedRow: View {
     let item: FeedItem
-    let store: SkidStore
+    let model: AppModel
     let query: String
     let active: SearchMatch?
     @Binding var expandedWorkRuns: Set<Int64>
@@ -209,7 +220,7 @@ private struct FeedRow: View {
         case .message(let message):
             let body = VStack(alignment: .leading, spacing: 4) {
                 if !message.text.isEmpty {
-                    if message.role == .assistant { assistantText(message.text) }
+                    if message.role == .assistant { MarkdownView(text: message.text, highlight: highlight) }
                     else { plain(message.text) }
                 }
                 if !message.attachments.isEmpty {
@@ -221,6 +232,9 @@ private struct FeedRow: View {
             } else {
                 body.foregroundStyle(message.role == .assistant ? .primary : .secondary)
             }
+        case .plan(let markdown, let status):
+            Text(status).font(.caption).foregroundStyle(.secondary)
+            MarkdownView(text: markdown, highlight: highlight)
         case .work(let run):
             DisclosureGroup(isExpanded: $expandedWorkRuns[contains: run.id]) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -244,8 +258,8 @@ private struct FeedRow: View {
             }.tint(.secondary).foregroundStyle(.secondary)
         case .childReport(let ref):
             let label = plain(ref.displayLabel)
-            if store.sessions[ref.sessionID] != nil {
-                Button { store.selectSession(ref.sessionID) } label: { label }.buttonStyle(.link).tint(.primary)
+            if model.store?.sessions[ref.sessionID] != nil {
+                Button { model.selectSession(ref.sessionID) } label: { label }.buttonStyle(.link).tint(.primary)
             } else { label.foregroundStyle(.secondary) }
         case .receipt(let text): plain(text).lineLimit(query.isEmpty ? 1 : nil).font(.caption).foregroundStyle(.secondary)
         case .error(let text): plain(text).foregroundStyle(.red).textSelection(.enabled)
@@ -254,8 +268,12 @@ private struct FeedRow: View {
         case .turnFooter: EmptyView()
         }
     }
+}
 
-    private func assistantText(_ text: String) -> some View {
+private struct MarkdownView: View {
+    let text: String
+    var highlight: (AttributedString, String) -> Text = { text, _ in Text(text) }
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(parseMarkdownBlocks(text).enumerated()), id: \.offset) { index, block in
                 let label = highlight(block.rendered, "b\(index)")
@@ -271,11 +289,11 @@ private struct FeedRow: View {
                         .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
                 }
             }
-        }
+        }.textSelection(.enabled)
     }
 }
 
-private extension Set {
+extension Set {
     subscript(contains member: Element) -> Bool {
         get { contains(member) }
         set { if newValue { insert(member) } else { remove(member) } }
@@ -312,12 +330,12 @@ struct InspectorPlaceholderView: View {
                 LabeledContent("host", value: session.hostID)
                 LabeledContent("cwd", value: shortPath(session.cwd)).help(session.cwd)
                 if let parent = store.parent(of: id) {
-                    Section("parent") { Button(parent.displayTitle) { store.selectSession(parent.sessionID) } }
+                    Section("parent") { Button(parent.displayTitle) { model.selectSession(parent.sessionID) } }
                 }
                 let children = store.children(of: id)
                 if !children.isEmpty {
                     Section("children") {
-                        ForEach(children, id: \.sessionID) { child in Button(child.displayTitle) { store.selectSession(child.sessionID) } }
+                        ForEach(children, id: \.sessionID) { child in Button(child.displayTitle) { model.selectSession(child.sessionID) } }
                     }
                 }
             }.formStyle(.grouped)

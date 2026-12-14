@@ -111,14 +111,17 @@ public struct SearchMatch: Equatable, Sendable {
                 occurrence += 1
             }
         }
+        func collectMarkdown(_ text: String) {
+            for (index, block) in parseMarkdownBlocks(text).enumerated() {
+                collect(String(block.rendered.characters), key: "b\(index)")
+            }
+        }
         switch item.content {
         case .message(let message):
-            if message.role == .assistant {
-                for (index, block) in parseMarkdownBlocks(message.text).enumerated() {
-                    collect(block.kind == .code ? block.text : String(block.rendered.characters), key: "b\(index)")
-                }
-            } else { collect(message.text) }
+            if message.role == .assistant { collectMarkdown(message.text) }
+            else { collect(message.text) }
             collect(message.attachmentLabel, key: "att")
+        case .plan(let markdown, _): collectMarkdown(markdown)
         case .work(let run):
             for (index, thought) in run.thoughts.enumerated() {
                 collect(thought, key: "t\(index)")

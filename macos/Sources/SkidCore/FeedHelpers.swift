@@ -31,7 +31,13 @@ public func formatElapsed(seconds: Int) -> String {
 }
 
 public extension Skid_V1_Session {
+    var pendingCard: Skid_V1_Interaction? { pendingInteractions.first(where: \.isBlocking) ?? pendingInteractions.first }
     var displayTitle: String { title.isEmpty ? sessionID : title }
+    var isTerminal: Bool { phase == .ended || phase == .failed }
+    var isOpen: Bool { !isTerminal && phase != .closing }
+    var hasActiveTurn: Bool { phase == .working || phase == .awaitingInteraction }
+    var canResume: Bool { isTerminal && !nativeID.isEmpty }
+    var resumeCWD: String { worktreePath.isEmpty ? cwd : worktreePath }
 }
 
 public struct SessionTreeNode: Identifiable, Sendable {
@@ -60,7 +66,7 @@ public struct SessionTree: Sendable {
 
 public func buildSessionTree(sessions: [Skid_V1_Session], selectedID: String?, expandedFinishedParents: Set<String>) -> SessionTree {
     let ordered = sessions.sorted { ($0.createdAtUnixMs, $0.sessionID) < ($1.createdAtUnixMs, $1.sessionID) }
-    let liveIDs = Set(ordered.lazy.filter { $0.phase != .ended && $0.phase != .failed }.map(\.sessionID))
+    let liveIDs = Set(ordered.lazy.filter { !$0.isTerminal }.map(\.sessionID))
     let roots = ordered.filter { !liveIDs.contains($0.parentID) }
     let children = Dictionary(grouping: ordered, by: \.parentID)
     var rows: [SidebarRow] = []
@@ -171,17 +177,19 @@ public struct ChildReportRef: Sendable {
 public struct FeedItem: Identifiable, Sendable {
     public enum Content: Sendable {
         case message(Skid_V1_MessageEvent), work(WorkRun), childReport(ChildReportRef)
+        case plan(markdown: String, status: String)
         case receipt(String), error(String), exit(Skid_V1_SessionExitedEvent), turnFooter
     }
     public let id: Int64
     public fileprivate(set) var content: Content
     public fileprivate(set) var elapsedSeconds: Int?
+    public fileprivate(set) var planRequestID: String?
 }
 
-private func dispositionWord(_ disposition: Skid_V1_InteractionDisposition) -> String {
+private func dispositionWord(_ disposition: Skid_V1_InteractionDisposition, plan: Bool = false) -> String {
     switch disposition {
-    case .accepted: "allowed"
-    case .declined: "denied"
+    case .accepted: plan ? "approved" : "allowed"
+    case .declined: plan ? "rejected" : "denied"
     case .answered: "answered"
     case .cancelled: "cancelled"
     case .expired: "expired"
@@ -190,7 +198,10 @@ private func dispositionWord(_ disposition: Skid_V1_InteractionDisposition) -> S
 }
 
 public func buildFeedItems(events: [Skid_V1_SessionEvent]) -> [FeedItem] {
-    let events = events.sorted { $0.seq < $1.seq }
+    buildFeedItems(orderedEvents: events.sorted { $0.seq < $1.seq })
+}
+
+func buildFeedItems(orderedEvents events: [Skid_V1_SessionEvent]) -> [FeedItem] {
     // An approval or a prose message can separate a tool's input from its output.
     var firstToolSeq: [String: Int64] = [:]
     var steps: [Int64: ToolStep] = [:]
@@ -237,12 +248,18 @@ public func buildFeedItems(events: [Skid_V1_SessionEvent]) -> [FeedItem] {
             flush()
             let details = [prompt.permission.toolName, prompt.permission.summary].filter { !$0.isEmpty }
             opened[prompt.providerRequestID] = (items.count, details)
+            if case .planExit(let plan) = prompt.kind, !plan.planMarkdown.isEmpty {
+                items.append(.init(id: event.seq, content: .plan(markdown: plan.planMarkdown, status: "plan"), planRequestID: prompt.providerRequestID))
+                continue
+            }
             content = .receipt(([waitingWord(for: prompt)] + details).joined(separator: " · "))
         case .interactionResolved(let resolution):
             flush()
             let word = dispositionWord(resolution.disposition)
             if let open = opened.removeValue(forKey: resolution.providerRequestID) {
-                items[open.index].content = .receipt(([word] + open.details).joined(separator: " · "))
+                if case .plan(let markdown, _) = items[open.index].content {
+                    items[open.index].content = .plan(markdown: markdown, status: dispositionWord(resolution.disposition, plan: true))
+                } else { items[open.index].content = .receipt(([word] + open.details).joined(separator: " · ")) }
                 continue
             }
             content = .receipt(word)

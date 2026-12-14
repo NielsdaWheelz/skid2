@@ -15,31 +15,17 @@ import UserNotifications
         center?.requestAuthorization(options: [.alert, .sound, .badge]) { @Sendable _, _ in }
     }
 
-    private func setBadge(_ next: String?) {
+    func syncSessions(waiting: Int, pending: Set<String>?) {
+        let next = waiting > 0 ? String(waiting) : nil
         if let dock = NSApp?.dockTile, dock.badgeLabel != next { dock.badgeLabel = next }
-    }
-
-    func syncSessions(_ sessions: [String: Skid_V1_Session]) {
-        let count = sessions.values.count { $0.phase == .awaitingInteraction }
-        setBadge(count > 0 ? String(count) : nil)
-        guard let center else { return }
-        let pending = Set(sessions.values.flatMap { session in
-            session.pendingInteractions.map { "interaction:\(session.sessionID):\($0.providerRequestID)" }
-        })
-        guard pending != pendingIDs else { return }
         let previous = pendingIDs
         pendingIDs = pending
-        if let previous {
-            removeResolved(Array(previous))
-        } else {
-            Task {
-                let delivered = await center.deliveredNotifications()
-                removeResolved(delivered.map(\.request.identifier))
-            }
-        }
+        guard let center, let pending, previous != pending else { return }
+        if let previous { return removeResolved(previous) }
+        Task { removeResolved(await center.deliveredNotifications().map(\.request.identifier)) }
     }
 
-    private func removeResolved(_ ids: [String]) {
+    private func removeResolved(_ ids: some Sequence<String>) {
         guard let pendingIDs, let center else { return }
         let stale = ids.filter { $0.hasPrefix("interaction:") && !pendingIDs.contains($0) }
         guard !stale.isEmpty else { return }
@@ -47,25 +33,20 @@ import UserNotifications
         center.removeDeliveredNotifications(withIdentifiers: stale)
     }
 
-    func clear() {
-        pendingIDs = nil
-        setBadge(nil)
-    }
-
     private func isViewingSession(_ id: String) -> Bool {
         model?.store?.selectedSessionID == id && NSApp.isActive && mainWindow?.isKeyWindow == true
     }
 
-    func post(notice: SkidNotice, store: SkidStore) {
+    func post(_ notice: SkidNotice) {
         let id = notice.sessionID
-        guard let center, !isViewingSession(id) else { return }
+        guard let center, let store = model?.store, !isViewingSession(id) else { return }
         let content = UNMutableNotificationContent()
         content.title = notice.sessionTitle
         content.userInfo = ["sessionID": id]
         let identifier: String
         switch notice.kind {
         case .interactionOpened(let prompt):
-            identifier = "interaction:\(id):\(prompt.providerRequestID)"
+            identifier = prompt.key
             // The open event can arrive before the corresponding session upsert.
             pendingIDs?.insert(identifier)
             let question = prompt.question
@@ -81,14 +62,10 @@ import UserNotifications
             content.body = message
             content.sound = .default
         case .sessionExited(let ok, let reason):
-            if ok, let session = store.sessions[id], !session.parentID.isEmpty { return }
+            if ok, store.sessions[id]?.parentID.isEmpty == false { return }
             identifier = "exit:\(id):\(notice.seq)"
-            if ok {
-                content.body = "session ended"
-            } else {
-                content.body = reason.isEmpty ? "session failed" : "failed · \(reason)"
-                content.sound = .default
-            }
+            content.body = ok ? "session ended" : (reason.isEmpty ? "session failed" : "failed · \(reason)")
+            if !ok { content.sound = .default }
         }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         Task {
@@ -109,7 +86,7 @@ import UserNotifications
         NSApp.activate()
         mainWindow?.makeKeyAndOrderFront(nil)
         model?.isQuickSearchPresented = false
-        model?.store?.selectSession(id)
+        model?.selectSession(id)
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {

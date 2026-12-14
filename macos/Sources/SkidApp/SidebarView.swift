@@ -6,7 +6,7 @@ struct SidebarView: View {
     var body: some View {
         let store = model.store
         let tree = model.tree
-        let waiting = store?.sessions.values.count { $0.phase == .awaitingInteraction } ?? 0
+        let waiting = store?.waitingCount ?? 0
         VStack(spacing: 0) {
             if waiting > 0 {
                 Button { model.jumpNextAttention() } label: {
@@ -15,7 +15,7 @@ struct SidebarView: View {
                 }.buttonStyle(.plain).foregroundStyle(.orange)
                 Divider()
             }
-            List(selection: Binding(get: { store?.selectedSessionID }, set: { store?.selectSession($0) })) {
+            List(selection: Binding(get: { store?.selectedSessionID }, set: model.selectSession)) {
                 ForEach(tree.rows) { row in
                     switch row {
                     case .session(let node):
@@ -163,7 +163,7 @@ private struct SessionRow: View {
             Spacer(minLength: 0)
             if store?.hosts[session.hostID]?.online == false { Text("offline").font(.caption).foregroundStyle(.secondary) }
             if session.phase == .awaitingInteraction {
-                Text(waitingWord(for: session.pendingInteractions.first(where: \.isBlocking) ?? session.pendingInteractions.first))
+                Text(waitingWord(for: session.pendingCard))
                     .font(.caption).foregroundStyle(.orange)
             }
         }.lineLimit(1)
@@ -209,5 +209,5 @@ struct QuickSearchView: View {
         .onKeyPress(.upArrow) { cursor = max(0, index - 1); return .handled }
         .onAppear { focused = true }.onExitCommand { dismiss() }
     }
-    private func jump(_ id: String) { model.store?.selectSession(id); dismiss() }
+    private func jump(_ id: String) { model.selectSession(id); dismiss() }
 }
