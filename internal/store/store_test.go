@@ -136,23 +136,19 @@ func TestSessionTree(t *testing.T) {
 	s := database(t, ":memory:")
 	write(t, s, func(tx *Tx) {
 		root := spec("r", "")
-		root.ResumeNativeId = "thread"
 		root.AutoTitle = "root title"
 		equal(t, create(t, tx, root).Title, "root title")
-		root.ResumeNativeId = ""
 		err := root.insert(tx)
 		wantError(t, err, ErrConflict)
-		collision := spec("collision", "")
-		collision.ResumeNativeId = "thread"
-		err = collision.insert(tx)
-		wantError(t, err, ErrWriterInUse)
-		collision.ResumeNativeId = ""
 		create(t, tx, spec("child", "r"))
 		create(t, tx, spec("leaf", "child"))
 		bind := &pb.NativeIdBoundEvent{NativeId: "thread"}
-		e := &pb.SessionEvent{SessionId: "leaf", WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: bind}}
+		e := &pb.SessionEvent{SessionId: "r", WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: bind}}
 		_, err = tx.AppendEvent(e)
-		wantError(t, err, ErrWriterInUse)
+		check(t, err)
+		e.SessionId = "leaf"
+		_, err = tx.AppendEvent(e)
+		wantError(t, err, ErrConflict)
 		bind.NativeId = "leaf-thread"
 		fresh, err := tx.AppendEvent(e)
 		check(t, err)
@@ -201,12 +197,17 @@ func TestSessionTree(t *testing.T) {
 		check(t, err)
 		equal(t, leaf.Model, "model")
 		equal(t, leaf.Effort, "low")
-		check(t, tx.CountActiveTree("child"))
-		check(t, tx.CountActiveTree("leaf"))
-		wantError(t, tx.CountActiveTree("missing"), ErrNotFound)
+		check(t, tx.UpdateModelEffort("leaf", "default", ""))
+		leaf, err = tx.GetSession("leaf")
+		check(t, err)
+		equal(t, leaf.Model, "")
+		equal(t, leaf.Effort, "low")
+		check(t, tx.checkTree("child", false))
+		check(t, tx.checkTree("leaf", false))
+		wantError(t, tx.checkTree("missing", false), ErrNotFound)
 		// A terminal middle node must not hide a live grandchild.
 		check(t, tx.FinishSession("child", pb.SessionPhase_SESSION_PHASE_FAILED, "crash"))
-		wantError(t, tx.CountActiveTree("child"), ErrSessionClosed)
+		wantError(t, tx.checkTree("child", false), ErrSessionClosed)
 		_, err = tx.FenceSubtreeClosing("r", false)
 		wantError(t, err, ErrHasChildren)
 		check(t, openQuestion(tx, "leaf", "q", true))
@@ -234,11 +235,14 @@ func TestSessionTree(t *testing.T) {
 		child, err := tx.GetSession("child")
 		check(t, err)
 		equal(t, child.EndReason, "crash")
-		collision.ResumeNativeId = "thread"
-		err = collision.insert(tx)
-		wantError(t, err, ErrWriterInUse)
-		collision.ResumeNativeId = "leaf-thread"
-		create(t, tx, collision)
+		create(t, tx, spec("collision", ""))
+		e = &pb.SessionEvent{SessionId: "collision", WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: bind}}
+		bind.NativeId = "thread"
+		_, err = tx.AppendEvent(e)
+		wantError(t, err, ErrConflict)
+		bind.NativeId = "leaf-thread"
+		_, err = tx.AppendEvent(e)
+		check(t, err)
 		host, err := tx.ListNonTerminalByHost("host")
 		check(t, err)
 		equal(t, len(host), 2)
@@ -250,6 +254,38 @@ func TestSessionTree(t *testing.T) {
 			check(t, err)
 			equal(t, len(rows), tc.count)
 		}
+	})
+}
+
+func TestReopenSession(t *testing.T) {
+	write(t, database(t, ":memory:"), func(tx *Tx) {
+		q := spec("s", "")
+		q.Model = "default"
+		birth := create(t, tx, q)
+		equal(t, birth.Model, "")
+		_, err := tx.AppendEvent(&pb.SessionEvent{SessionId: "s", WorkerSeq: 17,
+			Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "thread"}}})
+		check(t, err)
+		exit := &pb.SessionEvent{SessionId: "s", Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Reason: "lost"}}}
+		_, err = tx.AppendEvent(exit)
+		check(t, err)
+		check(t, tx.FinishSession("s", pb.SessionPhase_SESSION_PHASE_FAILED, "lost"))
+
+		_, err = tx.ReopenSession(birth)
+		wantError(t, err, ErrInvalidState)
+		dormant, err := tx.GetSession("s")
+		check(t, err)
+		equal(t, dormant.Incarnation, exit.Seq)
+		base, err := tx.ReopenSession(dormant)
+		check(t, err)
+		equal(t, base, int64(17))
+		waking, err := tx.GetSession("s")
+		check(t, err)
+		equal(t, waking.Phase, pb.SessionPhase_SESSION_PHASE_STARTING)
+		equal(t, waking.EndReason, "")
+		equal(t, waking.Incarnation, exit.Seq)
+		_, err = tx.ReopenSession(waking)
+		wantError(t, err, ErrInvalidState)
 	})
 }
 

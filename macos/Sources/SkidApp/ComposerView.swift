@@ -235,16 +235,11 @@ struct ModelEffortMenus: View {
     }
 }
 
-@MainActor func actionStatus(_ draft: SessionDraft, in model: AppModel) -> some View {
-    HStack {
+@MainActor func actionStatus(_ draft: SessionDraft) -> some View {
+    Group {
         if let note = draft.statusNote { Text(note).foregroundStyle(.secondary) }
         else if let failure = draft.failure {
             Text(failure.message).foregroundStyle(.red).lineLimit(1).help(failure.message).textSelection(.enabled)
-            if let id = failure.conflictingSessionID, model.store?.sessions[id]?.isTerminal == false {
-                Button("go to it") {
-                    if model.store?.sessions[id]?.isTerminal == false { model.selectSession(id) }
-                }.buttonStyle(.link)
-            }
         }
     }.font(.caption)
 }
@@ -256,17 +251,15 @@ struct ComposerBar: View {
     private var draft: SessionDraft { model.draft(for: session.sessionID) }
     private var canChangeSettings: Bool { session.provider == .claude || !session.hasActiveTurn }
     private var canSubmit: Bool {
-        guard draft.canDeliver, store.hosts[session.hostID]?.online == true else { return false }
-        if session.canResume { return true }
-        return session.isOpen && session.phase != .starting && (!draft.attachments.isEmpty || draft.text.contains { !$0.isWhitespace })
+        draft.canDeliver && session.canSendMessage && store.hosts[session.hostID]?.online == true
+            && (!draft.attachments.isEmpty || draft.text.contains { !$0.isWhitespace })
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if session.isTerminal && !session.canResume {
-                Text("session ended without a resumable id.").font(.caption).foregroundStyle(.secondary)
+            if session.isTerminal && session.nativeID.isEmpty {
+                Text("session failed before starting").font(.caption).foregroundStyle(.secondary)
             } else {
-                if session.canResume { Text("resume on " + session.hostID).font(.caption).foregroundStyle(.secondary) }
                 attachmentStrip(draft).disabled(session.phase == .closing)
                 ComposerTextView(draft: draft, text: draft.text, onSubmit: submit) {
                     guard let last = store.selectedEvents.last(where: { $0.message.role == .user && !$0.message.text.isEmpty }) else { return false }
@@ -281,10 +274,10 @@ struct ComposerBar: View {
                         .disabled(!canChangeSettings || session.phase == .closing)
                     Spacer()
                     if session.hasActiveTurn { Button("stop") { model.control(.cancel, session) } }
-                    Button(session.canResume ? "resume" : "send", action: submit).disabled(!canSubmit)
+                    Button("send", action: submit).disabled(!canSubmit)
                 }.controlSize(.small)
             }
-            actionStatus(draft, in: model)
+            actionStatus(draft)
         }.padding(8).frame(maxWidth: 700)
     }
 
@@ -292,21 +285,12 @@ struct ComposerBar: View {
         guard canSubmit, model.store === store, store.selectedSessionID == session.sessionID,
               store.sessions[session.sessionID]?.phase == session.phase else { return }
         let draft = draft
-        if session.canResume {
-            model.start(.with {
-                $0.hostID = session.hostID; $0.profileKey = session.profileKey
-                $0.cwd = session.resumeCWD; $0.resumeNativeID = session.nativeID
-                $0.model = draft.stagedModel.isEmpty ? session.model : draft.stagedModel
-                $0.effort = draft.stagedEffort.isEmpty ? session.effort : draft.stagedEffort
-            }, draft: draft, provider: session.provider)
-            return
-        }
         let request = Skid_V1_SendMessageRequest.with {
             $0.sessionID = session.sessionID; $0.text = draft.text; $0.attachments = draft.uploads
             if canChangeSettings { $0.model = draft.stagedModel; $0.effort = draft.stagedEffort }
         }
         draft.deliver(clearSettings: canChangeSettings) {
             _ = try await store.client.sendMessage(request)
-        } failure: { session.failure($0, action: .send, store: store) }
+        } failure: { session.failure($0, action: .send) }
     }
 }

@@ -231,6 +231,9 @@ func newStoreWireServer(t *testing.T) string {
 				if id == "a" && i == 0 {
 					e.Payload = &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "historical error"}}
 				}
+				if id == "b" && i == 0 {
+					e.Payload = &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "thread-b"}}
+				}
 				if _, err := tx.AppendEvent(e); err != nil {
 					return nil, err
 				}
@@ -280,11 +283,11 @@ func newStoreWireServer(t *testing.T) string {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
+	ctx := t.Context()
 	worker := rpc.NewWorkerServiceClient(srv.Client(), srv.URL)
 	stream, err := worker.OpenCommandStream(ctx, connect.NewRequest(&pb.OpenCommandStreamRequest{
-		HostId: "laptop", WorkerBootId: "boot", LiveSessionIds: []string{"a", "b"},
+		HostId: "laptop", WorkerBootId: "boot", LiveRuns: []*pb.LiveRun{{SessionId: "a"}, {SessionId: "b"}},
+		Profiles: []*pb.ProfileInfo{{Key: "local", Provider: pb.Provider_PROVIDER_CODEX}},
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -293,5 +296,27 @@ func newStoreWireServer(t *testing.T) string {
 	if !stream.Receive() || stream.Msg().Command != nil {
 		t.Fatal("worker registration", stream.Msg(), stream.Err())
 	}
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	wg.Go(func() {
+		for stream.Receive() {
+			cmd := stream.Msg().Command
+			if cmd.GetStopSession() != nil {
+				continue // Swift reports the exit itself.
+			}
+			run := cmd.GetStartRun()
+			if run.GetSessionId() != "b" || run.ResumeNativeId != "thread-b" || run.InitialPrompt != "continue" || run.Incarnation != 26 || run.BaseWorkerSeq != 3 {
+				t.Errorf("unexpected wake command: %v", cmd)
+			}
+			_, err := worker.ReportCommandResult(ctx, connect.NewRequest(&pb.ReportCommandResultRequest{
+				HostId: "laptop", WorkerBootId: "boot", CommandId: cmd.CommandId, Result: &pb.ReportCommandResultRequest_TurnId{TurnId: "wake"},
+			}))
+			if err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		t.Error("worker did not receive wake", stream.Err())
+	})
 	return srv.URL
 }

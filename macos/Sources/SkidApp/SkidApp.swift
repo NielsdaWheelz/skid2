@@ -21,7 +21,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     var selectedSession: Skid_V1_Session? { store?.selectedSessionID.flatMap { store?.sessions[$0] } }
     var activeDraft: SessionDraft? {
         if let newSession { return newSession.draft }
-        guard let session = selectedSession, session.isOpen || session.canResume else { return nil }
+        guard let session = selectedSession, session.isOpen || (session.isTerminal && !session.nativeID.isEmpty) else { return nil }
         return draft(for: session.sessionID)
     }
     func draft(for id: String) -> SessionDraft {
@@ -121,18 +121,23 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             } catch {
                 guard self.store === store else { return }
                 if action == .cancel, s.provider == .codex, case SkidError.refusal(.invalidArgument, "no turn to interrupt") = error { return }
-                if action == .close, case SkidError.refusal(.hasChildren, _) = error, store.selectedSessionID == s.sessionID {
+                if action == .close, case SkidError.refusal(.hasChildren, _) = error, store.selectedSessionID == id {
+                    guard s.isLive(in: store.sessions) else { return }
                     sessionAlert = .close(s, children: true)
-                } else { draft.failure = s.failure(error, action: action, store: store) }
+                } else { draft.failure = s.failure(error, action: action) }
             }
         }
     }
 }
 
 extension Skid_V1_Session {
-    @MainActor func failure(_ error: Error, action: ActionKind, store: SkidStore) -> ActionFailure {
-        describeError(error, action: action, hostID: hostID, provider: provider,
-                      profileKey: profileKey, nativeID: nativeID, sessions: store.sessions)
+    func isLive(in sessions: [String: Skid_V1_Session]) -> Bool {
+        guard let live = sessions[sessionID] else { return false }
+        return live.isOpen && live.incarnation == incarnation
+    }
+
+    func failure(_ error: Error, action: ActionKind) -> ActionFailure {
+        describeError(error, action: action, hostID: hostID)
     }
 }
 

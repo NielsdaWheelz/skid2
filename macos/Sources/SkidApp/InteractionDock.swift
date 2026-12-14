@@ -13,6 +13,7 @@ extension Skid_V1_Interaction {
 
 extension AppModel {
     func syncSessions(_ sessions: [String: Skid_V1_Session]) {
+        if case .close(let session, _) = sessionAlert, !session.isLive(in: sessions) { sessionAlert = nil }
         let pending = Set(sessions.values.flatMap(\.pendingInteractions).map(\.key))
         inFlightAnswers.formIntersection(pending)
         questionDrafts = questionDrafts.filter { pending.contains($0.key) }
@@ -64,7 +65,7 @@ extension AppModel {
                 }
             } catch {
                 guard self.store === store, inFlightAnswers.remove(key) != nil else { return }
-                answerFailures[key] = session.failure(error, action: .answer, store: store)
+                answerFailures[key] = session.failure(error, action: .answer)
             }
         }
     }

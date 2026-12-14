@@ -37,7 +37,7 @@ service WorkerService {
 }
 
 // ============================================================================
-// Shared enums & identity (1 session = 1 run; all timestamps _unix_ms; seqs int64)
+// Shared enums & identity (1 session = 1 durable conversation; all timestamps _unix_ms; seqs int64)
 // ============================================================================
 
 enum Provider {
@@ -102,7 +102,8 @@ enum InteractionDisposition {
 enum RefusalCode {
   REFUSAL_CODE_UNSPECIFIED = 0;
   REFUSAL_CODE_HOST_OFFLINE = 1;
-  REFUSAL_CODE_WRITER_IN_USE = 2;
+  reserved 2;
+  reserved "REFUSAL_CODE_WRITER_IN_USE";
   REFUSAL_CODE_SESSION_CLOSING = 3;
   REFUSAL_CODE_SESSION_ENDED = 4;
   REFUSAL_CODE_INTERACTION_NOT_PENDING = 5;
@@ -143,12 +144,12 @@ message AttachmentMeta {
 // ============================================================================
 
 message Session {
-  string session_id = 1; // uuidv7; 1 session = 1 immutable run
+  string session_id = 1; // uuidv7, stable across process restarts
   string parent_id = 2;
   string host_id = 3;
   Provider provider = 4;
   string profile_key = 5;
-  string native_id = 6; // vendor chat/thread id (copyable for manual resume)
+  string native_id = 6; // vendor chat/thread id used to wake this conversation
   string cwd = 7;
   string worktree_path = 8;
   SessionPhase phase = 9;
@@ -162,6 +163,7 @@ message Session {
   int64 updated_at_unix_ms = 22;
   repeated Interaction pending_interactions = 23;
   string end_reason = 24;
+  int64 incarnation = 25; // seq of the latest session_exited, or 0 at birth
 }
 
 message HostInfo {
@@ -180,7 +182,7 @@ message ProfileInfo {
 
 message Interaction {
   string session_id = 1;
-  string provider_request_id = 2;
+  string provider_request_id = 2; // opaque, scoped to this incarnation
   bool is_blocking = 3;
   int64 created_at_unix_ms = 4;
   oneof kind {
@@ -252,6 +254,7 @@ message SessionEvent {
   string turn_id = 4;
   string item_id = 5;
   int64 ts_unix_ms = 6;
+  int64 incarnation = 7; // identifies the emitting run, including on partials and exit
   oneof payload {
     MessageEvent message = 10;
     ToolCallEvent tool_call = 11;
@@ -421,7 +424,8 @@ message StartSessionRequest {
   repeated AttachmentUpload attachments = 10;
   string parent_id = 11; // defaults to the caller session id
   string manual_title = 12;
-  string resume_native_id = 13;             // optional explicit vendor thread resume
+  reserved 13;
+  reserved "resume_native_id";
 }
 
 message StartSessionResponse {
@@ -429,6 +433,7 @@ message StartSessionResponse {
   string turn_id = 2;
 }
 
+// A message to an ended or failed session wakes it in place if a native id was bound.
 message SendMessageRequest {
   string session_id = 1;
   string text = 2;
@@ -522,11 +527,18 @@ message MarkReadResponse {
 // Worker RPC messages
 // ============================================================================
 
+message LiveRun {
+  string session_id = 1;
+  int64 incarnation = 2;
+}
+
 message OpenCommandStreamRequest {
   string host_id = 1;
   string worker_boot_id = 2; // fresh uuidv7 per worker process incarnation
   repeated ProfileInfo profiles = 4;
-  repeated string live_session_ids = 5;
+  reserved 5;
+  reserved "live_session_ids";
+  repeated LiveRun live_runs = 6;
 }
 
 message OpenCommandStreamResponse {
@@ -554,9 +566,11 @@ message StartRunCommand {
   reserved "add_dirs";
   string model = 6;
   string effort = 7;
-  string resume_native_id = 8;
+  string resume_native_id = 8; // hub-supplied on wake only
   string initial_prompt = 9;
   repeated AttachmentUpload attachments = 10;
+  int64 incarnation = 11;
+  int64 base_worker_seq = 12; // largest durable worker_seq for this conversation
 }
 
 message SendInputCommand {
@@ -574,12 +588,13 @@ message CancelTurnCommand {
 
 message AnswerInteractionCommand {
   string session_id = 1;
-  string provider_request_id = 2;
+  string provider_request_id = 2; // opaque, scoped to this incarnation
   InteractionAnswer answer = 3;
 }
 
 message StopSessionCommand {
   string session_id = 1;
+  int64 incarnation = 2; // stop through this run, zero targets only the birth run
 }
 
 message ReadDiffCommand {
@@ -593,7 +608,7 @@ message ReportEventsRequest {
 }
 
 message ReportEventsResponse {
-  repeated string fenced_session_ids = 1; // stale or writer-colliding sessions worker must stop
+  repeated string fenced_session_ids = 1; // cancel only the run that submitted these events
 }
 
 message ReportCommandResultRequest {

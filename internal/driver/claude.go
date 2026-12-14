@@ -78,7 +78,7 @@ func claudeFrame(r *run, m object) {
 	}
 	switch kind {
 	case "control_cancel_request":
-		r.resolved(requestKey(reqID), pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
+		r.resolved(reqID, pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
 	case "system":
 		if id := str(m["session_id"]); m["subtype"] == "init" && id != "" && id != r.NativeID {
 			r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.NativeID))

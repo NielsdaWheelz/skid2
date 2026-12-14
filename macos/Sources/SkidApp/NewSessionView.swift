@@ -44,7 +44,7 @@ extension AppModel {
         selectSession(nil)
         newSession = form
     }
-    func start(_ source: Skid_V1_StartSessionRequest, draft: SessionDraft, provider: Skid_V1_Provider) {
+    func start(_ source: Skid_V1_StartSessionRequest, draft: SessionDraft) {
         guard let store, activeDraft === draft else { return }
         var request = source
         if request.model == "default" { request.model = "" }
@@ -56,8 +56,7 @@ extension AppModel {
             store.acceptStarted(response.session)
             if self.activeDraft === draft { self.selectSession(response.session.sessionID) }
         } failure: { error in
-            describeError(error, action: .start, hostID: request.hostID, provider: provider,
-                          profileKey: request.profileKey, nativeID: request.resumeNativeID, sessions: store.sessions)
+            describeError(error, action: .start, hostID: request.hostID)
         }
     }
 }
@@ -104,13 +103,8 @@ struct NewSessionView: View {
                         }.menuStyle(.borderlessButton).fixedSize()
                     }
                 }
-                Toggle("create worktree", isOn: $form.request.createWorktree).disabled(!form.request.resumeNativeID.isEmpty)
-                DisclosureGroup("options") {
-                    TextField("manual title", text: $form.request.manualTitle)
-                    TextField("resume native id", text: $form.request.resumeNativeID).onChange(of: form.request.resumeNativeID) {
-                        if !form.request.resumeNativeID.isEmpty { form.request.createWorktree = false }
-                    }
-                }
+                Toggle("create worktree", isOn: $form.request.createWorktree)
+                TextField("title", text: $form.request.manualTitle)
                 Section("initial prompt") {
                     ComposerTextView(draft: draft, text: draft.text, onSubmit: start)
                     attachmentStrip(draft)
@@ -118,7 +112,7 @@ struct NewSessionView: View {
                 }
             }.formStyle(.grouped).disabled(draft.inFlight)
             HStack {
-                actionStatus(draft, in: model)
+                actionStatus(draft)
                 Spacer()
                 Button("Cancel") { model.newSession = nil }
                 Button("Start", action: start).disabled(!canStart).buttonStyle(.borderedProminent)
@@ -128,14 +122,13 @@ struct NewSessionView: View {
     }
 
     private func start() {
-        guard canStart, let profile, model.newSession === form else { return }
+        guard canStart, model.newSession === form else { return }
         let draft = form.draft
         var request = form.request
         request.cwd = request.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
-        request.resumeNativeID = request.resumeNativeID.trimmingCharacters(in: .whitespacesAndNewlines)
         request.manualTitle = sanitizeTitleInput(request.manualTitle)
         request.model = draft.stagedModel
         request.effort = draft.stagedEffort
-        model.start(request, draft: draft, provider: profile.provider)
+        model.start(request, draft: draft)
     }
 }

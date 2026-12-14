@@ -104,7 +104,7 @@ func codexFrame(r *run, m object) {
 		r.emit(&pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(last["totalTokens"])), ContextSize: int64(num(u["modelContextWindow"])),
 			InputTokens: int64(num(total["inputTokens"])), OutputTokens: int64(num(total["outputTokens"])), CachedTokens: int64(num(total["cachedInputTokens"]))}}})
 	case "serverRequest/resolved":
-		r.resolved(requestKey(p["requestId"]), pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
+		r.resolved(p["requestId"], pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
 	case "mcpServer/elicitation/request":
 		schema := obj(p["requestedSchema"])
 		props := obj(schema["properties"])

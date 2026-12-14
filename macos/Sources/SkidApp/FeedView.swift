@@ -117,7 +117,13 @@ private struct TranscriptView: View {
             guard (events.first?.seq ?? .max) <= seq || !store.isLoadingHistory else { return nil }
             return items.first { $0.id > seq }?.id
         }
-        let turn = events.last { if case .turnLifecycle = $0.payload { true } else { false } }
+        let session = store.sessions[sessionID]
+        let turn = events.last {
+            switch $0.payload {
+            case .turnLifecycle, .sessionExited: $0.incarnation == session?.incarnation
+            default: false
+            }
+        }
         let followTail = { if isNearBottom && query.isEmpty { proxy.scrollTo("bottom", anchor: .bottom) } }
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
@@ -139,7 +145,7 @@ private struct TranscriptView: View {
                                 expandedWorkRuns: $expandedWorkRuns, expandedSteps: $expandedSteps)
                     }.id(item.id)
                 }
-                ForEach(store.sessions[sessionID]?.pendingInteractions ?? [], id: \.providerRequestID) { prompt in
+                ForEach(session?.pendingInteractions ?? [], id: \.providerRequestID) { prompt in
                     if case .planExit(let plan) = prompt.kind, !plan.planMarkdown.isEmpty,
                        !items.contains(where: { $0.planRequestID == prompt.providerRequestID }) {
                         MarkdownView(text: plan.planMarkdown)

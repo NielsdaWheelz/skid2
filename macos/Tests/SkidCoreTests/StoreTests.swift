@@ -121,7 +121,7 @@ import Testing
     try await waitUntil { store.sessions["a"]?.phase == .ended }
     _ = try await store.client.closeSession(.with { $0.sessionID = "b" })
     try await waitUntil { store.sessions["b"]?.phase == .closing }
-    try await report(event(26, .sessionExited(.with { $0.reason = "stopped" }), id: "b"))
+    try await report(event(3, .sessionExited(.with { $0.reason = "stopped" }), id: "b"))
     try await waitUntil { store.sessions["b"]?.phase == .ended }
     #expect(notices == [
         SkidNotice(seq: 23, sessionID: "a", sessionTitle: "session a", kind: .interactionOpened(opened)),
@@ -142,6 +142,24 @@ import Testing
     try await waitUntil { !store.isLoadingHistory }
     #expect(store.selectedEvents.map(\.sessionID) == ["b", "b", "b"])
     #expect(store.selectedEvents.map(\.seq) == [16, 17, 26])
+
+    let dormant = try #require(store.sessions["b"])
+    try #require(dormant.canSendMessage && dormant.incarnation == 26)
+    let response = try await store.client.sendMessage(.with { $0.sessionID = "b"; $0.text = "continue" })
+    #expect(response.turnID == "wake")
+    try await waitUntil { store.sessions["b"]?.phase == .idle }
+    var reply = event(4, .message(.with { $0.role = .assistant; $0.text = "back" }), id: "b")
+    reply.incarnation = dormant.incarnation
+    try await report(reply)
+    try await waitUntil { store.selectedEvents.last?.message.text == "back" }
+    #expect(store.selectedSessionID == "b" && store.sessions.count == 2)
+    #expect(store.sessions["b"]?.nativeID == "thread-b")
+    #expect(store.selectedEvents.map(\.seq) == [16, 17, 26, 27, 28])
+    let messages = store.selectedEvents.compactMap { event -> Skid_V1_MessageEvent? in
+        if case .message(let message) = event.payload { message } else { nil }
+    }
+    #expect(messages.map(\.role) == [.assistant, .user, .assistant])
+    #expect(messages.map(\.text) == ["2", "continue", "back"])
     run.cancel()
     await run.value
 }

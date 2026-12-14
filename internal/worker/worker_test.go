@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,11 +28,11 @@ import (
 
 type fakeHandle struct {
 	fakeProvider
-	beforeClose func()
-	id          string
-	seq         int64
-	events      chan *pb.SessionEvent
-	done        chan struct{}
+	beforeClose      func()
+	id               string
+	seq, incarnation int64
+	events           chan *pb.SessionEvent
+	done             chan struct{}
 }
 
 func (h *fakeHandle) PID() int { return os.Getpid() }
@@ -46,17 +46,29 @@ func (h *fakeHandle) NextEvents() []*pb.SessionEvent {
 func (h *fakeHandle) Done() <-chan struct{} { return h.done }
 func (h *fakeHandle) emit(e *pb.SessionEvent) {
 	h.seq++
-	e.WorkerSeq, e.TsUnixMs, e.SessionId = h.seq, time.Now().UnixMilli(), h.id
+	e.WorkerSeq, e.TsUnixMs, e.SessionId, e.Incarnation = h.seq, time.Now().UnixMilli(), h.id, h.incarnation
 	h.events <- e
 }
 
 type fakeProvider struct {
 	sent    chan driver.TurnInput
 	sendErr error
+	bind    bool
 }
 
 func (p fakeProvider) Open(_ context.Context, c driver.StartConfig) (driver.RunHandle, error) {
-	return &fakeHandle{fakeProvider: p, id: c.SessionID, events: make(chan *pb.SessionEvent, 16), done: make(chan struct{})}, nil
+	if c.OnStart != nil {
+		if err := c.OnStart(os.Getpid()); err != nil {
+			return nil, err
+		}
+	}
+	h := &fakeHandle{fakeProvider: p, id: c.SessionID, seq: c.BaseWorkerSeq, incarnation: c.Incarnation,
+		events: make(chan *pb.SessionEvent, 16), done: make(chan struct{})}
+	if p.bind {
+		id := cmp.Or(c.NativeID, "native-"+c.SessionID)
+		h.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: id}}})
+	}
+	return h, nil
 }
 
 func (h *fakeHandle) Cancel(context.Context, string) error { return nil }
@@ -99,7 +111,7 @@ func newTestWorker(t *testing.T, p opener, url string) *worker {
 	profile := driver.Profile{Key: "test", Home: t.TempDir(), Provider: pb.Provider_PROVIDER_CODEX}
 	w := &worker{
 		host: "laptop", root: filepath.Join(t.TempDir(), "skid"), open: p.Open, client: skidv1connect.NewWorkerServiceClient(http.DefaultClient, url),
-		profiles: map[string]driver.Profile{profile.Key: profile}, info: []*pb.ProfileInfo{{Key: profile.Key, Provider: profile.Provider}}, runs: map[string]*session{},
+		profiles: map[string]driver.Profile{profile.Key: profile}, info: []*pb.ProfileInfo{{Key: profile.Key, Provider: profile.Provider}}, runs: map[string]*session{}, draining: map[*session]struct{}{},
 	}
 	if err := os.MkdirAll(filepath.Join(w.root, "pgids"), 0700); err != nil {
 		t.Fatal(err)
@@ -115,7 +127,7 @@ func TestHubWorkerPeer(t *testing.T) {
 	}
 	ctx, done := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer done()
-	w := newTestWorker(t, fakeProvider{}, url)
+	w := newTestWorker(t, fakeProvider{bind: true}, url)
 	if err := w.run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
@@ -128,6 +140,7 @@ type fakeHub struct {
 	results   chan *pb.ReportCommandResultRequest
 	events    chan *pb.ReportEventsRequest
 	ackEvents <-chan struct{}
+	fences    []string
 }
 
 func (h *fakeHub) OpenCommandStream(ctx context.Context, req *connect.Request[pb.OpenCommandStreamRequest], s *connect.ServerStream[pb.OpenCommandStreamResponse]) error {
@@ -155,7 +168,7 @@ func (h *fakeHub) ReportEvents(_ context.Context, r *connect.Request[pb.ReportEv
 	if h.ackEvents != nil {
 		<-h.ackEvents
 	}
-	return connect.NewResponse(&pb.ReportEventsResponse{}), nil
+	return connect.NewResponse(&pb.ReportEventsResponse{FencedSessionIds: h.fences}), nil
 }
 func next[T any](t *testing.T, c <-chan T) T {
 	t.Helper()
@@ -196,12 +209,13 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 		return r
 	}
 	start := func(id string) *pb.WorkerCommand {
-		return &pb.WorkerCommand{CommandId: "start:" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test"}}}
+		return &pb.WorkerCommand{CommandId: "open-" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test"}}}
 	}
-	stop := func(id string) *pb.WorkerCommand {
-		return &pb.WorkerCommand{CommandId: "stop:" + id, Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: id}}}
+	stop := func(id string, inc int64) *pb.WorkerCommand {
+		return &pb.WorkerCommand{CommandId: fmt.Sprintf("stop:%s:%d", id, inc), Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: id, Incarnation: inc}}}
 	}
 	initial := start("run")
+	initial.GetStartRun().Incarnation = 31
 	initial.GetStartRun().InitialPrompt = "first"
 	initial.GetStartRun().Attachments = []*pb.AttachmentUpload{{Filename: "../../escape?", Data: []byte("payload")}, {Filename: "..", Data: []byte("fallback")}}
 	if res := command(initial, 0); res.GetTurnId() != "turn" {
@@ -213,7 +227,7 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 	}
 	files := m.Attachments
 	for i, name := range []string{"1-0-escape", "1-1-file"} {
-		if files[i].HostPath != filepath.Join(w.root, "attach", "run", name) {
+		if files[i].HostPath != filepath.Join(w.root, "attach", "run-31", name) {
 			t.Fatal(files)
 		}
 		b, err := os.ReadFile(files[i].HostPath)
@@ -223,9 +237,11 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 	}
 	h.commands <- nil
 	rec := next(t, h.streams)
-	if !slices.Equal(rec.LiveSessionIds, []string{"run"}) || rec.WorkerBootId != first.WorkerBootId {
+	if len(rec.LiveRuns) != 1 || rec.LiveRuns[0].SessionId != "run" || rec.LiveRuns[0].Incarnation != 31 || rec.WorkerBootId != first.WorkerBootId {
 		t.Fatal(rec)
 	}
+	command(stop("run", 0), 0) // a late birth stop must leave incarnation 31 usable
+	command(stop("run", 15), 0)
 	send := &pb.WorkerCommand{CommandId: "send", Kind: &pb.WorkerCommand_SendInput{SendInput: &pb.SendInputCommand{SessionId: "run", Text: "next", Model: "other", Effort: "low"}}}
 	if res := command(send, 0); res.GetTurnId() != "turn" {
 		t.Fatal(res)
@@ -233,10 +249,11 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 	if m := next(t, p.sent); m.Model != "other" || m.Effort != "low" || m.Text != "next" {
 		t.Fatal(m)
 	}
-	command(stop("gone"), 0)
-	command(start("gone"), pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
+	command(stop("gone", 0), 0)
+	command(start("gone"), 0)
+	command(stop("gone", 0), 0)
 	command(start("../escape"), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-	command(stop("run"), 0)
+	command(stop("run", 31), 0)
 	if _, err := os.Stat(filepath.Dir(files[0].HostPath)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging cleanup: %v", err)
 	}
@@ -245,31 +262,83 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 	}
 }
 
+type flakyResults struct {
+	skidv1connect.WorkerServiceClient
+	attempts map[string]int
+}
+
+func (c *flakyResults) ReportCommandResult(_ context.Context, req *connect.Request[pb.ReportCommandResultRequest]) (*connect.Response[pb.ReportCommandResultResponse], error) {
+	key := req.Msg.CommandId
+	c.attempts[key]++
+	if c.attempts[key] == 1 {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("lost receipt"))
+	}
+	return connect.NewResponse(&pb.ReportCommandResultResponse{}), nil
+}
+
+func TestLateBirthStopRetriesOnlyItsReceipt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		client := &flakyResults{attempts: map[string]int{}}
+		r := &session{ctx: ctx, cancel: cancel, incarnation: 31}
+		w := &worker{client: client, runs: map[string]*session{"s": r}}
+		w.stop(t.Context(), "s", 0, "stop:s:0")
+		w.wg.Wait()
+		if ctx.Err() != nil || client.attempts["stop:s:0"] != 2 {
+			t.Fatalf("birth stop on incarnation 31: %v, receipts %v", ctx.Err(), client.attempts)
+		}
+		w.report(t.Context(), "input", "turn", nil, nil)
+		w.wg.Wait()
+		if client.attempts["input"] != 1 {
+			t.Fatal(client.attempts)
+		}
+	})
+}
+
 // Once stop is acknowledged the hub may finish the session with reason "stopped".
 func TestStopReceiptWaitsForExitReport(t *testing.T) {
 	ack := make(chan struct{})
 	release := sync.OnceFunc(func() { close(ack) })
-	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 2), events: make(chan *pb.ReportEventsRequest, 1), ackEvents: ack}
+	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 2), events: make(chan *pb.ReportEventsRequest, 1), ackEvents: ack, fences: []string{"s"}}
 	_, handler := skidv1connect.NewWorkerServiceHandler(h)
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	defer release()
 	w := newTestWorker(t, fakeProvider{}, server.URL)
-	w.command(t.Context(), &pb.WorkerCommand{CommandId: "start:s", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", ProfileKey: "test"}}})
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "open", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", ProfileKey: "test"}}})
 	next(t, h.results)
-	w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:s", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "s"}}})
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:s:0", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "s"}}})
 	if event := next(t, h.events).Events[0]; event.GetSessionExited().GetReason() != "exit 0" {
 		t.Fatal(event)
 	}
+	// The hub has committed the exit and requested a wake, but the response
+	// fencing the old run is still in flight.
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "wake", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", Incarnation: 4, ProfileKey: "test"}}})
 	select {
 	case result := <-h.results:
 		t.Fatalf("receipt before exit was acknowledged: %v", result)
 	case <-time.After(75 * time.Millisecond):
 	}
 	release()
-	if result := next(t, h.results); result.CommandId != "stop:s" || result.ErrorCode != 0 {
-		t.Fatal(result)
+	want := map[string]bool{"stop:s:0": true, "wake": true}
+	for range 2 {
+		result := next(t, h.results)
+		if !want[result.CommandId] || result.ErrorCode != 0 {
+			t.Fatal(result)
+		}
+		delete(want, result.CommandId)
 	}
+	if live := w.registration().LiveRuns; len(live) != 1 || live[0].Incarnation != 4 {
+		t.Fatal("late fence or cleanup lost successor", live)
+	}
+	if _, err := os.Stat(filepath.Join(w.root, "pgids", "s-0")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("old journal survived teardown", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.root, "pgids", "s-4")); err != nil {
+		t.Fatal("successor journal missing", err)
+	}
+	w.stop(t.Context(), "s", 4, "")
 	w.wg.Wait()
 }
 
@@ -402,11 +471,11 @@ func TestStopDuringStart(t *testing.T) {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	w := newTestWorker(t, p, server.URL)
-	w.command(t.Context(), &pb.WorkerCommand{CommandId: "start:late", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "late", ProfileKey: "test"}}})
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "open", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "late", ProfileKey: "test"}}})
 	next(t, p.entered)
 	done := make(chan struct{})
 	go func() {
-		w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:late", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "late"}}})
+		w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:late:0", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "late"}}})
 		close(done)
 	}()
 	next(t, p.cancelled)
@@ -414,15 +483,15 @@ func TestStopDuringStart(t *testing.T) {
 	next(t, done)
 	for range 2 {
 		r := next(t, h.results)
-		if r.CommandId == "start:late" && r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED {
+		if r.CommandId == "open" && r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED {
 			t.Fatal(r)
 		}
-		if r.CommandId == "stop:late" && (r.ErrorCode != 0 || r.ErrorMessage != "") {
+		if r.CommandId == "stop:late:0" && (r.ErrorCode != 0 || r.ErrorMessage != "") {
 			t.Fatal(r)
 		}
 	}
 	w.wg.Wait()
-	if len(w.registration().LiveSessionIds) > 0 {
+	if len(w.registration().LiveRuns) > 0 {
 		t.Fatalf("published a stopped session")
 	}
 }
@@ -439,7 +508,7 @@ func TestShutdownDuringStart(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- w.run(ctx) }()
 	next(t, h.streams)
-	h.commands <- &pb.WorkerCommand{CommandId: "start:late", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "late", ProfileKey: "test"}}}
+	h.commands <- &pb.WorkerCommand{CommandId: "open", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "late", ProfileKey: "test"}}}
 	next(t, p.entered)
 	cancel()
 	next(t, p.cancelled)
@@ -450,7 +519,7 @@ func TestShutdownDuringStart(t *testing.T) {
 	if w.runs["late"] != nil {
 		t.Fatal("actor survived shutdown")
 	}
-	if _, err := os.Stat(filepath.Join(w.root, "pgids", "late")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(w.root, "pgids", "late-0")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("late handle was not reaped", err)
 	}
 }
@@ -471,7 +540,7 @@ func TestFailedInitialTurnCleansUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.wg.Wait()
-	if len(w.registration().LiveSessionIds) > 0 {
+	if len(w.registration().LiveRuns) > 0 {
 		t.Fatal("failed start still live")
 	}
 }
@@ -482,7 +551,7 @@ type lateResume struct {
 }
 
 func (p lateResume) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
-	if c.SessionID == "old" {
+	if c.Incarnation == 0 {
 		h, err := p.blockedStart.Open(ctx, c)
 		h.(*fakeHandle).beforeClose = func() { close(p.closing); <-p.releaseClose }
 		return h, err
@@ -491,7 +560,7 @@ func (p lateResume) Open(ctx context.Context, c driver.StartConfig) (driver.RunH
 	return nil, errors.New("replacement observed")
 }
 
-func TestRegistrationFencesUnpublishedResume(t *testing.T) {
+func TestWakeWaitsForAllDrainingIncarnations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := lateResume{
 			blockedStart: blockedStart{entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})},
@@ -502,24 +571,24 @@ func TestRegistrationFencesUnpublishedResume(t *testing.T) {
 		releaseClose := sync.OnceFunc(func() { close(p.releaseClose) })
 		defer releaseOpen()
 		defer releaseClose()
-		start := func(id string) {
+		start := func(inc int64) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.start(t.Context(), &pb.WorkerCommand{Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test", ResumeNativeId: "same"}}})
+			w.start(t.Context(), &pb.WorkerCommand{Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", Incarnation: inc, ProfileKey: "test", ResumeNativeId: "same"}}})
 		}
-		start("old")
+		start(0)
 		next(t, p.entered)
-		if ids := w.registration().LiveSessionIds; len(ids) != 0 {
+		if ids := w.registration().LiveRuns; len(ids) != 0 {
 			t.Fatalf("unpublished resume advertised as live: %v", ids)
 		}
 		next(t, p.cancelled)
-		start("cancelled")
+		start(3)
 		w.mu.Lock()
-		waiting := w.runs["cancelled"]
+		waiting := w.runs["s"]
 		w.mu.Unlock()
-		w.stop(t.Context(), "cancelled", "")
+		w.stop(t.Context(), "s", 3, "")
 		next(t, waiting.done)
-		start("new")
+		start(5)
 		checkBlocked := func() {
 			t.Helper()
 			synctest.Wait()
@@ -572,16 +641,16 @@ func TestReconnectStopsBeforeResume(t *testing.T) {
 	}()
 	next(t, h.streams)
 	start := func(id string) {
-		h.commands <- &pb.WorkerCommand{CommandId: "start:" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test", ResumeNativeId: "same"}}}
+		h.commands <- &pb.WorkerCommand{CommandId: "open-" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test", ResumeNativeId: "same"}}}
 	}
 	start("old")
 	next(t, p.starts)
 	next(t, h.results)
 	h.commands <- nil
-	if s := next(t, h.streams); !slices.Equal(s.LiveSessionIds, []string{"old"}) {
+	if s := next(t, h.streams); len(s.LiveRuns) != 1 || s.LiveRuns[0].SessionId != "old" || s.LiveRuns[0].Incarnation != 0 {
 		t.Fatal(s)
 	}
-	h.commands <- &pb.WorkerCommand{CommandId: "stop:old", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "old"}}}
+	h.commands <- &pb.WorkerCommand{CommandId: "stop:old:0", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "old"}}}
 	start("new")
 	next(t, p.entered)
 	select {
@@ -616,6 +685,12 @@ func (p processProvider) Open(ctx context.Context, c driver.StartConfig) (driver
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	if c.OnStart != nil {
+		if err := c.OnStart(cmd.Process.Pid); err != nil {
+			return nil, err
+		}
+		c.OnStart = nil
+	}
 	h, err := p.fakeProvider.Open(ctx, c)
 	return processHandle{h.(*fakeHandle), cmd.Process.Pid}, err
 }
@@ -625,7 +700,7 @@ func TestReapJournalAfterWorkerCrash(t *testing.T) {
 		w := newTestWorker(t, processProvider{}, "")
 		w.root = filepath.Join(cache, "skid")
 		connectWorker(t, w)
-		w.command(t.Context(), &pb.WorkerCommand{CommandId: "start:crash", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "crash", ProfileKey: "test"}}})
+		w.command(t.Context(), &pb.WorkerCommand{CommandId: "open", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "crash", ProfileKey: "test"}}})
 		<-t.Context().Done()
 		return
 	}
@@ -638,7 +713,7 @@ func TestReapJournalAfterWorkerCrash(t *testing.T) {
 	defer func() { _ = peer.Process.Kill(); _ = peer.Wait() }()
 	var pid int
 	for deadline := time.Now().Add(4 * time.Second); pid == 0 && time.Now().Before(deadline); {
-		b, _ := os.ReadFile(filepath.Join(w.root, "pgids", "crash"))
+		b, _ := os.ReadFile(filepath.Join(w.root, "pgids", "crash-0"))
 		pid, _ = strconv.Atoi(string(b))
 		time.Sleep(5 * time.Millisecond)
 	}

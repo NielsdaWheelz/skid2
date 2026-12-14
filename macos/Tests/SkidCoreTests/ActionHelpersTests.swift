@@ -3,18 +3,14 @@ import Foundation
 import Testing
 
 struct ActionHelpersTests {
-    private func failure(_ error: Error, _ action: ActionKind = .send, host: String = "desk",
-                         nativeID: String = "thread", sessions: [String: Skid_V1_Session] = [:]) -> ActionFailure {
-        describeError(error, action: action, hostID: host, provider: .codex, profileKey: "work",
-                      nativeID: nativeID, sessions: sessions)
+    private func failure(_ error: Error, _ action: ActionKind = .send, host: String = "desk") -> ActionFailure {
+        describeError(error, action: action, hostID: host)
     }
 
     @Test func refusals() {
         let messages: [(Skid_V1_RefusalCode, String)] = [
             (.hostOffline, "desk is offline. nothing was sent."),
-            (.writerInUse, "conversation is already open in another session."),
             (.sessionClosing, "this session is closing. nothing was sent."),
-            (.sessionEnded, "this session has ended."),
             (.interactionNotPending, "this request was already settled."),
             (.hasChildren, "this session has live child sessions."),
             (.permissionDenied, "permission denied by hub."),
@@ -26,6 +22,8 @@ struct ActionHelpersTests {
         for code: Skid_V1_RefusalCode in [.invalidArgument, .providerError, .spawnFailed, .internal, .limitExceeded] {
             #expect(failure(SkidError.refusal(code, "invalid state: constraint failed: CHECK sessions (275)")).message == "invalid state")
         }
+        #expect(failure(SkidError.refusal(.sessionEnded, "session failed before starting")).message == "session failed before starting")
+        #expect(failure(SkidError.refusal(.sessionEnded, "")).message == "this session has ended.")
         #expect(failure(SkidError.refusal(.unauthenticated, "worker identity required")).message == "worker identity required")
         #expect(failure(SkidError.refusal(.unauthenticated, "")).message == "not authenticated with hub.")
         #expect(failure(SkidError.refusal(.limitExceeded, "")).message == "session command queue is full.")
@@ -45,29 +43,6 @@ struct ActionHelpersTests {
                 #expect(failure(error, action).message == "delivery unconfirmed; sending again may duplicate it.")
             }
         }
-    }
-
-    @Test func writerIdentityIncludesClosingOwner() {
-        let refusal = SkidError.refusal(.writerInUse, "")
-        var session = Skid_V1_Session.with {
-            $0.sessionID = "s"; $0.hostID = "desk"; $0.provider = .codex; $0.profileKey = "work"; $0.nativeID = "thread"
-        }
-        for phase: Skid_V1_SessionPhase in [.starting, .working, .closing, .ended, .failed] {
-            session.phase = phase
-            let owner = failure(refusal, .start, sessions: ["s": session]).conflictingSessionID
-            #expect(owner == (phase == .ended || phase == .failed ? nil : "s"))
-        }
-        session.phase = .idle
-        var otherProvider = session
-        otherProvider.provider = .claude
-        var otherProfile = session
-        otherProfile.profileKey = "home"
-        #expect(failure(refusal, .start, sessions: ["s": otherProvider]).conflictingSessionID == nil)
-        #expect(failure(refusal, .start, sessions: ["s": otherProfile]).conflictingSessionID == nil)
-        #expect(failure(refusal, .start, host: "elsewhere", sessions: ["s": session]).conflictingSessionID == nil)
-        #expect(failure(refusal, .start, nativeID: "other", sessions: ["s": session]).conflictingSessionID == nil)
-        session.nativeID = ""
-        #expect(failure(refusal, .start, nativeID: "", sessions: ["s": session]).conflictingSessionID == nil)
     }
 
     @Test func titleScalars() {
@@ -104,25 +79,15 @@ struct ActionHelpersTests {
         #expect(image.filename == "image.png" && image.mimeType == "image/png" && image.sizeBytes == 3)
     }
 
-    @Test func descendantsAndResume() {
+    @Test func descendantsIncludeLiveGrandchildrenOfDormantSessions() {
         func session(_ id: String, _ parent: String, _ phase: Skid_V1_SessionPhase) -> Skid_V1_Session {
-            .with { $0.sessionID = id; $0.parentID = parent; $0.phase = phase; $0.nativeID = "thread"; $0.cwd = "/source" }
+            .with { $0.sessionID = id; $0.parentID = parent; $0.phase = phase }
         }
-        var root = session("root", "", .idle)
-        let family = [root, session("child", "root", .ended), session("grandchild", "child", .closing),
+        let family = [session("root", "", .idle), session("child", "root", .ended), session("grandchild", "child", .closing),
                       session("working", "root", .working), session("other", "", .working)]
         let sessions = Dictionary(uniqueKeysWithValues: family.map { ($0.sessionID, $0) })
         #expect(liveDescendantCount(of: "root", in: sessions) == 2)
         #expect(liveDescendantCount(of: "working", in: sessions) == 0)
-        for phase: Skid_V1_SessionPhase in [.idle, .closing, .ended, .failed] {
-            root.phase = phase
-            #expect(root.canResume == (phase == .ended || phase == .failed))
-        }
-        root.nativeID = ""
-        #expect(!root.canResume)
-        #expect(root.resumeCWD == "/source")
-        root.worktreePath = "/tree"
-        #expect(root.resumeCWD == "/tree")
     }
 
     @Test @MainActor func attentionSkipsSelfAndLateStartCannotRollBackSession() {

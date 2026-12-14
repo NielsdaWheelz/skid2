@@ -250,7 +250,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	command, args := f.Arg(0), f.Args()[1:]
 	textFlags := map[string]string{
-		"hub": "db listen tls-domain", "worker": "host", "start": "host profile cwd model effort title resume parent", "send": "model effort", "answer": "option",
+		"hub": "db listen tls-domain", "worker": "host", "start": "host profile cwd model effort title parent", "send": "model effort", "answer": "option",
 	}
 	boolFlags := map[string]string{"ls": "all", "start": "worktree", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children"}
 	s, b := map[string]string{}, map[string]*bool{}
@@ -332,10 +332,14 @@ func run(ctx context.Context, args []string) error {
 		peer := rpc.NewWorkerServiceClient(client, base, connect.WithReadMaxBytes(16<<20))
 		return worker.Run(ctx, peer, cmp.Or(s["host"], cfg.Host), cfg.CacheDir, profiles)
 	case "ls":
-		r, err = c.GetSnapshot(ctx, connect.NewRequest(&pb.GetSnapshotRequest{IncludeEnded: *b["all"]}))
+		q := &pb.GetSnapshotRequest{IncludeEnded: *b["all"]}
+		if q.IncludeEnded {
+			q.EndedLimit = 200
+		}
+		r, err = c.GetSnapshot(ctx, connect.NewRequest(q))
 	case "start":
 		q := &pb.StartSessionRequest{HostId: s["host"], ProfileKey: s["profile"], Cwd: s["cwd"], CreateWorktree: *b["worktree"],
-			Model: s["model"], Effort: s["effort"], ManualTitle: s["title"], ResumeNativeId: s["resume"], ParentId: s["parent"], InitialPrompt: tail, Attachments: files}
+			Model: s["model"], Effort: s["effort"], ManualTitle: s["title"], ParentId: s["parent"], InitialPrompt: tail, Attachments: files}
 		r, err = c.StartSession(ctx, connect.NewRequest(q))
 	case "send":
 		r, err = c.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Model: s["model"], Effort: s["effort"], Text: tail, Attachments: files}))

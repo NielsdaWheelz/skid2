@@ -37,8 +37,10 @@ type Profile struct {
 
 type StartConfig struct {
 	SessionID, CWD, Model, Effort, NativeID string
+	Incarnation, BaseWorkerSeq              int64
 	Profile                                 Profile
 	Worktree                                bool
+	OnStart                                 func(int) error
 }
 
 type StagedAttachment struct {
@@ -278,7 +280,7 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	}
 	life, halt := context.WithCancel(context.Background())
 	cmd := command(life, c, argv...)
-	r := &run{StartConfig: c, cmd: cmd, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
+	r := &run{StartConfig: c, seq: c.BaseWorkerSeq, cmd: cmd, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
 		events: make(chan []*pb.SessionEvent, 1), writes: make(chan struct{}, 1), pending: make(map[string]answerFunc), tools: make(map[string][2]string)}
 	out, feed := io.Pipe()
 	cmd.Stdout = feed
@@ -302,6 +304,16 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	if err != nil {
 		halt()
 		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
+	}
+	if c.OnStart != nil {
+		if err = c.OnStart(cmd.Process.Pid); err != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = out.Close()
+			_ = feed.Close()
+			_ = cmd.Wait()
+			halt()
+			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
+		}
 	}
 	r.stdin = json.NewEncoder(in)
 	if c.Worktree {
@@ -364,7 +376,7 @@ func (r *run) emit(e *pb.SessionEvent) {
 		r.seq++
 		e.WorkerSeq = r.seq
 	}
-	e.SessionId, e.TsUnixMs = r.SessionID, time.Now().UnixMilli()
+	e.SessionId, e.Incarnation, e.TsUnixMs = r.SessionID, r.Incarnation, time.Now().UnixMilli()
 	// The slot holds every event since the last read. Producers own mu, so
 	// taking its contents guarantees space to put the extended batch back.
 	var batch []*pb.SessionEvent
@@ -529,15 +541,24 @@ func (r *run) unsupported(m object) {
 	}
 }
 
-func requestKey(id any) string {
-	if s, ok := id.(string); ok && (json.Valid([]byte(s)) || strings.HasPrefix(s, "~")) {
-		return "~" + s
+func (r *run) requestKey(id any) string {
+	key := fmt.Sprint(id)
+	if s, ok := id.(string); ok {
+		// A string at birth must not impersonate a number or a later run's key.
+		prefix, _, colon := strings.Cut(s, ":")
+		n, _ := strconv.ParseInt(prefix, 10, 64)
+		if json.Valid([]byte(s)) || strings.HasPrefix(s, "~") || (colon && n > 0) {
+			key = "~" + s
+		}
 	}
-	return fmt.Sprint(id)
+	if r.Incarnation > 0 {
+		return fmt.Sprintf("%d:%s", r.Incarnation, key)
+	}
+	return key
 }
 
 func (r *run) ask(id any, i *pb.Interaction, cancel object, encode answerFunc) {
-	key := requestKey(id)
+	key := r.requestKey(id)
 	i.ProviderRequestId, i.SessionId, i.CreatedAtUnixMs = key, r.SessionID, time.Now().UnixMilli()
 	r.pending[key] = func(a *pb.InteractionAnswer) (object, error) {
 		response := cancel
@@ -556,7 +577,8 @@ func (r *run) ask(id any, i *pb.Interaction, cancel object, encode answerFunc) {
 	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
 }
 
-func (r *run) resolved(id string, d pb.InteractionDisposition) {
+func (r *run) resolved(raw any, d pb.InteractionDisposition) {
+	id := r.requestKey(raw)
 	if r.pending[id] == nil {
 		return
 	}

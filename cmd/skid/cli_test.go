@@ -41,8 +41,9 @@ func TestCLIRequestConstruction(t *testing.T) {
 		args    []string
 		want    proto.Message
 	}{
-		{"start", []string{"--host", "mac", "--profile", "p", "--worktree", "--cwd", "/remote", "--title", "named", "--model", "m", "--effort", "high", "--resume", "native", "--parent", "parent", "--attach", file, "test", "--json"},
-			&pb.StartSessionRequest{HostId: "mac", ProfileKey: "p", Cwd: "/remote", CreateWorktree: true, ManualTitle: "named", Model: "m", Effort: "high", ResumeNativeId: "native", ParentId: "parent", Attachments: []*pb.AttachmentUpload{upload}, InitialPrompt: "test --json"}},
+		{"ls", []string{"--all"}, &pb.GetSnapshotRequest{IncludeEnded: true, EndedLimit: 200}},
+		{"start", []string{"--host", "mac", "--profile", "p", "--worktree", "--cwd", "/remote", "--title", "named", "--model", "m", "--effort", "high", "--parent", "parent", "--attach", file, "test", "--json"},
+			&pb.StartSessionRequest{HostId: "mac", ProfileKey: "p", Cwd: "/remote", CreateWorktree: true, ManualTitle: "named", Model: "m", Effort: "high", ParentId: "parent", Attachments: []*pb.AttachmentUpload{upload}, InitialPrompt: "test --json"}},
 		{"send", []string{"s", "--model", "next", "--effort", "low", "--attach", file, "--attach", file, "--", "--json"}, &pb.SendMessageRequest{SessionId: "s", Model: "next", Effort: "low", Text: "--json", Attachments: []*pb.AttachmentUpload{upload, upload}}},
 		{"answer", []string{"s", "q", "--reject-plan"}, &pb.AnswerInteractionRequest{SessionId: "s", ProviderRequestId: "q", Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: false}}}},
 		{"answer", []string{"s", "q", "--answers", `{"weather":["rain","snow"]}`}, &pb.AnswerInteractionRequest{SessionId: "s", ProviderRequestId: "q", Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: &pb.QuestionAnswerMap{Answers: map[string]*pb.QuestionAnswer{"weather": {Values: []string{"rain", "snow"}}}}}}}},

@@ -3,7 +3,7 @@ PRAGMA journal_mode = WAL;
 BEGIN IMMEDIATE;
 
 CREATE TABLE IF NOT EXISTS sessions (
-    id                 TEXT PRIMARY KEY CHECK(id != ''), -- uuidv7; immutable process incarnation
+    id                 TEXT PRIMARY KEY CHECK(id != ''), -- uuidv7, stable conversation id
     parent_id          TEXT REFERENCES sessions(id) ON DELETE SET NULL
                        CHECK(parent_id IS NULL OR (parent_id != '' AND parent_id != id)),
     host_id            TEXT NOT NULL CHECK(host_id != ''),
@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS events (
 SELECT event_json FROM events LIMIT 0;
 
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_exit ON events(session_id, seq) WHERE kind = 'session_exited';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_events_worker_seq
     ON events(session_id, worker_seq)
     WHERE worker_seq IS NOT NULL;

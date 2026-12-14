@@ -1,0 +1,307 @@
+package hub
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+
+	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+func (p testPeer) session(id string) *pb.Session {
+	p.t.Helper()
+	s, err := p.st.Read(p.t.Context()).GetSession(id)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	return s
+}
+
+func (p testPeer) send(q *pb.SendMessageRequest) (*pb.WorkerCommand, <-chan error) {
+	p.t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, err := call(p.SendMessage, p.t.Context(), q)
+		done <- err
+	}()
+	return next(p.t, p.commands), done
+}
+
+func (p testPeer) dormant(id string) int64 {
+	p.t.Helper()
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "native-" + id}}})
+	exit := exitEvent(id, true, "done")
+	exit.WorkerSeq = 2
+	p.event(exit)
+	return exit.Seq
+}
+
+func TestWakeFencesDelayedStartExitAndStop(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed=%t", failed), func(t *testing.T) {
+			h, ctx := newTestHub(t), t.Context()
+			p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+			id, _ := p.start(ctx, "same")
+			first := p.dormant(id)
+			old, oldDone := p.send(&pb.SendMessageRequest{SessionId: id, Text: "late", Model: "obsolete"})
+			if old.GetStartRun().GetIncarnation() != first || strings.HasPrefix(old.CommandId, "start:") {
+				t.Fatal(old)
+			}
+			if _, ok := h.waiters.Load(old.CommandId); !ok {
+				t.Fatal("start dispatched without waiter")
+			}
+			q := &pb.SendMessageRequest{SessionId: id, Text: "current"}
+			_, err := call(h.SendMessage, ctx, q)
+			codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+			closeRun := func(inc int64) string {
+				t.Helper()
+				if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id}); err != nil {
+					t.Fatal(err)
+				}
+				cmd := next(t, p.commands)
+				if cmd.CommandId != fmt.Sprintf("stop:%s:%d", id, inc) || cmd.GetStopSession().GetIncarnation() != inc {
+					t.Fatal(cmd)
+				}
+				return cmd.CommandId
+			}
+			oldStop := closeRun(first)
+			_, err = call(h.SendMessage, ctx, q)
+			codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
+			exit := exitEvent(id, true, "exited during start")
+			exit.WorkerSeq, exit.Incarnation = 3, first
+			p.event(exit)
+			second := exit.Seq
+			cmd, done := p.send(q)
+			if run := cmd.GetStartRun(); run.GetIncarnation() != second || run.BaseWorkerSeq != 3 || old.CommandId == cmd.CommandId {
+				t.Fatal(cmd)
+			}
+			late := &pb.ReportCommandResultRequest{CommandId: old.CommandId}
+			if failed {
+				late.ErrorCode = pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED
+			}
+			p.result(late)
+			if err := <-oldDone; failed {
+				codeIs(t, err, late.ErrorCode)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			delta := &pb.SessionEvent{SessionId: id, Incarnation: first, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "stale", Partial: true}}}
+			exit.WorkerSeq++ // not a duplicate, the incarnation alone must reject it
+			for _, e := range []*pb.SessionEvent{delta, exit} {
+				fenced, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot, Events: []*pb.SessionEvent{e}})
+				if err != nil || !slices.Equal(fenced.GetFencedSessionIds(), []string{id}) {
+					t.Fatal(fenced, err)
+				}
+			}
+			if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || s.Incarnation != second || s.Model != "" || h.latest.Load() != second {
+				t.Fatal("late start, cleanup or event mutated successor", s)
+			}
+			p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			stop := closeRun(second)
+			p.result(&pb.ReportCommandResultRequest{CommandId: oldStop})
+			if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_CLOSING {
+				t.Fatal("late stop killed successor", s)
+			}
+			p.result(&pb.ReportCommandResultRequest{CommandId: stop})
+			if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || s.Incarnation <= second {
+				t.Fatal(s)
+			}
+		})
+	}
+}
+
+func TestWakePreflightAndSettings(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	ch, drop := registerHost(t, h, "a", "1")
+	p := testPeer{h, t, ch, "a", "1"}
+	id, _ := p.start(ctx, "settings")
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: "/tree"}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "thread"}}})
+	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "set", Model: "good", Effort: "high"})
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	exit := exitEvent(id, false, "crash")
+	exit.WorkerSeq = 3
+	p.event(exit)
+	before := p.session(id)
+	q := &pb.SendMessageRequest{SessionId: id, Text: "  \n"}
+	reject := func(code pb.RefusalCode) {
+		t.Helper()
+		_, err := call(h.SendMessage, ctx, q)
+		codeIs(t, err, code)
+		if !proto.Equal(before, p.session(id)) {
+			t.Fatal("rejected wake mutated dormant session")
+		}
+	}
+	reject(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+	q.Text, q.Model, q.Effort = "retry", "bad", "low"
+	drop()
+	reject(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE)
+	for _, profile := range []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CLAUDE}, {Key: "test", Provider: before.Provider, UnavailableReason: "missing"}} {
+		_, stop := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", Profiles: []*pb.ProfileInfo{profile}})
+		reject(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+		stop()
+	}
+	p = testPeer{h, t, connectHost(t, h, "a", "3"), "a", "3"}
+	cmd, done = p.send(q)
+	if run := cmd.GetStartRun(); run.GetResumeNativeId() != "thread" || run.Incarnation != exit.Seq || run.Cwd != "/tree" || run.CreateWorktree || run.Model != "bad" || run.Effort != "low" {
+		t.Fatal(cmd)
+	}
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, ErrorMessage: "bad model"})
+	codeIs(t, <-done, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
+	if next(t, p.commands).GetStopSession().GetIncarnation() != exit.Seq {
+		t.Fatal("cleanup stopped wrong run")
+	}
+	s := p.session(id)
+	if s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.Model != "good" || s.Effort != "high" || s.Incarnation <= exit.Seq {
+		t.Fatal(s)
+	}
+	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Attachments: []*pb.AttachmentUpload{{Filename: "a"}}})
+	if run := cmd.GetStartRun(); run.GetModel() != "good" || run.Effort != "high" || run.BaseWorkerSeq != 3 || run.Incarnation != s.Incarnation || len(run.Attachments) != 1 {
+		t.Fatal(cmd)
+	}
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	exit = exitEvent(id, true, "done")
+	exit.Incarnation, exit.WorkerSeq = s.Incarnation, 4
+	p.event(exit)
+	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Text: "reset", Model: "default"})
+	if run := cmd.GetStartRun(); run == nil || run.Model != "" || run.Effort != "high" || p.session(id).Model != "good" {
+		t.Fatal(cmd)
+	}
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+	if err := <-done; err != nil || p.session(id).Model != "" {
+		t.Fatal("failed to clear model", err)
+	}
+}
+
+func TestWakeFencesOldInputAndInteractions(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	id, _ := p.start(ctx, "same")
+	inc := p.dormant(id)
+	q := &pb.SendMessageRequest{SessionId: id, Text: "wake"}
+	wake := func(inc, seq int64) string {
+		t.Helper()
+		cmd, done := p.send(q)
+		p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		key := fmt.Sprintf("%d:q", inc)
+		i := &pb.Interaction{SessionId: id, ProviderRequestId: key, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
+		p.event(&pb.SessionEvent{SessionId: id, Incarnation: inc, WorkerSeq: seq, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
+		return key
+	}
+	old := wake(inc, 3)
+	input, sent := p.send(&pb.SendMessageRequest{SessionId: id, Text: "old input", Model: "old"})
+	answer := &pb.AnswerInteractionRequest{SessionId: id, ProviderRequestId: old, Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: true}}}
+	answered := make(chan error, 1)
+	go func() { _, err := call(h.AnswerInteraction, ctx, answer); answered <- err }()
+	ack := next(t, p.commands)
+	exit := exitEvent(id, true, "done")
+	exit.Incarnation, exit.WorkerSeq = inc, 4
+	p.event(exit)
+	current := wake(exit.Seq, 5)
+	seq := h.latest.Load()
+	p.result(&pb.ReportCommandResultRequest{CommandId: input.CommandId})
+	p.result(&pb.ReportCommandResultRequest{CommandId: ack.CommandId})
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	codeIs(t, <-answered, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
+	_, err := call(h.AnswerInteraction, ctx, answer)
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING)
+	if s := p.session(id); pending(s, current) == nil || s.Model != "" || h.latest.Load() != seq {
+		t.Fatal("stale input or answer changed successor", s)
+	}
+}
+
+func TestWakeReconnectRequiresExactInventory(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	id, _ := p.start(ctx, "same")
+	inc := p.dormant(id)
+	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "wake"})
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	ch, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", LiveRuns: []*pb.LiveRun{
+		{SessionId: id, Incarnation: inc}, {SessionId: "orphan", Incarnation: 31}, {SessionId: "orphan"},
+	}})
+	if stop := next(t, ch).GetStopSession(); stop.GetSessionId() != "orphan" || stop.Incarnation != 31 {
+		t.Fatal(stop)
+	}
+	if s := p.session(id); s.Incarnation != inc || s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal(s)
+	}
+	ch = connectHost(t, h, "a", "3", id) // stale birth run
+	if stop := next(t, ch).GetStopSession(); stop.GetSessionId() != id || stop.Incarnation != 0 {
+		t.Fatal(stop)
+	}
+	if s := p.session(id); s.Incarnation <= inc || s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED {
+		t.Fatal(s)
+	}
+}
+
+func TestForeignHostCannotProbeIncarnation(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	id, _ := p.start(ctx, "owned")
+	connectHost(t, h, "b", "1")
+	for _, partial := range []bool{false, true} {
+		e := &pb.SessionEvent{SessionId: id, Incarnation: 31, WorkerSeq: 1, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Partial: partial}}}
+		_, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: "b", WorkerBootId: "1", Events: []*pb.SessionEvent{e}})
+		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED)
+	}
+}
+
+func TestWakeHistoricalWriterConflict(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	id, _ := p.start(ctx, "old")
+	inc := p.dormant(id)
+	other, _ := p.start(ctx, "other")
+	p.event(&pb.SessionEvent{SessionId: other, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "native-" + id}}})
+	_, err := call(h.SendMessage, ctx, &pb.SendMessageRequest{SessionId: id, Text: "wake"})
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || s.Incarnation != inc {
+		t.Fatal(s)
+	}
+}
+
+func TestClosingAcceptsDelayedMetadataBindings(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	id, _ := p.start(ctx, "fast-close")
+	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id}); err != nil {
+		t.Fatal(err)
+	}
+	if stop := next(t, p.commands).GetStopSession(); stop.GetSessionId() != id || stop.Incarnation != 0 {
+		t.Fatal(stop)
+	}
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: "/wt"}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "native-fast"}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 3, Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true, Reason: "exit 0"}}})
+	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || s.NativeId != "native-fast" || s.WorktreePath != "/wt" {
+		t.Fatal(s)
+	}
+	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "wake"})
+	if start := cmd.GetStartRun(); start == nil || start.ResumeNativeId != "native-fast" || start.Cwd != "/wt" {
+		t.Fatal(cmd)
+	}
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

@@ -5,26 +5,15 @@ public enum ActionKind: Sendable { case start, send, answer, rename, cancel, clo
 
 public struct ActionFailure: LocalizedError, Equatable, Sendable {
     public let message: String
-    public let conflictingSessionID: String?
     public var errorDescription: String? { message }
 
-    public init(message: String, conflictingSessionID: String? = nil) {
-        self.message = message
-        self.conflictingSessionID = conflictingSessionID
-    }
+    public init(message: String) { self.message = message }
 }
 
-public func describeError(_ error: Error, action: ActionKind, hostID: String, provider: Skid_V1_Provider,
-                          profileKey: String, nativeID: String, sessions: [String: Skid_V1_Session]) -> ActionFailure {
+public func describeError(_ error: Error, action: ActionKind, hostID: String) -> ActionFailure {
     let host = hostID.isEmpty ? "host" : hostID
     let deadline: Bool
     switch error {
-    case SkidError.refusal(.writerInUse, _):
-        let owner = sessions.values.first {
-            !nativeID.isEmpty && !$0.isTerminal && $0.hostID == hostID && $0.provider == provider
-                && $0.profileKey == profileKey && $0.nativeID == nativeID
-        }
-        return .init(message: "conversation is already open in another session.", conflictingSessionID: owner?.sessionID)
     case SkidError.refusal(let code, let raw):
         let suffix = raw.firstRange(of: /(?i)(?:(?:unique|check|not null|foreign key) )?constraint failed/)
         let detail = suffix.map { raw[..<$0.lowerBound].trimmingCharacters(in: CharacterSet(charactersIn: ": \t\n")) }
@@ -32,7 +21,7 @@ public func describeError(_ error: Error, action: ActionKind, hostID: String, pr
         func detailOr(_ fallback: String) -> String { detail.isEmpty ? fallback : detail }
         let messages: [Skid_V1_RefusalCode: String] = [
             .hostOffline: "\(host) is offline. nothing was sent.",
-            .sessionClosing: "this session is closing. nothing was sent.", .sessionEnded: "this session has ended.",
+            .sessionClosing: "this session is closing. nothing was sent.", .sessionEnded: detailOr("this session has ended."),
             .interactionNotPending: "this request was already settled.", .hasChildren: "this session has live child sessions.",
             .permissionDenied: "permission denied by hub.", .notFound: "the hub no longer has this session.",
             .limitExceeded: action == .start ? "tree limit reached (4 levels or 16 live sessions)." : detailOr("session command queue is full."),

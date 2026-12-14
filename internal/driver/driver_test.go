@@ -960,6 +960,7 @@ func TestCodexInteractions(t *testing.T) {
 	ctx := testCtx(t)
 	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
 reply(expect("thread/resume"), {"thread":{"id":"t"}})
+send({"method":"item/agentMessage/delta","params":{"threadId":"t","delta":"partial"}})
 def ask(i,method,**p):
     send({"id":i,"method":method,"params":dict(threadId="t",**p)})
 def response(i):
@@ -991,26 +992,29 @@ send({"method":"serverRequest/resolved","params":{"threadId":"t","requestId":97}
 send({"method":"thread/name/updated","params":{"threadId":"t","threadName":"done"}})
 sys.stdin.read()
 `)
-	h, err := Open(ctx, StartConfig{SessionID: "run", Profile: p, CWD: p.Home, NativeID: "t"})
+	h, err := Open(ctx, StartConfig{SessionID: "run", Profile: p, CWD: p.Home, NativeID: "t", Incarnation: 37, BaseWorkerSeq: 14})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close(context.Background()) })
 	next := eventReader(t, h)
-	if e := next(); e.GetNativeIdBound().GetNativeId() != "t" {
+	if e := next(); e.GetNativeIdBound().GetNativeId() != "t" || e.Incarnation != 37 || e.WorkerSeq != 15 {
+		t.Fatal(e)
+	}
+	if e := next(); !e.GetMessage().GetPartial() || e.Incarnation != 37 || e.WorkerSeq != 0 {
 		t.Fatal(e)
 	}
 	open := func(id string) *pb.Interaction {
 		t.Helper()
 		e := next()
-		if e.GetInteractionOpened().GetProviderRequestId() != id {
+		if e.GetInteractionOpened().GetProviderRequestId() != "37:"+id || e.Incarnation != 37 {
 			t.Fatal(e)
 		}
 		return e.GetInteractionOpened()
 	}
 	answer := func(id string, a *pb.InteractionAnswer) {
 		t.Helper()
-		if err := h.Answer(ctx, id, a); err != nil {
+		if err := h.Answer(ctx, "37:"+id, a); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1035,19 +1039,32 @@ sys.stdin.read()
 		opts[1].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS {
 		t.Fatal(opts)
 	}
+	for _, stale := range []string{"95", "18:95"} {
+		if err := h.Answer(ctx, stale, permission(opts[1].OptionId)); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
+			t.Fatalf("stale answer %q: %v", stale, err)
+		}
+	}
 	answer("95", permission(opts[1].OptionId))
 	open("96")
 	answer("96", permission("session"))
 	open("97")
-	if e := next(); e.GetInteractionResolved().GetProviderRequestId() != "97" {
+	if e := next(); e.GetInteractionResolved().GetProviderRequestId() != "37:97" {
 		t.Fatal(e)
 	}
 	var refusal *RefusalError
-	if err := h.Answer(ctx, "97", permission("accept")); !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
+	if err := h.Answer(ctx, "37:97", permission("accept")); !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
 		t.Fatal("withdrew file approval but accepted a late answer")
 	}
 	if e := next(); e.GetTitleUpdated().GetTitle() != "done" {
 		t.Fatal(e)
+	}
+}
+
+func TestRequestKeyReservesWakePrefix(t *testing.T) {
+	birth, wake := &run{}, &run{StartConfig: StartConfig{Incarnation: 37}}
+	key := wake.requestKey(json.Number("95"))
+	if key != "37:95" || key == birth.requestKey("37:95") || key == wake.requestKey("95") {
+		t.Fatal("provider string id collides with a numeric request on wake")
 	}
 }
 
@@ -1300,5 +1317,25 @@ signal.pause()
 			t.Fatalf("descendant still owns lock: %v", err)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestOnStartRunsBeforeHandshake(t *testing.T) {
+	p := fake(t, pb.Provider_PROVIDER_CODEX, `
+print("startup-output", flush=True)
+expect("initialize")
+import time; time.sleep(30)
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	var startedPID int
+	if _, err := Open(ctx, StartConfig{SessionID: "s", Profile: p, CWD: p.Home, OnStart: func(pid int) error { startedPID = pid; return nil }}); err == nil {
+		t.Fatal("expected handshake timeout")
+	}
+	if startedPID <= 0 {
+		t.Fatalf("OnStart did not record pid before handshake: %d", startedPID)
+	}
+	if _, err := Open(testCtx(t), StartConfig{SessionID: "s", Profile: p, CWD: p.Home, OnStart: func(int) error { return errors.New("journal full") }}); err == nil {
+		t.Fatal("expected OnStart error")
 	}
 }

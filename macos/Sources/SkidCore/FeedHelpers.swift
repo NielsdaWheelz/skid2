@@ -36,8 +36,7 @@ public extension Skid_V1_Session {
     var isTerminal: Bool { phase == .ended || phase == .failed }
     var isOpen: Bool { !isTerminal && phase != .closing }
     var hasActiveTurn: Bool { phase == .working || phase == .awaitingInteraction }
-    var canResume: Bool { isTerminal && !nativeID.isEmpty }
-    var resumeCWD: String { worktreePath.isEmpty ? cwd : worktreePath }
+    var canSendMessage: Bool { (isOpen && phase != .starting) || (isTerminal && !nativeID.isEmpty) }
 }
 
 public struct SessionTreeNode: Identifiable, Sendable {
@@ -276,7 +275,10 @@ func buildFeedItems(orderedEvents events: [Skid_V1_SessionEvent]) -> [FeedItem] 
             }
             continue
         case .error(let error): content = .error(error.message)
-        case .sessionExited(let exit): content = .exit(exit)
+        case .sessionExited(let exit):
+            opened.removeAll()
+            turnStart = nil
+            content = .exit(exit)
         default: continue
         }
         flush()

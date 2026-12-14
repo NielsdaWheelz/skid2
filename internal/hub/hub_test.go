@@ -59,7 +59,9 @@ func connectHost(t *testing.T, h *Hub, id, boot string, live ...string) <-chan *
 func registerHost(t *testing.T, h *Hub, id, boot string, live ...string) (<-chan *pb.WorkerCommand, func()) {
 	t.Helper()
 	q := &pb.OpenCommandStreamRequest{HostId: id, WorkerBootId: boot, Profiles: []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CODEX}}}
-	q.LiveSessionIds = live
+	for _, id := range live {
+		q.LiveRuns = append(q.LiveRuns, &pb.LiveRun{SessionId: id})
+	}
 	return registerWorker(t, h, q)
 }
 func registerWorker(t *testing.T, h *Hub, q *pb.OpenCommandStreamRequest) (<-chan *pb.WorkerCommand, func()) {
@@ -200,13 +202,57 @@ func TestHubWorkerOverHTTP(t *testing.T) {
 		}
 		return err == nil && e == nil && s.Model == "next" && s.Effort == "high" && len(users) == 2 && users[0].Text == "first prompt" && len(users[0].Attachments) == 1 && users[0].Attachments[0].Sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && users[1].Text == "second prompt" && slices.Equal(turns, []bool{true, false, true, false})
 	})
-	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id}); err != nil {
+	for _, text := range []string{"wake one", "wake two"} {
+		if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id}); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, func() bool {
+			s, err := h.st.Read(ctx).GetSession(id)
+			return err == nil && s.Phase == pb.SessionPhase_SESSION_PHASE_ENDED
+		})
+		s, err := h.st.Read(ctx).GetSession(id)
+		if err != nil || s.Incarnation == 0 {
+			t.Fatal(s, err)
+		}
+		msg, err := call(h.SendMessage, ctx, &pb.SendMessageRequest{SessionId: id, Text: text})
+		if err != nil || msg.GetTurnId() != "turn" {
+			t.Fatal(msg, err)
+		}
+		eventually(t, func() bool {
+			rows, err := call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: id, AfterSeq: s.Incarnation})
+			return err == nil && len(rows.Events) == 4 // native binding, turn start/end and user message
+		})
+	}
+	snap, err := call(h.GetSnapshot, ctx, &pb.GetSnapshotRequest{IncludeEnded: true, EndedLimit: 200})
+	if err != nil || len(snap.Sessions) != 1 || snap.Sessions[0].SessionId != id || snap.Sessions[0].Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal(snap, err)
+	}
+	history, err := call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: id})
+	if err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, func() bool {
-		s, err := h.st.Read(ctx).GetSession(id)
-		return err == nil && s.Phase == pb.SessionPhase_SESSION_PHASE_ENDED
-	})
+	var inc, workerSeq int64
+	var users []string
+	for _, e := range history.Events {
+		if e.Incarnation != inc {
+			t.Fatalf("want incarnation %d, got %v", inc, e)
+		}
+		if e.WorkerSeq != 0 {
+			workerSeq++
+			if e.WorkerSeq != workerSeq {
+				t.Fatalf("want worker seq %d, got %v", workerSeq, e)
+			}
+		}
+		if e.GetSessionExited() != nil {
+			inc = e.Seq
+		}
+		if e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_USER {
+			users = append(users, e.GetMessage().Text)
+		}
+	}
+	if workerSeq != 13 || !slices.Equal(users, []string{"first prompt", "second prompt", "wake one", "wake two"}) {
+		t.Fatal(history)
+	}
 }
 
 type testPeer struct {
@@ -432,8 +478,6 @@ func TestWriterCollisionRollsBackEvent(t *testing.T) {
 	if e != nil || len(rows.Events) != 0 {
 		t.Fatal(rows, e)
 	}
-	_, e = call(h.StartSession, ctx, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", ResumeNativeId: "shared", Cwd: "/"})
-	codeIs(t, e, pb.RefusalCode_REFUSAL_CODE_WRITER_IN_USE)
 }
 
 // BeginTx observes ctx.Done after the store has acquired its writer mutex.
@@ -505,7 +549,7 @@ func TestExitBeforeStartReceipt(t *testing.T) {
 			id := cmd.GetStartRun().SessionId
 			exit := exitEvent(id, true, "exit 0")
 			exit.WorkerSeq = 2
-			msg := message(id, "turn", &pb.MessageEvent{Text: "done", Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT})
+			msg := message(&pb.Session{SessionId: id}, "turn", &pb.MessageEvent{Text: "done", Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT})
 			msg.WorkerSeq = 1
 			r, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot, Events: []*pb.SessionEvent{msg, exit}})
 			if err != nil || len(r.FencedSessionIds) != 0 {
@@ -568,6 +612,11 @@ func TestStartFailureAndTimeout(t *testing.T) {
 			if e != nil || s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason == "" {
 				t.Fatal(s, e)
 			}
+			_, e = call(h.SendMessage, t.Context(), &pb.SendMessageRequest{SessionId: run.SessionId, Text: "retry"})
+			codeIs(t, e, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
+			if !strings.Contains(e.Error(), "session failed before starting") {
+				t.Fatal(e)
+			}
 			rows, e := call(h.GetEvents, t.Context(), &pb.GetEventsRequest{SessionId: run.SessionId})
 			if e != nil || slices.ContainsFunc(rows.Events, func(e *pb.SessionEvent) bool { return e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_USER }) {
 				t.Fatal(rows, e)
@@ -580,6 +629,11 @@ func TestStartParentAndTreeLimits(t *testing.T) {
 	h := newTestHub(t)
 	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
 	root, rootCtx := p.start(t.Context(), "root")
+	dormant, _ := p.start(rootCtx, "dormant")
+	p.dormant(dormant)
+	if report := next(t, p.commands).GetSendInput(); report.GetSessionId() != root {
+		t.Fatal(report)
+	}
 	parent := rootCtx
 	var last string
 	for depth := 1; depth <= 4; depth++ {
@@ -610,6 +664,22 @@ func TestStartParentAndTreeLimits(t *testing.T) {
 	}
 	_, err = call(h.StartSession, t.Context(), &pb.StartSessionRequest{ParentId: root, HostId: "a", ProfileKey: "test", Cwd: "/"})
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED)
+	wake := &pb.SendMessageRequest{SessionId: dormant, Text: "wake"}
+	_, err = call(h.SendMessage, t.Context(), wake)
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED)
+	if _, err := call(h.CloseSession, t.Context(), &pb.CloseSessionRequest{SessionId: root, IncludeChildren: true}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = call(h.SendMessage, t.Context(), wake)
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
+	for range 17 {
+		p.result(&pb.ReportCommandResultRequest{CommandId: next(t, p.commands).CommandId})
+	}
+	cmd, result := p.send(wake)
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+	if err := <-result; err != nil || p.session(dormant).ParentId != root {
+		t.Fatal("wake under dormant parent", err)
+	}
 }
 func TestAnswerAndDeferredReport(t *testing.T) {
 	h := newTestHub(t)
@@ -758,7 +828,7 @@ func TestClosePreservesObservedExit(t *testing.T) {
 	exit := exitEvent(child, false, "signal SIGTERM")
 	exit.WorkerSeq = 1
 	p.event(exit)
-	p.result(&pb.ReportCommandResultRequest{CommandId: "stop:" + child})
+	p.result(&pb.ReportCommandResultRequest{CommandId: "stop:" + child + ":0"})
 	drop()
 	registerHost(t, h, "a", "2")
 	s, err := h.st.Read(t.Context()).GetSession(child)
@@ -839,7 +909,7 @@ func TestSubscribeFromReversePage(t *testing.T) {
 	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
 	id, _ := p.start(ctx, "history")
 	for i := int64(1); i <= 5; i++ {
-		e := message(id, "turn", &pb.MessageEvent{Text: fmt.Sprint(i)})
+		e := message(&pb.Session{SessionId: id}, "turn", &pb.MessageEvent{Text: fmt.Sprint(i)})
 		e.WorkerSeq = i
 		p.event(e)
 	}
@@ -879,7 +949,7 @@ func TestReconnectRollbackKeepsPreviousStream(t *testing.T) {
 	if _, err = db.Exec("CREATE TRIGGER block_drain BEFORE DELETE ON pending_reports BEGIN SELECT raise(ABORT,'rollback'); END"); err != nil {
 		t.Fatal(err)
 	}
-	err = h.openCommandStream(ctx, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", LiveSessionIds: []string{id, "orphan"}}, func(*pb.OpenCommandStreamResponse) error { t.Fatal("rolled-back stream opened"); return nil })
+	err = h.openCommandStream(ctx, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", LiveRuns: []*pb.LiveRun{{SessionId: id}, {SessionId: "orphan"}}}, func(*pb.OpenCommandStreamResponse) error { t.Fatal("rolled-back stream opened"); return nil })
 	if err == nil {
 		t.Fatal("registration committed")
 	}

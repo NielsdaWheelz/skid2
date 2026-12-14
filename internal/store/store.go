@@ -25,7 +25,6 @@ var schema string
 
 var (
 	ErrConflict      = errors.New("conflict")
-	ErrWriterInUse   = errors.New("native writer in use")
 	ErrNotFound      = errors.New("not found")
 	ErrHasChildren   = errors.New("session has live descendants")
 	ErrInvalidState  = errors.New("invalid state")
@@ -44,9 +43,6 @@ func normalize(err error) error {
 	}
 	switch e.Code() {
 	case sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-		if strings.Contains(e.Error(), "sessions.host_id, sessions.provider, sessions.profile_key, sessions.native_id") {
-			return fmt.Errorf("%w: %w", ErrWriterInUse, err)
-		}
 		return fmt.Errorf("%w: %w", ErrConflict, err)
 	case sqlite3.SQLITE_CONSTRAINT_CHECK, sqlite3.SQLITE_CONSTRAINT_NOTNULL, sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY, sqlite3.SQLITE_CONSTRAINT_TRIGGER:
 		return fmt.Errorf("%w: %w", ErrInvalidState, err)
@@ -187,7 +183,9 @@ func decode[P any, M interface {
 	return out, protojson.Unmarshal(b, out)
 }
 
-const sessionSelect = "SELECT snapshot FROM session_snapshots WHERE "
+// Both sessions and the original snapshot view expose the conversation as id.
+const incarnation = `coalesce((SELECT max(seq) FROM events WHERE session_id=id AND kind='session_exited'),0)`
+const sessionSelect = "SELECT json_set(snapshot,'$.incarnation'," + incarnation + ") FROM session_snapshots WHERE "
 
 func (r reader) GetSession(id string) (*pb.Session, error) {
 	return decode[pb.Session](r.q.QueryRowContext(r.ctx, sessionSelect+"id=?", id))
@@ -213,16 +211,17 @@ func (r reader) ListNonTerminalByHost(host string) ([]*pb.Session, error) {
 	return list(r, decode[pb.Session], sessionSelect+"host_id=? AND "+live+" ORDER BY id", host)
 }
 
-// CountActiveTree checks the proposed parent's depth and its root's live descendants.
-func (r reader) CountActiveTree(id string) error {
+// A wake may pass through dormant ancestors, but never a closing subtree.
+func (r reader) checkTree(parent string, wake bool) error {
 	var open, fits bool
 	err := r.q.QueryRowContext(r.ctx, `WITH RECURSIVE ancestors(id,parent_id,depth) AS (
 		SELECT id,parent_id,0 FROM sessions WHERE id=?1 UNION ALL
 		SELECT s.id,s.parent_id,a.depth+1 FROM sessions s JOIN ancestors a ON s.id=a.parent_id),
 	root AS (SELECT id,depth FROM ancestors WHERE parent_id IS NULL),
 	tree(id) AS (SELECT id FROM root UNION ALL SELECT s.id FROM sessions s JOIN tree ON s.parent_id=tree.id)
-	SELECT (SELECT `+openPhase+` FROM sessions WHERE id=?1),
-		depth<4 AND (SELECT count(*) FROM sessions WHERE id IN tree AND id!=root.id AND `+live+`)<16 FROM root`, id).Scan(&open, &fits)
+	SELECT NOT EXISTS (SELECT 1 FROM sessions WHERE id IN (SELECT id FROM ancestors) AND lifecycle='closing')
+		AND (?2 OR (SELECT `+openPhase+` FROM sessions WHERE id=?1)),
+		depth<4 AND (SELECT count(*) FROM sessions WHERE id IN tree AND id!=root.id AND `+live+`)<16 FROM root`, parent, wake).Scan(&open, &fits)
 	switch {
 	case err != nil:
 		return normalize(err)
@@ -236,15 +235,31 @@ func (r reader) CountActiveTree(id string) error {
 
 func (t *Tx) CreateSession(id string, q *pb.StartSessionRequest, provider pb.Provider, autoTitle string) error {
 	if q.ParentId != "" {
-		if err := t.CountActiveTree(q.ParentId); err != nil {
+		if err := t.checkTree(q.ParentId, false); err != nil {
 			return err
 		}
 	}
-	return t.exec(`INSERT INTO sessions(id,parent_id,host_id,provider,profile_key,native_id,cwd,
+	return t.exec(`INSERT INTO sessions(id,parent_id,host_id,provider,profile_key,cwd,
 		lifecycle,auto_title,manual_title,model,effort,created_at_ms,updated_at_ms)
-		VALUES (?1,nullif(?2,''),?3,?4,?5,?6,?7,'starting',?8,?9,?10,?11,`+now+","+now+")",
-		id, q.ParentId, q.HostId, strings.ToLower(strings.TrimPrefix(provider.String(), "PROVIDER_")), q.ProfileKey, q.ResumeNativeId, q.Cwd,
+		VALUES (?1,nullif(?2,''),?3,?4,?5,?6,'starting',?7,?8,iif(?9='default','',?9),?10,`+now+","+now+")",
+		id, q.ParentId, q.HostId, strings.ToLower(strings.TrimPrefix(provider.String(), "PROVIDER_")), q.ProfileKey, q.Cwd,
 		autoTitle, q.ManualTitle, q.Model, q.Effort)
+}
+
+// ReopenSession consumes a snapshot from this transaction and returns the worker's sequence base.
+func (t *Tx) ReopenSession(s *pb.Session) (int64, error) {
+	if s.ParentId != "" {
+		if err := t.checkTree(s.ParentId, true); err != nil {
+			return 0, err
+		}
+	}
+	base, err := value[int64](t.q.QueryRowContext(t.ctx, `UPDATE sessions SET lifecycle='starting',end_reason='',updated_at_ms=`+now+`
+		WHERE id=?1 AND lifecycle IN ('ended','failed') AND native_id!='' AND `+incarnation+`=?2
+		RETURNING (SELECT coalesce(max(worker_seq),0) FROM events WHERE session_id=?1)`, s.SessionId, s.Incarnation))
+	if err == ErrNotFound {
+		return 0, ErrInvalidState
+	}
+	return base, err
 }
 
 // Only open sessions accept these updates. On a failed guard, distinguish a missing row from a closed session.
@@ -262,7 +277,7 @@ func (t *Tx) Activate(id string, reconnect bool) (*pb.Session, error) {
 }
 
 func (t *Tx) UpdateModelEffort(id, model, effort string) error {
-	return t.change(`UPDATE sessions SET model=coalesce(nullif(?2,''),model),effort=coalesce(nullif(?3,''),effort),
+	return t.change(`UPDATE sessions SET model=iif(?2='default','',coalesce(nullif(?2,''),model)),effort=coalesce(nullif(?3,''),effort),
 		updated_at_ms=`+now+" WHERE id=?1 AND "+openPhase, id, model, effort)
 }
 
@@ -320,7 +335,7 @@ func (t *Tx) AppendEvent(e *pb.SessionEvent) (bool, error) {
 	field := payload.WhichOneof(payload.Descriptor().Oneofs().ByName("payload"))
 	err = t.q.QueryRowContext(t.ctx, `INSERT INTO events(session_id,worker_seq,turn_id,item_id,kind,event_json,ts_ms)
 		SELECT id,nullif(?2,0),iif(?2=0 AND ?5='interaction_resolved',active_turn,?3),?4,?5,?6,?7 FROM sessions
-		WHERE id=?1 AND ((?5='session_exited' AND `+live+`) OR (`+openPhase+`)) RETURNING seq,turn_id`,
+		WHERE id=?1 AND ((?5 IN ('session_exited','native_id_bound','worktree_bound') AND `+live+`) OR (`+openPhase+`)) RETURNING seq,turn_id`,
 		e.SessionId, e.WorkerSeq, e.TurnId, e.ItemId, string(field.Name()), string(data), e.TsUnixMs).Scan(&e.Seq, &e.TurnId)
 	if err == sql.ErrNoRows {
 		err = ErrInvalidState

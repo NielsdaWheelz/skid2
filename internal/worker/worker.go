@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,7 +33,8 @@ type worker struct {
 	info             []*pb.ProfileInfo
 	wg               sync.WaitGroup
 	mu               sync.Mutex
-	runs             map[string]*session // nil is a stop tombstone
+	runs             map[string]*session
+	draining         map[*session]struct{} // until done, including superseded runs
 }
 
 type session struct {
@@ -43,8 +43,9 @@ type session struct {
 	jobs             chan *pb.WorkerCommand
 	h                driver.RunHandle
 	ordinal          int
-	dir              string
-	published        atomic.Bool // the handle is journaled and may be advertised
+	incarnation      int64
+	dir, journal     string
+	published        bool // guarded by w.mu, true once the handle is journaled
 	done, eventsDone chan struct{}
 	stopKeys         []string // guarded by w.mu
 }
@@ -58,7 +59,8 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 	if err != nil {
 		return err
 	}
-	w := &worker{client: client, host: host, open: driver.Open, root: filepath.Join(cache, "skid"), profiles: map[string]driver.Profile{}, runs: map[string]*session{}}
+	w := &worker{client: client, host: host, open: driver.Open, root: filepath.Join(cache, "skid"),
+		profiles: map[string]driver.Profile{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
 	for _, p := range profiles {
 		info := &pb.ProfileInfo{Key: p.Key, Label: p.Label, Provider: p.Provider}
 		if _, err := os.Stat(p.Home); err != nil {
@@ -74,14 +76,11 @@ func (w *worker) registration() *pb.OpenCommandStreamRequest {
 	defer w.mu.Unlock()
 	q := &pb.OpenCommandStreamRequest{HostId: w.host, WorkerBootId: w.boot, Profiles: w.info}
 	for id, r := range w.runs {
-		if r == nil {
-			continue
-		}
-		if r.published.Load() {
+		if r.published {
 			select {
 			case <-r.h.Done():
 			default:
-				q.LiveSessionIds = append(q.LiveSessionIds, id)
+				q.LiveRuns = append(q.LiveRuns, &pb.LiveRun{SessionId: id, Incarnation: r.incarnation})
 				continue
 			}
 		}
@@ -170,16 +169,14 @@ func (w *worker) run(ctx context.Context) error {
 }
 
 // Durable events keep their sequence numbers across reconnects.
-func (w *worker) deliver(ctx context.Context, events []*pb.SessionEvent) {
+func (w *worker) deliver(ctx context.Context, r *session, events []*pb.SessionEvent) {
 	q := connect.NewRequest(&pb.ReportEventsRequest{HostId: w.host, WorkerBootId: w.boot, Events: events})
 	_ = retry(ctx, func(_ *time.Duration) error {
 		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		reply, err := w.client.ReportEvents(attempt, q)
-		if err == nil {
-			for _, id := range reply.Msg.FencedSessionIds {
-				w.stop(ctx, id, "")
-			}
+		if err == nil && slices.Contains(reply.Msg.FencedSessionIds, events[0].SessionId) {
+			r.cancel()
 		}
 		if !slices.ContainsFunc(events, func(e *pb.SessionEvent) bool { return !e.GetMessage().GetPartial() }) {
 			return nil
@@ -202,16 +199,22 @@ func (w *worker) report(ctx context.Context, key string, turn string, diff *pb.D
 		res.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: turn}
 	}
 	w.wg.Go(func() {
-		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		_, _ = w.client.ReportCommandResult(attempt, connect.NewRequest(res))
+		_ = retry(ctx, func(_ *time.Duration) error {
+			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			_, err := w.client.ReportCommandResult(attempt, connect.NewRequest(res))
+			if strings.HasPrefix(key, "stop:") {
+				return err
+			}
+			return nil
+		})
 	})
 }
 
 func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 	key := c.GetCommandId()
 	if stop := c.GetStopSession(); stop != nil {
-		w.stop(ctx, stop.SessionId, key)
+		w.stop(ctx, stop.SessionId, stop.Incarnation, key)
 		return
 	}
 	if key == "" {
@@ -225,11 +228,11 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 	id := cmp.Or(start.GetSessionId(), c.GetSendInput().GetSessionId(), c.GetAnswerInteraction().GetSessionId(), c.GetCancelTurn().GetSessionId())
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	r, known := w.runs[id]
+	r := w.runs[id]
 	switch {
 	case !validID(id):
 		w.report(ctx, key, "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "invalid session id"})
-	case start != nil && !known:
+	case start != nil && (r == nil || r.incarnation < start.Incarnation):
 		w.start(ctx, c)
 	case r == nil || r.ctx.Err() != nil || start != nil:
 		w.report(ctx, key, "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session unavailable"})
@@ -242,32 +245,39 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 	}
 }
 
-func (w *worker) stop(ctx context.Context, id, key string) {
+func (w *worker) stop(ctx context.Context, id string, inc int64, key string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if r := w.runs[id]; r != nil {
+	if r := w.runs[id]; r != nil && r.incarnation <= inc {
 		r.cancel()
 		if key != "" {
 			r.stopKeys = append(r.stopKeys, key)
 		}
 	} else {
-		w.runs[id] = nil // stop can precede start
 		w.report(ctx, key, "", nil, nil)
 	}
 }
 
 // Called under w.mu. The run owns all provider operations after registration.
 func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
-	id := cmd.GetStartRun().SessionId
+	id, inc := cmd.GetStartRun().SessionId, cmd.GetStartRun().Incarnation
+	if prior := w.runs[id]; prior != nil {
+		prior.cancel()
+	}
+	// A cancelled successor can finish before its predecessor. Wait for each
+	// cancelled writer directly, even if it is no longer in runs.
 	var wait []<-chan struct{}
-	for _, other := range w.runs {
-		if other != nil && other.ctx.Err() != nil {
+	for other := range w.draining {
+		if other.ctx.Err() != nil {
 			wait = append(wait, other.done)
 		}
 	}
-	r := &session{dir: filepath.Join(w.root, "attach", id), jobs: make(chan *pb.WorkerCommand, 64), done: make(chan struct{})}
+	name := fmt.Sprintf("%s-%d", id, inc)
+	r := &session{incarnation: inc, dir: filepath.Join(w.root, "attach", name), journal: filepath.Join(w.root, "pgids", name),
+		jobs: make(chan *pb.WorkerCommand, 64), done: make(chan struct{})}
 	r.ctx, r.cancel = context.WithCancel(ctx)
 	w.runs[id] = r
+	w.draining[r] = struct{}{}
 	w.wg.Go(func() {
 		err := w.runSession(ctx, r, cmd, wait)
 		r.cancel()
@@ -275,13 +285,16 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 		if r.h != nil {
 			closeErr = r.h.Close(context.WithoutCancel(ctx))
 		}
-		closeErr = errors.Join(closeErr, os.RemoveAll(r.dir))
+		closeErr = errors.Join(closeErr, os.RemoveAll(r.journal), os.RemoveAll(r.dir))
 		if r.eventsDone != nil {
 			<-r.eventsDone
 		}
 		close(r.done)
 		w.mu.Lock()
-		w.runs[id] = nil
+		if w.runs[id] == r {
+			delete(w.runs, id)
+		}
+		delete(w.draining, r)
 		close(r.jobs)
 		w.mu.Unlock()
 		for _, key := range r.stopKeys {
@@ -297,15 +310,15 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 }
 
 func (r *session) execute(c *pb.WorkerCommand) (string, error) {
+	if err := r.ctx.Err(); err != nil {
+		return "", err
+	}
 	input := c.GetSendInput()
 	if start := c.GetStartRun(); start != nil {
 		if start.InitialPrompt == "" && len(start.Attachments) == 0 {
 			return "", nil
 		}
 		input = &pb.SendInputCommand{Text: start.InitialPrompt, Attachments: start.Attachments}
-	}
-	if err := r.ctx.Err(); err != nil {
-		return "", err
 	}
 	if a := c.GetAnswerInteraction(); a != nil {
 		return "", r.h.Answer(r.ctx, a.ProviderRequestId, a.Answer)
@@ -345,7 +358,9 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	if p.Home == "" {
 		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
 	}
-	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort, NativeID: c.ResumeNativeId}
+	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
+		NativeID: c.ResumeNativeId, Incarnation: c.Incarnation, BaseWorkerSeq: c.BaseWorkerSeq,
+		OnStart: func(pid int) error { return os.WriteFile(r.journal, []byte(strconv.Itoa(pid)), 0600) }}
 	err := os.MkdirAll(r.dir, 0700)
 	if err == nil && c.CreateWorktree {
 		cfg.CWD, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId)
@@ -353,28 +368,23 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	if err == nil {
 		r.h, err = w.open(r.ctx, cfg)
 	}
+	w.mu.Lock()
 	if r.ctx.Err() != nil {
-		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session ended"}
+		err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session ended"}
+	} else if err == nil {
+		r.published = true
 	}
+	w.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	journal := filepath.Join(w.root, "pgids", c.SessionId)
-	if err := os.WriteFile(journal, []byte(strconv.Itoa(r.h.PID())), 0600); err != nil {
-		return err
-	}
-	r.published.Store(true)
-	w.wg.Go(func() {
-		<-r.h.Done()
-		_ = os.Remove(journal)
-		r.cancel()
-	})
+	w.wg.Go(func() { <-r.h.Done(); r.cancel() })
 	r.eventsDone = make(chan struct{})
 	w.wg.Go(func() {
 		defer close(r.eventsDone)
 		for batch := r.h.NextEvents(); batch != nil; batch = r.h.NextEvents() {
 			for part := range slices.Chunk(batch, 64) {
-				w.deliver(ctx, part)
+				w.deliver(ctx, r, part)
 			}
 		}
 	})

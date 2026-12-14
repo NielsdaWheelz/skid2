@@ -224,7 +224,7 @@ func addTool[I, O any, P interface {
 func newMCP(h *hub.Hub) http.Handler {
 	s := mcp.NewServer(&mcp.Implementation{Name: "skid", Version: "1"}, nil)
 	addTool(s, "spawn_session", "start a session on a host using its profile", h.StartSession, "host_id", "profile_key", "cwd")
-	addTool(s, "send_message", "send text or attachments to a session", h.SendMessage, "session_id")
+	addTool(s, "send_message", "send text or attachments, waking an ended or failed session in place if it has a native id", h.SendMessage, "session_id")
 	addTool(s, "list_sessions", "list sessions, hosts and available profiles", h.GetSnapshot)
 	addTool(s, "get_events", "read session event history", h.GetEvents, "session_id")
 	addTool(s, "answer_interaction", "answer a pending interaction", func(ctx context.Context, a *connect.Request[AnswerInput]) (*connect.Response[pb.AnswerInteractionResponse], error) {

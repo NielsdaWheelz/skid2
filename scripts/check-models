@@ -52,5 +52,10 @@ check WorkerReconnect stale-boot CurrentWorkerOnly
 check WorkerReconnect skip-reap NoDualNativeWriter
 check WorkerReconnect forget-opening NoDualNativeWriter
 check WorkerReconnect skip-stop-wait NoDualNativeWriter
-check WorkerReconnect forget-tombstone NoZombieAfterStop
+check WorkerReconnect split-start NoZombieAfterStop
 check WorkerReconnect split-close NoChildSpawnUnderClosingParent
+check WorkerReconnect wake-under-close NoChildSpawnUnderClosingParent
+check WorkerReconnect stale-receipt CurrentRunOnly
+check WorkerReconnect stale-exit CurrentRunOnly
+check WorkerReconnect stale-ack CurrentRunOnly
+check WorkerReconnect last-only NoDualNativeWriter

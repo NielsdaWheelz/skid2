@@ -14,6 +14,15 @@ struct FeedHelpersTests {
         }
     }
 
+    @Test func sendEligibility() {
+        for phase: Skid_V1_SessionPhase in [.starting, .idle, .working, .awaitingInteraction, .closing, .ended, .failed] {
+            var s = session("s", phase)
+            #expect(s.canSendMessage == [.idle, .working, .awaitingInteraction].contains(phase))
+            s.nativeID = "thread"
+            #expect(s.canSendMessage == (phase != .starting && phase != .closing))
+        }
+    }
+
     @Test func motionlessTree() throws {
         var sessions = [
             session("p", .working, born: 1), session("r", .idle, born: 1, updated: 99),
@@ -106,6 +115,20 @@ struct FeedHelpersTests {
         guard case .work(let pending) = live.last?.content else { Issue.record("expected pending run"); return }
         #expect(pending.isRunning)
         #expect(pending.summary == "3 steps · running Edit b")
+    }
+
+    @Test func exitBreaksUnfinishedTurnAndInteraction() throws {
+        let items = buildFeedItems(events: [
+            event(1, .turnLifecycle(.with { $0.started = true })),
+            event(2, .interactionOpened(.with { $0.providerRequestID = "q"; $0.question = .init() })),
+            event(3, .sessionExited(.with { $0.reason = "disconnected" })),
+            event(4, .interactionResolved(.with { $0.providerRequestID = "q"; $0.disposition = .cancelled })),
+            event(5, .turnLifecycle(.init())),
+        ])
+        try #require(items.map(\.id) == [2, 3, 4])
+        guard case .receipt("question") = items[0].content, case .receipt("cancelled") = items[2].content else {
+            Issue.record("a later run changed an earlier request"); return
+        }
     }
 
     @Test func thoughtOnlySummary() {

@@ -136,6 +136,17 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	if host.HostId != "lab" || len(host.Profiles) != 1 || host.Profiles[0].Key != "agy" {
 		t.Fatalf("unexpected worker %v", host)
 	}
+	// The fake provider exits at startup. Only --all should list the failed session.
+	start := command("--unix", socket, "start", "--host", "lab", "--profile", "agy", "--cwd", dir, "--title", "dormant")
+	start.Env = append(start.Env, "SKID_SESSION_ID=")
+	if err := start.Run(); err == nil || len(snapshot().Sessions) != 0 {
+		t.Fatal("failed session still active")
+	}
+	var all pb.GetSnapshotResponse
+	if err := protojson.Unmarshal(run("ls", "--all"), &all); err != nil || len(all.Sessions) != 1 ||
+		all.Sessions[0].Title != "dormant" || all.Sessions[0].Phase != pb.SessionPhase_SESSION_PHASE_FAILED {
+		t.Fatal(&all, err)
+	}
 	if err := protojson.Unmarshal(run("quota"), new(pb.GetQuotaResponse)); err != nil {
 		t.Fatal(err)
 	}
