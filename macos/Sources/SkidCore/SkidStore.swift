@@ -29,6 +29,7 @@ public struct SkidNotice: Sendable, Equatable {
     public private(set) var latestSeq: Int64 = 0
     public private(set) var selectedSessionID: String?
     public private(set) var selectedInitialReadSeq: Int64?
+    public private(set) var eventsVersion: UInt64 = 0
     public private(set) var selectedEvents: [Skid_V1_SessionEvent] = []
     public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
     public private(set) var isLoadingHistory = false
@@ -42,6 +43,7 @@ public struct SkidNotice: Sendable, Equatable {
     }
 
     @ObservationIgnored public var onNotice: (@MainActor (SkidNotice) -> Void)?
+    @ObservationIgnored public var onSessionsChanged: (@MainActor ([String: Skid_V1_Session]) -> Void)?
     @ObservationIgnored private let pageSize: UInt32
     @ObservationIgnored private let endedLimit: UInt32
     @ObservationIgnored private let reconnectDelay: Duration
@@ -129,6 +131,7 @@ public struct SkidNotice: Sendable, Equatable {
                                 selectSession(nil)
                             }
                         }
+                        onSessionsChanged?(sessions)
                     case .hostUpdated(let host): hosts[host.hostID] = host
                     case .quotaUpdated(let quota):
                         quotas.removeAll { $0.profileKey == quota.profileKey }
@@ -140,6 +143,7 @@ public struct SkidNotice: Sendable, Equatable {
                             if session.phase == .ended || session.phase == .failed { selectedPartials.removeAll() }
                             if session.unread { markReadIfNeeded() }
                         }
+                        onSessionsChanged?(sessions)
                     case .readUpdated(let read):
                         if var session = sessions[read.sessionID] {
                             session.readSeq = read.readSeq
@@ -199,6 +203,7 @@ public struct SkidNotice: Sendable, Equatable {
         selectionGen &+= 1
         historyTask?.cancel()
         markReadTask?.cancel()
+        eventsVersion &+= 1
         selectedEvents = []
         selectedPartials = [:]
         oldestLoadedComplete = false
@@ -252,6 +257,7 @@ public struct SkidNotice: Sendable, Equatable {
 
     private func mergeSelectedEvents(_ incoming: [Skid_V1_SessionEvent]) {
         guard let first = incoming.first, let last = incoming.last else { return }
+        eventsVersion &+= 1
         if first.seq > (selectedEvents.last?.seq ?? 0) {
             selectedEvents.append(contentsOf: incoming)
         } else if let oldest = selectedEvents.first, last.seq < oldest.seq {

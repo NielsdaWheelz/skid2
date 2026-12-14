@@ -12,7 +12,9 @@ struct FeedView: View {
                     Divider()
                 }
                 if let id = store.selectedSessionID {
-                    TranscriptView(store: store, sessionID: id).id(id)
+                    let events = store.selectedEvents
+                    TranscriptView(model: model, store: store, sessionID: id, events: events,
+                                   items: buildFeedItems(events: events)).id(id)
                 } else {
                     Text("select a session").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -30,66 +32,140 @@ struct FeedView: View {
 }
 
 private struct TranscriptView: View {
-    private struct ScrollState: Equatable {
-        let nearBottom: Bool
-        let height: CGFloat
-        let maxY: CGFloat
-    }
-
+    let model: AppModel
     let store: SkidStore
     let sessionID: String
+    let events: [Skid_V1_SessionEvent]
+    let items: [FeedItem]
     @ViewState private var visibleLimit = 300
     @ViewState private var isNearBottom = true
+    @ViewState private var expandedWorkRuns: Set<Int64> = []
+    @ViewState private var expandedSteps: Set<Int64> = []
+    @ViewState private var isFindPresented = false
+    @ViewState private var findQuery = ""
+    @ViewState private var scrollTrigger = 0
+    @ViewState private var results: [SearchMatch] = []
+    @ViewState private var searchedQuery = ""
+    @ViewState private var activeIndex = 0
+    @FocusState private var findFocused: Bool
+
+    private var activeMatch: SearchMatch? {
+        searchedQuery == findQuery && results.indices.contains(activeIndex) ? results[activeIndex] : nil
+    }
+
+    private func move(_ delta: Int) {
+        guard activeMatch != nil else { return }
+        activeIndex = (activeIndex + delta + results.count) % results.count
+        scrollTrigger += 1
+    }
+
+    private func dismissFind() {
+        isFindPresented = false
+        findQuery = ""
+    }
+
+    private var findBar: some View {
+        let count = results.isEmpty ? "0 matches" : "\(activeIndex + 1) of \(results.count)"
+        return HStack {
+            TextField("find in session", text: $findQuery).textFieldStyle(.roundedBorder)
+                .focused($findFocused).onAppear { findFocused = true }.onSubmit { move(1) }
+            Text(searchedQuery == findQuery ? count : "…")
+                .monospacedDigit().foregroundStyle(.secondary)
+            Group {
+                Button("‹") { move(-1) }.accessibilityLabel("previous match")
+                Button("›") { move(1) }.accessibilityLabel("next match")
+            }.disabled(activeMatch == nil)
+            Button("×", action: dismissFind).accessibilityLabel("close find")
+        }.controlSize(.small).padding(6)
+    }
 
     var body: some View {
-        let events = store.selectedEvents
-        let items = buildFeedItems(events: events)
+        let query = findQuery
+        VStack(spacing: 0) {
+            if isFindPresented { findBar; Divider() }
+            ScrollViewReader { proxy in transcript(proxy: proxy) }
+        }
+        .onChange(of: model.findCommand.id) {
+            if let delta = model.findCommand.delta { move(delta) }
+            else {
+                isFindPresented = true
+                findFocused = true
+            }
+        }
+        .task(id: query.isEmpty ? "" : "\(query)\0\(store.eventsVersion)") {
+            let hits: [SearchMatch] = query.isEmpty ? [] : await findMatches(in: items, query: query)
+            guard !Task.isCancelled, query == findQuery else { return }
+            let previous = activeMatch
+            activeIndex = previous.flatMap { hits.firstIndex(of: $0) } ?? 0
+            results = hits
+            searchedQuery = query
+            if hits.indices.contains(activeIndex), hits[activeIndex] != previous { scrollTrigger += 1 }
+        }
+        .onExitCommand(perform: isFindPresented ? { dismissFind() } : nil)
+    }
+
+    private func transcript(proxy: ScrollViewProxy) -> some View {
+        let query = findQuery
+        let match = activeMatch
         let visible = items.suffix(visibleLimit)
         let unreadID = store.selectedInitialReadSeq.flatMap { seq -> Int64? in
             guard (events.first?.seq ?? .max) <= seq || !store.isLoadingHistory else { return nil }
             return items.first { $0.id > seq }?.id
         }
         let turn = events.last { if case .turnLifecycle = $0.payload { true } else { false } }
-        ScrollViewReader { proxy in
-            let followTail = { if isNearBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if store.isLoadingHistory { Text("loading earlier messages…").font(.caption).foregroundStyle(.secondary) }
-                    if items.count > visibleLimit {
-                        Button("show earlier") { visibleLimit += 300 }.buttonStyle(.plain).foregroundStyle(.secondary)
-                    }
-                    ForEach(visible) { item in
+        let followTail = { if isNearBottom && query.isEmpty { proxy.scrollTo("bottom", anchor: .bottom) } }
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                if store.isLoadingHistory { Text("loading earlier messages…").font(.caption).foregroundStyle(.secondary) }
+                if items.count > visibleLimit {
+                    Button("show earlier") { visibleLimit += 300 }.buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+                ForEach(visible) { item in
+                    VStack(alignment: .leading, spacing: 12) {
                         if item.id == unreadID {
                             HStack {
                                 Rectangle().frame(height: 1)
                                 Text("new since you were here").fixedSize()
                                 Rectangle().frame(height: 1)
                             }
-                                .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(.secondary)
                         }
-                        FeedRow(item: item, store: store)
-                    }
-                    LiveTailView(store: store, sessionID: sessionID, startMs: turn?.turnLifecycle.started == true ? turn?.tsUnixMs : nil,
-                                 followTail: followTail)
-                    Color.clear.frame(height: 1).id("bottom")
+                        FeedRow(item: item, store: store, query: query, active: match?.itemID == item.id ? match : nil,
+                                expandedWorkRuns: $expandedWorkRuns, expandedSteps: $expandedSteps)
+                    }.id(item.id)
                 }
-                .font(.system(size: 14)).frame(maxWidth: 680, alignment: .leading)
-                .padding().frame(maxWidth: .infinity)
+                LiveTailView(store: store, sessionID: sessionID, startMs: turn?.turnLifecycle.started == true ? turn?.tsUnixMs : nil,
+                             followTail: followTail)
+                Color.clear.frame(height: 1).id("bottom")
             }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(.top, for: .sizeChanges)
-            .onScrollGeometryChange(for: ScrollState.self) { g in
-                ScrollState(nearBottom: g.contentSize.height - g.visibleRect.maxY <= 24,
-                            height: g.contentSize.height, maxY: g.visibleRect.maxY)
-            } action: { old, new in
-                if new.nearBottom {
-                    if !isNearBottom { isNearBottom = true }
-                } else if new.height <= old.height || new.maxY < old.maxY - 1 {
-                    if isNearBottom { isNearBottom = false }
-                }
-                if isNearBottom && new.height > old.height { proxy.scrollTo("bottom", anchor: .bottom) }
+            .font(.system(size: 14)).frame(maxWidth: 680, alignment: .leading)
+            .padding().frame(maxWidth: .infinity)
+        }
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .defaultScrollAnchor(.top, for: .sizeChanges)
+        .onScrollGeometryChange(for: ScrollGeometry.self, of: { $0 }) { old, new in
+            let grew = new.contentSize.height > old.contentSize.height
+            if new.contentSize.height - new.visibleRect.maxY <= 24 { isNearBottom = true }
+            else if !grew || new.visibleRect.maxY < old.visibleRect.maxY - 1 { isNearBottom = false }
+            if grew { followTail() }
+        }
+        .onChange(of: events.last?.seq) { followTail() }
+        .task(id: scrollTrigger) {
+            guard let hit = match else { return }
+            if let first = visible.first, hit.itemID < first.id, let index = items.firstIndex(where: { $0.id == hit.itemID }) {
+                visibleLimit = items.count - index
             }
-            .onChange(of: events.last?.seq) { followTail() }
+            if hit.workRowID != nil { expandedWorkRuns.insert(hit.itemID) }
+            if let step = hit.stepID { expandedSteps.insert(step) }
+            await Task.yield()
+            guard !Task.isCancelled, activeMatch == hit else { return }
+            proxy.scrollTo(hit.itemID, anchor: .center)
+            // Materialize the lazy parent before addressing a row in its disclosure.
+            if let target = hit.workRowID {
+                await Task.yield()
+                guard !Task.isCancelled, activeMatch == hit else { return }
+                proxy.scrollTo(target, anchor: .center)
+            }
         }
     }
 }
@@ -97,14 +173,34 @@ private struct TranscriptView: View {
 private struct FeedRow: View {
     let item: FeedItem
     let store: SkidStore
+    let query: String
+    let active: SearchMatch?
+    @Binding var expandedWorkRuns: Set<Int64>
+    @Binding var expandedSteps: Set<Int64>
+
+    private func highlight(_ source: AttributedString, _ key: String) -> Text {
+        guard !query.isEmpty else { return Text(source) }
+        var attr = source
+        var start = attr.startIndex
+        var occurrence = 0
+        while start < attr.endIndex, let hit = attr[start...].range(of: query, options: .caseInsensitive), !hit.isEmpty {
+            let selected = active?.segmentKey == key && active?.occurrence == occurrence
+            attr[hit].backgroundColor = Color.accentColor.opacity(selected ? 0.35 : 0.16)
+            start = hit.upperBound
+            occurrence += 1
+        }
+        return Text(attr)
+    }
+
+    private func plain(_ text: String, _ key: String = "body") -> Text {
+        if query.isEmpty { return Text(verbatim: text) }
+        return highlight(AttributedString(text), key)
+    }
+
     var body: some View {
-        if case .turnFooter = item.content, item.elapsedSeconds == nil {
-            EmptyView()
-        } else {
-            VStack(alignment: .leading, spacing: 4) {
-                content
-                if let seconds = item.elapsedSeconds { Text(formatElapsed(seconds: seconds)).font(.caption).foregroundStyle(.secondary) }
-            }
+        VStack(alignment: .leading, spacing: 4) {
+            content
+            if let seconds = item.elapsedSeconds { Text(formatElapsed(seconds: seconds)).font(.caption).foregroundStyle(.secondary) }
         }
     }
 
@@ -112,10 +208,12 @@ private struct FeedRow: View {
         switch item.content {
         case .message(let message):
             let body = VStack(alignment: .leading, spacing: 4) {
-                if !message.text.isEmpty { Text(verbatim: message.text) }
+                if !message.text.isEmpty {
+                    if message.role == .assistant { assistantText(message.text) }
+                    else { plain(message.text) }
+                }
                 if !message.attachments.isEmpty {
-                    Text(verbatim: message.attachments.map(\.filename).joined(separator: " · "))
-                        .font(.caption).foregroundStyle(.secondary)
+                    plain(message.attachmentLabel, "att").font(.caption).foregroundStyle(.secondary)
                 }
             }.textSelection(.enabled)
             if message.role == .user {
@@ -124,37 +222,63 @@ private struct FeedRow: View {
                 body.foregroundStyle(message.role == .assistant ? .primary : .secondary)
             }
         case .work(let run):
-            DisclosureGroup {
+            DisclosureGroup(isExpanded: $expandedWorkRuns[contains: run.id]) {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(run.thoughts.enumerated()), id: \.offset) { _, thought in
-                        Text(verbatim: thought).italic().textSelection(.enabled)
+                    ForEach(Array(run.thoughts.enumerated()), id: \.offset) { index, thought in
+                        plain(thought, "t\(index)").italic().textSelection(.enabled).id("t\(run.id).\(index)")
                     }
                     ForEach(run.steps) { step in
-                        DisclosureGroup {
+                        let key = "s\(step.id)"
+                        DisclosureGroup(isExpanded: $expandedSteps[contains: step.id]) {
                             VStack(alignment: .leading, spacing: 4) {
-                                if !step.inputJSON.isEmpty { Text("input"); Text(verbatim: step.inputJSON) }
-                                if !step.outputJSON.isEmpty { Text("output"); Text(verbatim: step.outputJSON) }
+                                if !step.inputJSON.isEmpty { Text("input"); plain(step.inputJSON, key + ".in") }
+                                if !step.outputJSON.isEmpty { Text("output"); plain(step.outputJSON, key + ".out") }
                             }.textSelection(.enabled)
                         } label: {
-                            Text(step.label + (step.status == .failed ? " · failed" : "")).lineLimit(1)
-                        }
+                            plain(step.displayLabel, key + ".label").lineLimit(query.isEmpty ? 1 : nil)
+                        }.id(key)
                     }
                 }.font(.system(size: 12, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading)
             } label: {
                 Text(run.summary).lineLimit(1)
             }.tint(.secondary).foregroundStyle(.secondary)
         case .childReport(let ref):
-            let label = "\(ref.title.isEmpty ? ref.sessionID : ref.title) · \(ref.phase == .failed ? "failed" : "ended")"
+            let label = plain(ref.displayLabel)
             if store.sessions[ref.sessionID] != nil {
-                Button(label) { store.selectSession(ref.sessionID) }.buttonStyle(.link).tint(.primary)
-            } else { Text(label).foregroundStyle(.secondary) }
-        case .receipt(let text): Text(verbatim: text).lineLimit(1).font(.caption).foregroundStyle(.secondary)
-        case .error(let text): Text(verbatim: text).foregroundStyle(.red).textSelection(.enabled)
+                Button { store.selectSession(ref.sessionID) } label: { label }.buttonStyle(.link).tint(.primary)
+            } else { label.foregroundStyle(.secondary) }
+        case .receipt(let text): plain(text).lineLimit(query.isEmpty ? 1 : nil).font(.caption).foregroundStyle(.secondary)
+        case .error(let text): plain(text).foregroundStyle(.red).textSelection(.enabled)
         case .exit(let exit):
-            Text(exit.ok ? "ended" : (exit.reason.isEmpty ? "failed" : "failed · \(exit.reason)"))
-                .font(.caption).foregroundStyle(exit.ok ? Color.secondary : .red)
+            plain(exit.displayLabel).font(.caption).foregroundStyle(exit.ok ? Color.secondary : .red)
         case .turnFooter: EmptyView()
         }
+    }
+
+    private func assistantText(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(parseMarkdownBlocks(text).enumerated()), id: \.offset) { index, block in
+                let label = highlight(block.rendered, "b\(index)")
+                switch block.kind {
+                case .heading(let level): label.font(.system(size: CGFloat(23 - level), weight: .semibold))
+                case .paragraph: label
+                case .listItem(let marker): HStack(alignment: .firstTextBaseline) { Text(marker); label }
+                case .quote:
+                    label.padding(.leading, 9).foregroundStyle(.secondary)
+                        .overlay(alignment: .leading) { Rectangle().fill(.quaternary).frame(width: 2) }
+                case .code:
+                    ScrollView(.horizontal) { label.font(.system(size: 12, design: .monospaced)).padding(8) }
+                        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+                }
+            }
+        }
+    }
+}
+
+private extension Set {
+    subscript(contains member: Element) -> Bool {
+        get { contains(member) }
+        set { if newValue { insert(member) } else { remove(member) } }
     }
 }
 

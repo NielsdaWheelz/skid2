@@ -113,6 +113,8 @@ public struct ToolStep: Identifiable, Sendable {
         [toolName.isEmpty ? "tool" : toolName, summary].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
+    public var displayLabel: String { label + (status == .failed ? " · failed" : "") }
+
     fileprivate mutating func update(_ tool: Skid_V1_ToolCallEvent) {
         if toolName.isEmpty { toolName = tool.toolName }
         if summary.isEmpty { summary = tool.summary }
@@ -156,18 +158,13 @@ public struct ChildReportRef: Sendable {
     public let title: String
     public let phase: Skid_V1_SessionPhase
 
+    public var displayLabel: String { "\(title.isEmpty ? sessionID : title) · \(phase == .failed ? "failed" : "ended")" }
+
     fileprivate init?(_ text: String) {
-        guard text.hasPrefix("session "), let open = text.range(of: " ("),
-              let close = text.range(of: ") ", options: .backwards),
-              open.lowerBound > text.index(text.startIndex, offsetBy: 8), open.upperBound <= close.lowerBound else { return nil }
-        sessionID = String(text[..<open.lowerBound].dropFirst(8))
-        guard !sessionID.contains(where: \.isWhitespace) else { return nil }
-        title = String(text[open.upperBound..<close.lowerBound])
-        switch text[close.upperBound...] {
-        case "failed": phase = .failed
-        case "ended": phase = .ended
-        default: return nil
-        }
+        guard let match = text.wholeMatch(of: /session (\S+) \(([\s\S]*)\) (failed|ended)/) else { return nil }
+        sessionID = String(match.1)
+        title = String(match.2)
+        phase = match.3 == "failed" ? .failed : .ended
     }
 }
 

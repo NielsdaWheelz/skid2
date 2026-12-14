@@ -11,8 +11,11 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     var localEditorTemplate: String { didSet { UserDefaults.standard.set(localEditorTemplate, forKey: "localEditorTemplate") } }
     var remoteEditorTemplate: String { didSet { UserDefaults.standard.set(remoteEditorTemplate, forKey: "remoteEditorTemplate") } }
     private(set) var store: SkidStore?
+    let notifications = NotificationController()
     @ObservationIgnored private var runTask: Task<Void, Never>?
     var isQuickSearchPresented = false
+    private(set) var findCommand: (id: Int, delta: Int?) = (0, nil)
+    func requestFind(move delta: Int? = nil) { findCommand = (findCommand.id + 1, delta) }
     var showInspector = false
     var showSettled = false
     var expandedFinishedParents: Set<String> = []
@@ -30,23 +33,28 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     }
 
     func connect(urlString: String, save: Bool = true) {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed, encodingInvalidCharacters: false),
-              ["http", "https"].contains(url.scheme?.lowercased()), let host = url.host, !host.isEmpty else {
+        guard let url = httpURL(urlString) else {
             invalidURL = true
             return
         }
         disconnect()
-        hubURL = trimmed
+        hubURL = url.absoluteString
         invalidURL = false
         if save { UserDefaults.standard.set(hubURL, forKey: "hubURL") }
         let store = SkidStore(client: SkidClient(baseURL: url))
         store.isForeground = NSApplication.shared.isActive
         self.store = store
+        store.onNotice = { [weak self, weak store] notice in
+            guard let self, let store, self.store === store else { return }
+            self.notifications.post(notice: notice, store: store)
+        }
+        store.onSessionsChanged = notifications.syncSessions
         runTask = Task { await store.run() }
     }
 
     func disconnect() {
+        store?.onSessionsChanged = nil
+        notifications.clear()
         runTask?.cancel()
         runTask = nil
         store = nil
@@ -87,13 +95,17 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
     func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
-    func applicationDidFinishLaunching(_ notification: Notification) { NSApp.activate(ignoringOtherApps: true) }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        model.notifications.start(model: model)
+        NSApp.activate()
+    }
     func applicationDidBecomeActive(_ notification: Notification) { model.store?.isForeground = true }
     func applicationDidResignActive(_ notification: Notification) { model.store?.isForeground = false }
     func applicationWillTerminate(_ notification: Notification) { model.disconnect() }
 }
 
 @main struct SkidApp: App {
+    @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     var body: some Scene {
         @Bindable var model = delegate.model
@@ -103,6 +115,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
             } detail: {
                 FeedView(model: model)
             }
+            .onAppear { model.notifications.openMainWindow = { [openWindow] in openWindow(id: "main") } }
             .inspector(isPresented: $model.showInspector) { InspectorPlaceholderView(model: model) }
             .sheet(isPresented: $model.isQuickSearchPresented) { QuickSearchView(model: model) }
         }
@@ -110,20 +123,32 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         .commands {
             SidebarCommands()
             InspectorCommands()
-            CommandMenu("Skid") {
-                Button("Next Attention") { model.jumpNextAttention() }.keyboardShortcut("j")
-                Button("Find Session…") { model.isQuickSearchPresented = true }.keyboardShortcut("k")
-                Divider()
-                Button("Next Session") { model.stepSession(delta: 1) }.keyboardShortcut("]", modifiers: [.shift, .command])
-                Button("Previous Session") { model.stepSession(delta: -1) }.keyboardShortcut("[", modifiers: [.shift, .command])
-                Divider()
-                Button("Parent Session") { model.jumpParent() }.keyboardShortcut(.upArrow, modifiers: [.option, .command])
-                Button("First Child") { model.jumpFirstChild() }.keyboardShortcut(.downArrow, modifiers: [.option, .command])
-                Button("Previous Sibling") { model.jumpSibling(delta: -1) }.keyboardShortcut(.leftArrow, modifiers: [.option, .command])
-                Button("Next Sibling") { model.jumpSibling(delta: 1) }.keyboardShortcut(.rightArrow, modifiers: [.option, .command])
-            }
+            SkidCommands(model: model)
         }
         Settings { SettingsView(model: model) }
+    }
+}
+
+private struct SkidCommands: Commands {
+    let model: AppModel
+    var body: some Commands {
+        CommandMenu("Skid") {
+            Button("Next Attention") { model.jumpNextAttention() }.keyboardShortcut("j")
+            Button("Find Session…") { model.isQuickSearchPresented = true }.keyboardShortcut("k")
+            Group {
+                Button("Find in Session…") { model.requestFind() }.keyboardShortcut("f")
+                Button("Find Next") { model.requestFind(move: 1) }.keyboardShortcut("g")
+                Button("Find Previous") { model.requestFind(move: -1) }.keyboardShortcut("g", modifiers: [.shift, .command])
+            }.disabled(model.isQuickSearchPresented || model.store?.selectedSessionID == nil)
+            Divider()
+            Button("Next Session") { model.stepSession(delta: 1) }.keyboardShortcut("]", modifiers: [.shift, .command])
+            Button("Previous Session") { model.stepSession(delta: -1) }.keyboardShortcut("[", modifiers: [.shift, .command])
+            Divider()
+            Button("Parent Session") { model.jumpParent() }.keyboardShortcut(.upArrow, modifiers: [.option, .command])
+            Button("First Child") { model.jumpFirstChild() }.keyboardShortcut(.downArrow, modifiers: [.option, .command])
+            Button("Previous Sibling") { model.jumpSibling(delta: -1) }.keyboardShortcut(.leftArrow, modifiers: [.option, .command])
+            Button("Next Sibling") { model.jumpSibling(delta: 1) }.keyboardShortcut(.rightArrow, modifiers: [.option, .command])
+        }
     }
 }
 

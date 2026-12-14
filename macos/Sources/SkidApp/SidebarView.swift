@@ -43,7 +43,94 @@ struct SidebarView: View {
             .onChange(of: tree.settledRootSessions.first { $0.sessionID == store?.selectedSessionID }?.sessionID, initial: true) {
                 if $1 != nil { model.showSettled = true }
             }
+            if let store {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    HostsRow(hosts: store.hosts.values.sorted { $0.hostID < $1.hostID })
+                    if !store.quotas.isEmpty {
+                        TimelineView(.everyMinute) { clock in
+                            ForEach(store.quotas, id: \.profileKey) { quota in
+                                QuotaRow(quota: quota, nowMs: Int64(clock.date.timeIntervalSince1970 * 1_000))
+                            }
+                        }
+                    }
+                }.font(.caption).padding(.horizontal, 14).padding(.vertical, 8)
+            }
         }
+    }
+}
+
+private struct HostsRow: View {
+    let hosts: [Skid_V1_HostInfo]
+    @ViewState private var showing = false
+    var body: some View {
+        Button { showing = true } label: {
+            Text(hosts.isEmpty ? "no hosts" : hosts.map { $0.hostID + ($0.online ? "" : " (offline)") }.joined(separator: " · "))
+                .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+        }.buttonStyle(.plain).foregroundStyle(.secondary).popover(isPresented: $showing) {
+            ViewThatFits(in: .vertical) {
+                details
+                ScrollView { details }.frame(height: 400)
+            }.frame(width: 280).frame(maxHeight: 400)
+        }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if hosts.isEmpty { Text("no hosts") }
+            ForEach(hosts, id: \.hostID) { host in
+                HStack { Text(host.hostID).bold(); Spacer(); Text(host.online ? "online" : "offline") }
+                ForEach(host.profiles, id: \.key) { profile in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(profile.label.isEmpty ? profile.key : profile.label)
+                        if !profile.unavailableReason.isEmpty { Text(profile.unavailableReason).foregroundStyle(.secondary) }
+                    }.padding(.leading, 8)
+                }
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading).padding()
+    }
+}
+
+private struct QuotaRow: View {
+    let quota: Skid_V1_ProfileQuota
+    let nowMs: Int64
+    @ViewState private var showing = false
+    var body: some View {
+        let tightest = quota.tightest
+        Button { showing = true } label: {
+            reading(quota.displayLabel, meter: tightest, showRefill: tightest?.tone != .neutral)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).popover(isPresented: $showing) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(quota.displayLabel).bold()
+                if tightest == nil { Text("usage unavailable").foregroundStyle(.secondary) }
+                ForEach(quota.meters, id: \.id) { meter in
+                    reading(meterTitle(meter), meter: meter, showRefill: true)
+                    if meter.hasUsablePercent { Text("usable balance reflects the 2×7d cap").foregroundStyle(.secondary) }
+                }
+                if let url = httpURL(quota.manageURL) { Link("manage ↗", destination: url) }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding().frame(width: 260)
+        }
+    }
+
+    private func reading(_ label: String, meter: Skid_V1_QuotaMeter?, showRefill: Bool) -> some View {
+        let color: Color = switch meter?.tone ?? .neutral {
+        case .neutral: .secondary
+        case .low: .primary
+        case .empty: .red
+        }
+        return HStack(spacing: 4) {
+            Text(label)
+            Spacer(minLength: 0)
+            if let percent = meter?.percent {
+                ProgressView(value: min(100, max(0, percent)), total: 100).progressViewStyle(.linear)
+                    .controlSize(.mini).tint(color).frame(width: 32).accessibilityHidden(true)
+            }
+            Text(meter?.value ?? "usage unavailable").monospacedDigit().fixedSize()
+            if showRefill, case .atUnixMs(let ms) = meter?.refill.kind, ms > nowMs {
+                Text(formatRefill(unixMs: ms, nowMs: nowMs)).fixedSize()
+            }
+        }.lineLimit(1).foregroundStyle(color)
     }
 }
 
