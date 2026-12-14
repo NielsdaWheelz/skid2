@@ -22,6 +22,15 @@ scripts/gen-proto "$tmp"
 diff -ru gen "$tmp/gen"
 echo 'protobuf lint and generated files ok'
 
+if [ "$(uname -s)" = Darwin ]; then
+    for tool in protoc-gen-swift swift; do
+        command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
+    done
+    buf generate --template macos/buf.gen.yaml --output "$tmp"
+    diff -ru macos/Sources/SkidCore/Gen "$tmp/macos/Sources/SkidCore/Gen"
+    SKID_SWIFT_WIRE=1 go test -race -count=1 -run TestSwiftWire ./internal/server
+fi
+
 sqlite3 -bail :memory: < internal/store/schema.sql > /dev/null
 # Seed valid rows before trying invalid updates.
 sqlite3 -bail "$tmp/schema.db" > /dev/null <<'SQL'
@@ -77,3 +86,4 @@ loc = sum(packages.values())
 print(f'production go loc: {loc} / 3500')
 raise SystemExit(loc > 3500)
 PY
+python3 scripts/swift-loc.py

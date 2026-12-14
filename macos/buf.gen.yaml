@@ -1,0 +1,7 @@
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-swift
+    out: macos/Sources/SkidCore/Gen
+    opt:
+      - Visibility=Public
