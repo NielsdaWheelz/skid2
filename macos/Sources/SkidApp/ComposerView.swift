@@ -134,6 +134,15 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var noteTask: Task<Void, Never>?
 
+    func selectModel(_ model: Skid_V1_ModelInfo?, keeping effort: String = "") {
+        stagedModel = model?.id ?? ""
+        stagedEffort = model?.preferredEffort(keeping: effort) ?? ""
+    }
+
+    func overrides(in profile: Skid_V1_ProfileInfo?, current: String = "", currentEffort: String = "") -> (model: String, effort: String) {
+        modelOverrides(in: profile, current: current, currentEffort: currentEffort, model: stagedModel, effort: stagedEffort)
+    }
+
     var uploads: [Skid_V1_AttachmentUpload] {
         attachments.map { file in .with { $0.filename = file.filename; $0.mimeType = file.mimeType; $0.data = file.data } }
     }
@@ -175,7 +184,7 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
                 try await operation()
                 text = ""
                 attachments.removeAll()
-                if clearSettings { stagedModel = ""; stagedEffort = "" }
+                if clearSettings { selectModel(nil) }
             } catch { failure = describe(error) }
         }
     }
@@ -206,32 +215,30 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
 }
 
 struct ModelEffortMenus: View {
+    let profile: Skid_V1_ProfileInfo?
+    let currentModel: String
+    let currentEffort: String
     let draft: SessionDraft
-    let provider: Skid_V1_Provider
-    let store: SkidStore
-    var editingSession = false
-    @ViewState private var custom = ""
-    @ViewState private var enteringCustom = false
+
     var body: some View {
-        let emptyLabel = editingSession ? "keep current" : "default"
-        let models = Set(store.sessions.values.lazy.filter { $0.provider == provider }.map(\.model)).subtracting(["", "default"])
+        let models = profile?.models ?? []
+        let staged = draft.overrides(in: profile, current: currentModel, currentEffort: currentEffort)
+        let model = staged.model.isEmpty ? currentModel : staged.model
+        let effort = staged.model.isEmpty && staged.effort.isEmpty ? currentEffort : staged.effort
+        let efforts = profile?.model(model)?.efforts ?? []
+        let placeholder = profile?.unavailableReason.isEmpty == false ? "models unavailable" : "loading models…"
         HStack {
-            Menu(draft.stagedModel.isEmpty ? "model" : draft.stagedModel) {
-                Button(emptyLabel) { draft.stagedModel = "" }
-                if editingSession && provider == .claude { Button("default") { draft.stagedModel = "default" } }
-                ForEach(models.sorted(), id: \.self) { model in Button(model) { draft.stagedModel = model } }
-                Button("custom…") { custom = draft.stagedModel; enteringCustom = true }
-            }
-            Menu(draft.stagedEffort.isEmpty ? "effort" : draft.stagedEffort) {
-                Button(emptyLabel) { draft.stagedEffort = "" }
-                ForEach(["low", "medium", "high", "xhigh", "max"], id: \.self) { effort in Button(effort) { draft.stagedEffort = effort } }
-            }
+            Menu(model.isEmpty ? (models.isEmpty ? placeholder : "model") : model) {
+                ForEach(models, id: \.id) { choice in
+                    Button(choice.label.isEmpty ? choice.id : choice.label) { draft.selectModel(choice, keeping: effort) }
+                }
+            }.disabled(models.isEmpty)
+            Menu(effort.isEmpty ? "effort" : effort) {
+                ForEach(efforts, id: \.self) { choice in
+                    Button(choice) { (draft.stagedModel, draft.stagedEffort) = (staged.model, choice) }
+                }
+            }.disabled(efforts.isEmpty)
         }.fixedSize().controlSize(.small).disabled(draft.inFlight)
-        .alert("custom model", isPresented: $enteringCustom) {
-            TextField("model", text: $custom)
-            Button("cancel", role: .cancel) {}
-            Button("use model") { draft.stagedModel = custom.trimmingCharacters(in: .whitespacesAndNewlines) }
-        }
     }
 }
 
@@ -249,6 +256,9 @@ struct ComposerBar: View {
     let store: SkidStore
     let session: Skid_V1_Session
     private var draft: SessionDraft { model.draft(for: session.sessionID) }
+    private var profile: Skid_V1_ProfileInfo? {
+        store.hosts[session.hostID]?.profiles.first { $0.key == session.profileKey && $0.provider == session.provider }
+    }
     private var canChangeSettings: Bool { session.provider == .claude || !session.hasActiveTurn }
     private var canSubmit: Bool {
         draft.canDeliver && session.canSendMessage && store.hosts[session.hostID]?.online == true
@@ -270,7 +280,7 @@ struct ComposerBar: View {
                     Text("wait for idle turn to change model/effort").font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
-                    ModelEffortMenus(draft: draft, provider: session.provider, store: store, editingSession: true)
+                    ModelEffortMenus(profile: profile, currentModel: session.model, currentEffort: session.effort, draft: draft)
                         .disabled(!canChangeSettings || session.phase == .closing)
                     Spacer()
                     if session.hasActiveTurn { Button("stop") { model.control(.cancel, session) } }
@@ -283,11 +293,11 @@ struct ComposerBar: View {
 
     private func submit() {
         guard canSubmit, model.store === store, store.selectedSessionID == session.sessionID,
-              store.sessions[session.sessionID]?.phase == session.phase else { return }
+              let live = store.sessions[session.sessionID], live.phase == session.phase else { return }
         let draft = draft
         let request = Skid_V1_SendMessageRequest.with {
             $0.sessionID = session.sessionID; $0.text = draft.text; $0.attachments = draft.uploads
-            if canChangeSettings { $0.model = draft.stagedModel; $0.effort = draft.stagedEffort }
+            if canChangeSettings { ($0.model, $0.effort) = draft.overrides(in: profile, current: live.model, currentEffort: live.effort) }
         }
         draft.deliver(clearSettings: canChangeSettings) {
             _ = try await store.client.sendMessage(request)

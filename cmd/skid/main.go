@@ -208,6 +208,9 @@ func parseProfiles(in []profileConfig) ([]driver.Profile, error) {
 			return nil, homeErr
 		}
 		home, err := filepath.Abs(cmp.Or(home, filepath.Join(base, [...]string{"", ".codex", ".claude", ""}[pv])))
+		if err == nil && strings.ContainsRune(p.Binary, filepath.Separator) {
+			p.Binary, err = filepath.Abs(p.Binary)
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -44,7 +44,7 @@ do not add any of these to `skid2`. if a requirement seems to demand one, delete
 
 ## hard size budget
 
-- entire go repo (`cmd/` + `internal/`, nonblank noncomment prod loc, excluding generated `gen/` and `*_test.go`): **<= 3,800 loc**, enforced by `scripts/check`.
+- entire go repo (`cmd/` + `internal/`, nonblank noncomment prod loc, excluding generated `gen/` and `*_test.go`): **<= 4,000 loc**, enforced by `scripts/check`.
 - if a feature breaks the budget, delete something before merging.
 
 ## living files

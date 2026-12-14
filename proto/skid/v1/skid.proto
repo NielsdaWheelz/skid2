@@ -32,6 +32,7 @@ service SkidService {
 
 service WorkerService {
   rpc OpenCommandStream(OpenCommandStreamRequest) returns (stream OpenCommandStreamResponse);
+  rpc UpdateProfiles(UpdateProfilesRequest) returns (UpdateProfilesResponse);
   rpc ReportEvents(ReportEventsRequest) returns (ReportEventsResponse);
   rpc ReportCommandResult(ReportCommandResultRequest) returns (ReportCommandResultResponse);
 }
@@ -178,6 +179,15 @@ message ProfileInfo {
   string label = 2;
   Provider provider = 3;
   string unavailable_reason = 5;
+  repeated ModelInfo models = 6;
+}
+
+message ModelInfo {
+  string id = 1;
+  string label = 2;
+  repeated string efforts = 3;
+  bool is_default = 4;
+  string default_effort = 5;
 }
 
 message Interaction {
@@ -539,7 +549,17 @@ message OpenCommandStreamRequest {
   reserved 5;
   reserved "live_session_ids";
   repeated LiveRun live_runs = 6;
+  int64 catalog_revision = 7;
 }
+
+message UpdateProfilesRequest {
+  string host_id = 1;
+  string worker_boot_id = 2;
+  int64 catalog_revision = 3;
+  repeated ProfileInfo profiles = 4;
+}
+
+message UpdateProfilesResponse {}
 
 message OpenCommandStreamResponse {
   WorkerCommand command = 1;

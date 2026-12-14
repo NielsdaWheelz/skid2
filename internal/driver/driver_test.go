@@ -16,6 +16,7 @@ import (
 	"time"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func fake(t *testing.T, provider pb.Provider, script string) Profile {
@@ -250,9 +251,24 @@ def control(expected):
     assert req["type"] == "control_request" and req["request"] == expected, req
     send({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"success"}})
 control({"subtype":"initialize"})
-for changes in [[], [{"subtype":"set_model","model":"sonnet"},{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}], [], [{"subtype":"set_model","model":None}]]:
-    for change in changes:
-        control(change)
+req = recv()
+assert req["request"] == {"subtype":"set_model","model":"sonnet"}, req
+send({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"error","error":"rejected"}})
+control({"subtype":"set_model","model":"sonnet"})
+req = recv()
+assert req["request"] == {"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}, req
+send({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"error","error":"effort rejected"}})
+for ops in [
+    [{"subtype":"set_model","model":"opus"},{"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}],
+    [],
+    [{"subtype":"set_model","model":"sonnet"},{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}],
+    [],
+    [{"subtype":"set_model","model":"haiku"},{"subtype":"apply_flag_settings","settings":{"effortLevel":None}}],
+    [{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}],
+    [{"subtype":"set_model","model":"next"},{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}],
+]:
+    for expected in ops:
+        control(expected)
     req = recv()
     assert req["type"] == "user"
     send({"type":"result","subtype":"success","result":"ok"})
@@ -266,7 +282,17 @@ sys.stdin.read()
 	defer func() { _ = h.Close(ctx) }()
 	next := eventReader(t, h)
 	next()
-	for _, m := range []TurnInput{{Text: "first"}, {Text: "switch", Model: "sonnet", Effort: "low"}, {Text: "same", Model: "sonnet", Effort: "low"}, {Text: "reset", Model: "default"}} {
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "rejected", Model: "sonnet", Effort: "low"}); err == nil {
+		t.Fatal("sent despite rejected model")
+	}
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "half-rejected", Model: "sonnet", Effort: "low"}); err == nil {
+		t.Fatal("sent despite rejected effort")
+	}
+	for _, m := range []TurnInput{
+		{Text: "resync-omitted"}, {Text: "steady"},
+		{Text: "switch", Model: "sonnet", Effort: "low"}, {Text: "same", Model: "sonnet"},
+		{Text: "clear", Model: "haiku"}, {Text: "set", Effort: "low"}, {Text: "keep", Model: "next", Effort: "low"},
+	} {
 		id, err := h.SendTurn(ctx, m)
 		if err != nil {
 			t.Fatal(err)
@@ -685,7 +711,7 @@ while expected:
     next(o for o in options if o["id"] == params["configId"])["currentValue"] = params["value"]
     reply(req, {"configOptions":options})
 update("session_info_update",title="configured")
-for changes in [[("which-model","new"),("depth","low")],[("which-model","newer"),("depth","high")],[]]:
+for changes in [[("which-model","new"),("depth","low")],[("which-model","newer"),("depth","high")],[],[("which-model","simple")],[("depth","high")]]:
     for key,value in changes:
         req = expect("session/set_config_option")
         assert req["params"] == {"sessionId":"stock","configId":key,"value":value}
@@ -711,7 +737,10 @@ reply(expect("session/close"),{})
 			if e := next(); e.GetTitleUpdated().GetTitle() != "configured" {
 				t.Fatal(e)
 			}
-			for _, m := range []TurnInput{{Text: "first", Model: "new", Effort: "low"}, {Text: "second", Model: "newer", Effort: "high"}, {Text: "unchanged", Model: "newer", Effort: "high"}} {
+			for _, m := range []TurnInput{
+				{Text: "first", Model: "new", Effort: "low"}, {Text: "second", Model: "newer", Effort: "high"},
+				{Text: "unchanged", Model: "newer", Effort: "high"}, {Text: "clear", Model: "simple"}, {Text: "restore", Effort: "high"},
+			} {
 				id, err := h.SendTurn(ctx, m)
 				if err != nil {
 					t.Fatal(err)
@@ -942,6 +971,29 @@ sys.stdin.read()
 		t.Fatal(e)
 	}
 
+}
+
+func TestCodexSwitchClearsEffort(t *testing.T) {
+	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
+reply(expect("thread/start"), {"thread":{"id":"t"}})
+for turn in ["switch", "inherit"]:
+    req = expect("turn/start")
+    assert req["params"]["model"] == "simple" and "effort" not in req["params"]
+    send({"method":"turn/completed","params":{"turn":{"id":turn}}})
+    reply(req, {"turn":{"id":turn}})
+sys.stdin.read()
+`)
+	ctx := testCtx(t)
+	h, err := Open(ctx, StartConfig{Profile: p, Model: "chosen", Effort: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close(ctx) }()
+	for _, input := range []TurnInput{{Text: "switch", Model: "simple"}, {Text: "inherit"}} {
+		if id, err := h.SendTurn(ctx, input); err != nil || id != input.Text {
+			t.Fatal(id, err)
+		}
+	}
 }
 
 func TestCodexResumeError(t *testing.T) {
@@ -1195,15 +1247,118 @@ sys.stdin.read()
 	}
 }
 
+func TestListModels(t *testing.T) {
+	for _, tc := range []struct {
+		provider pb.Provider
+		script   string
+		want     []*pb.ModelInfo
+	}{
+		{pb.Provider_PROVIDER_CODEX, codexFakeInit + `
+login = expect("account/read")
+assert login["params"] == {"refreshToken":False}
+reply(login, {"account":{"type":"chatgpt"}})
+page = expect("model/list")
+assert page["params"] == {"includeHidden":False,"limit":100}
+reply(page, {"nextCursor":"more", "data":[
+    {"id":"secret","hidden":True},
+    {"id":"preset","model":"actual","displayName":"Actual","isDefault":True,"defaultReasoningEffort":"medium",
+     "supportedReasoningEfforts":[{"reasoningEffort":"low"},{},{"reasoningEffort":"medium"},{"reasoningEffort":"low"}]}
+]})
+page = expect("model/list")
+assert page["params"] == {"includeHidden":False,"limit":100,"cursor":"more"}
+reply(page, {"data":[{"id":"fallback","model":""},{"id":"actual"},{}]})
+sys.stdin.read()
+`, []*pb.ModelInfo{
+			{Id: "actual", Label: "Actual", Efforts: []string{"low", "medium"}, DefaultEffort: "medium", IsDefault: true},
+			{Id: "fallback", Label: "fallback"},
+		}},
+		{pb.Provider_PROVIDER_CLAUDE, `
+assert sorted(sys.argv[1:]) == sorted("--print --no-session-persistence --input-format stream-json --output-format stream-json --verbose".split())
+req = recv()
+assert req["request"] == {"subtype":"initialize"}
+rows = [
+    {"value":"haiku","displayName":"Haiku","supportsEffort":False,"supportedEffortLevels":["high"]},
+    {"value":"opus","displayName":"Opus","resolvedModel":"opus-v1","supportsEffort":True,"supportedEffortLevels":["low","","max","low"]},
+    {"value":"default","resolvedModel":"opus-v1","supportedEffortLevels":["high"]},
+    {"value":"custom"},{"value":"opus"},{"value":""},{"value":"claude-opus-v1"},
+]
+send({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"success","response":{"account":{"tokenSource":"oauth"},"models":rows}}})
+sys.stdin.read()
+`, []*pb.ModelInfo{
+			{Id: "haiku", Label: "Haiku"},
+			{Id: "opus", Label: "Opus", Efforts: []string{"low", "max"}, IsDefault: true},
+			{Id: "custom", Label: "custom"},
+		}},
+		{pb.Provider_PROVIDER_CLAUDE, `
+data = {"account":{"email":"test@example.org"},"models":[{"value":"default","resolvedModel":"claude-v1"},{"value":"claude-v1"}]}
+send({"type":"control_response","response":{"request_id":recv()["request_id"],"subtype":"success","response":data}})
+sys.stdin.read()
+`, []*pb.ModelInfo{
+			{Id: "claude-v1", Label: "claude-v1", IsDefault: true},
+		}},
+		{pb.Provider_PROVIDER_AGY, `
+assert sys.argv[1:] == ["models"]
+print("z-persistent\tZ (Persistent)\tmetadata\r")
+print("a-max\tA Max\t")
+print("plain\t")
+print("\tmissing id")
+print("z-Low\tZ (LOW)")
+print("b-high\tB (Low)")
+print("z-max\tZ (Max)")
+print("z-low\tZ (Low)")
+`, []*pb.ModelInfo{
+			{Id: "z", Label: "Z", Efforts: []string{"low", "max", "persistent"}},
+			{Id: "a-max", Label: "A Max"},
+			{Id: "plain", Label: "plain"},
+			{Id: "b-high", Label: "B (Low)"},
+		}},
+	} {
+		t.Run(tc.provider.String(), func(t *testing.T) {
+			const checkDir = "import tempfile\nassert os.path.samefile(os.getcwd(),tempfile.gettempdir())\n"
+			got, err := ListModels(testCtx(t), fake(t, tc.provider, checkDir+tc.script))
+			if err != nil || !proto.Equal(&pb.ProfileInfo{Models: got}, &pb.ProfileInfo{Models: tc.want}) {
+				t.Fatalf("models = %v, %v; want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestListModelsSignedOut(t *testing.T) {
+	for _, tc := range []struct {
+		provider pb.Provider
+		script   string
+	}{
+		{pb.Provider_PROVIDER_CODEX, codexFakeInit + `reply(expect("account/read"), {"account":None})`},
+		{pb.Provider_PROVIDER_CLAUDE, `
+data = {"account":{"tokenSource":"none","email":"cached@example.org"},"models":[{"value":"sonnet"}]}
+send({"type":"control_response","response":{"request_id":recv()["request_id"],"subtype":"success","response":data}})
+`},
+		{pb.Provider_PROVIDER_CLAUDE, `
+data = {"models":[{"value":"sonnet"}]}
+send({"type":"control_response","response":{"request_id":recv()["request_id"],"subtype":"success","response":data}})
+`},
+		{pb.Provider_PROVIDER_AGY, `print("Open this URL", flush=True)`},
+		{pb.Provider_PROVIDER_AGY, `print("Open the following link", file=sys.stderr, flush=True)`},
+	} {
+		t.Run(tc.provider.String(), func(t *testing.T) {
+			got, err := ListModels(testCtx(t), fake(t, tc.provider, tc.script+"\nsys.stdin.read()"))
+			if len(got) != 0 || ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
 func TestUnknownProvider(t *testing.T) {
 	for _, invalid := range []pb.Provider{-1, 0, 12345} {
 		p := Profile{Provider: invalid}
 		h, openErr := Open(t.Context(), StartConfig{Profile: p})
 		q, quotaErr := ReadQuota(t.Context(), p)
-		if h != nil || q != nil {
+		models, modelErr := ListModels(t.Context(), p)
+		if h != nil || q != nil || models != nil {
 			t.Fatalf("unexpected handle or quota for %v", invalid)
 		}
-		for _, err := range []error{openErr, quotaErr} {
+		for _, err := range []error{openErr, quotaErr, modelErr} {
 			var refusal *RefusalError
 			if !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
 				t.Fatalf("provider %d = %v", invalid, err)

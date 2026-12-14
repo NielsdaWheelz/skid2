@@ -3,6 +3,28 @@ import UniformTypeIdentifiers
 
 public enum ActionKind: Sendable { case start, send, answer, rename, cancel, close }
 
+public extension Skid_V1_ProfileInfo {
+    var defaultModel: Skid_V1_ModelInfo? { models.first(where: \.isDefault) ?? models.first }
+    func model(_ id: String) -> Skid_V1_ModelInfo? { models.first { $0.id == id } }
+}
+
+public extension Skid_V1_ModelInfo {
+    func preferredEffort(keeping effort: String = "") -> String {
+        if efforts.contains(effort) { return effort }
+        let defaults = defaultEffort.isEmpty ? ["high", "medium"] : [defaultEffort]
+        return defaults.first(where: efforts.contains) ?? efforts.first ?? ""
+    }
+}
+
+public func modelOverrides(in profile: Skid_V1_ProfileInfo?, current: String, currentEffort: String = "",
+                           model: String, effort: String) -> (model: String, effort: String) {
+    if let target = profile?.model(model) { return (model, target.preferredEffort(keeping: effort)) }
+    guard let target = profile?.model(current) else { return ("", "") }
+    if model.isEmpty && target.efforts.contains(effort) { return ("", effort) }
+    if !currentEffort.isEmpty && !target.efforts.contains(currentEffort) { return ("", target.preferredEffort()) }
+    return ("", "")
+}
+
 public struct ActionFailure: LocalizedError, Equatable, Sendable {
     public let message: String
     public var errorDescription: String? { message }

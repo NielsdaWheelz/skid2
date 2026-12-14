@@ -90,8 +90,38 @@ func ErrorCode(err error) pb.RefusalCode {
 	return pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
 }
 
-func Open(ctx context.Context, c StartConfig) (RunHandle, error) {
-	return spawn(ctx, c, true)
+func Open(ctx context.Context, c StartConfig) (RunHandle, error) { return spawn(ctx, c, true) }
+
+func (p Profile) probeConfig() StartConfig { return StartConfig{Profile: p, CWD: os.TempDir()} }
+
+func withProbe[T any](read func(context.Context, *run) (T, error)) func(context.Context, Profile) (T, error) {
+	return func(ctx context.Context, p Profile) (data T, err error) {
+		handle, err := spawn(ctx, p.probeConfig(), false)
+		if err != nil {
+			return data, err
+		}
+		r := handle.(*run)
+		defer r.stop()
+		return read(ctx, r)
+	}
+}
+
+func addEffort(m *pb.ModelInfo, effort string) {
+	if effort != "" && !slices.Contains(m.Efforts, effort) {
+		m.Efforts = append(m.Efforts, effort)
+	}
+}
+
+// ListModels discovers a profile's advertised choices without opening a conversation.
+func ListModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	models, err := implementation(p.Provider, withProbe(codexModels), withProbe(claudeModels), agyModels)(ctx, p)
+	if err == nil && len(models) == 0 {
+		return nil, errors.New("provider returned no models")
+	}
+	return models, err
 }
 
 func (r *run) SendTurn(ctx context.Context, m TurnInput) (string, error) {
@@ -230,6 +260,7 @@ type run struct {
 	tools      map[string][2]string
 	queued     []string // pb.Provider_PROVIDER_CLAUDE user UUIDs awaiting a model turn.
 	lastText   string
+	desync     bool
 	cmd        *exec.Cmd
 	done, read chan struct{}
 	life       context.Context
@@ -259,14 +290,18 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	case pb.Provider_PROVIDER_CODEX:
 		argv = []string{"app-server", "--listen", "stdio://"}
 	case pb.Provider_PROVIDER_CLAUDE:
+		argv = strings.Fields("--print --input-format stream-json --output-format stream-json --verbose")
+		if !session {
+			argv = append(argv, "--no-session-persistence")
+			break
+		}
 		identityFlag := "--resume=" + c.NativeID
 		if c.NativeID == "" {
 			c.NativeID = uuid.NewString()
 			identityFlag = "--session-id=" + c.NativeID
 		}
-		argv = append(strings.Fields("--print --input-format stream-json --output-format stream-json --verbose "+
-			"--include-partial-messages --replay-user-messages --permission-mode bypassPermissions "+
-			"--allow-dangerously-skip-permissions --permission-prompt-tool stdio"), identityFlag)
+		argv = append(argv, "--include-partial-messages", "--replay-user-messages", "--permission-mode", "bypassPermissions",
+			"--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio", identityFlag)
 		for _, opt := range [][2]string{{"--model", c.Model}, {"--effort", c.Effort}} {
 			if opt[1] != "" {
 				argv = append(argv, opt[0], opt[1])
@@ -301,19 +336,17 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 		cmd.Cancel = func() error { _ = in.Close(); return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
 		err = cmd.Start()
 	}
-	if err != nil {
-		halt()
-		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
-	}
-	if c.OnStart != nil {
+	if err == nil && c.OnStart != nil {
 		if err = c.OnStart(cmd.Process.Pid); err != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = out.Close()
 			_ = feed.Close()
 			_ = cmd.Wait()
-			halt()
-			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
 		}
+	}
+	if err != nil {
+		halt()
+		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
 	}
 	r.stdin = json.NewEncoder(in)
 	if c.Worktree {
@@ -347,17 +380,21 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	case pb.Provider_PROVIDER_AGY:
 		caps := object{"elicitation": object{"form": object{}}}
 		_, err = r.call(ctx, "initialize", object{"protocolVersion": 1, "clientCapabilities": caps}, nil)
-	case pb.Provider_PROVIDER_CLAUDE:
-		_, err = r.call(ctx, "initialize", object{}, nil, func(object) error { return r.bind(r.NativeID) })
 	case pb.Provider_PROVIDER_CODEX:
 		optOut := []string{"turn/diff/updated", "item/fileChange/outputDelta", "item/fileChange/patchUpdated"}
 		init := object{"clientInfo": object{"name": "skid", "version": "1"}, "capabilities": object{"experimentalApi": true, "optOutNotificationMethods": optOut}}
 		if _, err = r.call(ctx, "initialize", init, nil); err == nil {
 			err = r.writeFrame(ctx, object{"method": "initialized"})
 		}
+		if err == nil && !session {
+			var login object
+			if login, err = r.call(ctx, "account/read", object{"refreshToken": false}, nil); err == nil && login["account"] == nil {
+				err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "codex requires sign-in"}
+			}
+		}
 	}
-	if open := implementation(b, codexOpen, nil, agyOpen); err == nil && session && open != nil {
-		err = open(ctx, r, c)
+	if err == nil && session {
+		err = implementation(b, codexOpen, claudeOpen, agyOpen)(ctx, r, c)
 	}
 	if err = cmp.Or(context.Cause(ctx), err); err != nil {
 		r.stop()
@@ -727,7 +764,7 @@ func ReadQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 		return nil, err
 	}
 	b := p.Provider
-	meters, err := implementation(b, codexQuota, claudeQuota, agyQuota)(ctx, p)
+	meters, err := implementation(b, withProbe(codexQuota), claudeQuota, agyQuota)(ctx, p)
 	q := &pb.ProfileQuota{ProfileKey: p.Key, Label: p.Label, Provider: b, Meters: meters,
 		ManageUrl: implementation(b, "https://chatgpt.com/codex/settings/usage", "https://claude.ai/settings/usage", ""),
 		State:     pb.QuotaState_QUOTA_STATE_UNAVAILABLE}

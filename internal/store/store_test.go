@@ -193,15 +193,16 @@ func TestSessionTree(t *testing.T) {
 		wantError(t, err, ErrNotFound)
 		check(t, tx.UpdateModelEffort("leaf", "model", "high"))
 		check(t, tx.UpdateModelEffort("leaf", "", "low"))
+		check(t, tx.UpdateModelEffort("leaf", "model", ""))
 		leaf, err = tx.GetSession("leaf")
 		check(t, err)
 		equal(t, leaf.Model, "model")
 		equal(t, leaf.Effort, "low")
-		check(t, tx.UpdateModelEffort("leaf", "default", ""))
+		check(t, tx.UpdateModelEffort("leaf", "next", ""))
 		leaf, err = tx.GetSession("leaf")
 		check(t, err)
-		equal(t, leaf.Model, "")
-		equal(t, leaf.Effort, "low")
+		equal(t, leaf.Model, "next")
+		equal(t, leaf.Effort, "")
 		check(t, tx.checkTree("child", false))
 		check(t, tx.checkTree("leaf", false))
 		wantError(t, tx.checkTree("missing", false), ErrNotFound)
@@ -260,9 +261,9 @@ func TestSessionTree(t *testing.T) {
 func TestReopenSession(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		q := spec("s", "")
-		q.Model = "default"
+		q.Model = "chosen"
 		birth := create(t, tx, q)
-		equal(t, birth.Model, "")
+		equal(t, birth.Model, q.Model)
 		_, err := tx.AppendEvent(&pb.SessionEvent{SessionId: "s", WorkerSeq: 17,
 			Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "thread"}}})
 		check(t, err)

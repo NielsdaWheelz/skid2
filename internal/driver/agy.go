@@ -1,12 +1,14 @@
 package driver
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -103,6 +105,9 @@ func agySetConfig(ctx context.Context, r *run, model, effort string) error {
 		params := object{"sessionId": r.NativeID, "configId": id, "value": value}
 		if _, err := r.call(ctx, "session/set_config_option", params, nil, func(reply object) error {
 			*o.applied = value
+			if category == "model" {
+				*r.options["thought_level"].applied = ""
+			}
 			return r.config(reply)
 		}); err != nil {
 			return err
@@ -277,13 +282,62 @@ func agyStep(path, query string, args ...any) int64 {
 	return -2
 }
 
-func agyQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
-	cmd := command(ctx, StartConfig{Profile: p}, "usage", "--json")
-	out, err := cmd.Output()
+func agyOutput(ctx context.Context, p Profile, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	cmd := command(ctx, p.probeConfig(), args...)
+	var out bytes.Buffer
+	cmd.Stdout = io.MultiWriter(&loginSniffer{ctx, cancel, "\n"}, &out)
+	cmd.Stderr = &loginSniffer{ctx, cancel, "\n"}
+	err := cmd.Run()
 	if cmd.Process != nil {
 		_ = cmd.Cancel()
 	}
-	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+	return out.Bytes(), cmp.Or(context.Cause(ctx), err)
+}
+
+func agyModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
+	out, err := agyOutput(ctx, p, "models")
+	if err != nil {
+		return nil, err
+	}
+	order := strings.Fields("none low medium high xhigh max ultra persistent")
+	byID := map[string]*pb.ModelInfo{}
+	var models []*pb.ModelInfo
+	for line := range strings.Lines(string(out)) {
+		cols := strings.SplitN(strings.TrimRight(line, "\r\n"), "\t", 3)
+		if len(cols) < 2 || strings.TrimSpace(cols[0]) == "" {
+			continue
+		}
+		id, label := strings.TrimSpace(cols[0]), strings.TrimSpace(cols[1])
+		effort := ""
+		// A genuine model name can itself end in "-max".
+		if i := strings.LastIndexByte(id, '-'); i > 0 {
+			e := strings.ToLower(id[i+1:])
+			suffix := " (" + e + ")"
+			if slices.Contains(order, e) && strings.HasSuffix(strings.ToLower(label), suffix) {
+				id, label, effort = id[:i], label[:len(label)-len(suffix)], e
+			}
+		}
+		m := byID[id]
+		if m == nil {
+			m = &pb.ModelInfo{Id: id, Label: cmp.Or(label, id)}
+			byID[id], models = m, append(models, m)
+		}
+		addEffort(m, effort)
+	}
+	for _, m := range models {
+		slices.SortFunc(m.Efforts, func(a, b string) int { return slices.Index(order, a) - slices.Index(order, b) })
+	}
+	return models, nil
+}
+
+func agyQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
+	out, err := agyOutput(ctx, p, "usage", "--json")
+	if err != nil {
 		return nil, err
 	}
 	var frame object

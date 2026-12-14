@@ -174,13 +174,13 @@ func TestWakePreflightAndSettings(t *testing.T) {
 	exit = exitEvent(id, true, "done")
 	exit.Incarnation, exit.WorkerSeq = s.Incarnation, 4
 	p.event(exit)
-	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Text: "reset", Model: "default"})
-	if run := cmd.GetStartRun(); run == nil || run.Model != "" || run.Effort != "high" || p.session(id).Model != "good" {
+	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Text: "switch", Model: "next"})
+	if run := cmd.GetStartRun(); run == nil || run.Model != "next" || run.Effort != "" || p.session(id).Model != "good" {
 		t.Fatal(cmd)
 	}
 	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
-	if err := <-done; err != nil || p.session(id).Model != "" {
-		t.Fatal("failed to clear model", err)
+	if err := <-done; err != nil || p.session(id).Model != "next" || p.session(id).Effort != "" {
+		t.Fatal("failed to switch model and clear effort", err)
 	}
 }
 

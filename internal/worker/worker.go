@@ -23,14 +23,17 @@ import (
 	"github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 )
 
 type worker struct {
 	host, boot, root string
 	open             func(context.Context, driver.StartConfig) (driver.RunHandle, error)
+	probe            func(context.Context, driver.Profile) ([]*pb.ModelInfo, error)
 	client           skidv1connect.WorkerServiceClient
 	profiles         map[string]driver.Profile
-	info             []*pb.ProfileInfo
+	info             []*pb.ProfileInfo // immutable snapshots, replaced under mu
+	catalogRevision  int64
 	wg               sync.WaitGroup
 	mu               sync.Mutex
 	runs             map[string]*session
@@ -59,14 +62,10 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 	if err != nil {
 		return err
 	}
-	w := &worker{client: client, host: host, open: driver.Open, root: filepath.Join(cache, "skid"),
+	w := &worker{client: client, host: host, open: driver.Open, probe: driver.ListModels, root: filepath.Join(cache, "skid"),
 		profiles: map[string]driver.Profile{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
 	for _, p := range profiles {
-		info := &pb.ProfileInfo{Key: p.Key, Label: p.Label, Provider: p.Provider}
-		if _, err := os.Stat(p.Home); err != nil {
-			info.UnavailableReason = err.Error()
-		}
-		w.profiles[p.Key], w.info = p, append(w.info, info)
+		w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
 	}
 	return w.run(ctx)
 }
@@ -74,7 +73,7 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 func (w *worker) registration() *pb.OpenCommandStreamRequest {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	q := &pb.OpenCommandStreamRequest{HostId: w.host, WorkerBootId: w.boot, Profiles: w.info}
+	q := &pb.OpenCommandStreamRequest{HostId: w.host, WorkerBootId: w.boot, Profiles: w.info, CatalogRevision: w.catalogRevision}
 	for id, r := range w.runs {
 		if r.published {
 			select {
@@ -92,18 +91,35 @@ func (w *worker) registration() *pb.OpenCommandStreamRequest {
 
 const initialDelay = 500 * time.Millisecond
 
+func waitFor[T any](ctx context.Context, ready <-chan T) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-ready:
+		return true
+	}
+}
+
 func retry(ctx context.Context, call func(*time.Duration) error) error {
 	for delay := initialDelay; ctx.Err() == nil; delay = min(2*delay, 10*time.Second) {
 		err := call(&delay)
 		if err == nil || slices.Contains([]connect.Code{connect.CodePermissionDenied, connect.CodeInvalidArgument, connect.CodeUnauthenticated}, connect.CodeOf(err)) {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(delay):
-		}
+		waitFor(ctx, time.After(delay))
 	}
 	return ctx.Err()
+}
+
+func post(ctx context.Context, durable bool, send func(context.Context) error) {
+	_ = retry(ctx, func(_ *time.Duration) error {
+		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := send(attempt); durable {
+			return err
+		}
+		return nil
+	})
 }
 
 func (w *worker) run(ctx context.Context) error {
@@ -150,15 +166,29 @@ func (w *worker) run(ctx context.Context) error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-
+	changed := make(chan struct{}, 1)
+	var catalog sync.Once
 	err = retry(ctx, func(delay *time.Duration) error {
-		stream, err := w.client.OpenCommandStream(ctx, connect.NewRequest(w.registration()))
+		reg := w.registration()
+		stream, err := w.client.OpenCommandStream(ctx, connect.NewRequest(reg))
 		if err != nil {
 			return err
 		}
 		for stream.Receive() {
 			*delay = initialDelay
-			w.command(ctx, stream.Msg().Command)
+			if cmd := stream.Msg().Command; cmd != nil {
+				w.command(ctx, cmd)
+			} else { // registration acknowledged
+				catalog.Do(func() { w.wg.Go(func() { w.refreshCatalog(ctx, changed) }) })
+				w.mu.Lock()
+				if w.catalogRevision > reg.CatalogRevision {
+					select {
+					case changed <- struct{}{}:
+					default:
+					}
+				}
+				w.mu.Unlock()
+			}
 		}
 		_ = stream.Close()
 		return cmp.Or(stream.Err(), io.EOF)
@@ -168,18 +198,74 @@ func (w *worker) run(ctx context.Context) error {
 	return err
 }
 
+func profileInfo(p driver.Profile) *pb.ProfileInfo {
+	info := &pb.ProfileInfo{Key: p.Key, Label: p.Label, Provider: p.Provider}
+	if _, err := os.Stat(p.Home); err != nil {
+		info.UnavailableReason = err.Error()
+	}
+	return info
+}
+
+// Probes outlive the stream. Only this goroutine publishes, sampling again on every retry.
+func (w *worker) refreshCatalog(ctx context.Context, changed chan struct{}) {
+	for i, info := range w.info {
+		w.wg.Go(func() { w.refreshProfile(ctx, i, info, changed) })
+	}
+	for waitFor(ctx, changed) {
+		post(ctx, true, func(attempt context.Context) error {
+			w.mu.Lock()
+			select {
+			case <-changed: // included in this snapshot
+			default:
+			}
+			q := &pb.UpdateProfilesRequest{HostId: w.host, WorkerBootId: w.boot, CatalogRevision: w.catalogRevision, Profiles: w.info}
+			w.mu.Unlock()
+			_, err := w.client.UpdateProfiles(attempt, connect.NewRequest(q))
+			return err
+		})
+	}
+}
+
+func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo, changed chan<- struct{}) {
+	p := w.profiles[old.Key]
+	delays := [...]time.Duration{5 * time.Minute, 10 * time.Second, 30 * time.Second, time.Minute}
+	for failures := 0; ctx.Err() == nil; {
+		info := profileInfo(p)
+		var err error
+		if info.UnavailableReason == "" {
+			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
+			info.Models, err = w.probe(attempt, p)
+			cancel()
+		}
+		if err != nil && driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+			info.Models = old.Models
+			failures = min(failures+1, len(delays)-1)
+		} else {
+			failures = 0
+		}
+		if !proto.Equal(old, info) {
+			w.mu.Lock()
+			w.info = slices.Clone(w.info)
+			w.info[i], old = info, info
+			w.catalogRevision++
+			select {
+			case changed <- struct{}{}:
+			default:
+			}
+			w.mu.Unlock()
+		}
+		waitFor(ctx, time.After(delays[failures]))
+	}
+}
+
 // Durable events keep their sequence numbers across reconnects.
 func (w *worker) deliver(ctx context.Context, r *session, events []*pb.SessionEvent) {
 	q := connect.NewRequest(&pb.ReportEventsRequest{HostId: w.host, WorkerBootId: w.boot, Events: events})
-	_ = retry(ctx, func(_ *time.Duration) error {
-		attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
+	durable := slices.ContainsFunc(events, func(e *pb.SessionEvent) bool { return !e.GetMessage().GetPartial() })
+	post(ctx, durable, func(attempt context.Context) error {
 		reply, err := w.client.ReportEvents(attempt, q)
 		if err == nil && slices.Contains(reply.Msg.FencedSessionIds, events[0].SessionId) {
 			r.cancel()
-		}
-		if !slices.ContainsFunc(events, func(e *pb.SessionEvent) bool { return !e.GetMessage().GetPartial() }) {
-			return nil
 		}
 		return err
 	})
@@ -199,14 +285,9 @@ func (w *worker) report(ctx context.Context, key string, turn string, diff *pb.D
 		res.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: turn}
 	}
 	w.wg.Go(func() {
-		_ = retry(ctx, func(_ *time.Duration) error {
-			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
+		post(ctx, strings.HasPrefix(key, "stop:"), func(attempt context.Context) error {
 			_, err := w.client.ReportCommandResult(attempt, connect.NewRequest(res))
-			if strings.HasPrefix(key, "stop:") {
-				return err
-			}
-			return nil
+			return err
 		})
 	})
 }
@@ -344,9 +425,7 @@ func (r *session) execute(c *pb.WorkerCommand) (string, error) {
 
 func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerCommand, wait []<-chan struct{}) error {
 	for _, ch := range wait {
-		select {
-		case <-ch:
-		case <-r.ctx.Done():
+		if !waitFor(r.ctx, ch) {
 			return r.ctx.Err()
 		}
 	}

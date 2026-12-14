@@ -127,6 +127,84 @@ func codeIs(t *testing.T, err error, want pb.RefusalCode) {
 	t.Fatalf("got %v, want %v", err, want)
 }
 
+func catalogProfiles(id string) []*pb.ProfileInfo {
+	return []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CODEX, Models: []*pb.ModelInfo{{Id: id}}}}
+}
+
+func TestCatalogRevision(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	current := func(online bool, model string) *pb.HostInfo {
+		t.Helper()
+		s, err := call(h.GetSnapshot, ctx, &pb.GetSnapshotRequest{})
+		if err != nil || len(s.Hosts) != 1 || s.Hosts[0].Online != online || s.Hosts[0].Profiles[0].Models[0].Id != model {
+			t.Fatalf("expected online=%v model=%s, got %v %v", online, model, s, err)
+		}
+		return s.Hosts[0]
+	}
+	publish := func(rev int64, model string) error {
+		_, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{
+			HostId: "a", WorkerBootId: "1", CatalogRevision: rev, Profiles: catalogProfiles(model),
+		})
+		return err
+	}
+	q := &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", CatalogRevision: 1, Profiles: catalogProfiles("initial")}
+	_, drop := registerWorker(t, h, q)
+	original := current(true, "initial")
+	if err := publish(3, "latest"); err != nil {
+		t.Fatal(err)
+	}
+	latest := current(true, "latest")
+	for _, rev := range []int64{2, 3} {
+		if err := publish(rev, "stale"); err != nil || current(true, "latest") != latest {
+			t.Fatal("stale catalog republished", err)
+		}
+	}
+	drop()
+	current(false, "latest")
+	codeIs(t, publish(4, "offline"), pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE)
+	_, _ = registerWorker(t, h, q)
+	current(true, "latest")
+	if err := publish(2, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	current(true, "latest")
+	registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", Profiles: catalogProfiles("fresh")})
+	codeIs(t, publish(5, "previous boot"), pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED)
+	current(true, "fresh")
+	if !latest.Online || original.Profiles[0].Models[0].Id != "initial" {
+		t.Fatal("mutated published snapshot", original, latest)
+	}
+}
+
+func TestCatalogDuringStartAndSnapshot(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	commands, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", Profiles: catalogProfiles("0")})
+	p := testPeer{h, t, commands, "a", "1"}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for rev := int64(1); rev <= 200; rev++ {
+			_, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{
+				HostId: "a", WorkerBootId: "1", CatalogRevision: rev, Profiles: catalogProfiles(fmt.Sprint(rev)),
+			})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 10 {
+			s, err := call(h.GetSnapshot, ctx, &pb.GetSnapshotRequest{})
+			if err != nil || s.Hosts[0].Profiles[0].Models[0].Id == "" {
+				t.Error(s, err)
+				return
+			}
+		}
+	})
+	p.start(ctx, "during refresh")
+	wg.Wait()
+}
+
 func TestHubWorkerOverHTTP(t *testing.T) {
 	h := newTestHub(t)
 	ctx := t.Context()
@@ -169,7 +247,7 @@ func TestHubWorkerOverHTTP(t *testing.T) {
 		default:
 		}
 		s, e := call(h.GetSnapshot, ctx, &pb.GetSnapshotRequest{})
-		return e == nil && len(s.Hosts) == 1 && s.Hosts[0].Online
+		return e == nil && len(s.Hosts) == 1 && s.Hosts[0].Online && len(s.Hosts[0].Profiles[0].Models) == 1
 	})
 	dir := t.TempDir()
 

@@ -63,6 +63,23 @@ import Testing
     defer { run.cancel() }
     try await waitUntil { store.connection == .connected && store.sessions.count == 2 }
     #expect(store.hosts["laptop"]?.online == true)
+    var profile = try #require(store.hosts["laptop"]?.profiles.first)
+    #expect(profile.models.isEmpty)
+    profile.models = [.with {
+        $0.id = "model-a"
+        $0.label = "Model A"
+        $0.efforts = ["low", "medium"]
+        $0.isDefault = true
+        $0.defaultEffort = "medium"
+    }]
+    let catalog = Skid_V1_UpdateProfilesRequest.with {
+        $0.hostID = "laptop"
+        $0.workerBootID = "boot"
+        $0.catalogRevision = 1
+        $0.profiles = [profile]
+    }
+    try await post("skid.v1.WorkerService/UpdateProfiles", catalog.serializedData())
+    try await waitUntil { store.hosts["laptop"]?.profiles.first == profile }
     #expect(store.latestSeq == 17)
     #expect(store.sessions["a"]?.unread == true)
     #expect(store.sessions["a"]?.readSeq == 0)
@@ -101,6 +118,7 @@ import Testing
     try await report(message(20, "missed", item: "missed"), event(21, .error(.with { $0.message = "missed-error" })))
     try await post("resume")
     try await waitUntil { store.connection == .connected && !store.isLoadingHistory && store.selectedEvents.last?.seq == 21 }
+    #expect(store.hosts["laptop"]?.profiles.first == profile)
     #expect(store.selectedEvents.map(\.seq) == Array(1...15) + Array(18...21))
     #expect(store.selectedEvents.suffix(2).first?.message.text == "missed")
     #expect(store.selectedEvents.last?.error.message == "missed-error")

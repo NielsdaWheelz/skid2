@@ -3,6 +3,55 @@ import Foundation
 import Testing
 
 struct ActionHelpersTests {
+    @Test func concreteModelDefaultsAndEffortTransitions() {
+        var profile = Skid_V1_ProfileInfo()
+        #expect(profile.defaultModel == nil)
+        let simple = Skid_V1_ModelInfo.with { $0.id = "simple" }
+        var deep = Skid_V1_ModelInfo.with {
+            $0.id = "deep"; $0.efforts = ["low", "medium", "high"]; $0.defaultEffort = "medium"; $0.isDefault = true
+        }
+        profile.models = [simple, deep]
+        #expect(profile.defaultModel?.id == "deep")
+        #expect(profile.defaultModel?.preferredEffort() == "medium")
+        #expect(deep.preferredEffort(keeping: "high") == "high")
+        #expect(deep.preferredEffort(keeping: "max") == "medium")
+        #expect(simple.preferredEffort(keeping: "high").isEmpty)
+        deep.isDefault = false
+        deep.defaultEffort = "retired"
+        profile.models = [simple, deep]
+        #expect(profile.defaultModel == simple)
+        #expect(deep.preferredEffort() == "low")
+        deep.defaultEffort = ""
+        #expect(deep.preferredEffort() == "high")
+        deep.efforts = ["none", "medium"]
+        #expect(deep.preferredEffort() == "medium")
+        deep.efforts = ["low", "max"]
+        #expect(deep.preferredEffort() == "low")
+    }
+
+    @Test func modelOverridesUseOnlyCurrentCatalogCapabilities() {
+        var profile = Skid_V1_ProfileInfo()
+        profile.models = [.with { $0.id = "active"; $0.efforts = ["high"] }, .with { $0.id = "simple" }]
+        func overrides(_ current: String, model: String = "") -> (model: String, effort: String) {
+            modelOverrides(in: profile, current: current, model: model, effort: "high")
+        }
+        #expect(profile.model("retired") == nil)
+        #expect(overrides("retired").effort.isEmpty)
+        #expect(overrides("").effort.isEmpty)
+        #expect(overrides("retired", model: "active").effort == "high")
+        #expect(overrides("active").model.isEmpty)
+        #expect(overrides("active").effort == "high")
+        #expect(overrides("active", model: "simple").effort.isEmpty)
+        profile.models[0].efforts = ["low"]
+        #expect(overrides("active").effort.isEmpty)
+        #expect(overrides("", model: "active").effort == "low")
+        #expect(modelOverrides(in: profile, current: "active", currentEffort: "high", model: "", effort: "").effort == "low")
+        #expect(modelOverrides(in: profile, current: "active", currentEffort: "low", model: "", effort: "").effort.isEmpty)
+        #expect(modelOverrides(in: profile, current: "active", currentEffort: "high", model: "simple", effort: "").effort.isEmpty)
+        profile.models = []
+        #expect(overrides("", model: "active").model.isEmpty)
+    }
+
     private func failure(_ error: Error, _ action: ActionKind = .send, host: String = "desk") -> ActionFailure {
         describeError(error, action: action, hostID: host)
     }

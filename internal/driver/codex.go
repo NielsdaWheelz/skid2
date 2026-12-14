@@ -34,7 +34,10 @@ func codexSend(ctx context.Context, r *run, m TurnInput, blocks []object, active
 		result, err := r.call(ctx, "turn/steer", params, nil)
 		return str(result["turnId"]), err
 	}
-	model, effort := cmp.Or(m.Model, r.Model), cmp.Or(m.Effort, r.Effort)
+	model, effort := cmp.Or(m.Model, r.Model), m.Effort
+	if model == r.Model {
+		effort = cmp.Or(effort, r.Effort)
+	}
 	params["model"], params["effort"] = model, effort
 	maps.DeleteFunc(params, func(_ string, v any) bool { return v == "" })
 	// Install the turn ID before the reader observes a subsequent completion.
@@ -46,11 +49,9 @@ func codexSend(ctx context.Context, r *run, m TurnInput, blocks []object, active
 		if id != r.lastCompleted {
 			r.active = id
 		}
+		r.Model, r.Effort = model, effort
 		return nil
 	})
-	if err == nil {
-		r.Model, r.Effort = model, effort
-	}
 	return str(obj(result["turn"])["id"]), err
 }
 
@@ -206,17 +207,38 @@ func codexApproval(r *run, id any, method string, p object) {
 	r.permission(id, prompt, choices, object{"decision": "cancel"})
 }
 
-func codexQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
-	handle, err := spawn(ctx, StartConfig{Profile: p}, false)
-	if err != nil {
-		return nil, err
+func codexModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
+	var models []*pb.ModelInfo
+	seen := map[string]bool{"": true}
+	params := object{"includeHidden": false, "limit": 100}
+	for range 10 {
+		page, err := r.call(ctx, "model/list", params, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, raw := range arr(page["data"]) {
+			row := obj(raw)
+			id := cmp.Or(str(row["model"]), str(row["id"]))
+			if row["hidden"] == true || seen[id] {
+				continue
+			}
+			seen[id] = true
+			m := &pb.ModelInfo{Id: id, Label: cmp.Or(str(row["displayName"]), id), IsDefault: row["isDefault"] == true,
+				DefaultEffort: str(row["defaultReasoningEffort"])}
+			for _, e := range arr(row["supportedReasoningEfforts"]) {
+				addEffort(m, str(obj(e)["reasoningEffort"]))
+			}
+			models = append(models, m)
+		}
+		if str(page["nextCursor"]) == "" {
+			return models, nil
+		}
+		params["cursor"] = page["nextCursor"]
 	}
-	r := handle.(*run)
-	defer r.stop()
-	login, err := r.call(ctx, "account/read", object{"refreshToken": false}, nil)
-	if account, ok := login["account"]; err != nil || (ok && account == nil) {
-		return nil, err
-	}
+	return nil, errors.New("codex model list exceeded 10 pages")
+}
+
+func codexQuota(ctx context.Context, r *run) ([]*pb.QuotaMeter, error) {
 	limits, err := r.call(ctx, "account/rateLimits/read", object{}, nil)
 	if err != nil {
 		return nil, err

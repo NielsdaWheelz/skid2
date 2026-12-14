@@ -67,6 +67,9 @@ const (
 	// WorkerServiceOpenCommandStreamProcedure is the fully-qualified name of the WorkerService's
 	// OpenCommandStream RPC.
 	WorkerServiceOpenCommandStreamProcedure = "/skid.v1.WorkerService/OpenCommandStream"
+	// WorkerServiceUpdateProfilesProcedure is the fully-qualified name of the WorkerService's
+	// UpdateProfiles RPC.
+	WorkerServiceUpdateProfilesProcedure = "/skid.v1.WorkerService/UpdateProfiles"
 	// WorkerServiceReportEventsProcedure is the fully-qualified name of the WorkerService's
 	// ReportEvents RPC.
 	WorkerServiceReportEventsProcedure = "/skid.v1.WorkerService/ReportEvents"
@@ -434,6 +437,7 @@ func (UnimplementedSkidServiceHandler) MarkRead(context.Context, *connect.Reques
 // WorkerServiceClient is a client for the skid.v1.WorkerService service.
 type WorkerServiceClient interface {
 	OpenCommandStream(context.Context, *connect.Request[v1.OpenCommandStreamRequest]) (*connect.ServerStreamForClient[v1.OpenCommandStreamResponse], error)
+	UpdateProfiles(context.Context, *connect.Request[v1.UpdateProfilesRequest]) (*connect.Response[v1.UpdateProfilesResponse], error)
 	ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error)
 	ReportCommandResult(context.Context, *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error)
 }
@@ -455,6 +459,12 @@ func NewWorkerServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(workerServiceMethods.ByName("OpenCommandStream")),
 			connect.WithClientOptions(opts...),
 		),
+		updateProfiles: connect.NewClient[v1.UpdateProfilesRequest, v1.UpdateProfilesResponse](
+			httpClient,
+			baseURL+WorkerServiceUpdateProfilesProcedure,
+			connect.WithSchema(workerServiceMethods.ByName("UpdateProfiles")),
+			connect.WithClientOptions(opts...),
+		),
 		reportEvents: connect.NewClient[v1.ReportEventsRequest, v1.ReportEventsResponse](
 			httpClient,
 			baseURL+WorkerServiceReportEventsProcedure,
@@ -473,6 +483,7 @@ func NewWorkerServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 // workerServiceClient implements WorkerServiceClient.
 type workerServiceClient struct {
 	openCommandStream   *connect.Client[v1.OpenCommandStreamRequest, v1.OpenCommandStreamResponse]
+	updateProfiles      *connect.Client[v1.UpdateProfilesRequest, v1.UpdateProfilesResponse]
 	reportEvents        *connect.Client[v1.ReportEventsRequest, v1.ReportEventsResponse]
 	reportCommandResult *connect.Client[v1.ReportCommandResultRequest, v1.ReportCommandResultResponse]
 }
@@ -480,6 +491,11 @@ type workerServiceClient struct {
 // OpenCommandStream calls skid.v1.WorkerService.OpenCommandStream.
 func (c *workerServiceClient) OpenCommandStream(ctx context.Context, req *connect.Request[v1.OpenCommandStreamRequest]) (*connect.ServerStreamForClient[v1.OpenCommandStreamResponse], error) {
 	return c.openCommandStream.CallServerStream(ctx, req)
+}
+
+// UpdateProfiles calls skid.v1.WorkerService.UpdateProfiles.
+func (c *workerServiceClient) UpdateProfiles(ctx context.Context, req *connect.Request[v1.UpdateProfilesRequest]) (*connect.Response[v1.UpdateProfilesResponse], error) {
+	return c.updateProfiles.CallUnary(ctx, req)
 }
 
 // ReportEvents calls skid.v1.WorkerService.ReportEvents.
@@ -495,6 +511,7 @@ func (c *workerServiceClient) ReportCommandResult(ctx context.Context, req *conn
 // WorkerServiceHandler is an implementation of the skid.v1.WorkerService service.
 type WorkerServiceHandler interface {
 	OpenCommandStream(context.Context, *connect.Request[v1.OpenCommandStreamRequest], *connect.ServerStream[v1.OpenCommandStreamResponse]) error
+	UpdateProfiles(context.Context, *connect.Request[v1.UpdateProfilesRequest]) (*connect.Response[v1.UpdateProfilesResponse], error)
 	ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error)
 	ReportCommandResult(context.Context, *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error)
 }
@@ -510,6 +527,12 @@ func NewWorkerServiceHandler(svc WorkerServiceHandler, opts ...connect.HandlerOp
 		WorkerServiceOpenCommandStreamProcedure,
 		svc.OpenCommandStream,
 		connect.WithSchema(workerServiceMethods.ByName("OpenCommandStream")),
+		connect.WithHandlerOptions(opts...),
+	)
+	workerServiceUpdateProfilesHandler := connect.NewUnaryHandler(
+		WorkerServiceUpdateProfilesProcedure,
+		svc.UpdateProfiles,
+		connect.WithSchema(workerServiceMethods.ByName("UpdateProfiles")),
 		connect.WithHandlerOptions(opts...),
 	)
 	workerServiceReportEventsHandler := connect.NewUnaryHandler(
@@ -528,6 +551,8 @@ func NewWorkerServiceHandler(svc WorkerServiceHandler, opts ...connect.HandlerOp
 		switch r.URL.Path {
 		case WorkerServiceOpenCommandStreamProcedure:
 			workerServiceOpenCommandStreamHandler.ServeHTTP(w, r)
+		case WorkerServiceUpdateProfilesProcedure:
+			workerServiceUpdateProfilesHandler.ServeHTTP(w, r)
 		case WorkerServiceReportEventsProcedure:
 			workerServiceReportEventsHandler.ServeHTTP(w, r)
 		case WorkerServiceReportCommandResultProcedure:
@@ -543,6 +568,10 @@ type UnimplementedWorkerServiceHandler struct{}
 
 func (UnimplementedWorkerServiceHandler) OpenCommandStream(context.Context, *connect.Request[v1.OpenCommandStreamRequest], *connect.ServerStream[v1.OpenCommandStreamResponse]) error {
 	return connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.OpenCommandStream is not implemented"))
+}
+
+func (UnimplementedWorkerServiceHandler) UpdateProfiles(context.Context, *connect.Request[v1.UpdateProfilesRequest]) (*connect.Response[v1.UpdateProfilesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.UpdateProfiles is not implemented"))
 }
 
 func (UnimplementedWorkerServiceHandler) ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error) {

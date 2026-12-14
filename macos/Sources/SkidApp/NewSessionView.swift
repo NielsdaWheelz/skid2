@@ -6,23 +6,17 @@ import SwiftUI
     let draft = SessionDraft()
     private(set) var provider: Skid_V1_Provider?
 
-    func select(in hosts: [String: Skid_V1_HostInfo], hostID: String? = nil, profileKey: String? = nil) {
-        let preferred = hosts[hostID ?? request.hostID]
-        let host = preferred?.online == true ? preferred
-            : hosts.values.filter(\.online).min { $0.hostID < $1.hostID } ?? preferred
+    func selectHost(_ host: Skid_V1_HostInfo?, preferring key: String? = nil) {
+        if request.hostID != host?.hostID { request.cwd = "" }
+        request.hostID = host?.hostID ?? ""
         let available = host?.profiles.filter { $0.unavailableReason.isEmpty } ?? []
-        let nextHostID = host?.hostID ?? ""
-        if request.hostID != nextHostID {
-            request.hostID = nextHostID
-            request.cwd = ""
-            request.profileKey = ""
-        }
-        let profile = available.first { $0.key == (profileKey ?? request.profileKey) } ?? available.first
-        if provider != profile?.provider {
-            provider = profile?.provider
-            (draft.stagedModel, draft.stagedEffort) = ("", "")
-        }
+        selectProfile(available.first { $0.key == key } ?? available.first)
+    }
+
+    func selectProfile(_ profile: Skid_V1_ProfileInfo?) {
         request.profileKey = profile?.key ?? ""
+        provider = profile?.provider
+        draft.selectModel(profile?.defaultModel)
     }
 }
 
@@ -33,31 +27,14 @@ extension AppModel {
         if parentID == nil, newSession != nil { return }
 
         let form = NewSessionForm()
-        form.select(in: store.hosts, hostID: selectedSession?.hostID, profileKey: selectedSession?.profileKey)
+        let preferred = selectedSession.flatMap { store.hosts[$0.hostID] }
+        let host = preferred?.online == true ? preferred
+            : store.hosts.values.filter(\.online).min { $0.hostID < $1.hostID } ?? preferred
+        form.selectHost(host, preferring: selectedSession?.profileKey)
         form.request.parentID = parentID ?? ""
-        if let session = selectedSession {
-            if session.hostID == form.request.hostID { form.request.cwd = session.cwd }
-            if session.provider == form.provider {
-                (form.draft.stagedModel, form.draft.stagedEffort) = (session.model, session.effort)
-            }
-        }
+        if let session = selectedSession, session.hostID == form.request.hostID { form.request.cwd = session.cwd }
         selectSession(nil)
         newSession = form
-    }
-    func start(_ source: Skid_V1_StartSessionRequest, draft: SessionDraft) {
-        guard let store, activeDraft === draft else { return }
-        var request = source
-        if request.model == "default" { request.model = "" }
-        request.initialPrompt = draft.text
-        request.attachments = draft.uploads
-        draft.deliver {
-            let response = try await store.client.startSession(request)
-            guard self.store === store else { return }
-            store.acceptStarted(response.session)
-            if self.activeDraft === draft { self.selectSession(response.session.sessionID) }
-        } failure: { error in
-            describeError(error, action: .start, hostID: request.hostID)
-        }
     }
 }
 
@@ -68,25 +45,40 @@ struct NewSessionView: View {
     private var host: Skid_V1_HostInfo? { store.hosts[form.request.hostID] }
     private var profile: Skid_V1_ProfileInfo? { host?.profiles.first { $0.key == form.request.profileKey } }
     private var canStart: Bool {
-        form.draft.canDeliver && host?.online == true && profile?.unavailableReason == ""
-            && profile?.provider == form.provider
+        guard let profile, profile.unavailableReason.isEmpty, profile.provider == form.provider else { return false }
+        return form.draft.canDeliver && store.connection == .connected && host?.online == true
+            && (profile.models.isEmpty || profile.model(form.draft.stagedModel) != nil)
             && (form.request.parentID.isEmpty || store.sessions[form.request.parentID]?.isOpen == true)
             && !form.request.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         let draft = form.draft
-        let hostSelection = Binding(get: { form.request.hostID }, set: { form.select(in: store.hosts, hostID: $0) })
-        let profileSelection = Binding(get: { form.request.profileKey }, set: { form.select(in: store.hosts, profileKey: $0) })
+        let hostSelection = Binding(get: { form.request.hostID }, set: { id in
+            if id != form.request.hostID, let host = store.hosts[id] { form.selectHost(host) }
+        })
+        let profileSelection = Binding(get: { form.request.profileKey }, set: { key in
+            if key != form.request.profileKey, let profile = host?.profiles.first(where: { $0.key == key }) {
+                form.selectProfile(profile)
+            }
+        })
         VStack(spacing: 0) {
             Form {
                 if !form.request.parentID.isEmpty { Text("child of \(store.sessions[form.request.parentID]?.displayTitle ?? form.request.parentID)") }
                 Picker("host", selection: hostSelection) {
+                    if host == nil {
+                        let id = form.request.hostID
+                        Text(id.isEmpty ? "select host" : id + " · offline").tag(id).disabled(true)
+                    }
                     ForEach(store.hosts.values.sorted { $0.hostID < $1.hostID }, id: \.hostID) { host in
                         Text(host.hostID + (host.online ? "" : " · offline")).tag(host.hostID).disabled(!host.online)
                     }
                 }
                 Picker("profile", selection: profileSelection) {
+                    if profile == nil {
+                        let key = form.request.profileKey
+                        Text(key.isEmpty ? "select profile" : key + " · unavailable").tag(key).disabled(true)
+                    }
                     ForEach(host?.profiles ?? [], id: \.key) { profile in
                         let quota = store.quotas.first { $0.profileKey == profile.key && $0.provider == profile.provider }
                         let balance = quota?.tightest.flatMap { $0.percent == nil ? nil : $0.value + " left" }
@@ -108,7 +100,7 @@ struct NewSessionView: View {
                 Section("initial prompt") {
                     ComposerTextView(draft: draft, text: draft.text, onSubmit: start)
                     attachmentStrip(draft)
-                    ModelEffortMenus(draft: draft, provider: form.provider ?? .unspecified, store: store).id(form.provider)
+                    ModelEffortMenus(profile: profile, currentModel: "", currentEffort: "", draft: draft)
                 }
             }.formStyle(.grouped).disabled(draft.inFlight)
             HStack {
@@ -118,17 +110,25 @@ struct NewSessionView: View {
                 Button("Start", action: start).disabled(!canStart).buttonStyle(.borderedProminent)
             }.padding()
         }
-        .onChange(of: store.hosts, initial: true) { form.select(in: store.hosts) }
+        .onChange(of: profile?.models, initial: true) {
+            draft.selectModel(profile?.model(draft.stagedModel) ?? profile?.defaultModel, keeping: draft.stagedEffort)
+        }
     }
 
     private func start() {
-        guard canStart, model.newSession === form else { return }
+        guard canStart, model.store === store, model.newSession === form else { return }
         let draft = form.draft
         var request = form.request
         request.cwd = request.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         request.manualTitle = sanitizeTitleInput(request.manualTitle)
-        request.model = draft.stagedModel
-        request.effort = draft.stagedEffort
-        model.start(request, draft: draft)
+        (request.model, request.effort) = draft.overrides(in: profile)
+        request.initialPrompt = draft.text
+        request.attachments = draft.uploads
+        draft.deliver {
+            let response = try await store.client.startSession(request)
+            guard model.store === store else { return }
+            store.acceptStarted(response.session)
+            if model.newSession === form { model.selectSession(response.session.sessionID) }
+        } failure: { describeError($0, action: .start, hostID: request.hostID) }
     }
 }

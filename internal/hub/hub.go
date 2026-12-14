@@ -76,11 +76,13 @@ func sanitizeTitle(raw string) string {
 
 type update = pb.SubscribeEventsResponse
 type host struct {
-	info     *pb.HostInfo
-	boot     string
-	commands chan []*pb.WorkerCommand
-	ctx      context.Context
-	cancel   context.CancelFunc
+	// Only the catalog changes during a stream. Both fields are guarded by h.mu.
+	info            *pb.HostInfo
+	catalogRevision int64
+	id, boot        string
+	commands        chan []*pb.WorkerCommand
+	ctx             context.Context
+	cancel          context.CancelFunc
 }
 type owner struct {
 	host        string
@@ -198,7 +200,7 @@ func (h *Hub) broadcast(u *update) {
 	}
 }
 
-func (n *host) online() bool { return n != nil && n.info.Online }
+func (n *host) online() bool { return n != nil && n.commands != nil }
 
 func (n *host) authenticate(boot string) error {
 	if n == nil || n.boot != boot {
@@ -226,14 +228,38 @@ func (n *host) stop(id string, inc int64) {
 		n.push(&pb.WorkerCommand{CommandId: stopID(id, inc), Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: id, Incarnation: inc}}})
 	}
 }
-func (h *Hub) replace(n *host) {
-	id := n.info.HostId
-	if prev := h.hosts[id]; prev.online() {
-		prev.cancel()
+
+// Called under h.mu. Keep the stream identity for outstanding receipts and
+// replace only the immutable snapshot seen by subscribers.
+func (h *Hub) publishHost(n *host, revision int64, profiles []*pb.ProfileInfo) {
+	if prev := h.hosts[n.id]; prev != nil && prev != n {
+		if prev.online() {
+			prev.cancel()
+		}
+		if prev.boot == n.boot && prev.catalogRevision > revision {
+			revision, profiles = prev.catalogRevision, prev.info.Profiles
+		}
 	}
-	h.hosts[id] = n
+	n.catalogRevision = revision
+	n.info = &pb.HostInfo{HostId: n.id, Online: n.online(), Profiles: profiles, LastSeenUnixMs: time.Now().UnixMilli()}
+	h.hosts[n.id] = n
 	h.broadcast(&update{Update: &pb.SubscribeEventsResponse_HostUpdated{HostUpdated: n.info}})
 }
+
+func (h *Hub) UpdateProfiles(_ context.Context, req *connect.Request[pb.UpdateProfilesRequest]) (*connect.Response[pb.UpdateProfilesResponse], error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	q := req.Msg
+	n := h.hosts[q.HostId]
+	if err := n.authenticate(q.WorkerBootId); err != nil {
+		return nil, err
+	}
+	if q.CatalogRevision > n.catalogRevision {
+		h.publishHost(n, q.CatalogRevision, q.Profiles)
+	}
+	return connect.NewResponse(&pb.UpdateProfilesResponse{}), nil
+}
+
 func (h *Hub) OpenCommandStream(ctx context.Context, q *connect.Request[pb.OpenCommandStreamRequest], stream *connect.ServerStream[pb.OpenCommandStreamResponse]) error {
 	return h.openCommandStream(ctx, q.Msg, stream.Send)
 }
@@ -241,7 +267,7 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 	id := q.HostId
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	n := &host{info: &pb.HostInfo{HostId: id, Online: true, Profiles: q.Profiles, LastSeenUnixMs: time.Now().UnixMilli()}, boot: q.WorkerBootId,
+	n := &host{id: id, boot: q.WorkerBootId,
 		commands: make(chan []*pb.WorkerCommand, 1), ctx: ctx, cancel: cancel}
 	err := h.write(ctx, func(c *change) error {
 		if prev := h.node(id); id == "" || n.boot == "" || (prev != nil && prev.boot > n.boot) {
@@ -257,7 +283,7 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 			live[run.SessionId] = max(live[run.SessionId], run.Incarnation)
 		}
 		c.onCommit(func() {
-			h.replace(n)
+			h.publishHost(n, q.CatalogRevision, q.Profiles)
 			n.push(nil) // stream acknowledgement precedes inventory commands
 			for sid, inc := range live {
 				n.stop(sid, inc)
@@ -286,7 +312,7 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.hosts[id] == n {
-			h.replace(&host{boot: n.boot, info: &pb.HostInfo{HostId: id, Profiles: q.Profiles, LastSeenUnixMs: time.Now().UnixMilli()}})
+			h.publishHost(&host{id: id, boot: n.boot}, n.catalogRevision, n.info.Profiles)
 		}
 	}()
 	for {
@@ -437,7 +463,7 @@ func (c *change) publish(id string) error {
 	}
 	c.emit(&update{Update: &pb.SubscribeEventsResponse_SessionUpsert{SessionUpsert: s}})
 	n := c.reconnect
-	if n == nil || n.info.HostId != s.HostId {
+	if n == nil || n.id != s.HostId {
 		n = c.node(s.HostId)
 	}
 	if !n.online() || (s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE && s.Phase != pb.SessionPhase_SESSION_PHASE_WORKING) {
@@ -648,7 +674,7 @@ func (h *Hub) wait(ctx context.Context, w *receipt, timeout time.Duration) (*pb.
 	case res := <-w.result:
 		return res, resultError(res)
 	case <-w.node.ctx.Done():
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, w.node.info.HostId)
+		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, w.node.id)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -688,8 +714,11 @@ func (h *Hub) SendMessage(ctx context.Context, req *connect.Request[pb.SendMessa
 }
 
 func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.StartRunCommand, error) {
+	c.mu.Lock()
+	profiles := n.info.Profiles
+	c.mu.Unlock()
 	var provider pb.Provider
-	for _, p := range n.info.Profiles {
+	for _, p := range profiles {
 		if p.GetKey() == s.ProfileKey && p.GetUnavailableReason() == "" {
 			provider = p.GetProvider()
 			break
@@ -700,9 +729,9 @@ func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, cr
 	}
 	run := &pb.StartRunCommand{SessionId: s.SessionId, Incarnation: s.Incarnation, ProfileKey: s.ProfileKey, Cwd: cmp.Or(s.WorktreePath, s.Cwd),
 		CreateWorktree: create.GetCreateWorktree(), ResumeNativeId: s.NativeId, InitialPrompt: input.Text, Attachments: input.Attachments,
-		Model: cmp.Or(input.Model, s.Model), Effort: cmp.Or(input.Effort, s.Effort)}
-	if run.Model == "default" {
-		run.Model = ""
+		Model: cmp.Or(input.Model, s.Model), Effort: input.Effort}
+	if run.Model == s.Model && run.Effort == "" {
+		run.Effort = s.Effort
 	}
 	c.dirty[s.SessionId] = true
 	if create != nil {

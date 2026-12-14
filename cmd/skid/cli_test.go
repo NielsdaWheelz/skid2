@@ -134,8 +134,12 @@ func TestCLIHardening(t *testing.T) {
 		t.Fatalf("oversized attachment: %v", err)
 	}
 	t.Setenv("CODEX_HOME", dir)
-	profiles, err := parseProfiles([]profileConfig{{Key: "c", Label: "Codex", Provider: "codex"}})
-	if err != nil || len(profiles) != 1 || profiles[0].Provider != pb.Provider_PROVIDER_CODEX {
+	profiles, err := parseProfiles([]profileConfig{
+		{Key: "c", Label: "Codex", Provider: "codex", Binary: "./bin/codex"},
+		{Key: "a", Provider: "agy", Home: dir, Binary: "agy"},
+	})
+	if err != nil || len(profiles) != 2 || profiles[0].Provider != pb.Provider_PROVIDER_CODEX ||
+		!filepath.IsAbs(profiles[0].Binary) || profiles[1].Binary != "agy" {
 		t.Fatalf("parseProfiles: %+v, %v", profiles, err)
 	}
 	if _, err := parseProfiles([]profileConfig{{Key: "bad", Provider: "unknown"}}); err == nil {

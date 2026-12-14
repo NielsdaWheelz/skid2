@@ -24,22 +24,34 @@ func claudeControl(id, subtype string, body object) object {
 	return object{"type": "control_request", "request_id": id, "request": body}
 }
 
-func claudeSend(ctx context.Context, r *run, m TurnInput, blocks []object, _ string) (string, error) {
-	if m.Model != "" && m.Model != r.Model {
-		var model any
-		if m.Model != "default" {
-			model = m.Model
-		}
-		if _, err := r.call(ctx, "set_model", object{"model": model}, nil); err != nil {
-			return "", err
-		}
-		r.Model = m.Model
+func claudeOpen(ctx context.Context, r *run, c StartConfig) error {
+	_, err := r.call(ctx, "initialize", object{}, nil, func(object) error { return r.bind(c.NativeID) })
+	return err
+}
+
+func nullable(s string) any {
+	if s == "" {
+		return nil
 	}
-	if m.Effort != "" && m.Effort != r.Effort {
-		if _, err := r.call(ctx, "apply_flag_settings", object{"settings": object{"effortLevel": m.Effort}}, nil); err != nil {
+	return s
+}
+
+func claudeSend(ctx context.Context, r *run, m TurnInput, blocks []object, _ string) (string, error) {
+	model, effort := cmp.Or(m.Model, r.Model), m.Effort
+	if model == r.Model {
+		effort = cmp.Or(effort, r.Effort)
+	}
+	if model != r.Model || r.desync {
+		if _, err := r.call(ctx, "set_model", object{"model": nullable(model)}, nil); err != nil {
 			return "", err
 		}
-		r.Effort = m.Effort
+		r.desync = true
+	}
+	if r.desync || effort != r.Effort {
+		if _, err := r.call(ctx, "apply_flag_settings", object{"settings": object{"effortLevel": nullable(effort)}}, nil); err != nil {
+			return "", err
+		}
+		r.desync = true
 	}
 	id := uuid.NewString()
 	r.mu.Lock()
@@ -52,6 +64,7 @@ func claudeSend(ctx context.Context, r *run, m TurnInput, blocks []object, _ str
 		r.mu.Unlock()
 		return "", err
 	}
+	r.Model, r.Effort, r.desync = model, effort, false
 	return id, nil
 }
 
@@ -199,6 +212,45 @@ func claudeAsk(r *run, id string, req object) {
 		}
 		return nil, errors.New("invalid claude interaction answer")
 	})
+}
+
+func claudeModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
+	init, err := r.call(ctx, "initialize", object{}, nil)
+	if err != nil {
+		return nil, err
+	}
+	acct := obj(init["account"])
+	if acct["tokenSource"] == "none" || (str(acct["tokenSource"]) == "" && str(acct["email"]) == "") {
+		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "claude requires sign-in"}
+	}
+	rows := arr(init["models"])
+	recommended, aliases := "", false
+	for _, raw := range rows {
+		row := obj(raw)
+		if id := str(row["value"]); id == "default" {
+			recommended = str(row["resolvedModel"])
+		} else if id != "" && !strings.HasPrefix(id, "claude-") {
+			aliases = true
+		}
+	}
+	var models []*pb.ModelInfo
+	seen := map[string]bool{"": true, "default": true}
+	for _, raw := range rows {
+		row := obj(raw)
+		id := str(row["value"])
+		if seen[id] || (aliases && strings.HasPrefix(id, "claude-")) {
+			continue
+		}
+		seen[id] = true
+		m := &pb.ModelInfo{Id: id, Label: cmp.Or(str(row["displayName"]), id), IsDefault: cmp.Or(str(row["resolvedModel"]), id) == recommended}
+		if row["supportsEffort"] != false {
+			for _, e := range arr(row["supportedEffortLevels"]) {
+				addEffort(m, str(e))
+			}
+		}
+		models = append(models, m)
+	}
+	return models, nil
 }
 
 func claudeQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {

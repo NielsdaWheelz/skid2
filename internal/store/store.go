@@ -241,7 +241,7 @@ func (t *Tx) CreateSession(id string, q *pb.StartSessionRequest, provider pb.Pro
 	}
 	return t.exec(`INSERT INTO sessions(id,parent_id,host_id,provider,profile_key,cwd,
 		lifecycle,auto_title,manual_title,model,effort,created_at_ms,updated_at_ms)
-		VALUES (?1,nullif(?2,''),?3,?4,?5,?6,'starting',?7,?8,iif(?9='default','',?9),?10,`+now+","+now+")",
+		VALUES (?1,nullif(?2,''),?3,?4,?5,?6,'starting',?7,?8,?9,?10,`+now+","+now+")",
 		id, q.ParentId, q.HostId, strings.ToLower(strings.TrimPrefix(provider.String(), "PROVIDER_")), q.ProfileKey, q.Cwd,
 		autoTitle, q.ManualTitle, q.Model, q.Effort)
 }
@@ -277,7 +277,8 @@ func (t *Tx) Activate(id string, reconnect bool) (*pb.Session, error) {
 }
 
 func (t *Tx) UpdateModelEffort(id, model, effort string) error {
-	return t.change(`UPDATE sessions SET model=iif(?2='default','',coalesce(nullif(?2,''),model)),effort=coalesce(nullif(?3,''),effort),
+	return t.change(`UPDATE sessions SET model=coalesce(nullif(?2,''),model),
+		effort=iif(?3!='' OR (?2!='' AND ?2!=model),?3,effort),
 		updated_at_ms=`+now+" WHERE id=?1 AND "+openPhase, id, model, effort)
 }
 

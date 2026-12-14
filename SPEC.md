@@ -12,7 +12,7 @@ events have a global sequence for history and a per-session worker sequence for 
 
 ## commands and recovery
 
-start creates a conversation. send delivers input to a live process or wakes a dormant conversation with text or attachments. starting and closing sessions reject sends. wake requires a bound native id and the original online host with an available profile for the same provider. it reuses the worktree or working directory and inherits omitted model and effort settings. a successful receipt commits overrides, with `default` clearing the saved model.
+start creates a conversation. send delivers input to a live process or wakes a dormant conversation with text or attachments. starting and closing sessions reject sends. wake requires a bound native id and the original online host with an available profile for the same provider. it reuses the worktree or working directory. sends inherit the saved model and effort unless overridden. changing the model clears the previous effort unless the request supplies a new one. a successful receipt commits overrides.
 
 creation and wake enqueue the start command and register its waiter together after commit, before releasing the writer lock. the hub then waits outside the transaction. each start carries the initial input, incarnation and maximum durable worker sequence. numbering continues across wakes. the hub checks the incarnation on durable events, partials, command settlement, failure cleanup and stop acknowledgements. interaction ids are opaque to clients. drivers prefix them on wake and keep the original provider id for replies.
 
@@ -24,7 +24,9 @@ a successful receipt records the user message and attachment metadata while that
 
 the workers drive codex app-server, claude stream-json, and agy acp. provider-specific controls, question formats, and quota meters are normalized at the driver boundary. private attachment files live for one run. a request accepts up to eight files totaling twelve mib. diff output is capped at 512 kib.
 
-## clients and quota
+## clients, model discovery and quota
+
+after the first registration acknowledgement, the worker probes each profile independently without sending prompts. each change advances the revision for this worker boot. one publisher sends the latest complete snapshot. reconnects carry the cached snapshot and leave probes running. the hub keeps the latest revision through disconnects. sign-out clears the profile's models. a missing profile directory also disables starts. transient probe failures keep the last known choices.
 
 the local hub socket is mode 0600. remote client and worker requests require a tailscale whois login on the configured allowlist. a browser origin or fetch-site header receives http 403. clients may supply a session id to default the parent of a new session. worker routes reject that header.
 
@@ -34,4 +36,4 @@ the cli provides hub, worker, mcp, ls, start, send, events, answer, rename, canc
 
 ## verification
 
-`scripts/check` builds the binary, runs the race detector, checks formatting and lint, regenerates protobuf bindings, exercises sqlite constraints, and enforces a 3,800-line production go budget. `scripts/check-models` checks dispatch and reconnect invariants and their mutants. both darwin/arm64 and linux/amd64 build with cgo disabled.
+`scripts/check` builds the binary, runs the race detector, checks formatting and lint, regenerates protobuf bindings, exercises sqlite constraints, and enforces a 4,000-line production go budget. `scripts/check-models` checks dispatch and reconnect invariants and their mutants. both darwin/arm64 and linux/amd64 build with cgo disabled.
