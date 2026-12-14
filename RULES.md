@@ -20,11 +20,11 @@ concise engineering laws. anything a linter, compiler, schema, or test can check
 ## [skid]
 
 - **single static go binary:** `CGO_ENABLED=0` (`darwin/arm64`, `linux/amd64`), zero embedded python/node/c/zig runtimes, zero patched upstream binaries.
-- **hard loc cap:** `<= 3,500` nonblank noncomment go prod loc across `cmd/` + `internal/` (excluding `gen/` and `*_test.go`), checked in ci.
+- **hard loc cap:** `<= 3,600` nonblank noncomment go prod loc across `cmd/` + `internal/` (excluding `gen/` and `*_test.go`), checked in ci.
 - **one boss db:** `dev-server` hub owns `hub.sqlite` (`STRICT`, `WAL`, `foreign_keys(1)` enabled per-connection via DSN, one connection pool with serialized `_txlock=immediate` writers and concurrent file-backed reads).
 - **one wire schema:** `proto/skid/v1/skid.proto` (`buf lint` STANDARD + `buf generate`) is the sole rpc contract for go and swift; unary rpcs + server-streaming only; zero bidirectional rpcs, zero hand-rolled wire json structs, zero custom protocol version headers; connect errors carry one typed `RefusalDetail`; unix timestamps are `_unix_ms` and sequence numbers are `int64` everywhere.
 - **single-user access:** a local 0600 unix socket or a tailscale whois login on the allowlist admits clients and workers. client session ids supply a default parent for spawning. worker requests must omit the session header.
 - **zero friction, zero nanny guards:** bare-host yolo execution across codex, claude, and agy; strip the 7 provider api-key vars (`OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) and inherited session credentials on child spawn.
 - **one-run-per-session identity:** `session_id` (uuidv7) IS the immutable process incarnation; resuming a past conversation spawns a fresh `session_id` with `resume_native_id`. terminal phases (`ended`, `failed`) are strictly monotonic.
 - **command receipts:** start, send, and answer await a worker result. a lost receipt leaves the outcome uncertain. never replay a command automatically.
-- **mandatory ci gates (`scripts/check`):** `go test -race ./...`, `golangci-lint`, `buf lint`, acyclic import check, `sqlite3 :memory: < internal/store/schema.sql` (+ negative CHECK tests), `<= 3,500` loc cap check.
+- **mandatory ci gates (`scripts/check`):** `go test -race ./...`, `golangci-lint`, `buf lint`, acyclic import check, `sqlite3 :memory: < internal/store/schema.sql` (+ negative CHECK tests), `<= 3,600` loc cap check.

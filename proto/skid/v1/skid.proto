@@ -382,6 +382,7 @@ message SubscribeEventsRequest {
   string session_id = 2; // optional filter; empty = all updates
   int64 before_seq = 3; // begin with the history page preceding this cursor
   uint32 limit = 4; // size of the initial reverse page
+  GetSnapshotRequest snapshot = 5; // send a snapshot then live updates, ignoring replay cursors
 }
 
 message ReadCursorUpdate {
@@ -403,6 +404,7 @@ message SubscribeEventsResponse {
     ProfileQuota quota_updated = 4;
     ReadCursorUpdate read_updated = 6;
     ResyncRequired resync_required = 7;
+    GetSnapshotResponse snapshot = 8;
   }
 }
 

@@ -1,11 +1,18 @@
 import Foundation
 import SwiftProtobuf
 
-public enum SkidError: Error, Sendable, Equatable {
+public enum SkidError: LocalizedError, Sendable, Equatable {
     case refusal(Skid_V1_RefusalCode, String)
     case rpc(code: String, message: String)
     case http(status: Int, message: String)
     case protocolError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .refusal(_, let msg), .rpc(_, let msg), .protocolError(let msg): msg
+        case .http(let status, let msg): msg.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(msg)"
+        }
+    }
 }
 
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {

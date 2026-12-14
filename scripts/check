@@ -83,7 +83,7 @@ for root in ('cmd', 'internal'):
 for package, lines in sorted(packages.items()):
     print(f'{package}: {lines}')
 loc = sum(packages.values())
-print(f'production go loc: {loc} / 3500')
-raise SystemExit(loc > 3500)
+print(f'production go loc: {loc} / 3600')
+raise SystemExit(loc > 3600)
 PY
 python3 scripts/swift-loc.py

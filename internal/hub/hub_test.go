@@ -295,6 +295,55 @@ func TestSubscriberOverflow(t *testing.T) {
 	}
 }
 
+func TestSnapshotFirstSubscription(t *testing.T) {
+	h := newTestHub(t)
+	_, handler := rpc.NewSkidServiceHandler(h)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client := rpc.NewSkidServiceClient(srv.Client(), srv.URL)
+	subscribe := func() *connect.ServerStreamForClient[update] {
+		t.Helper()
+		q := &pb.SubscribeEventsRequest{Snapshot: &pb.GetSnapshotRequest{}}
+		stream, err := client.SubscribeEvents(ctx, connect.NewRequest(q))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stream
+	}
+	empty := subscribe()
+	if !empty.Receive() || empty.Msg().GetSnapshot() == nil || empty.Msg().GetSnapshot().LatestSeq != 0 {
+		t.Fatal("missing empty snapshot", empty.Msg(), empty.Err())
+	}
+	if err := empty.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	peer := testPeer{h, t, connectHost(t, h, "host", "1"), "host", "1"}
+	id, _ := peer.start(ctx, "before")
+	rename := func(title string) {
+		t.Helper()
+		if _, err := call(h.RenameSession, ctx, &pb.RenameSessionRequest{SessionId: id, ManualTitle: title}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("first")
+	stream := subscribe()
+	defer func() { _ = stream.Close() }()
+	if !stream.Receive() {
+		t.Fatal(stream.Err())
+	}
+	snap := stream.Msg().GetSnapshot()
+	if snap.GetLatestSeq() != 1 || len(snap.Sessions) != 1 || snap.Sessions[0].Title != "first" || len(snap.Hosts) != 1 {
+		t.Fatal("incorrect initial snapshot", snap)
+	}
+	rename("second")
+	if !stream.Receive() || stream.Msg().GetEvent().GetSeq() != 2 || stream.Msg().GetEvent().GetTitleUpdated().GetTitle() != "second" {
+		t.Fatal("expected live rename immediately after snapshot", stream.Msg(), stream.Err())
+	}
+}
+
 func TestReplayToLiveWatermark(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}

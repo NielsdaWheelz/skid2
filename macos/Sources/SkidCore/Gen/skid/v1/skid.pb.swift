@@ -1359,9 +1359,21 @@ public nonisolated struct Skid_V1_SubscribeEventsRequest: Sendable {
   /// size of the initial reverse page
   public var limit: UInt32 = 0
 
+  /// send a snapshot then live updates, ignoring replay cursors
+  public var snapshot: Skid_V1_GetSnapshotRequest {
+    get {_snapshot ?? Skid_V1_GetSnapshotRequest()}
+    set {_snapshot = newValue}
+  }
+  /// Returns true if `snapshot` has been explicitly set.
+  public var hasSnapshot: Bool {self._snapshot != nil}
+  /// Clears the value of `snapshot`. Subsequent reads from it will return its default value.
+  public mutating func clearSnapshot() {self._snapshot = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _snapshot: Skid_V1_GetSnapshotRequest? = nil
 }
 
 public nonisolated struct Skid_V1_ReadCursorUpdate: Sendable {
@@ -1449,6 +1461,14 @@ public nonisolated struct Skid_V1_SubscribeEventsResponse: Sendable {
     set {update = .resyncRequired(newValue)}
   }
 
+  public var snapshot: Skid_V1_GetSnapshotResponse {
+    get {
+      if case .snapshot(let v)? = update {return v}
+      return Skid_V1_GetSnapshotResponse()
+    }
+    set {update = .snapshot(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Update: Equatable, Sendable {
@@ -1458,6 +1478,7 @@ public nonisolated struct Skid_V1_SubscribeEventsResponse: Sendable {
     case quotaUpdated(Skid_V1_ProfileQuota)
     case readUpdated(Skid_V1_ReadCursorUpdate)
     case resyncRequired(Skid_V1_ResyncRequired)
+    case snapshot(Skid_V1_GetSnapshotResponse)
 
   }
 
@@ -4014,7 +4035,7 @@ nonisolated extension Skid_V1_GetSnapshotResponse: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Skid_V1_SubscribeEventsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SubscribeEventsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}after_seq\0\u{3}session_id\0\u{3}before_seq\0\u{1}limit\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}after_seq\0\u{3}session_id\0\u{3}before_seq\0\u{1}limit\0\u{1}snapshot\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4026,12 +4047,17 @@ nonisolated extension Skid_V1_SubscribeEventsRequest: SwiftProtobuf.Message, Swi
       case 2: try { try decoder.decodeSingularStringField(value: &self.sessionID) }()
       case 3: try { try decoder.decodeSingularInt64Field(value: &self.beforeSeq) }()
       case 4: try { try decoder.decodeSingularUInt32Field(value: &self.limit) }()
+      case 5: try { try decoder.decodeSingularMessageField(value: &self._snapshot) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.afterSeq != 0 {
       try visitor.visitSingularInt64Field(value: self.afterSeq, fieldNumber: 1)
     }
@@ -4044,6 +4070,9 @@ nonisolated extension Skid_V1_SubscribeEventsRequest: SwiftProtobuf.Message, Swi
     if self.limit != 0 {
       try visitor.visitSingularUInt32Field(value: self.limit, fieldNumber: 4)
     }
+    try { if let v = self._snapshot {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4052,6 +4081,7 @@ nonisolated extension Skid_V1_SubscribeEventsRequest: SwiftProtobuf.Message, Swi
     if lhs.sessionID != rhs.sessionID {return false}
     if lhs.beforeSeq != rhs.beforeSeq {return false}
     if lhs.limit != rhs.limit {return false}
+    if lhs._snapshot != rhs._snapshot {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4134,7 +4164,7 @@ nonisolated extension Skid_V1_ResyncRequired: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SubscribeEventsResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}event\0\u{3}session_upsert\0\u{3}host_updated\0\u{3}quota_updated\0\u{4}\u{2}read_updated\0\u{3}resync_required\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}event\0\u{3}session_upsert\0\u{3}host_updated\0\u{3}quota_updated\0\u{4}\u{2}read_updated\0\u{3}resync_required\0\u{1}snapshot\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4220,6 +4250,19 @@ nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, Sw
           self.update = .resyncRequired(v)
         }
       }()
+      case 8: try {
+        var v: Skid_V1_GetSnapshotResponse?
+        var hadOneofValue = false
+        if let current = self.update {
+          hadOneofValue = true
+          if case .snapshot(let m) = current {v = m; self.update = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.update = .snapshot(v)
+        }
+      }()
       default: break
       }
     }
@@ -4254,6 +4297,10 @@ nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, Sw
     case .resyncRequired?: try {
       guard case .resyncRequired(let v)? = self.update else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    }()
+    case .snapshot?: try {
+      guard case .snapshot(let v)? = self.update else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
     }()
     case nil: break
     }

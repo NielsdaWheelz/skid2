@@ -3047,6 +3047,7 @@ type SubscribeEventsRequest struct {
 	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`  // optional filter; empty = all updates
 	BeforeSeq     int64                  `protobuf:"varint,3,opt,name=before_seq,json=beforeSeq,proto3" json:"before_seq,omitempty"` // begin with the history page preceding this cursor
 	Limit         uint32                 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`                          // size of the initial reverse page
+	Snapshot      *GetSnapshotRequest    `protobuf:"bytes,5,opt,name=snapshot,proto3" json:"snapshot,omitempty"`                     // send a snapshot then live updates, ignoring replay cursors
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3107,6 +3108,13 @@ func (x *SubscribeEventsRequest) GetLimit() uint32 {
 		return x.Limit
 	}
 	return 0
+}
+
+func (x *SubscribeEventsRequest) GetSnapshot() *GetSnapshotRequest {
+	if x != nil {
+		return x.Snapshot
+	}
+	return nil
 }
 
 type ReadCursorUpdate struct {
@@ -3231,6 +3239,7 @@ type SubscribeEventsResponse struct {
 	//	*SubscribeEventsResponse_QuotaUpdated
 	//	*SubscribeEventsResponse_ReadUpdated
 	//	*SubscribeEventsResponse_ResyncRequired
+	//	*SubscribeEventsResponse_Snapshot
 	Update        isSubscribeEventsResponse_Update `protobuf_oneof:"update"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3327,6 +3336,15 @@ func (x *SubscribeEventsResponse) GetResyncRequired() *ResyncRequired {
 	return nil
 }
 
+func (x *SubscribeEventsResponse) GetSnapshot() *GetSnapshotResponse {
+	if x != nil {
+		if x, ok := x.Update.(*SubscribeEventsResponse_Snapshot); ok {
+			return x.Snapshot
+		}
+	}
+	return nil
+}
+
 type isSubscribeEventsResponse_Update interface {
 	isSubscribeEventsResponse_Update()
 }
@@ -3355,6 +3373,10 @@ type SubscribeEventsResponse_ResyncRequired struct {
 	ResyncRequired *ResyncRequired `protobuf:"bytes,7,opt,name=resync_required,json=resyncRequired,proto3,oneof"`
 }
 
+type SubscribeEventsResponse_Snapshot struct {
+	Snapshot *GetSnapshotResponse `protobuf:"bytes,8,opt,name=snapshot,proto3,oneof"`
+}
+
 func (*SubscribeEventsResponse_Event) isSubscribeEventsResponse_Update() {}
 
 func (*SubscribeEventsResponse_SessionUpsert) isSubscribeEventsResponse_Update() {}
@@ -3366,6 +3388,8 @@ func (*SubscribeEventsResponse_QuotaUpdated) isSubscribeEventsResponse_Update() 
 func (*SubscribeEventsResponse_ReadUpdated) isSubscribeEventsResponse_Update() {}
 
 func (*SubscribeEventsResponse_ResyncRequired) isSubscribeEventsResponse_Update() {}
+
+func (*SubscribeEventsResponse_Snapshot) isSubscribeEventsResponse_Update() {}
 
 type StartSessionRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
@@ -5640,14 +5664,15 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"latest_seq\x18\x01 \x01(\x03R\tlatestSeq\x12'\n" +
 	"\x05hosts\x18\x02 \x03(\v2\x11.skid.v1.HostInfoR\x05hosts\x12,\n" +
 	"\bsessions\x18\x03 \x03(\v2\x10.skid.v1.SessionR\bsessions\x12-\n" +
-	"\x06quotas\x18\x05 \x03(\v2\x15.skid.v1.ProfileQuotaR\x06quotas\"\x89\x01\n" +
+	"\x06quotas\x18\x05 \x03(\v2\x15.skid.v1.ProfileQuotaR\x06quotas\"\xc2\x01\n" +
 	"\x16SubscribeEventsRequest\x12\x1b\n" +
 	"\tafter_seq\x18\x01 \x01(\x03R\bafterSeq\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x1d\n" +
 	"\n" +
 	"before_seq\x18\x03 \x01(\x03R\tbeforeSeq\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\rR\x05limit\"d\n" +
+	"\x05limit\x18\x04 \x01(\rR\x05limit\x127\n" +
+	"\bsnapshot\x18\x05 \x01(\v2\x1b.skid.v1.GetSnapshotRequestR\bsnapshot\"d\n" +
 	"\x10ReadCursorUpdate\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x19\n" +
@@ -5656,14 +5681,15 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x0eResyncRequired\x12\x1d\n" +
 	"\n" +
 	"latest_seq\x18\x01 \x01(\x03R\tlatestSeq\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x87\x03\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xc3\x03\n" +
 	"\x17SubscribeEventsResponse\x12-\n" +
 	"\x05event\x18\x01 \x01(\v2\x15.skid.v1.SessionEventH\x00R\x05event\x129\n" +
 	"\x0esession_upsert\x18\x02 \x01(\v2\x10.skid.v1.SessionH\x00R\rsessionUpsert\x126\n" +
 	"\fhost_updated\x18\x03 \x01(\v2\x11.skid.v1.HostInfoH\x00R\vhostUpdated\x12<\n" +
 	"\rquota_updated\x18\x04 \x01(\v2\x15.skid.v1.ProfileQuotaH\x00R\fquotaUpdated\x12>\n" +
 	"\fread_updated\x18\x06 \x01(\v2\x19.skid.v1.ReadCursorUpdateH\x00R\vreadUpdated\x12B\n" +
-	"\x0fresync_required\x18\a \x01(\v2\x17.skid.v1.ResyncRequiredH\x00R\x0eresyncRequiredB\b\n" +
+	"\x0fresync_required\x18\a \x01(\v2\x17.skid.v1.ResyncRequiredH\x00R\x0eresyncRequired\x12:\n" +
+	"\bsnapshot\x18\b \x01(\v2\x1c.skid.v1.GetSnapshotResponseH\x00R\bsnapshotB\b\n" +
 	"\x06update\"\xa1\x03\n" +
 	"\x13StartSessionRequest\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12\x1f\n" +
@@ -6037,69 +6063,71 @@ var file_skid_v1_skid_proto_depIdxs = []int32{
 	12, // 36: skid.v1.GetSnapshotResponse.hosts:type_name -> skid.v1.HostInfo
 	11, // 37: skid.v1.GetSnapshotResponse.sessions:type_name -> skid.v1.Session
 	38, // 38: skid.v1.GetSnapshotResponse.quotas:type_name -> skid.v1.ProfileQuota
-	24, // 39: skid.v1.SubscribeEventsResponse.event:type_name -> skid.v1.SessionEvent
-	11, // 40: skid.v1.SubscribeEventsResponse.session_upsert:type_name -> skid.v1.Session
-	12, // 41: skid.v1.SubscribeEventsResponse.host_updated:type_name -> skid.v1.HostInfo
-	38, // 42: skid.v1.SubscribeEventsResponse.quota_updated:type_name -> skid.v1.ProfileQuota
-	42, // 43: skid.v1.SubscribeEventsResponse.read_updated:type_name -> skid.v1.ReadCursorUpdate
-	43, // 44: skid.v1.SubscribeEventsResponse.resync_required:type_name -> skid.v1.ResyncRequired
-	9,  // 45: skid.v1.StartSessionRequest.attachments:type_name -> skid.v1.AttachmentUpload
-	11, // 46: skid.v1.StartSessionResponse.session:type_name -> skid.v1.Session
-	9,  // 47: skid.v1.SendMessageRequest.attachments:type_name -> skid.v1.AttachmentUpload
-	23, // 48: skid.v1.AnswerInteractionRequest.answer:type_name -> skid.v1.InteractionAnswer
-	24, // 49: skid.v1.GetEventsResponse.events:type_name -> skid.v1.SessionEvent
-	60, // 50: skid.v1.GetDiffResponse.diff:type_name -> skid.v1.DiffPayload
-	38, // 51: skid.v1.GetQuotaResponse.quotas:type_name -> skid.v1.ProfileQuota
-	13, // 52: skid.v1.OpenCommandStreamRequest.profiles:type_name -> skid.v1.ProfileInfo
-	68, // 53: skid.v1.OpenCommandStreamResponse.command:type_name -> skid.v1.WorkerCommand
-	69, // 54: skid.v1.WorkerCommand.start_run:type_name -> skid.v1.StartRunCommand
-	70, // 55: skid.v1.WorkerCommand.send_input:type_name -> skid.v1.SendInputCommand
-	71, // 56: skid.v1.WorkerCommand.cancel_turn:type_name -> skid.v1.CancelTurnCommand
-	72, // 57: skid.v1.WorkerCommand.answer_interaction:type_name -> skid.v1.AnswerInteractionCommand
-	73, // 58: skid.v1.WorkerCommand.stop_session:type_name -> skid.v1.StopSessionCommand
-	74, // 59: skid.v1.WorkerCommand.read_diff:type_name -> skid.v1.ReadDiffCommand
-	9,  // 60: skid.v1.StartRunCommand.attachments:type_name -> skid.v1.AttachmentUpload
-	9,  // 61: skid.v1.SendInputCommand.attachments:type_name -> skid.v1.AttachmentUpload
-	23, // 62: skid.v1.AnswerInteractionCommand.answer:type_name -> skid.v1.InteractionAnswer
-	24, // 63: skid.v1.ReportEventsRequest.events:type_name -> skid.v1.SessionEvent
-	7,  // 64: skid.v1.ReportCommandResultRequest.error_code:type_name -> skid.v1.RefusalCode
-	60, // 65: skid.v1.ReportCommandResultRequest.diff:type_name -> skid.v1.DiffPayload
-	21, // 66: skid.v1.QuestionAnswerMap.AnswersEntry.value:type_name -> skid.v1.QuestionAnswer
-	39, // 67: skid.v1.SkidService.GetSnapshot:input_type -> skid.v1.GetSnapshotRequest
-	41, // 68: skid.v1.SkidService.SubscribeEvents:input_type -> skid.v1.SubscribeEventsRequest
-	45, // 69: skid.v1.SkidService.StartSession:input_type -> skid.v1.StartSessionRequest
-	47, // 70: skid.v1.SkidService.SendMessage:input_type -> skid.v1.SendMessageRequest
-	49, // 71: skid.v1.SkidService.AnswerInteraction:input_type -> skid.v1.AnswerInteractionRequest
-	51, // 72: skid.v1.SkidService.RenameSession:input_type -> skid.v1.RenameSessionRequest
-	53, // 73: skid.v1.SkidService.CancelTurn:input_type -> skid.v1.CancelTurnRequest
-	55, // 74: skid.v1.SkidService.CloseSession:input_type -> skid.v1.CloseSessionRequest
-	57, // 75: skid.v1.SkidService.GetEvents:input_type -> skid.v1.GetEventsRequest
-	59, // 76: skid.v1.SkidService.GetDiff:input_type -> skid.v1.GetDiffRequest
-	62, // 77: skid.v1.SkidService.GetQuota:input_type -> skid.v1.GetQuotaRequest
-	64, // 78: skid.v1.SkidService.MarkRead:input_type -> skid.v1.MarkReadRequest
-	66, // 79: skid.v1.WorkerService.OpenCommandStream:input_type -> skid.v1.OpenCommandStreamRequest
-	75, // 80: skid.v1.WorkerService.ReportEvents:input_type -> skid.v1.ReportEventsRequest
-	77, // 81: skid.v1.WorkerService.ReportCommandResult:input_type -> skid.v1.ReportCommandResultRequest
-	40, // 82: skid.v1.SkidService.GetSnapshot:output_type -> skid.v1.GetSnapshotResponse
-	44, // 83: skid.v1.SkidService.SubscribeEvents:output_type -> skid.v1.SubscribeEventsResponse
-	46, // 84: skid.v1.SkidService.StartSession:output_type -> skid.v1.StartSessionResponse
-	48, // 85: skid.v1.SkidService.SendMessage:output_type -> skid.v1.SendMessageResponse
-	50, // 86: skid.v1.SkidService.AnswerInteraction:output_type -> skid.v1.AnswerInteractionResponse
-	52, // 87: skid.v1.SkidService.RenameSession:output_type -> skid.v1.RenameSessionResponse
-	54, // 88: skid.v1.SkidService.CancelTurn:output_type -> skid.v1.CancelTurnResponse
-	56, // 89: skid.v1.SkidService.CloseSession:output_type -> skid.v1.CloseSessionResponse
-	58, // 90: skid.v1.SkidService.GetEvents:output_type -> skid.v1.GetEventsResponse
-	61, // 91: skid.v1.SkidService.GetDiff:output_type -> skid.v1.GetDiffResponse
-	63, // 92: skid.v1.SkidService.GetQuota:output_type -> skid.v1.GetQuotaResponse
-	65, // 93: skid.v1.SkidService.MarkRead:output_type -> skid.v1.MarkReadResponse
-	67, // 94: skid.v1.WorkerService.OpenCommandStream:output_type -> skid.v1.OpenCommandStreamResponse
-	76, // 95: skid.v1.WorkerService.ReportEvents:output_type -> skid.v1.ReportEventsResponse
-	78, // 96: skid.v1.WorkerService.ReportCommandResult:output_type -> skid.v1.ReportCommandResultResponse
-	82, // [82:97] is the sub-list for method output_type
-	67, // [67:82] is the sub-list for method input_type
-	67, // [67:67] is the sub-list for extension type_name
-	67, // [67:67] is the sub-list for extension extendee
-	0,  // [0:67] is the sub-list for field type_name
+	39, // 39: skid.v1.SubscribeEventsRequest.snapshot:type_name -> skid.v1.GetSnapshotRequest
+	24, // 40: skid.v1.SubscribeEventsResponse.event:type_name -> skid.v1.SessionEvent
+	11, // 41: skid.v1.SubscribeEventsResponse.session_upsert:type_name -> skid.v1.Session
+	12, // 42: skid.v1.SubscribeEventsResponse.host_updated:type_name -> skid.v1.HostInfo
+	38, // 43: skid.v1.SubscribeEventsResponse.quota_updated:type_name -> skid.v1.ProfileQuota
+	42, // 44: skid.v1.SubscribeEventsResponse.read_updated:type_name -> skid.v1.ReadCursorUpdate
+	43, // 45: skid.v1.SubscribeEventsResponse.resync_required:type_name -> skid.v1.ResyncRequired
+	40, // 46: skid.v1.SubscribeEventsResponse.snapshot:type_name -> skid.v1.GetSnapshotResponse
+	9,  // 47: skid.v1.StartSessionRequest.attachments:type_name -> skid.v1.AttachmentUpload
+	11, // 48: skid.v1.StartSessionResponse.session:type_name -> skid.v1.Session
+	9,  // 49: skid.v1.SendMessageRequest.attachments:type_name -> skid.v1.AttachmentUpload
+	23, // 50: skid.v1.AnswerInteractionRequest.answer:type_name -> skid.v1.InteractionAnswer
+	24, // 51: skid.v1.GetEventsResponse.events:type_name -> skid.v1.SessionEvent
+	60, // 52: skid.v1.GetDiffResponse.diff:type_name -> skid.v1.DiffPayload
+	38, // 53: skid.v1.GetQuotaResponse.quotas:type_name -> skid.v1.ProfileQuota
+	13, // 54: skid.v1.OpenCommandStreamRequest.profiles:type_name -> skid.v1.ProfileInfo
+	68, // 55: skid.v1.OpenCommandStreamResponse.command:type_name -> skid.v1.WorkerCommand
+	69, // 56: skid.v1.WorkerCommand.start_run:type_name -> skid.v1.StartRunCommand
+	70, // 57: skid.v1.WorkerCommand.send_input:type_name -> skid.v1.SendInputCommand
+	71, // 58: skid.v1.WorkerCommand.cancel_turn:type_name -> skid.v1.CancelTurnCommand
+	72, // 59: skid.v1.WorkerCommand.answer_interaction:type_name -> skid.v1.AnswerInteractionCommand
+	73, // 60: skid.v1.WorkerCommand.stop_session:type_name -> skid.v1.StopSessionCommand
+	74, // 61: skid.v1.WorkerCommand.read_diff:type_name -> skid.v1.ReadDiffCommand
+	9,  // 62: skid.v1.StartRunCommand.attachments:type_name -> skid.v1.AttachmentUpload
+	9,  // 63: skid.v1.SendInputCommand.attachments:type_name -> skid.v1.AttachmentUpload
+	23, // 64: skid.v1.AnswerInteractionCommand.answer:type_name -> skid.v1.InteractionAnswer
+	24, // 65: skid.v1.ReportEventsRequest.events:type_name -> skid.v1.SessionEvent
+	7,  // 66: skid.v1.ReportCommandResultRequest.error_code:type_name -> skid.v1.RefusalCode
+	60, // 67: skid.v1.ReportCommandResultRequest.diff:type_name -> skid.v1.DiffPayload
+	21, // 68: skid.v1.QuestionAnswerMap.AnswersEntry.value:type_name -> skid.v1.QuestionAnswer
+	39, // 69: skid.v1.SkidService.GetSnapshot:input_type -> skid.v1.GetSnapshotRequest
+	41, // 70: skid.v1.SkidService.SubscribeEvents:input_type -> skid.v1.SubscribeEventsRequest
+	45, // 71: skid.v1.SkidService.StartSession:input_type -> skid.v1.StartSessionRequest
+	47, // 72: skid.v1.SkidService.SendMessage:input_type -> skid.v1.SendMessageRequest
+	49, // 73: skid.v1.SkidService.AnswerInteraction:input_type -> skid.v1.AnswerInteractionRequest
+	51, // 74: skid.v1.SkidService.RenameSession:input_type -> skid.v1.RenameSessionRequest
+	53, // 75: skid.v1.SkidService.CancelTurn:input_type -> skid.v1.CancelTurnRequest
+	55, // 76: skid.v1.SkidService.CloseSession:input_type -> skid.v1.CloseSessionRequest
+	57, // 77: skid.v1.SkidService.GetEvents:input_type -> skid.v1.GetEventsRequest
+	59, // 78: skid.v1.SkidService.GetDiff:input_type -> skid.v1.GetDiffRequest
+	62, // 79: skid.v1.SkidService.GetQuota:input_type -> skid.v1.GetQuotaRequest
+	64, // 80: skid.v1.SkidService.MarkRead:input_type -> skid.v1.MarkReadRequest
+	66, // 81: skid.v1.WorkerService.OpenCommandStream:input_type -> skid.v1.OpenCommandStreamRequest
+	75, // 82: skid.v1.WorkerService.ReportEvents:input_type -> skid.v1.ReportEventsRequest
+	77, // 83: skid.v1.WorkerService.ReportCommandResult:input_type -> skid.v1.ReportCommandResultRequest
+	40, // 84: skid.v1.SkidService.GetSnapshot:output_type -> skid.v1.GetSnapshotResponse
+	44, // 85: skid.v1.SkidService.SubscribeEvents:output_type -> skid.v1.SubscribeEventsResponse
+	46, // 86: skid.v1.SkidService.StartSession:output_type -> skid.v1.StartSessionResponse
+	48, // 87: skid.v1.SkidService.SendMessage:output_type -> skid.v1.SendMessageResponse
+	50, // 88: skid.v1.SkidService.AnswerInteraction:output_type -> skid.v1.AnswerInteractionResponse
+	52, // 89: skid.v1.SkidService.RenameSession:output_type -> skid.v1.RenameSessionResponse
+	54, // 90: skid.v1.SkidService.CancelTurn:output_type -> skid.v1.CancelTurnResponse
+	56, // 91: skid.v1.SkidService.CloseSession:output_type -> skid.v1.CloseSessionResponse
+	58, // 92: skid.v1.SkidService.GetEvents:output_type -> skid.v1.GetEventsResponse
+	61, // 93: skid.v1.SkidService.GetDiff:output_type -> skid.v1.GetDiffResponse
+	63, // 94: skid.v1.SkidService.GetQuota:output_type -> skid.v1.GetQuotaResponse
+	65, // 95: skid.v1.SkidService.MarkRead:output_type -> skid.v1.MarkReadResponse
+	67, // 96: skid.v1.WorkerService.OpenCommandStream:output_type -> skid.v1.OpenCommandStreamResponse
+	76, // 97: skid.v1.WorkerService.ReportEvents:output_type -> skid.v1.ReportEventsResponse
+	78, // 98: skid.v1.WorkerService.ReportCommandResult:output_type -> skid.v1.ReportCommandResultResponse
+	84, // [84:99] is the sub-list for method output_type
+	69, // [69:84] is the sub-list for method input_type
+	69, // [69:69] is the sub-list for extension type_name
+	69, // [69:69] is the sub-list for extension extendee
+	0,  // [0:69] is the sub-list for field type_name
 }
 
 func init() { file_skid_v1_skid_proto_init() }
@@ -6149,6 +6177,7 @@ func file_skid_v1_skid_proto_init() {
 		(*SubscribeEventsResponse_QuotaUpdated)(nil),
 		(*SubscribeEventsResponse_ReadUpdated)(nil),
 		(*SubscribeEventsResponse_ResyncRequired)(nil),
+		(*SubscribeEventsResponse_Snapshot)(nil),
 	}
 	file_skid_v1_skid_proto_msgTypes[60].OneofWrappers = []any{
 		(*WorkerCommand_StartRun)(nil),

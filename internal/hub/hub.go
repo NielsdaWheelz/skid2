@@ -302,7 +302,11 @@ func (h *Hub) snapshot(sub chan *update, q *pb.SubscribeEventsRequest) *pb.GetSn
 	defer h.mu.Unlock()
 	s := &pb.GetSnapshotResponse{LatestSeq: h.latest.Load(), Quotas: h.quotas}
 	if sub != nil {
-		h.subs[sub] = q
+		filter := q
+		if q.Snapshot != nil {
+			filter = &pb.SubscribeEventsRequest{SessionId: q.SessionId, AfterSeq: s.LatestSeq}
+		}
+		h.subs[sub] = filter
 	}
 	for _, n := range h.hosts {
 		s.Hosts = append(s.Hosts, n.info)
@@ -320,16 +324,50 @@ func (h *Hub) SubscribeEvents(ctx context.Context, q *connect.Request[pb.Subscri
 	return h.subscribeEvents(ctx, q.Msg, stream.Send)
 }
 func (h *Hub) subscribeEvents(ctx context.Context, q *pb.SubscribeEventsRequest, send func(*update) error) error {
-	if q.AfterSeq < 0 {
+	if q.Snapshot == nil && q.AfterSeq < 0 {
 		return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "negative sequence")
 	}
 	sub := make(chan *update, 128)
-	s := h.snapshot(sub, q)
 	defer func() {
 		h.mu.Lock()
 		delete(h.subs, sub)
 		h.mu.Unlock()
 	}()
+	if q.Snapshot != nil {
+		var s *pb.GetSnapshotResponse
+		err := h.st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
+			sessions, err := tx.ListSessions(q.Snapshot.IncludeEnded, int(q.Snapshot.EndedLimit))
+			return func() {
+				// The writer lock still spans the committed rows and registration.
+				s = h.snapshot(sub, q)
+				s.Sessions = sessions
+			}, err
+		})
+		if err != nil {
+			return mapped(err)
+		}
+		if err := send(&update{Update: &pb.SubscribeEventsResponse_Snapshot{Snapshot: s}}); err != nil {
+			return err
+		}
+	} else if err := h.replayEvents(ctx, q, h.snapshot(sub, q), send); err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case u, ok := <-sub:
+			if !ok {
+				return send(&update{Update: &pb.SubscribeEventsResponse_ResyncRequired{ResyncRequired: &pb.ResyncRequired{LatestSeq: h.latest.Load(), Reason: "subscriber overflow"}}})
+			}
+			if err := send(u); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (h *Hub) replayEvents(ctx context.Context, q *pb.SubscribeEventsRequest, s *pb.GetSnapshotResponse, send func(*update) error) error {
 	for _, v := range s.Hosts {
 		if err := send(&update{Update: &pb.SubscribeEventsResponse_HostUpdated{HostUpdated: v}}); err != nil {
 			return err
@@ -363,19 +401,7 @@ func (h *Hub) subscribeEvents(ctx context.Context, q *pb.SubscribeEventsRequest,
 			break
 		}
 	}
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case u, ok := <-sub:
-			if !ok {
-				return send(&update{Update: &pb.SubscribeEventsResponse_ResyncRequired{ResyncRequired: &pb.ResyncRequired{LatestSeq: h.latest.Load(), Reason: "subscriber overflow"}}})
-			}
-			if err := send(u); err != nil {
-				return err
-			}
-		}
-	}
+	return nil
 }
 
 func (h *Hub) GetEvents(ctx context.Context, req *connect.Request[pb.GetEventsRequest]) (*connect.Response[pb.GetEventsResponse], error) {

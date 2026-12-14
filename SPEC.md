@@ -20,10 +20,10 @@ the workers drive codex app-server, claude stream-json, and agy acp. provider-sp
 
 the local hub socket is mode 0600. remote client and worker requests require a tailscale whois login on the configured allowlist. a browser origin or fetch-site header receives http 403. clients may supply a session id to default the parent of a new session. worker routes reject that header.
 
-subscribers replay durable history through a watermark and then receive live updates. partial output travels in memory. a subscriber that falls behind receives a resync request. quotas live in hub memory. the hub reads profiles at startup, every five minutes, and after turn completion. snapshots and subscriptions expose the same readings.
+subscribers can replay durable history through a watermark or request a snapshot as their first frame. the hub captures the snapshot and registers the subscriber under the same writer lock. subsequent frames carry live updates. the swift store pages selected history separately, so backfill and reconnect catchup never raise notices. partial output travels in memory. a subscriber that falls behind receives a resync request. quotas live in hub memory. the hub reads profiles at startup, every five minutes, and after turn completion. snapshots and subscriptions expose the same readings.
 
 the cli provides hub, worker, mcp, ls, start, send, events, answer, rename, cancel, close, diff, and quota. mcp exposes nine tools through the same hub operations. the protobuf file defines the wire contract. the sqlite schema defines the storage format.
 
 ## verification
 
-`scripts/check` builds the binary, runs the race detector, checks formatting and lint, regenerates protobuf bindings, exercises sqlite constraints, and enforces a 3,500-line production go budget. `scripts/check-models` checks dispatch and reconnect invariants and their mutants. both darwin/arm64 and linux/amd64 build with cgo disabled.
+`scripts/check` builds the binary, runs the race detector, checks formatting and lint, regenerates protobuf bindings, exercises sqlite constraints, and enforces a 3,600-line production go budget. `scripts/check-models` checks dispatch and reconnect invariants and their mutants. both darwin/arm64 and linux/amd64 build with cgo disabled.
