@@ -147,7 +147,7 @@ func agyFrame(r *run, m object) {
 			o := obj(entry)
 			id := str(o["optionId"])
 			selected := object{"outcome": object{"outcome": "selected", "optionId": id}}
-			options = append(options, permissionChoice{id, str(o["name"]), str(o["kind"]), selected})
+			options = append(options, permissionChoice{id, strings.Join(strings.Fields(str(o["name"])), " "), str(o["kind"]), selected})
 		}
 		r.permission(m["id"], p, options, object{"outcome": object{"outcome": "cancelled"}})
 	case "session/update":
@@ -278,7 +278,7 @@ func agyStep(path, query string, args ...any) int64 {
 }
 
 func agyQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
-	cmd := command(ctx, pb.Provider_PROVIDER_AGY, StartConfig{Profile: p}, "usage", "--json")
+	cmd := command(ctx, StartConfig{Profile: p}, "usage", "--json")
 	out, err := cmd.Output()
 	if cmd.Process != nil {
 		_ = cmd.Cancel()

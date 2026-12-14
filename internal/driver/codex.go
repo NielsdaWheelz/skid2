@@ -3,11 +3,14 @@ package driver
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 )
@@ -140,7 +143,7 @@ func codexApproval(r *run, id any, method string, p object) {
 			{"turn", "allow this turn", "allow_once", object{"permissions": grant, "scope": "turn"}},
 			{"strict", "allow with strict automatic review", "allow_once", object{"permissions": grant, "scope": "turn", "strictAutoReview": true}},
 			{"session", "allow this session", "allow_always", object{"permissions": grant, "scope": "session"}},
-			{"decline", "decline", "reject_once", deny},
+			{"decline", "deny", "reject_once", deny},
 		}, deny)
 		return
 	}
@@ -161,18 +164,42 @@ func codexApproval(r *run, id any, method string, p object) {
 		}
 		offered = append(offered, "cancel")
 	}
+	known := map[string][2]string{
+		"accept": {"allow", "allow_once"}, "acceptForSession": {"allow for session", "allow_always"},
+		"decline": {"deny", "reject_once"}, "cancel": {"cancel", "reject_once"},
+	}
 	var choices []permissionChoice
-	kinds := map[string]string{"accept": "allow_once", "acceptForSession": "allow_always"}
 	for index, decision := range offered {
-		key := str(decision)
-		label, kind := key, kinds[key]
+		key, label, kind := str(decision), "", ""
 		if key == "" {
-			key, label = fmt.Sprint(index), jsonText(decision)
-			rule := obj(obj(obj(decision)["applyNetworkPolicyAmendment"])["network_policy_amendment"])
-			kind = map[string]string{"allow": "allow_always", "deny": "reject_always"}[str(rule["action"])]
-			if obj(decision)["acceptWithExecpolicyAmendment"] != nil {
+			key = fmt.Sprint(index)
+			if amend := obj(obj(decision)["acceptWithExecpolicyAmendment"]); amend != nil {
 				kind = "allow_always"
+				raw := arr(amend["execpolicy_amendment"])
+				parts, nonBlank := make([]string, 0, len(raw)), false
+				for _, v := range raw {
+					if s, ok := v.(string); ok {
+						nonBlank = nonBlank || strings.TrimSpace(s) != ""
+						if s == "" || strings.IndexFunc(s, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) || r == '"' || r == '\\' }) >= 0 {
+							s = strconv.Quote(s)
+						}
+						parts = append(parts, s)
+					}
+				}
+				if len(raw) > 0 && len(parts) == len(raw) && nonBlank {
+					label = "always allow " + strings.Join(parts, " ")
+				}
+			} else if rule := obj(obj(obj(decision)["applyNetworkPolicyAmendment"])["network_policy_amendment"]); rule != nil {
+				action, host := str(rule["action"]), strings.TrimSpace(str(rule["host"]))
+				kind = map[string]string{"allow": "allow_always", "deny": "reject_always"}[action]
+				if kind != "" && host != "" && strings.IndexFunc(host, unicode.IsSpace) < 0 {
+					label = "always " + action + " " + host
+				}
 			}
+		} else if entry, ok := known[key]; ok {
+			label, kind = entry[0], entry[1]
+		} else if trimmed := strings.Join(strings.Fields(key), " "); trimmed != "" && known[trimmed][0] == "" && !((trimmed[0] == '{' || trimmed[0] == '[') && json.Valid([]byte(trimmed))) {
+			label = trimmed
 		}
 		choices = append(choices, permissionChoice{key, label, kind, object{"decision": decision}})
 	}

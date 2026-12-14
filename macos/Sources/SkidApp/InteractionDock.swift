@@ -91,7 +91,7 @@ struct InteractionDock: View {
                             }
                         }
                         let buttons = ForEach(Array(prompt.options.enumerated()), id: \.element.optionID) { index, option in
-                            Button(permissionOptionLabel(option) + (index < 4 ? " ⌘\(index + 1)" : "")) { respond(.permissionOptionID(option.optionID)) }
+                            Button((option.label.isEmpty ? "choose" : option.label) + (index < 4 ? " ⌘\(index + 1)" : "")) { respond(.permissionOptionID(option.optionID)) }
                         }
                         ViewThatFits(in: .horizontal) { HStack { buttons }; VStack(alignment: .leading) { buttons } }
                     case .question(let prompt):

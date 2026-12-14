@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -139,7 +140,8 @@ func (r *run) Close(ctx context.Context) error {
 	return nil
 }
 
-func command(ctx context.Context, b pb.Provider, c StartConfig, args ...string) *exec.Cmd {
+func command(ctx context.Context, c StartConfig, args ...string) *exec.Cmd {
+	b := c.Profile.Provider
 	cmd := exec.CommandContext(ctx, cmp.Or(c.Profile.Binary, implementation(b, "codex", "claude", "agy")), args...)
 	cmd.Dir = c.CWD
 	unset := strings.Fields("SKID_SESSION_ID SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY " +
@@ -158,30 +160,6 @@ func command(ctx context.Context, b pb.Provider, c StartConfig, args ...string) 
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 250 * time.Millisecond
 	return cmd
-}
-
-func args(b pb.Provider, c StartConfig, identityFlag string) []string {
-	switch b {
-	case pb.Provider_PROVIDER_CODEX:
-		return []string{"app-server", "--listen", "stdio://"}
-	case pb.Provider_PROVIDER_CLAUDE:
-		a := strings.Fields("--print --input-format stream-json --output-format stream-json --verbose " +
-			"--include-partial-messages --replay-user-messages --permission-mode bypassPermissions " +
-			"--allow-dangerously-skip-permissions --permission-prompt-tool stdio")
-		a = append(a, identityFlag)
-		for _, opt := range [][2]string{{"--model", c.Model}, {"--effort", c.Effort}} {
-			if opt[1] != "" {
-				a = append(a, opt[0], opt[1])
-			}
-		}
-		return a
-	default:
-		a := strings.Fields("acp --stdio --dangerously-skip-permissions --include-default-customizations=false")
-		if c.Profile.Home != "" {
-			a = append(a, "--gemini-dir", filepath.Join(c.Profile.Home, ".gemini"), "--app-data-dir", "antigravity-cli")
-		}
-		return a
-	}
 }
 
 type object = map[string]any
@@ -274,13 +252,32 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	if err := cmp.Or(ctx.Err(), c.Profile.Validate()); err != nil {
 		return nil, err
 	}
-	identityFlag := "--resume=" + c.NativeID
-	if b == pb.Provider_PROVIDER_CLAUDE && c.NativeID == "" {
-		c.NativeID = uuid.NewString()
-		identityFlag = "--session-id=" + c.NativeID
+	var argv []string
+	switch b {
+	case pb.Provider_PROVIDER_CODEX:
+		argv = []string{"app-server", "--listen", "stdio://"}
+	case pb.Provider_PROVIDER_CLAUDE:
+		identityFlag := "--resume=" + c.NativeID
+		if c.NativeID == "" {
+			c.NativeID = uuid.NewString()
+			identityFlag = "--session-id=" + c.NativeID
+		}
+		argv = append(strings.Fields("--print --input-format stream-json --output-format stream-json --verbose "+
+			"--include-partial-messages --replay-user-messages --permission-mode bypassPermissions "+
+			"--allow-dangerously-skip-permissions --permission-prompt-tool stdio"), identityFlag)
+		for _, opt := range [][2]string{{"--model", c.Model}, {"--effort", c.Effort}} {
+			if opt[1] != "" {
+				argv = append(argv, opt[0], opt[1])
+			}
+		}
+	default: // agy
+		argv = strings.Fields("acp --stdio --dangerously-skip-permissions --include-default-customizations=false")
+		if c.Profile.Home != "" {
+			argv = append(argv, "--gemini-dir", filepath.Join(c.Profile.Home, ".gemini"), "--app-data-dir", "antigravity-cli")
+		}
 	}
 	life, halt := context.WithCancel(context.Background())
-	cmd := command(life, b, c, args(b, c, identityFlag)...)
+	cmd := command(life, c, argv...)
 	r := &run{StartConfig: c, cmd: cmd, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
 		events: make(chan []*pb.SessionEvent, 1), writes: make(chan struct{}, 1), pending: make(map[string]answerFunc), tools: make(map[string][2]string)}
 	out, feed := io.Pipe()
@@ -588,10 +585,20 @@ type permissionChoice struct {
 
 func (r *run) permission(id any, p *pb.PermissionPrompt, choices []permissionChoice, cancel object) {
 	p.RawInputJson = truncate16K(p.RawInputJson)
+	permissionLabels := map[pb.PermissionOptionKind]string{
+		pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ONCE: "allow once", pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS: "always allow",
+		pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE: "deny once", pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS: "always deny",
+	}
 	for _, c := range choices {
-		raw := pb.PermissionOptionKind_value["PERMISSION_OPTION_KIND_"+strings.ToUpper(c.kind)]
-		kind := cmp.Or(pb.PermissionOptionKind(raw), pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE)
-		p.Options = append(p.Options, &pb.PermissionOption{OptionId: c.id, Label: c.label, OptionKind: kind})
+		raw := pb.PermissionOptionKind(pb.PermissionOptionKind_value["PERMISSION_OPTION_KIND_"+strings.ToUpper(c.kind)])
+		clean := strings.TrimSpace(strings.Map(func(r rune) rune {
+			if r != ' ' && unicode.IsSpace(r) {
+				return ' '
+			}
+			return r
+		}, c.label))
+		label := cmp.Or(clean, permissionLabels[raw], "choose")
+		p.Options = append(p.Options, &pb.PermissionOption{OptionId: c.id, Label: label, OptionKind: cmp.Or(raw, pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE)})
 	}
 	i := &pb.Interaction{IsBlocking: true, Kind: &pb.Interaction_Permission{Permission: p}}
 	r.ask(id, i, cancel, func(a *pb.InteractionAnswer) (object, error) {

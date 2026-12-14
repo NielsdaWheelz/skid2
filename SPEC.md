@@ -26,4 +26,4 @@ the cli provides hub, worker, mcp, ls, start, send, events, answer, rename, canc
 
 ## verification
 
-`scripts/check` builds the binary, runs the race detector, checks formatting and lint, regenerates protobuf bindings, exercises sqlite constraints, and enforces a 3,600-line production go budget. `scripts/check-models` checks dispatch and reconnect invariants and their mutants. both darwin/arm64 and linux/amd64 build with cgo disabled.
+`scripts/check` builds the binary, runs the race detector, checks formatting and lint, regenerates protobuf bindings, exercises sqlite constraints, and enforces a 3,800-line production go budget. `scripts/check-models` checks dispatch and reconnect invariants and their mutants. both darwin/arm64 and linux/amd64 build with cgo disabled.

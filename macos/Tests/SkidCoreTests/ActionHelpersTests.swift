@@ -70,21 +70,6 @@ struct ActionHelpersTests {
         #expect(failure(refusal, .start, nativeID: "", sessions: ["s": session]).conflictingSessionID == nil)
     }
 
-    @Test func permissionLabels() {
-        func label(_ text: String, _ kind: Skid_V1_PermissionOptionKind = .unspecified) -> String {
-            permissionOptionLabel(.with { $0.label = text; $0.optionKind = kind })
-        }
-        for (raw, human) in [("accept", "allow"), ("acceptForSession", "allow for session"),
-                             ("decline", "deny"), ("cancel", "cancel"), ("read this file", "read this file")] {
-            #expect(label(raw) == human)
-        }
-        let exec = #"{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}"#
-        let net = #"{"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"deny","host":"example.test","port":443,"enabled":true,"note":null}}}"#
-        #expect(label(exec) == "always allow git status")
-        #expect(label(net) == "always deny example.test")
-        for raw in ["{}", " {bad", "[1]", " \n"] { #expect(label(raw, .rejectAlways) == "always deny") }
-    }
-
     @Test func titleScalars() {
         #expect(sanitizeTitleInput("  a\nb\tc\u{0}d\u{85}e\u{2028}f\u{2029}g\u{61c}h\u{202e}i\u{2069}j  ") == "abcdefghij")
         let prefix = String(repeating: "e\u{301}", count: 59)

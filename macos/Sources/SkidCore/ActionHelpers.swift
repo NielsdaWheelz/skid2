@@ -53,27 +53,6 @@ public func describeError(_ error: Error, action: ActionKind, hostID: String, pr
     return .init(message: message)
 }
 
-public func permissionOptionLabel(_ option: Skid_V1_PermissionOption) -> String {
-    let label = option.label.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !label.isEmpty && !label.hasPrefix("{") && !label.hasPrefix("[") {
-        return ["accept": "allow", "acceptForSession": "allow for session", "decline": "deny"][label] ?? label
-    }
-    let object = (try? JSONSerialization.jsonObject(with: Data(label.utf8))) as? [String: Any]
-    func amendment(_ key: String) -> [String: Any]? { object?[key] as? [String: Any] }
-    if let args = amendment("acceptWithExecpolicyAmendment")?["execpolicy_amendment"] as? [String], !args.isEmpty {
-        return "always allow " + args.joined(separator: " ")
-    }
-    if let rule = amendment("applyNetworkPolicyAmendment")?["network_policy_amendment"] as? [String: Any],
-       let action = rule["action"] as? String, ["allow", "deny"].contains(action),
-       let host = rule["host"] as? String, !host.isEmpty {
-        return "always \(action) \(host)"
-    }
-    let byKind: [Skid_V1_PermissionOptionKind: String] = [
-        .allowOnce: "allow once", .allowAlways: "always allow", .rejectOnce: "deny once", .rejectAlways: "always deny",
-    ]
-    return byKind[option.optionKind] ?? "choose"
-}
-
 public func sanitizeTitleInput(_ input: String) -> String {
     let scalars = input.unicodeScalars.filter {
         $0.properties.generalCategory != .control && !$0.properties.isBidiControl && $0 != "\u{2028}" && $0 != "\u{2029}"
