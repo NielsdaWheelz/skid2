@@ -4,6 +4,7 @@ concise engineering laws. anything a linter, compiler, schema, or test can check
 
 ## [universal]
 
+- **closed axioms:** state the required invariants and explicit non-requirements. minimize state-space dimensionality. for every mutable field, goroutine, channel, wire field or branch, give a concrete counterexample that breaks a named invariant without it. delete the rest.
 - **delete before optimizing:** question every requirement; eliminate a failure mode at a higher layer rather than writing a protocol to survive it.
 - **highest possible layer:** use vendor structured protocols over screen-scraping, os/network identity over custom auth, and one authoritative store over distributed consensus whenever one authority suffices.
 - **normalize at the boundaries:** vendor quirks, dialects, and dirty formats die inside their adapter and never leak into domain, wire, or ui.
@@ -14,17 +15,16 @@ concise engineering laws. anything a linter, compiler, schema, or test can check
 - **tla+ for irreducible concurrency ONLY:** formally model cross-process or crash-recovery seams; if a local subsystem needs tla+, simplify the design instead of proving the mess.
 - **deletion-first adversarial review:** every review first asks what can be deleted so entire bug classes vanish; only then fixes bugs in what survives.
 - **doherty <= 400 ms on local ui paint:** measure local interaction separately from cold model boot or network latency; never police keyboard input to fake safety.
-- **small prs, negative loc preferred, docs built to die:** unstructured prose rots fast; schemas, sql, ci checks, and clear code are the durable spec.
+- **small prs, docs built to die:** unstructured prose rots fast; schemas, sql, ci checks, and clear code are the durable spec.
 - record only irreducible facts; derive everything else — unless a constraint, historical boundary, or latency budget requires materializing it atomically in the same transaction.
 
 ## [skid]
 
 - **single static go binary:** `CGO_ENABLED=0` (`darwin/arm64`, `linux/amd64`), zero embedded python/node/c/zig runtimes, zero patched upstream binaries.
-- **hard loc cap:** `<= 4,000` nonblank noncomment go prod loc across `cmd/` + `internal/` (excluding `gen/` and `*_test.go`), checked in ci.
 - **one boss db:** `dev-server` hub owns `hub.sqlite` (`STRICT`, `WAL`, `foreign_keys(1)` enabled per-connection via DSN, one connection pool with serialized `_txlock=immediate` writers and concurrent file-backed reads).
 - **one wire schema:** `proto/skid/v1/skid.proto` (`buf lint` STANDARD + `buf generate`) is the sole rpc contract for go and swift; unary rpcs + server-streaming only; zero bidirectional rpcs, zero hand-rolled wire json structs, zero custom protocol version headers; connect errors carry one typed `RefusalDetail`; unix timestamps are `_unix_ms` and sequence numbers are `int64` everywhere.
 - **single-user access:** a local 0600 unix socket or a tailscale whois login on the allowlist admits clients and workers. client session ids supply a default parent for spawning. worker requests must omit the session header.
 - **zero friction, zero nanny guards:** bare-host yolo execution across codex, claude, and agy; strip the 7 provider api-key vars (`OPENAI_API_KEY`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_FOUNDRY_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`) and inherited session credentials on child spawn.
 - **one conversation per session**. a `session_id` (uuidv7) survives process exits. only a send can wake a dormant conversation. the last durable exit sequence fences the next run, starting at zero. enqueue its start and register its waiter together under the commit lock.
 - **command receipts:** start, send, and answer await a worker result. a lost receipt leaves the outcome uncertain. never replay a command automatically.
-- **mandatory ci gates (`scripts/check`):** `go test -race ./...`, `golangci-lint`, `buf lint`, acyclic import check, `sqlite3 :memory: < internal/store/schema.sql` (+ negative CHECK tests), `<= 4,000` loc cap check.
+- **mandatory ci gates (`scripts/check`):** `go test -race ./...`, `golangci-lint`, `buf lint`, acyclic import check, `sqlite3 :memory: < internal/store/schema.sql` (+ negative CHECK tests).

@@ -53,10 +53,7 @@ func TestSwiftWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := hub.New(st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := hub.New(st, nil)
 	who := func(context.Context, string) (string, error) { return "me", nil }
 	unauthed, _ := newHTTPHub(t, nil, who)
 	authed := newHandler(h, []string{"me"}, who)
@@ -244,10 +241,7 @@ func newStoreWireServer(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	realHub, err := hub.New(st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	realHub := hub.New(st, nil)
 	h := &storeWireHub{Hub: realHub, t: t, drop: make(chan context.CancelFunc, 1), disconnected: make(chan struct{}), resume: make(chan struct{}),
 		arm: make(chan struct{}), olderA: make(chan struct{}), readB: make(chan struct{})}
 	mux := http.NewServeMux()

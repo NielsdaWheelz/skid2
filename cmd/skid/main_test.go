@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -147,6 +150,17 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 		all.Sessions[0].Title != "dormant" || all.Sessions[0].Phase != pb.SessionPhase_SESSION_PHASE_FAILED {
 		t.Fatal(&all, err)
 	}
+	id := all.Sessions[0].SessionId
+	var page pb.GetEventsResponse
+	if err := protojson.Unmarshal(run("events", id, "--before", "2", "--limit", "1"), &page); err != nil || len(page.Events) != 1 || page.Events[0].Seq != 1 {
+		t.Fatal(&page, err)
+	}
+	if out, err := command("--unix", socket, "events", id, "--follow", "--before", "0").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("--before")) {
+		t.Fatalf("reverse follow: %v %s", err, out)
+	}
+	if out, err := command("--unix", socket, "answer", id, "q", "--reject-plan", "--cancel").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("exactly one answer")) {
+		t.Fatalf("lost explicit false plan answer: %v %s", err, out)
+	}
 	if err := protojson.Unmarshal(run("quota"), new(pb.GetQuotaResponse)); err != nil {
 		t.Fatal(err)
 	}
@@ -165,9 +179,107 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	piped := command("mcp", "--unix", socket)
 	piped.Stdin = strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"pipe","version":"1"}}}` + "\n" +
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n" +
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}` + "\n")
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}` + "\n" +
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}` + "\n")
 	out, err := piped.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), `"spawn_session"`) {
+	if err != nil || !bytes.Contains(out, []byte(`"spawn_session"`)) || !bytes.Contains(out, []byte(`\"lab\"`)) {
 		t.Fatalf("piped mcp stdin EOF flush: %v: %s", err, out)
 	}
+}
+
+type failAfterWriter struct {
+	allow int32
+	n     atomic.Int32
+	buf   bytes.Buffer
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	if w.n.Add(1) > w.allow {
+		return 0, io.ErrClosedPipe
+	}
+	return w.buf.Write(p)
+}
+func (w *failAfterWriter) Close() error { return nil }
+
+func TestStdioEOFEdgeCases(t *testing.T) {
+	const handshake = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"
+	runWith := func(ctx context.Context, s *mcp.Server, input string, w io.WriteCloser) error {
+		done := make(chan error, 1)
+		go func() {
+			done <- s.Run(ctx, &stdioTransport{&mcp.IOTransport{Reader: io.NopCloser(strings.NewReader(input)), Writer: w}})
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(3 * time.Second):
+			t.Fatal("stdio transport deadlocked after EOF")
+			return nil
+		}
+	}
+
+	t.Run("cancel_during_drain", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		entered, release := make(chan struct{}), make(chan struct{})
+		s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+		mcp.AddTool(s, &mcp.Tool{Name: "hold"}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			close(entered)
+			<-release
+			return &mcp.CallToolResult{}, nil, nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- s.Run(ctx, &stdioTransport{&mcp.IOTransport{
+				Reader: io.NopCloser(strings.NewReader(handshake + `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hold","arguments":{}}}` + "\n")),
+				Writer: &failAfterWriter{allow: 10},
+			}})
+		}()
+		<-entered
+		cancel()
+		close(release)
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected canceled, got %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("stdio transport ignored cancel during EOF drain")
+		}
+	})
+
+	t.Run("write_error_multiple_calls", func(t *testing.T) {
+		s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+		var pings strings.Builder
+		pings.WriteString(handshake)
+		for i := 2; i <= 5; i++ {
+			pings.WriteString(`{"jsonrpc":"2.0","id":` + string(rune('0'+i)) + `,"method":"ping","params":{}}` + "\n")
+		}
+		if err := runWith(t.Context(), s, pings.String(), &failAfterWriter{allow: 1}); err == nil {
+			t.Fatal("expected write error")
+		}
+	})
+
+	t.Run("duplicate_in_flight_id", func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+		mcp.AddTool(s, &mcp.Tool{Name: "hold"}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			close(entered)
+			<-release
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+		})
+		w := &failAfterWriter{allow: 10}
+		call := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hold","arguments":{}}}` + "\n"
+		go func() {
+			<-entered
+			time.Sleep(25 * time.Millisecond)
+			close(release)
+		}()
+		if err := runWith(t.Context(), s, handshake+call+call, w); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(w.buf.Bytes(), []byte(`"ok"`)) {
+			t.Fatalf("missing response: %s", w.buf.String())
+		}
+	})
 }

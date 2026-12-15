@@ -76,12 +76,8 @@ func (w *worker) registration() *pb.OpenCommandStreamRequest {
 	q := &pb.OpenCommandStreamRequest{HostId: w.host, WorkerBootId: w.boot, Profiles: w.info, CatalogRevision: w.catalogRevision}
 	for id, r := range w.runs {
 		if r.published {
-			select {
-			case <-r.h.Done():
-			default:
-				q.LiveRuns = append(q.LiveRuns, &pb.LiveRun{SessionId: id, Incarnation: r.incarnation})
-				continue
-			}
+			q.LiveRuns = append(q.LiveRuns, &pb.LiveRun{SessionId: id, Incarnation: r.incarnation})
+			continue
 		}
 		// The hub can release this omitted writer as soon as it sees the inventory.
 		r.cancel()
@@ -161,13 +157,12 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	boot, err := uuid.NewV7()
 	w.boot = boot.String()
-	err = errors.Join(err, os.RemoveAll(dir), os.RemoveAll(filepath.Join(w.root, "attach")), os.WriteFile(lock.Name(), []byte(w.boot+"\n"), 0600), os.MkdirAll(dir, 0700))
+	err = errors.Join(err, os.RemoveAll(dir), os.RemoveAll(filepath.Join(w.root, "attach")), os.MkdirAll(dir, 0700))
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	changed := make(chan struct{}, 1)
-	var catalog sync.Once
+	var changed chan struct{}
 	err = retry(ctx, func(delay *time.Duration) error {
 		reg := w.registration()
 		stream, err := w.client.OpenCommandStream(ctx, connect.NewRequest(reg))
@@ -178,14 +173,14 @@ func (w *worker) run(ctx context.Context) error {
 			*delay = initialDelay
 			if cmd := stream.Msg().Command; cmd != nil {
 				w.command(ctx, cmd)
-			} else { // registration acknowledged
-				catalog.Do(func() { w.wg.Go(func() { w.refreshCatalog(ctx, changed) }) })
+			} else if changed == nil { // first registration acknowledged
+				changed = make(chan struct{}, 1)
+				w.wg.Go(func() { w.refreshCatalog(ctx, changed) })
+			} else {
+				// The old hub may have accepted an update after we sampled reg.
 				w.mu.Lock()
 				if w.catalogRevision > reg.CatalogRevision {
-					select {
-					case changed <- struct{}{}:
-					default:
-					}
+					signalCatalog(changed)
 				}
 				w.mu.Unlock()
 			}
@@ -206,6 +201,13 @@ func profileInfo(p driver.Profile) *pb.ProfileInfo {
 	return info
 }
 
+func signalCatalog(changed chan<- struct{}) {
+	select {
+	case changed <- struct{}{}:
+	default:
+	}
+}
+
 // Probes outlive the stream. Only this goroutine publishes, sampling again on every retry.
 func (w *worker) refreshCatalog(ctx context.Context, changed chan struct{}) {
 	for i, info := range w.info {
@@ -214,10 +216,6 @@ func (w *worker) refreshCatalog(ctx context.Context, changed chan struct{}) {
 	for waitFor(ctx, changed) {
 		post(ctx, true, func(attempt context.Context) error {
 			w.mu.Lock()
-			select {
-			case <-changed: // included in this snapshot
-			default:
-			}
 			q := &pb.UpdateProfilesRequest{HostId: w.host, WorkerBootId: w.boot, CatalogRevision: w.catalogRevision, Profiles: w.info}
 			w.mu.Unlock()
 			_, err := w.client.UpdateProfiles(attempt, connect.NewRequest(q))
@@ -228,8 +226,8 @@ func (w *worker) refreshCatalog(ctx context.Context, changed chan struct{}) {
 
 func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo, changed chan<- struct{}) {
 	p := w.profiles[old.Key]
-	delays := [...]time.Duration{5 * time.Minute, 10 * time.Second, 30 * time.Second, time.Minute}
-	for failures := 0; ctx.Err() == nil; {
+	for ctx.Err() == nil {
+		delay := 5 * time.Minute
 		info := profileInfo(p)
 		var err error
 		if info.UnavailableReason == "" {
@@ -239,22 +237,17 @@ func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo,
 		}
 		if err != nil && driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 			info.Models = old.Models
-			failures = min(failures+1, len(delays)-1)
-		} else {
-			failures = 0
+			delay = 30 * time.Second
 		}
 		if !proto.Equal(old, info) {
 			w.mu.Lock()
 			w.info = slices.Clone(w.info)
 			w.info[i], old = info, info
 			w.catalogRevision++
-			select {
-			case changed <- struct{}{}:
-			default:
-			}
+			signalCatalog(changed)
 			w.mu.Unlock()
 		}
-		waitFor(ctx, time.After(delays[failures]))
+		waitFor(ctx, time.After(delay))
 	}
 }
 

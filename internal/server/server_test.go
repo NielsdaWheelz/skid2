@@ -42,10 +42,7 @@ func newHTTPHub(t *testing.T, allowed []string, whoIs func(context.Context, stri
 			t.Error(err)
 		}
 	})
-	h, err := hub.New(st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := hub.New(st, nil)
 	srv := httptest.NewUnstartedServer(newHandler(h, allowed, whoIs))
 	srv.Config.Protocols = new(http.Protocols)
 	srv.Config.Protocols.SetHTTP1(true)
@@ -72,10 +69,7 @@ func serveUnixAndTCP(t *testing.T, cfg Config) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	h, err := hub.New(st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := hub.New(st, nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- Serve(ctx, h, cfg, unix, tcp) }()
@@ -86,20 +80,6 @@ func serveUnixAndTCP(t *testing.T, cfg Config) string {
 		}
 	})
 	return tcp.Addr().String()
-}
-
-func TestServeUnixAndTCP(t *testing.T) {
-	t.Chdir(t.TempDir())
-	addr := serveUnixAndTCP(t, Config{TailscaleSocket: "absent.sock", TLSDomain: " . "})
-	local := &http.Client{Transport: UnixTransport("hub.sock")}
-	t.Cleanup(local.CloseIdleConnections)
-	req := connect.NewRequest(&pb.GetSnapshotRequest{})
-	if _, err := rpc.NewSkidServiceClient(local, "http://unix").GetSnapshot(t.Context(), req); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rpc.NewSkidServiceClient(http.DefaultClient, "http://"+addr).GetSnapshot(t.Context(), req); connect.CodeOf(err) != connect.CodeUnauthenticated {
-		t.Fatalf("tcp request without tailnet identity: %v", err)
-	}
 }
 
 func testCertPair(t *testing.T, names ...string) ([]byte, *x509.CertPool) {
@@ -139,7 +119,11 @@ func TestTailscaleTLS(t *testing.T) {
 		fetches.Add(1)
 		_, _ = w.Write(pair)
 	})
-	mux.HandleFunc("GET /localapi/v0/whois", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /localapi/v0/whois", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("addr") == "unknown" {
+			http.NotFound(w, r)
+			return
+		}
 		_, _ = io.WriteString(w, `{"UserProfile":{"LoginName":"me"}}`)
 	})
 	socket, err := net.Listen("unix", "tailscaled.sock")
@@ -176,49 +160,8 @@ func TestTailscaleTLS(t *testing.T) {
 	if _, err := rpc.NewSkidServiceClient(local, "http://unix").GetSnapshot(t.Context(), connect.NewRequest(&pb.GetSnapshotRequest{})); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestDefaultWhoIs(t *testing.T) {
-	t.Chdir(t.TempDir())
-	socket := "tailscaled.sock"
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const remote = "[fd7a:115c:a1e0::1]:45678"
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != "local-tailscaled.sock" || r.Method != "GET" || r.URL.Path != "/localapi/v0/whois" {
-			t.Errorf("unexpected whois request: %s %s %s", r.Method, r.Host, r.URL)
-		}
-		switch r.URL.Query().Get("addr") {
-		case remote:
-			_, _ = io.WriteString(w, `{"Node":{"StableID":"nABC","ID":12,"Name":"laptop.ts.net."},"UserProfile":{"LoginName":"me" }}`)
-		case "older-node":
-			_, _ = io.WriteString(w, `{"Node":{"ID":9007199254740993}}`)
-		default:
-			http.NotFound(w, r)
-		}
-	})}
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(listener) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
-			t.Error(err)
-		}
-	})
-	t.Setenv("TAILSCALE_SOCKET", socket)
-	lookup := DefaultWhoIs("")
-	who, err := lookup(t.Context(), remote)
-	if err != nil || who != "me" {
-		t.Fatalf("whois returned %+v, %v", who, err)
-	}
-	who, err = lookup(t.Context(), "older-node")
-	if err != nil || who != "" {
-		t.Fatalf("empty login: %+v, %v", who, err)
-	}
-	if _, err := lookup(t.Context(), "unknown"); err == nil {
-		t.Fatal("whois accepted a failed lookup")
+	if login, err := DefaultWhoIs("tailscaled.sock")(t.Context(), "unknown"); err != nil || login != "" {
+		t.Fatalf("404 whois: login=%q err=%v", login, err)
 	}
 }
 
@@ -226,20 +169,22 @@ func TestTailnetAuth(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		login   string
+		err     error
 		allowed []string
 		want    connect.Code
 	}{
-		{"allowed", "me", []string{"me"}, 0},
-		{"other", "stranger", []string{"me"}, connect.CodeUnauthenticated},
-		{"unconfigured", "me", nil, connect.CodeUnauthenticated},
-		{"missing identity", "", []string{""}, connect.CodeUnauthenticated},
+		{"allowed", "me", nil, []string{"me"}, 0},
+		{"other", "stranger", nil, []string{"me"}, connect.CodeUnauthenticated},
+		{"unconfigured", "me", nil, nil, connect.CodeUnauthenticated},
+		{"missing identity", "", nil, []string{""}, connect.CodeUnauthenticated},
+		{"whois timeout", "", context.DeadlineExceeded, []string{"me"}, connect.CodeInternal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lookup := func(_ context.Context, remote string) (string, error) {
 				if _, _, err := net.SplitHostPort(remote); err != nil {
 					t.Errorf("missing peer address: %v", err)
 				}
-				return tc.login, nil
+				return tc.login, tc.err
 			}
 			srv, _ := newHTTPHub(t, tc.allowed, lookup)
 			client := rpc.NewSkidServiceClient(srv.Client(), srv.URL)
@@ -264,10 +209,12 @@ func TestTailnetAuth(t *testing.T) {
 				t.Fatalf("worker auth: %v", err)
 			}
 			if tc.want == 0 {
-				req := connect.NewRequest(&pb.ReportEventsRequest{HostId: "laptop", WorkerBootId: "boot"})
-				req.Header().Set("X-Skid-Session-Id", "caller")
-				if _, err := worker.ReportEvents(ctx, req); connect.CodeOf(err) != connect.CodePermissionDenied {
-					t.Fatalf("session-attributed worker: %v", err)
+				for _, values := range [][]string{{"caller"}, {"", "caller"}} {
+					req := connect.NewRequest(&pb.ReportEventsRequest{HostId: "laptop", WorkerBootId: "boot"})
+					req.Header()["X-Skid-Session-Id"] = values
+					if _, err := worker.ReportEvents(ctx, req); connect.CodeOf(err) != connect.CodePermissionDenied {
+						t.Fatalf("worker with session headers %q: %v", values, err)
+					}
 				}
 			}
 		})

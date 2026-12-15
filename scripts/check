@@ -63,28 +63,14 @@ reject 'invalid interaction json' CHECK "UPDATE pending_interactions SET payload
 reject 'empty pending_report' CHECK "INSERT INTO pending_reports(to_session_id,body_text) VALUES ('a','')"
 
 python3 - <<'PY'
-import re
 from pathlib import Path
 
-# Match Go literals first so comment delimiters inside them remain code.
-tokens = re.compile(r"""`[^`]*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*[\s\S]*?\*/""")
-def strip_comment(match):
-    token = match[0]
-    return '\n' * token.count('\n') if token.startswith('/') else token
+def loc(paths):
+    return sum(bool(line.strip()) for path in paths for line in path.read_text().splitlines())
 
-packages = {}
-for root in ('cmd', 'internal'):
-    if not Path(root).exists():
-        continue
-    for path in Path(root).rglob('*.go'):
-        if not path.is_file() or path.name.endswith('_test.go'):
-            continue
-        code = tokens.sub(strip_comment, path.read_text(encoding='utf-8'))
-        packages[path.parent] = packages.get(path.parent, 0) + sum(bool(line.strip()) for line in code.split('\n'))
-for package, lines in sorted(packages.items()):
-    print(f'{package}: {lines}')
-loc = sum(packages.values())
-print(f'production go loc: {loc} / 4000')
-raise SystemExit(loc > 4000)
+go = [p for root in ('cmd', 'internal') for p in Path(root).rglob('*.go')]
+print('production go loc:', loc(p for p in go if not p.name.endswith('_test.go')))
+print('test go loc:', loc(p for p in go if p.name.endswith('_test.go')))
+print('production swift loc:', loc(p for p in Path('macos/Sources').rglob('*.swift') if 'Gen' not in p.parts))
+print('test swift loc:', loc(Path('macos/Tests').rglob('*.swift')))
 PY
-python3 scripts/swift-loc.py

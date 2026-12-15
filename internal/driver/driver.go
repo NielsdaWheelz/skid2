@@ -55,7 +55,6 @@ type TurnInput struct {
 
 // NextEvents waits for an ordered batch. A nil batch signals end of stream.
 type RunHandle interface {
-	PID() int
 	NextEvents() []*pb.SessionEvent
 	Done() <-chan struct{}
 	SendTurn(context.Context, TurnInput) (string, error)
@@ -73,6 +72,23 @@ func (p Profile) Validate() error {
 
 func implementation[T any](b pb.Provider, codex, claude, agy T) T {
 	return [...]T{pb.Provider_PROVIDER_CODEX: codex, pb.Provider_PROVIDER_CLAUDE: claude, pb.Provider_PROVIDER_AGY: agy}[b]
+}
+
+func homeEnv(provider pb.Provider) string {
+	return implementation(provider, "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME")
+}
+
+// ResolveHome uses the validated provider's environment unless configured explicitly.
+func ResolveHome(provider pb.Provider, configured string) (string, error) {
+	home := cmp.Or(configured, os.Getenv(homeEnv(provider)))
+	if home == "" {
+		base, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		home = filepath.Join(base, implementation(provider, ".codex", ".claude", ""))
+	}
+	return filepath.Abs(home)
 }
 
 type RefusalError struct {
@@ -182,8 +198,7 @@ func command(ctx context.Context, c StartConfig, args ...string) *exec.Cmd {
 	if b == pb.Provider_PROVIDER_AGY {
 		cmd.Env = append(cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "BROWSER=/usr/bin/false")
 	}
-	homeKey := implementation(b, "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME")
-	for key, value := range map[string]string{homeKey: c.Profile.Home, "SKID_SESSION_ID": c.SessionID} {
+	for key, value := range map[string]string{homeEnv(b): c.Profile.Home, "SKID_SESSION_ID": c.SessionID} {
 		if value != "" {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
@@ -261,7 +276,6 @@ type run struct {
 	queued     []string // pb.Provider_PROVIDER_CLAUDE user UUIDs awaiting a model turn.
 	lastText   string
 	desync     bool
-	cmd        *exec.Cmd
 	done, read chan struct{}
 	life       context.Context
 	halt       context.CancelFunc
@@ -315,7 +329,7 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	}
 	life, halt := context.WithCancel(context.Background())
 	cmd := command(life, c, argv...)
-	r := &run{StartConfig: c, seq: c.BaseWorkerSeq, cmd: cmd, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
+	r := &run{StartConfig: c, seq: c.BaseWorkerSeq, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
 		events: make(chan []*pb.SessionEvent, 1), writes: make(chan struct{}, 1), pending: make(map[string]answerFunc), tools: make(map[string][2]string)}
 	out, feed := io.Pipe()
 	cmd.Stdout = feed
@@ -348,6 +362,7 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 		halt()
 		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
 	}
+	pid := cmd.Process.Pid
 	r.stdin = json.NewEncoder(in)
 	if c.Worktree {
 		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: c.CWD}}})
@@ -356,7 +371,7 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	go func() { r.scan(out); _ = out.Close(); close(r.read) }()
 	go func() {
 		_ = cmd.Wait()
-		_ = syscall.Kill(-r.PID(), syscall.SIGKILL)
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		_ = feed.Close()
 		halt()
 		<-r.read
@@ -404,7 +419,6 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 }
 
 func (r *run) stop()                          { r.halt(); <-r.done }
-func (r *run) PID() int                       { return r.cmd.Process.Pid }
 func (r *run) Done() <-chan struct{}          { return r.done }
 func (r *run) NextEvents() []*pb.SessionEvent { return <-r.events }
 
@@ -579,19 +593,7 @@ func (r *run) unsupported(m object) {
 }
 
 func (r *run) requestKey(id any) string {
-	key := fmt.Sprint(id)
-	if s, ok := id.(string); ok {
-		// A string at birth must not impersonate a number or a later run's key.
-		prefix, _, colon := strings.Cut(s, ":")
-		n, _ := strconv.ParseInt(prefix, 10, 64)
-		if json.Valid([]byte(s)) || strings.HasPrefix(s, "~") || (colon && n > 0) {
-			key = "~" + s
-		}
-	}
-	if r.Incarnation > 0 {
-		return fmt.Sprintf("%d:%s", r.Incarnation, key)
-	}
-	return key
+	return fmt.Sprintf("%d:%s", r.Incarnation, jsonText(id))
 }
 
 func (r *run) ask(id any, i *pb.Interaction, cancel object, encode answerFunc) {

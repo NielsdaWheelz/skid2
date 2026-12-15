@@ -393,9 +393,9 @@ message GetSnapshotResponse {
 message SubscribeEventsRequest {
   int64 after_seq = 1;
   string session_id = 2; // optional filter; empty = all updates
-  int64 before_seq = 3; // begin with the history page preceding this cursor
-  uint32 limit = 4; // size of the initial reverse page
-  GetSnapshotRequest snapshot = 5; // send a snapshot then live updates, ignoring replay cursors
+  reserved 3, 4;
+  reserved "before_seq", "limit";
+  GetSnapshotRequest snapshot = 5; // send a snapshot then live updates, ignoring after_seq
 }
 
 message ReadCursorUpdate {

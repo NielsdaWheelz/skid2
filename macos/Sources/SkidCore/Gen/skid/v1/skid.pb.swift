@@ -1381,13 +1381,7 @@ public nonisolated struct Skid_V1_SubscribeEventsRequest: Sendable {
   /// optional filter; empty = all updates
   public var sessionID: String = String()
 
-  /// begin with the history page preceding this cursor
-  public var beforeSeq: Int64 = 0
-
-  /// size of the initial reverse page
-  public var limit: UInt32 = 0
-
-  /// send a snapshot then live updates, ignoring replay cursors
+  /// send a snapshot then live updates, ignoring after_seq
   public var snapshot: Skid_V1_GetSnapshotRequest {
     get {_snapshot ?? Skid_V1_GetSnapshotRequest()}
     set {_snapshot = newValue}
@@ -4178,7 +4172,7 @@ nonisolated extension Skid_V1_GetSnapshotResponse: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Skid_V1_SubscribeEventsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SubscribeEventsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}after_seq\0\u{3}session_id\0\u{3}before_seq\0\u{1}limit\0\u{1}snapshot\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}after_seq\0\u{3}session_id\0\u{2}\u{3}snapshot\0\u{b}before_seq\0\u{b}limit\0\u{c}\u{3}\u{1}\u{c}\u{4}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4188,8 +4182,6 @@ nonisolated extension Skid_V1_SubscribeEventsRequest: SwiftProtobuf.Message, Swi
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularInt64Field(value: &self.afterSeq) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.sessionID) }()
-      case 3: try { try decoder.decodeSingularInt64Field(value: &self.beforeSeq) }()
-      case 4: try { try decoder.decodeSingularUInt32Field(value: &self.limit) }()
       case 5: try { try decoder.decodeSingularMessageField(value: &self._snapshot) }()
       default: break
       }
@@ -4207,12 +4199,6 @@ nonisolated extension Skid_V1_SubscribeEventsRequest: SwiftProtobuf.Message, Swi
     if !self.sessionID.isEmpty {
       try visitor.visitSingularStringField(value: self.sessionID, fieldNumber: 2)
     }
-    if self.beforeSeq != 0 {
-      try visitor.visitSingularInt64Field(value: self.beforeSeq, fieldNumber: 3)
-    }
-    if self.limit != 0 {
-      try visitor.visitSingularUInt32Field(value: self.limit, fieldNumber: 4)
-    }
     try { if let v = self._snapshot {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
     } }()
@@ -4222,8 +4208,6 @@ nonisolated extension Skid_V1_SubscribeEventsRequest: SwiftProtobuf.Message, Swi
   public static func ==(lhs: Skid_V1_SubscribeEventsRequest, rhs: Skid_V1_SubscribeEventsRequest) -> Bool {
     if lhs.afterSeq != rhs.afterSeq {return false}
     if lhs.sessionID != rhs.sessionID {return false}
-    if lhs.beforeSeq != rhs.beforeSeq {return false}
-    if lhs.limit != rhs.limit {return false}
     if lhs._snapshot != rhs._snapshot {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true

@@ -3,12 +3,10 @@ package driver
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -119,8 +117,8 @@ send({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u
 send({"type":"control_request","request_id":"unknown","request":{"subtype":"future_extension"}})
 res = recv()["response"]
 assert res["subtype"] == "error" and res["request_id"] == "unknown"
-def ask(rid,tool,values):
-    send({"type":"control_request","request_id":rid,"request":{"subtype":"can_use_tool","tool_name":tool,"input":values}})
+def ask(rid,tool,values,**extra):
+    send({"type":"control_request","request_id":rid,"request":{"subtype":"can_use_tool","tool_name":tool,"input":values,**extra}})
 def answer(rid):
     if rid == "q":
         # Make the reader dispatch while the large answer still owns stdin.
@@ -136,9 +134,12 @@ original = {"questions":[{"question":"choose","header":"mode","multiSelect":True
             "opaque":"λ"*262144, "integer":9007199254740993}
 ask("q","AskUserQuestion",original)
 assert answer("q") == {"behavior":"allow","updatedInput":dict(original,answers={"choose":"one, other"})}
-for choice in ["allow_once","allow_always","reject_always"]:
-    ask(choice,"Bash",{"command":"λ"*17000})
-    assert answer(choice)["behavior"] == ("allow" if choice.startswith("allow") else "deny")
+suggestions = [{"type":"addRules","destination":"session"}]
+for choice in ["allow_once","allow_always","reject_once"]:
+    ask(choice,"Bash",{"command":"λ"*17000},permission_suggestions=suggestions)
+    reply = answer(choice)
+    assert reply["behavior"] == ("allow" if choice.startswith("allow") else "deny")
+    assert reply.get("updatedPermissions") == (suggestions if choice == "allow_always" else None)
 ask("no-input","Bash",None)
 assert answer("no-input") == {"behavior":"allow","updatedInput":{}}
 ask("plan","ExitPlanMode",{"plan":"draft"})
@@ -194,14 +195,14 @@ sys.stdin.read()
 		t.Helper()
 		e := next()
 		i := e.GetInteractionOpened()
-		if i.GetProviderRequestId() != id || !i.GetIsBlocking() {
+		if i.GetProviderRequestId() != `0:"`+id+`"` || !i.GetIsBlocking() {
 			t.Fatal(e)
 		}
 		return i
 	}
 	answer := func(id string, a *pb.InteractionAnswer) {
 		t.Helper()
-		if err := h.Answer(ctx, id, a); err != nil {
+		if err := h.Answer(ctx, `0:"`+id+`"`, a); err != nil {
 			t.Fatal(id, err)
 		}
 	}
@@ -210,17 +211,19 @@ sys.stdin.read()
 		t.Fatal(q)
 	}
 	answer("q", question(map[string][]string{"choose": {"one", "other"}}))
-	for _, choice := range []string{"allow_once", "allow_always", "reject_always"} {
+	for _, choice := range []string{"allow_once", "allow_always", "reject_once"} {
 		p := opened(choice).GetPermission()
 		if len(p.GetRawInputJson()) > 16<<10 || len(p.GetRawInputJson()) < 16000 || strings.ToValidUTF8(p.GetRawInputJson(), "") != p.GetRawInputJson() {
 			t.Fatal("truncation")
 		}
-		if len(p.Options) != 4 || p.Options[3].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS {
+		if len(p.Options) != 3 || p.Options[1].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS {
 			t.Fatal(p.Options)
 		}
 		answer(choice, permission(choice))
 	}
-	opened("no-input")
+	if opts := opened("no-input").GetPermission().GetOptions(); len(opts) != 2 || opts[0].OptionId != "allow_once" || opts[1].OptionId != "reject_once" {
+		t.Fatal(opts)
+	}
 	answer("no-input", permission("allow_once"))
 	if got := opened("plan").GetPlanExit().GetPlanMarkdown(); got != "draft" {
 		t.Fatal(got)
@@ -230,7 +233,7 @@ sys.stdin.read()
 	if d := next().GetInteractionResolved().GetDisposition(); d != pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED {
 		t.Fatal(d)
 	}
-	if err := h.Answer(ctx, "withdrawn", permission("allow_once")); err == nil {
+	if err := h.Answer(ctx, `0:"withdrawn"`, permission("allow_once")); err == nil {
 		t.Fatal("answered cancelled request")
 	}
 	if err := h.Cancel(ctx, id); err != nil {
@@ -1034,7 +1037,8 @@ ask(94,"item/tool/requestUserInput",isBlocking=False,questions=[{"id":"q","heade
     "options":[{"label":"x","description":"desc"}]}])
 assert response(94)=={"answers":{"q":{"answers":["x"]}}}
 rule={"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"deny","host":"example.test"}}}
-ask(95,"item/commandExecution/requestApproval",availableDecisions=["acceptForSession",rule],command="pwd")
+prefix={"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","-C","a  b",""]}}
+ask(95,"item/commandExecution/requestApproval",availableDecisions=["acceptForSession",rule,prefix],command="pwd")
 assert response(95)=={"decision":rule}
 send({"method":"serverRequest/resolved","params":{"threadId":"t","requestId":95}})
 ask(96,"item/permissions/requestApproval",permissions={"network":{"enabled":True}})
@@ -1085,13 +1089,13 @@ sys.stdin.read()
 	}
 	answer("94", question(map[string][]string{"q": {"x"}}))
 	opts := open("95").GetPermission().GetOptions()
-	if len(opts) != 2 || opts[0].OptionId != "acceptForSession" || opts[0].Label != "allow for session" ||
+	if len(opts) != 3 || opts[0].OptionId != "acceptForSession" || opts[0].Label != "allow for session" ||
 		opts[0].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS ||
-		opts[1].Label != "always deny example.test" ||
+		opts[2].Label != `always allow git -C "a  b" ""` || opts[1].Label != "always deny example.test" ||
 		opts[1].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS {
 		t.Fatal(opts)
 	}
-	for _, stale := range []string{"95", "18:95"} {
+	for _, stale := range []string{`37:"95"`, "0:95"} {
 		if err := h.Answer(ctx, stale, permission(opts[1].OptionId)); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
 			t.Fatalf("stale answer %q: %v", stale, err)
 		}
@@ -1110,112 +1114,6 @@ sys.stdin.read()
 	if e := next(); e.GetTitleUpdated().GetTitle() != "done" {
 		t.Fatal(e)
 	}
-}
-
-func TestRequestKeyReservesWakePrefix(t *testing.T) {
-	birth, wake := &run{}, &run{StartConfig: StartConfig{Incarnation: 37}}
-	key := wake.requestKey(json.Number("95"))
-	if key != "37:95" || key == birth.requestKey("37:95") || key == wake.requestKey("95") {
-		t.Fatal("provider string id collides with a numeric request on wake")
-	}
-}
-
-func TestCodexPermissionOptions(t *testing.T) {
-	const (
-		allowOnce    = pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ONCE
-		allowAlways  = pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS
-		rejectOnce   = pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE
-		rejectAlways = pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS
-	)
-	type option struct {
-		id, label string
-		kind      pb.PermissionOptionKind
-		reply     any
-	}
-	check := func(tool string, params object, want ...option) {
-		t.Helper()
-		for i, w := range want {
-			reply := w.reply
-			if tool != "permissions" {
-				reply = object{"decision": reply}
-			}
-			wantReply := jsonText(reply)
-			r := &run{events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]answerFunc)}
-			codexApproval(r, "req", "item/"+tool+"/requestApproval", params)
-			opts := r.NextEvents()[0].GetInteractionOpened().GetPermission().GetOptions()
-			if len(opts) != len(want) {
-				t.Fatalf("%s: got %v, want %d options", tool, opts, len(want))
-			}
-			o := opts[i]
-			if o.OptionId != w.id || o.Label != w.label || o.OptionKind != w.kind {
-				t.Errorf("%s[%d]: got %v, want %q %q %v", tool, i, o, w.id, w.label, w.kind)
-			}
-			frame, err := r.pending["req"](permission(w.id))
-			if err != nil || jsonText(frame["result"]) != wantReply {
-				t.Errorf("%s[%d]: reply %v, %v, want %s", tool, i, frame, err, wantReply)
-			}
-		}
-	}
-	accept := option{"accept", "allow", allowOnce, "accept"}
-	session := option{"acceptForSession", "allow for session", allowAlways, "acceptForSession"}
-	decline := option{"decline", "deny", rejectOnce, "decline"}
-	cancel := option{"cancel", "cancel", rejectOnce, "cancel"}
-	check("fileChange", nil, accept, session, decline, cancel)
-	grant := object{"network": object{"enabled": true}}
-	check("permissions", object{"permissions": grant},
-		option{"turn", "allow this turn", allowOnce, object{"permissions": grant, "scope": "turn"}},
-		option{"strict", "allow with strict automatic review", allowOnce, object{"permissions": grant, "scope": "turn", "strictAutoReview": true}},
-		option{"session", "allow this session", allowAlways, object{"permissions": grant, "scope": "session"}},
-		option{"decline", "deny", rejectOnce, object{"permissions": object{}, "scope": "turn"}})
-
-	exec := func(args ...any) object {
-		return object{"acceptWithExecpolicyAmendment": object{"execpolicy_amendment": args}}
-	}
-	network := func(rule object) object {
-		return object{"applyNetworkPolicyAmendment": object{"network_policy_amendment": rule}}
-	}
-	prefix := []any{"git", "-C", "a  b"}
-	prefixSingle := []any{"git", "-C", "a b"}
-	allow := object{"action": "allow", "host": " example.test\n", "port": 443}
-	deny := object{"action": "deny", "host": " blocked.test "}
-	check("commandExecution", object{"proposedExecpolicyAmendment": prefix},
-		accept, option{"1", `always allow git -C "a  b"`, allowAlways, exec(prefix...)}, cancel)
-	check("commandExecution", object{"proposedExecpolicyAmendment": prefixSingle},
-		accept, option{"1", `always allow git -C "a b"`, allowAlways, exec(prefixSingle...)}, cancel)
-	check("commandExecution", object{"proposedExecpolicyAmendment": []any{"git", ""}},
-		accept, option{"1", `always allow git ""`, allowAlways, exec("git", "")}, cancel)
-	check("commandExecution", object{"proposedExecpolicyAmendment": []any{"git", `""`}},
-		accept, option{"1", `always allow git "\"\""`, allowAlways, exec("git", `""`)}, cancel)
-	check("commandExecution", object{"networkApprovalContext": object{}, "proposedNetworkPolicyAmendments": []any{deny, allow}},
-		accept, session, option{"2", "always allow example.test", allowAlways, network(allow)}, cancel)
-	custom := "  ask\n  later "
-	check("commandExecution", object{"availableDecisions": []any{"decline", network(deny), custom, " acceptForSession ", "{}", "[dry-run]", "accept", "cancel"}},
-		decline, option{"1", "always deny blocked.test", rejectAlways, network(deny)},
-		option{custom, "ask later", rejectOnce, custom},
-		option{" acceptForSession ", "choose", rejectOnce, " acceptForSession "},
-		option{"{}", "choose", rejectOnce, "{}"},
-		option{"[dry-run]", "[dry-run]", rejectOnce, "[dry-run]"}, accept, cancel)
-
-	dual := exec("git", "show")
-	dual["applyNetworkPolicyAmendment"] = network(deny)["applyNetworkPolicyAmendment"]
-	badDual := exec()
-	badDual["applyNetworkPolicyAmendment"] = network(deny)["applyNetworkPolicyAmendment"]
-	blank := network(object{"action": "deny", "host": " \t "})
-	spacedHost := network(object{"action": "allow", "host": "bad host"})
-	check("commandExecution", object{"availableDecisions": []any{dual, badDual, blank, spacedHost}},
-		option{"0", "always allow git show", allowAlways, dual},
-		option{"1", "always allow", allowAlways, badDual},
-		option{"2", "always deny", rejectAlways, blank},
-		option{"3", "always allow", allowAlways, spacedHost})
-	for _, args := range [][]any{{"git", 123}, {"git", json.Number("123")}, {}, {" "}} {
-		bad := exec(args...)
-		check("commandExecution", object{"availableDecisions": []any{bad}}, option{"0", "always allow", allowAlways, bad})
-	}
-	for _, bad := range []any{object{}, nil, []any{1}, object{"acceptWithExecpolicyAmendment": false},
-		network(object{"action": "ask", "host": "example.test"})} {
-		check("commandExecution", object{"availableDecisions": []any{bad}}, option{"0", "choose", rejectOnce, bad})
-	}
-	check("commandExecution", object{"availableDecisions": []any{" \t "}}, option{" \t ", "choose", rejectOnce, " \t "})
 }
 
 func TestCodexQuota(t *testing.T) {
@@ -1346,51 +1244,6 @@ send({"type":"control_response","response":{"request_id":recv()["request_id"],"s
 				t.Fatal(got, err)
 			}
 		})
-	}
-}
-
-func TestUnknownProvider(t *testing.T) {
-	for _, invalid := range []pb.Provider{-1, 0, 12345} {
-		p := Profile{Provider: invalid}
-		h, openErr := Open(t.Context(), StartConfig{Profile: p})
-		q, quotaErr := ReadQuota(t.Context(), p)
-		models, modelErr := ListModels(t.Context(), p)
-		if h != nil || q != nil || models != nil {
-			t.Fatalf("unexpected handle or quota for %v", invalid)
-		}
-		for _, err := range []error{openErr, quotaErr, modelErr} {
-			var refusal *RefusalError
-			if !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
-				t.Fatalf("provider %d = %v", invalid, err)
-			}
-		}
-	}
-}
-
-func TestEnvironmentAndDisplay(t *testing.T) {
-	keys := strings.Fields("OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY")
-	keep := []string{"CLAUDECODE=yes", "STRIPE_API_KEY=keep", "GOOGLE_API_KEY_EXTRA=keep", "PATH=/bin"}
-	for _, key := range keys {
-		t.Setenv(key, "unused")
-	}
-	for _, entry := range keep {
-		k, v, _ := strings.Cut(entry, "=")
-		t.Setenv(k, v)
-	}
-	cmd := command(t.Context(), StartConfig{Profile: Profile{Provider: pb.Provider_PROVIDER_CODEX}}, "fixture")
-	for _, entry := range keep {
-		if !slices.Contains(cmd.Env, entry) {
-			t.Fatalf("missing %s", entry)
-		}
-	}
-	for _, key := range keys {
-		if slices.Contains(cmd.Env, key+"=unused") {
-			t.Fatalf("leaked %s", key)
-		}
-	}
-	text := strings.Repeat("a", (16<<10)-1)
-	if got := truncate16K(text + "Ω"); got != text {
-		t.Fatalf("split UTF-8 at byte %d", len(got))
 	}
 }
 

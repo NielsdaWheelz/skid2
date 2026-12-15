@@ -3141,10 +3141,8 @@ func (x *GetSnapshotResponse) GetQuotas() []*ProfileQuota {
 type SubscribeEventsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	AfterSeq      int64                  `protobuf:"varint,1,opt,name=after_seq,json=afterSeq,proto3" json:"after_seq,omitempty"`
-	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`  // optional filter; empty = all updates
-	BeforeSeq     int64                  `protobuf:"varint,3,opt,name=before_seq,json=beforeSeq,proto3" json:"before_seq,omitempty"` // begin with the history page preceding this cursor
-	Limit         uint32                 `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`                          // size of the initial reverse page
-	Snapshot      *GetSnapshotRequest    `protobuf:"bytes,5,opt,name=snapshot,proto3" json:"snapshot,omitempty"`                     // send a snapshot then live updates, ignoring replay cursors
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // optional filter; empty = all updates
+	Snapshot      *GetSnapshotRequest    `protobuf:"bytes,5,opt,name=snapshot,proto3" json:"snapshot,omitempty"`                    // send a snapshot then live updates, ignoring after_seq
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3191,20 +3189,6 @@ func (x *SubscribeEventsRequest) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
-}
-
-func (x *SubscribeEventsRequest) GetBeforeSeq() int64 {
-	if x != nil {
-		return x.BeforeSeq
-	}
-	return 0
-}
-
-func (x *SubscribeEventsRequest) GetLimit() uint32 {
-	if x != nil {
-		return x.Limit
-	}
-	return 0
 }
 
 func (x *SubscribeEventsRequest) GetSnapshot() *GetSnapshotRequest {
@@ -5936,15 +5920,13 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"latest_seq\x18\x01 \x01(\x03R\tlatestSeq\x12'\n" +
 	"\x05hosts\x18\x02 \x03(\v2\x11.skid.v1.HostInfoR\x05hosts\x12,\n" +
 	"\bsessions\x18\x03 \x03(\v2\x10.skid.v1.SessionR\bsessions\x12-\n" +
-	"\x06quotas\x18\x05 \x03(\v2\x15.skid.v1.ProfileQuotaR\x06quotas\"\xc2\x01\n" +
+	"\x06quotas\x18\x05 \x03(\v2\x15.skid.v1.ProfileQuotaR\x06quotas\"\xac\x01\n" +
 	"\x16SubscribeEventsRequest\x12\x1b\n" +
 	"\tafter_seq\x18\x01 \x01(\x03R\bafterSeq\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x1d\n" +
-	"\n" +
-	"before_seq\x18\x03 \x01(\x03R\tbeforeSeq\x12\x14\n" +
-	"\x05limit\x18\x04 \x01(\rR\x05limit\x127\n" +
-	"\bsnapshot\x18\x05 \x01(\v2\x1b.skid.v1.GetSnapshotRequestR\bsnapshot\"d\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x127\n" +
+	"\bsnapshot\x18\x05 \x01(\v2\x1b.skid.v1.GetSnapshotRequestR\bsnapshotJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05R\n" +
+	"before_seqR\x05limit\"d\n" +
 	"\x10ReadCursorUpdate\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x19\n" +

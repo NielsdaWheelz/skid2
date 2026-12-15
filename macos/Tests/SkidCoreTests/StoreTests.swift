@@ -87,6 +87,7 @@ import Testing
     #expect(store.selectedInitialReadSeq == nil)
     try await waitUntil { !store.isLoadingHistory && store.selectedEvents.count == 15 && store.sessions["a"]?.unread == false }
     #expect(store.selectedEvents.map(\.seq) == Array(1...15))
+    #expect(store.selectedFeedItems.map(\.id) == Array(1...15))
     #expect(store.sessions["a"]?.readSeq == 17)
     #expect(notices.isEmpty)
 
@@ -102,6 +103,7 @@ import Testing
         store.selectedPartials[.assistant] == nil && store.selectedEvents.last?.message.text == "hello" && store.sessions["a"]?.unread == true
     }
     #expect(store.selectedPartials[.thought] == "thinking")
+    #expect(store.selectedFeedItems.last?.id == 18)
     store.isForeground = true
     try await waitUntil { store.sessions["a"]?.unread == false }
     #expect(store.selectedInitialReadSeq == 17)
@@ -120,6 +122,7 @@ import Testing
     try await waitUntil { store.connection == .connected && !store.isLoadingHistory && store.selectedEvents.last?.seq == 21 }
     #expect(store.hosts["laptop"]?.profiles.first == profile)
     #expect(store.selectedEvents.map(\.seq) == Array(1...15) + Array(18...21))
+    #expect(store.selectedFeedItems.map(\.id) == Array(1...15) + [18, 20, 21])
     #expect(store.selectedEvents.suffix(2).first?.message.text == "missed")
     #expect(store.selectedEvents.last?.error.message == "missed-error")
     #expect(notices.isEmpty)
@@ -156,10 +159,12 @@ import Testing
     try await post("older-a")
     #expect(store.isLoadingHistory)
     #expect(store.selectedEvents.map(\.seq) == [22, 23, 24, 25])
+    #expect(store.selectedFeedItems.map(\.id) == [22, 23, 24, 25])
     store.selectSession("b")
     try await waitUntil { !store.isLoadingHistory }
     #expect(store.selectedEvents.map(\.sessionID) == ["b", "b", "b"])
     #expect(store.selectedEvents.map(\.seq) == [16, 17, 26])
+    #expect(store.selectedFeedItems.map(\.id) == [17, 26])
 
     let dormant = try #require(store.sessions["b"])
     try #require(dormant.canSendMessage && dormant.incarnation == 26)
@@ -173,8 +178,9 @@ import Testing
     #expect(store.selectedSessionID == "b" && store.sessions.count == 2)
     #expect(store.sessions["b"]?.nativeID == "thread-b")
     #expect(store.selectedEvents.map(\.seq) == [16, 17, 26, 27, 28])
-    let messages = store.selectedEvents.compactMap { event -> Skid_V1_MessageEvent? in
-        if case .message(let message) = event.payload { message } else { nil }
+    #expect(store.selectedFeedItems.map(\.id) == [17, 26, 27, 28])
+    let messages = store.selectedFeedItems.compactMap { item -> Skid_V1_MessageEvent? in
+        if case .message(let message) = item.content { message } else { nil }
     }
     #expect(messages.map(\.role) == [.assistant, .user, .assistant])
     #expect(messages.map(\.text) == ["2", "continue", "back"])

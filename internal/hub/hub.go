@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -104,18 +103,11 @@ type Hub struct {
 	readQuota func(context.Context) []*pb.ProfileQuota
 	quotas    []*pb.ProfileQuota
 	poll      *time.Timer
-	latest    atomic.Int64
 }
 
-func New(st *store.Store, readQuota func(context.Context) []*pb.ProfileQuota) (*Hub, error) {
-	latest, err := st.Read(context.Background()).LatestSeq()
-	if err != nil {
-		return nil, err
-	}
-	h := &Hub{st: st, readQuota: readQuota, poll: time.NewTimer(0), hosts: map[string]*host{},
+func New(st *store.Store, readQuota func(context.Context) []*pb.ProfileQuota) *Hub {
+	return &Hub{st: st, readQuota: readQuota, poll: time.NewTimer(0), hosts: map[string]*host{},
 		owners: map[string]owner{}, subs: map[chan *update]*pb.SubscribeEventsRequest{}}
-	h.latest.Store(latest)
-	return h, nil
 }
 
 // The store serializes writers. Publish RAM changes only after their transaction commits.
@@ -177,9 +169,6 @@ func (c *change) appendEvent(e *pb.SessionEvent) (bool, error) {
 func (h *Hub) broadcast(u *update) {
 	id := cmp.Or(u.GetEvent().GetSessionId(), u.GetSessionUpsert().GetSessionId(), u.GetReadUpdated().GetSessionId())
 	seq := u.GetEvent().GetSeq()
-	if seq > 0 {
-		h.latest.Store(seq)
-	}
 	if s := u.GetSessionUpsert(); s != nil {
 		if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
 			h.owners[id] = owner{s.HostId, s.Incarnation}
@@ -188,7 +177,7 @@ func (h *Hub) broadcast(u *update) {
 		}
 	}
 	for updates, q := range h.subs {
-		if (q.SessionId != "" && id != "" && id != q.SessionId) || (seq > 0 && seq <= q.AfterSeq) {
+		if (q.SessionId != "" && id != "" && id != q.SessionId) || (q.Snapshot == nil && seq > 0 && seq <= q.AfterSeq) {
 			continue
 		}
 		select {
@@ -203,8 +192,8 @@ func (h *Hub) broadcast(u *update) {
 func (n *host) online() bool { return n != nil && n.commands != nil }
 
 func (n *host) authenticate(boot string) error {
-	if n == nil || n.boot != boot {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "stale or unregistered worker")
+	if n != nil && n.boot != boot {
+		return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "stale worker boot")
 	}
 	if !n.online() {
 		return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, "worker disconnected")
@@ -331,27 +320,34 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 		}
 	}
 }
-func (h *Hub) snapshot(sub chan *update, q *pb.SubscribeEventsRequest) *pb.GetSnapshotResponse {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	s := &pb.GetSnapshotResponse{LatestSeq: h.latest.Load(), Quotas: h.quotas}
-	if sub != nil {
-		filter := q
-		if q.Snapshot != nil {
-			filter = &pb.SubscribeEventsRequest{SessionId: q.SessionId, AfterSeq: s.LatestSeq}
+
+// Commit order covers both ledger reads and subscription registration.
+func (h *Hub) snapshot(ctx context.Context, q *pb.SubscribeEventsRequest, sub chan *update) (*pb.GetSnapshotResponse, error) {
+	s := new(pb.GetSnapshotResponse)
+	err := h.st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
+		var err error
+		s.LatestSeq, err = tx.LatestSeq()
+		if err == nil && q.Snapshot != nil {
+			s.Sessions, err = tx.ListSessions(q.Snapshot.IncludeEnded, int(q.Snapshot.EndedLimit))
 		}
-		h.subs[sub] = filter
-	}
-	for _, n := range h.hosts {
-		s.Hosts = append(s.Hosts, n.info)
-	}
-	return s
+		return func() {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if sub != nil {
+				h.subs[sub] = q
+			}
+			s.Quotas = h.quotas
+			for _, n := range h.hosts {
+				s.Hosts = append(s.Hosts, n.info)
+			}
+		}, err
+	})
+	return s, mapped(err)
 }
+
 func (h *Hub) GetSnapshot(ctx context.Context, req *connect.Request[pb.GetSnapshotRequest]) (*connect.Response[pb.GetSnapshotResponse], error) {
-	s := h.snapshot(nil, nil)
-	sessions, err := h.st.Read(ctx).ListSessions(req.Msg.IncludeEnded, int(req.Msg.EndedLimit))
-	s.Sessions = sessions
-	return connect.NewResponse(s), mapped(err)
+	s, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{Snapshot: req.Msg}, nil)
+	return connect.NewResponse(s), err
 }
 
 func (h *Hub) SubscribeEvents(ctx context.Context, q *connect.Request[pb.SubscribeEventsRequest], stream *connect.ServerStream[pb.SubscribeEventsResponse]) error {
@@ -362,28 +358,20 @@ func (h *Hub) subscribeEvents(ctx context.Context, q *pb.SubscribeEventsRequest,
 		return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "negative sequence")
 	}
 	sub := make(chan *update, 128)
+	s, err := h.snapshot(ctx, q, sub)
+	if err != nil {
+		return err
+	}
 	defer func() {
 		h.mu.Lock()
 		delete(h.subs, sub)
 		h.mu.Unlock()
 	}()
 	if q.Snapshot != nil {
-		var s *pb.GetSnapshotResponse
-		err := h.st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
-			sessions, err := tx.ListSessions(q.Snapshot.IncludeEnded, int(q.Snapshot.EndedLimit))
-			return func() {
-				// The writer lock still spans the committed rows and registration.
-				s = h.snapshot(sub, q)
-				s.Sessions = sessions
-			}, err
-		})
-		if err != nil {
-			return mapped(err)
-		}
 		if err := send(&update{Update: &pb.SubscribeEventsResponse_Snapshot{Snapshot: s}}); err != nil {
 			return err
 		}
-	} else if err := h.replayEvents(ctx, q, h.snapshot(sub, q), send); err != nil {
+	} else if err := h.replayEvents(ctx, q, s, send); err != nil {
 		return err
 	}
 	for {
@@ -392,7 +380,11 @@ func (h *Hub) subscribeEvents(ctx context.Context, q *pb.SubscribeEventsRequest,
 			return ctx.Err()
 		case u, ok := <-sub:
 			if !ok {
-				return send(&update{Update: &pb.SubscribeEventsResponse_ResyncRequired{ResyncRequired: &pb.ResyncRequired{LatestSeq: h.latest.Load(), Reason: "subscriber overflow"}}})
+				latest, err := h.st.Read(ctx).LatestSeq()
+				if err != nil {
+					return mapped(err)
+				}
+				return send(&update{Update: &pb.SubscribeEventsResponse_ResyncRequired{ResyncRequired: &pb.ResyncRequired{LatestSeq: latest, Reason: "subscriber overflow"}}})
 			}
 			if err := send(u); err != nil {
 				return err
@@ -413,12 +405,8 @@ func (h *Hub) replayEvents(ctx context.Context, q *pb.SubscribeEventsRequest, s 
 		}
 	}
 	r := h.st.Read(ctx)
-	size := uint32(128)
-	if q.BeforeSeq > 0 {
-		size = cmp.Or(q.Limit, size)
-	}
-	for cursor, before := q.AfterSeq, min(q.BeforeSeq, s.LatestSeq+1); cursor < s.LatestSeq; before, size = 0, 128 {
-		events, more, err := r.ListEvents(q.SessionId, cursor, before, size)
+	for cursor := q.AfterSeq; cursor < s.LatestSeq; {
+		events, more, err := r.ListEvents(q.SessionId, cursor, 0, 128)
 		if err != nil {
 			return mapped(err)
 		}
@@ -431,7 +419,7 @@ func (h *Hub) replayEvents(ctx context.Context, q *pb.SubscribeEventsRequest, s 
 				return err
 			}
 		}
-		if !more && before <= 0 {
+		if !more {
 			break
 		}
 	}

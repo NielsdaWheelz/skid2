@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"reflect"
 	"slices"
 	"strings"
@@ -46,6 +45,8 @@ func tailscaleClient(socketPath string, timeout time.Duration) *http.Client {
 	return &http.Client{Transport: UnixTransport(socketPath), Timeout: timeout}
 }
 
+var errNotFound = errors.New("not found")
+
 func tailscaleGet(ctx context.Context, client *http.Client, resource string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled.sock/localapi/v0/"+resource, nil)
 	if err != nil {
@@ -56,6 +57,9 @@ func tailscaleGet(ctx context.Context, client *http.Client, resource string) ([]
 		return nil, err
 	}
 	defer func() { _ = res.Body.Close() }()
+	if res.StatusCode == http.StatusNotFound {
+		return nil, errNotFound
+	}
 	if res.StatusCode != http.StatusOK {
 		return nil, errors.New(res.Status)
 	}
@@ -66,6 +70,9 @@ func DefaultWhoIs(socketPath string) func(context.Context, string) (string, erro
 	client := tailscaleClient(socketPath, 5*time.Second)
 	return func(ctx context.Context, addr string) (string, error) {
 		data, err := tailscaleGet(ctx, client, "whois?addr="+url.QueryEscape(addr))
+		if errors.Is(err, errNotFound) {
+			return "", nil
+		}
 		if err != nil {
 			return "", err
 		}
@@ -141,8 +148,16 @@ func newHandler(h *hub.Hub, allowed []string, whoIs func(context.Context, string
 	mux, errs := http.NewServeMux(), connect.NewErrorWriter()
 	size := connect.WithReadMaxBytes(16 << 20)
 	mux.Handle(rpc.NewSkidServiceHandler(h, size))
-	mux.Handle(rpc.NewWorkerServiceHandler(h, size))
-	mux.Handle("/mcp", newMCP(h))
+	route, worker := rpc.NewWorkerServiceHandler(h, size)
+	mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
+		if len(r.Header.Values("X-Skid-Session-Id")) > 0 {
+			_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "worker request carries a session id"))
+			return
+		}
+		worker.ServeHTTP(w, r)
+	})
+	tools := NewMCPServer(h)
+	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return tools }, &mcp.StreamableHTTPOptions{Stateless: true, MaxRequestBodyBytes: 16 << 20}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.Header.Values("Origin")) != 0 || len(r.Header.Values("Sec-Fetch-Site")) != 0 {
 			http.Error(w, "browser origin forbidden", http.StatusForbidden)
@@ -151,16 +166,16 @@ func newHandler(h *hub.Hub, allowed []string, whoIs func(context.Context, string
 		ctx := r.Context()
 		if local, _ := ctx.Value(http.LocalAddrContextKey).(net.Addr); local == nil || local.Network() != "unix" {
 			login, err := whoIs(ctx, r.RemoteAddr)
-			if err != nil || login == "" || !slices.Contains(allowed, login) {
+			if err != nil {
+				_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_INTERNAL, "tailnet identity unavailable"))
+				return
+			}
+			if login == "" || !slices.Contains(allowed, login) {
 				_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "unknown tailnet peer"))
 				return
 			}
 		}
 		if sid := r.Header.Get("X-Skid-Session-Id"); sid != "" {
-			if strings.HasPrefix(path.Clean(r.URL.Path), "/"+rpc.WorkerServiceName+"/") {
-				_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "worker request carries a session id"))
-				return
-			}
 			r = r.WithContext(hub.WithSessionID(ctx, sid))
 		}
 		mux.ServeHTTP(w, r)
@@ -221,8 +236,22 @@ func addTool[I, O any, P interface {
 	})
 }
 
-func newMCP(h *hub.Hub) http.Handler {
-	s := mcp.NewServer(&mcp.Implementation{Name: "skid", Version: "1"}, nil)
+type mcpService interface {
+	StartSession(context.Context, *connect.Request[pb.StartSessionRequest]) (*connect.Response[pb.StartSessionResponse], error)
+	SendMessage(context.Context, *connect.Request[pb.SendMessageRequest]) (*connect.Response[pb.SendMessageResponse], error)
+	GetSnapshot(context.Context, *connect.Request[pb.GetSnapshotRequest]) (*connect.Response[pb.GetSnapshotResponse], error)
+	GetEvents(context.Context, *connect.Request[pb.GetEventsRequest]) (*connect.Response[pb.GetEventsResponse], error)
+	AnswerInteraction(context.Context, *connect.Request[pb.AnswerInteractionRequest]) (*connect.Response[pb.AnswerInteractionResponse], error)
+	CancelTurn(context.Context, *connect.Request[pb.CancelTurnRequest]) (*connect.Response[pb.CancelTurnResponse], error)
+	CloseSession(context.Context, *connect.Request[pb.CloseSessionRequest]) (*connect.Response[pb.CloseSessionResponse], error)
+	GetQuota(context.Context, *connect.Request[pb.GetQuotaRequest]) (*connect.Response[pb.GetQuotaResponse], error)
+	GetDiff(context.Context, *connect.Request[pb.GetDiffRequest]) (*connect.Response[pb.GetDiffResponse], error)
+}
+
+func NewMCPServer(h mcpService) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "skid", Version: "1"}, &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+	})
 	addTool(s, "spawn_session", "start a session on a host using its profile", h.StartSession, "host_id", "profile_key", "cwd")
 	addTool(s, "send_message", "send text or attachments, waking an ended or failed session in place if it has a native id", h.SendMessage, "session_id")
 	addTool(s, "list_sessions", "list sessions, hosts and available profiles", h.GetSnapshot)
@@ -234,5 +263,5 @@ func newMCP(h *hub.Hub) http.Handler {
 	addTool(s, "close_session", "close a session and optionally its children", h.CloseSession, "session_id")
 	addTool(s, "get_quota", "read profile quotas", h.GetQuota)
 	addTool(s, "get_diff", "read the diff for a session's working directory", h.GetDiff, "session_id")
-	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true, MaxRequestBodyBytes: 16 << 20})
+	return s
 }

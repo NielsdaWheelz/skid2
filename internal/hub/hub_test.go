@@ -21,6 +21,7 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/store"
+	"google.golang.org/protobuf/proto"
 )
 
 func call[I, O any](fn func(context.Context, *connect.Request[I]) (*connect.Response[O], error), ctx context.Context, q *I) (*O, error) {
@@ -45,24 +46,16 @@ func testHubAt(t *testing.T, path string) *Hub {
 			t.Error(err)
 		}
 	})
-	h, err := New(st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return h
+	return New(st, nil)
 }
-func connectHost(t *testing.T, h *Hub, id, boot string, live ...string) <-chan *pb.WorkerCommand {
-	t.Helper()
-	commands, _ := registerHost(t, h, id, boot, live...)
-	return commands
-}
-func registerHost(t *testing.T, h *Hub, id, boot string, live ...string) (<-chan *pb.WorkerCommand, func()) {
+func registerHost(t *testing.T, h *Hub, id, boot string, live ...string) (testPeer, func()) {
 	t.Helper()
 	q := &pb.OpenCommandStreamRequest{HostId: id, WorkerBootId: boot, Profiles: []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CODEX}}}
 	for _, id := range live {
 		q.LiveRuns = append(q.LiveRuns, &pb.LiveRun{SessionId: id})
 	}
-	return registerWorker(t, h, q)
+	commands, drop := registerWorker(t, h, q)
+	return testPeer{h, t, commands, id, boot}, drop
 }
 func registerWorker(t *testing.T, h *Hub, q *pb.OpenCommandStreamRequest) (<-chan *pb.WorkerCommand, func()) {
 	t.Helper()
@@ -147,6 +140,13 @@ func TestCatalogRevision(t *testing.T) {
 		})
 		return err
 	}
+	_, reportErr := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: "a", WorkerBootId: "1"})
+	for _, err := range []error{publish(1, "early"), reportErr} {
+		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE)
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatal("worker would abandon a durable report", err)
+		}
+	}
 	q := &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", CatalogRevision: 1, Profiles: catalogProfiles("initial")}
 	_, drop := registerWorker(t, h, q)
 	original := current(true, "initial")
@@ -169,40 +169,15 @@ func TestCatalogRevision(t *testing.T) {
 	}
 	current(true, "latest")
 	registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", Profiles: catalogProfiles("fresh")})
-	codeIs(t, publish(5, "previous boot"), pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED)
+	stale := publish(5, "previous boot")
+	codeIs(t, stale, pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED)
+	if connect.CodeOf(stale) != connect.CodePermissionDenied {
+		t.Fatal("superseded boot would retry", stale)
+	}
 	current(true, "fresh")
 	if !latest.Online || original.Profiles[0].Models[0].Id != "initial" {
 		t.Fatal("mutated published snapshot", original, latest)
 	}
-}
-
-func TestCatalogDuringStartAndSnapshot(t *testing.T) {
-	h, ctx := newTestHub(t), t.Context()
-	commands, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", Profiles: catalogProfiles("0")})
-	p := testPeer{h, t, commands, "a", "1"}
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for rev := int64(1); rev <= 200; rev++ {
-			_, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{
-				HostId: "a", WorkerBootId: "1", CatalogRevision: rev, Profiles: catalogProfiles(fmt.Sprint(rev)),
-			})
-			if err != nil {
-				t.Error(err)
-				return
-			}
-		}
-	})
-	wg.Go(func() {
-		for range 10 {
-			s, err := call(h.GetSnapshot, ctx, &pb.GetSnapshotRequest{})
-			if err != nil || s.Hosts[0].Profiles[0].Models[0].Id == "" {
-				t.Error(s, err)
-				return
-			}
-		}
-	})
-	p.start(ctx, "during refresh")
-	wg.Wait()
 }
 
 func TestHubWorkerOverHTTP(t *testing.T) {
@@ -368,54 +343,44 @@ func (p testPeer) start(ctx context.Context, key string) (string, context.Contex
 	if id == "" {
 		p.t.Fatal(cmd)
 	}
-	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
-	if e := <-done; e != nil {
-		p.t.Fatal(e)
-	}
+	p.ack(cmd, done)
 	return id, WithSessionID(ctx, id)
 }
+
+func (p testPeer) ack(cmd *pb.WorkerCommand, done <-chan error) {
+	p.t.Helper()
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
+	if err := <-done; err != nil {
+		p.t.Fatal(err)
+	}
+}
+
 func TestSubscriberOverflow(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	id, _ := p.start(ctx, "stream")
-	paused, resume := make(chan struct{}), make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		latest := int64(0)
-		resync := false
-		err := h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{}, func(u *update) error {
-			if u.GetHostUpdated() != nil {
-				close(paused)
-				<-resume
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var latest int64
+	var resync *pb.ResyncRequired
+	err := h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{}, func(u *update) error {
+		if u.GetHostUpdated() != nil {
+			// Fill the queue before the subscription can consume live events.
+			for i := int64(1); i <= 80; i++ {
+				p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: i, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "x"}}})
 			}
-			if e := u.GetEvent(); e != nil {
-				if e.Seq <= latest {
-					return fmt.Errorf("sequence %d after %d", e.Seq, latest)
-				}
-				latest = e.Seq
-			}
-			if v := u.GetResyncRequired(); v != nil {
-				resync = true
-			}
-			return nil
-		})
-		if err == nil && !resync {
-			err = errors.New("missing overflow marker")
 		}
-		done <- err
-	}()
-	<-paused
-	for i := range 80 {
-		p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: int64(i + 1), Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "x"}}})
-	}
-	close(resume)
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
+		if e := u.GetEvent(); e != nil {
+			if e.Seq <= latest {
+				t.Fatalf("sequence %d after %d", e.Seq, latest)
+			}
+			latest = e.Seq
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("subscriber never resynced")
+		resync = u.GetResyncRequired()
+		return nil
+	})
+	if err != nil || resync.GetLatestSeq() != 80 {
+		t.Fatal(resync, err)
 	}
 }
 
@@ -429,7 +394,7 @@ func TestSnapshotFirstSubscription(t *testing.T) {
 	client := rpc.NewSkidServiceClient(srv.Client(), srv.URL)
 	subscribe := func() *connect.ServerStreamForClient[update] {
 		t.Helper()
-		q := &pb.SubscribeEventsRequest{Snapshot: &pb.GetSnapshotRequest{}}
+		q := &pb.SubscribeEventsRequest{Snapshot: &pb.GetSnapshotRequest{}, AfterSeq: 99}
 		stream, err := client.SubscribeEvents(ctx, connect.NewRequest(q))
 		if err != nil {
 			t.Fatal(err)
@@ -444,7 +409,7 @@ func TestSnapshotFirstSubscription(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	peer := testPeer{h, t, connectHost(t, h, "host", "1"), "host", "1"}
+	peer, _ := registerHost(t, h, "host", "1")
 	id, _ := peer.start(ctx, "before")
 	rename := func(title string) {
 		t.Helper()
@@ -462,6 +427,10 @@ func TestSnapshotFirstSubscription(t *testing.T) {
 	if snap.GetLatestSeq() != 1 || len(snap.Sessions) != 1 || snap.Sessions[0].Title != "first" || len(snap.Hosts) != 1 {
 		t.Fatal("incorrect initial snapshot", snap)
 	}
+	unary, err := call(client.GetSnapshot, ctx, &pb.GetSnapshotRequest{})
+	if err != nil || !proto.Equal(snap, unary) {
+		t.Fatal("unary and streaming snapshots disagree", unary, err)
+	}
 	rename("second")
 	if !stream.Receive() || stream.Msg().GetEvent().GetSeq() != 2 || stream.Msg().GetEvent().GetTitleUpdated().GetTitle() != "second" {
 		t.Fatal("expected live rename immediately after snapshot", stream.Msg(), stream.Err())
@@ -470,67 +439,39 @@ func TestSnapshotFirstSubscription(t *testing.T) {
 
 func TestReplayToLiveWatermark(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	id, _ := p.start(ctx, "replay")
 	message := func(n int64, partial bool) *pb.SessionEvent {
 		return &pb.SessionEvent{SessionId: id, WorkerSeq: n, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: fmt.Sprint(n), Partial: partial, Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT}}}
 	}
 	p.event(message(1, false))
-	ready, resume := make(chan struct{}), make(chan struct{})
-	ctx, cancel := context.WithCancel(ctx)
+	p.event(message(2, false))
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	delivered := make(chan *pb.SessionEvent, 8)
-	done := make(chan error, 1)
-	go func() {
-		done <- h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{SessionId: id}, func(v *update) error {
-			if v.GetHostUpdated() != nil {
-				close(ready)
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-resume:
-				}
-			}
-			if e := v.GetEvent(); e != nil {
-				delivered <- e
-			}
-			return nil
-		})
-	}()
-	<-ready // Snapshot captured, but the subscriber has yet to read its history.
-	p.event(message(0, true))
-	var writers sync.WaitGroup
-	for _, n := range []int64{2, 3} {
-		writers.Go(func() { p.event(message(n, false)) })
-	}
-	writers.Wait()
-	close(resume)
 	var seqs []int64
-	for range 4 {
-		select {
-		case e := <-delivered:
+	err := h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{SessionId: id, AfterSeq: 1}, func(u *update) error {
+		if u.GetHostUpdated() != nil {
+			// The watermark is fixed but replay has not read its first page.
+			p.event(message(0, true))
+			var writers sync.WaitGroup
+			for _, n := range []int64{3, 4} {
+				writers.Go(func() { p.event(message(n, false)) })
+			}
+			writers.Wait()
+		}
+		if e := u.GetEvent(); e != nil {
 			if e.GetMessage().Partial != (e.Seq == 0) {
 				t.Fatal(e)
 			}
-			if e.Seq > 0 {
-				seqs = append(seqs, e.Seq)
+			seqs = append(seqs, e.Seq)
+			if len(seqs) == 4 {
+				cancel()
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("lost event across watermark")
 		}
-	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	rows, e := call(h.GetEvents, t.Context(), &pb.GetEventsRequest{SessionId: id})
-	if e != nil || len(rows.Events) != len(seqs) {
-		t.Fatal(rows, e)
-	}
-	for i, row := range rows.Events {
-		if row.Seq != seqs[i] {
-			t.Fatal("out-of-order or duplicate update", seqs, rows)
-		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || !slices.Equal(seqs, []int64{2, 0, 3, 4}) {
+		t.Fatal("lost or duplicated updates across watermark", seqs, err)
 	}
 	last := seqs[len(seqs)-1]
 	read, e := call(h.MarkRead, t.Context(), &pb.MarkReadRequest{SessionId: id, ThroughSeq: last + 999})
@@ -541,7 +482,7 @@ func TestReplayToLiveWatermark(t *testing.T) {
 
 func TestWriterCollisionRollsBackEvent(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	owner, _ := p.start(ctx, "owner")
 	contender, _ := p.start(ctx, "contender")
 	bind := func(id string) *pb.SessionEvent {
@@ -568,7 +509,7 @@ func (c beginContext) Done() <-chan struct{} { c.entered(); return c.Context.Don
 func TestPartialWhileWriterBusy(t *testing.T) {
 	path, ctx := filepath.Join(t.TempDir(), "hub.sqlite"), t.Context()
 	h := testHubAt(t, path)
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	id, _ := p.start(ctx, "run")
 	sub := make(chan *update, 2)
 	h.mu.Lock()
@@ -614,7 +555,7 @@ func TestExitBeforeStartReceipt(t *testing.T) {
 	for _, fails := range []bool{false, true} {
 		t.Run(fmt.Sprint(fails), func(t *testing.T) {
 			h, ctx := newTestHub(t), t.Context()
-			p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+			p, _ := registerHost(t, h, "a", "1")
 			done := make(chan error, 1)
 			go func() {
 				r, err := call(h.StartSession, ctx, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/", InitialPrompt: "fast"})
@@ -656,8 +597,7 @@ func TestStartFailureAndTimeout(t *testing.T) {
 	for _, mode := range []string{"failure", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newTestHub(t)
-			ch := connectHost(t, h, "a", "1")
-			p := testPeer{h, t, ch, "a", "1"}
+			p, _ := registerHost(t, h, "a", "1")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
@@ -665,7 +605,7 @@ func TestStartFailureAndTimeout(t *testing.T) {
 				_, err := call(h.StartSession, ctx, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/", InitialPrompt: "first", Attachments: []*pb.AttachmentUpload{{Filename: "x.txt", Data: []byte("x")}}})
 				done <- err
 			}()
-			cmd := next(t, ch)
+			cmd := next(t, p.commands)
 			run := cmd.GetStartRun()
 			if run.GetInitialPrompt() != "first" || len(run.GetAttachments()) != 1 {
 				t.Fatal(cmd)
@@ -683,7 +623,7 @@ func TestStartFailureAndTimeout(t *testing.T) {
 			if _, ok := e.(*connect.Error); mode == "failure" && !ok {
 				t.Fatalf("wrapped worker refusal: %T", e)
 			}
-			if stop := next(t, ch); stop.GetStopSession().GetSessionId() != run.SessionId {
+			if stop := next(t, p.commands); stop.GetStopSession().GetSessionId() != run.SessionId {
 				t.Fatal(stop)
 			}
 			s, e := h.st.Read(t.Context()).GetSession(run.SessionId)
@@ -705,7 +645,7 @@ func TestStartFailureAndTimeout(t *testing.T) {
 
 func TestStartParentAndTreeLimits(t *testing.T) {
 	h := newTestHub(t)
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	root, rootCtx := p.start(t.Context(), "root")
 	dormant, _ := p.start(rootCtx, "dormant")
 	p.dormant(dormant)
@@ -717,11 +657,10 @@ func TestStartParentAndTreeLimits(t *testing.T) {
 	for depth := 1; depth <= 4; depth++ {
 		last, parent = p.start(parent, fmt.Sprint(depth))
 	}
-	s, err := h.st.Read(t.Context()).GetSession(last)
-	if err != nil || s.ParentId == "" {
-		t.Fatal(s, err)
+	if p.session(last).ParentId == "" {
+		t.Fatal("missing parent")
 	}
-	_, err = call(h.StartSession, parent, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/"})
+	_, err := call(h.StartSession, parent, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/"})
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED)
 	// Explicit parent wins over the header, and shares the same ancestor-wide limit.
 	done := make(chan error, 1)
@@ -733,10 +672,7 @@ func TestStartParentAndTreeLimits(t *testing.T) {
 		done <- e
 	}()
 	cmd := next(t, p.commands)
-	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
-	if e := <-done; e != nil {
-		t.Fatal(e)
-	}
+	p.ack(cmd, done)
 	for i := 5; i < 16; i++ {
 		p.start(rootCtx, "sibling")
 	}
@@ -753,15 +689,14 @@ func TestStartParentAndTreeLimits(t *testing.T) {
 	for range 17 {
 		p.result(&pb.ReportCommandResultRequest{CommandId: next(t, p.commands).CommandId})
 	}
-	cmd, result := p.send(wake)
-	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
-	if err := <-result; err != nil || p.session(dormant).ParentId != root {
-		t.Fatal("wake under dormant parent", err)
+	p.ack(p.send(wake))
+	if p.session(dormant).ParentId != root {
+		t.Fatal("wake lost dormant parent")
 	}
 }
 func TestAnswerAndDeferredReport(t *testing.T) {
 	h := newTestHub(t)
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	root, rootCtx := p.start(t.Context(), "root")
 	child, _ := p.start(rootCtx, "child")
 	i := &pb.Interaction{SessionId: root, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_Permission{Permission: &pb.PermissionPrompt{Options: []*pb.PermissionOption{{OptionId: "remember", OptionKind: pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS}}}}}
@@ -779,10 +714,7 @@ func TestAnswerAndDeferredReport(t *testing.T) {
 		t.Fatal(cmd)
 	}
 	codeIs(t, <-done, pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING)
-	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
-	if e := <-done; e != nil {
-		t.Fatal(e)
-	}
+	p.ack(cmd, done)
 	report := next(t, p.commands).GetSendInput()
 	if report.GetSessionId() != root || !strings.Contains(report.Text, child) {
 		t.Fatal(report)
@@ -798,21 +730,20 @@ func TestAnswerAndDeferredReport(t *testing.T) {
 }
 func TestReconnectStopsBeforeDrain(t *testing.T) {
 	h := newTestHub(t)
-	ch, drop := registerHost(t, h, "a", "1")
-	a := testPeer{h, t, ch, "a", "1"}
+	a, drop := registerHost(t, h, "a", "1")
 	id, parentCtx := a.start(t.Context(), "parent")
 	missing, _ := a.start(t.Context(), "missing")
-	b := testPeer{h, t, connectHost(t, h, "b", "1"), "b", "1"}
+	b, _ := registerHost(t, h, "b", "1")
 	child, _ := b.start(parentCtx, "child")
 	drop()
 	e := exitEvent(child, true, "exit 0")
 	e.WorkerSeq = 1
 	b.event(e)
-	ch, _ = registerHost(t, h, "a", "2", id, "orphan")
-	if cmd := next(t, ch); cmd.GetStopSession().GetSessionId() != "orphan" {
+	a, _ = registerHost(t, h, "a", "2", id, "orphan")
+	if cmd := next(t, a.commands); cmd.GetStopSession().GetSessionId() != "orphan" {
 		t.Fatal(cmd)
 	}
-	if cmd := next(t, ch); !strings.Contains(cmd.GetSendInput().GetText(), child) {
+	if cmd := next(t, a.commands); !strings.Contains(cmd.GetSendInput().GetText(), child) {
 		t.Fatal(cmd)
 	}
 	s, err := h.st.Read(t.Context()).GetSession(missing)
@@ -828,7 +759,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 	h := newTestHub(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	id, _ := p.start(ctx, "s")
 	calls := 0
 	h.readQuota = func(context.Context) []*pb.ProfileQuota {
@@ -875,10 +806,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	fresh, err := New(h.st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	fresh := New(h.st, nil)
 	q, _ := call(fresh.GetQuota, t.Context(), &pb.GetQuotaRequest{})
 	if len(q.Quotas) != 0 {
 		t.Fatal(q)
@@ -887,8 +815,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 
 func TestClosePreservesObservedExit(t *testing.T) {
 	h := newTestHub(t)
-	ch, drop := registerHost(t, h, "a", "1")
-	p := testPeer{h, t, ch, "a", "1"}
+	p, drop := registerHost(t, h, "a", "1")
 	parent, parentCtx := p.start(t.Context(), "parent")
 	child, _ := p.start(parentCtx, "child")
 	if _, err := call(h.CloseSession, t.Context(), &pb.CloseSessionRequest{SessionId: parent}); err == nil {
@@ -899,7 +826,7 @@ func TestClosePreservesObservedExit(t *testing.T) {
 		t.Fatal(out, err)
 	}
 	for range 2 {
-		if !slices.Contains(out.ClosingSessionIds, next(t, ch).GetStopSession().GetSessionId()) {
+		if !slices.Contains(out.ClosingSessionIds, next(t, p.commands).GetStopSession().GetSessionId()) {
 			t.Fatal("missing subtree stop")
 		}
 	}
@@ -921,7 +848,7 @@ func TestClosePreservesObservedExit(t *testing.T) {
 
 func TestLostAnswerReceiptReconcilesOnRetry(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	id, parent := p.start(ctx, "parent")
 	child, _ := p.start(parent, "child")
 	i := &pb.Interaction{SessionId: id, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
@@ -957,7 +884,7 @@ func TestLostAnswerReceiptReconcilesOnRetry(t *testing.T) {
 
 func TestReconnectFailsAdvertisedStart(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	done := make(chan error, 1)
 	go func() {
 		_, err := call(h.StartSession, ctx, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/"})
@@ -968,8 +895,8 @@ func TestReconnectFailsAdvertisedStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch := connectHost(t, h, "a", "2", id)
-	if stop := next(t, ch); stop.GetStopSession().GetSessionId() != id {
+	p, _ = registerHost(t, h, "a", "2", id)
+	if stop := next(t, p.commands); stop.GetStopSession().GetSessionId() != id {
 		t.Fatal(stop)
 	}
 	codeIs(t, <-done, pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE)
@@ -978,43 +905,13 @@ func TestReconnectFailsAdvertisedStart(t *testing.T) {
 		t.Fatal(s, err)
 	}
 	// A subsequent receipt proves all commands from the reconnect were delivered first.
-	p = testPeer{h, t, ch, "a", "2"}
 	p.start(ctx, "next")
-}
-
-func TestSubscribeFromReversePage(t *testing.T) {
-	h, ctx := newTestHub(t), t.Context()
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
-	id, _ := p.start(ctx, "history")
-	for i := int64(1); i <= 5; i++ {
-		e := message(&pb.Session{SessionId: id}, "turn", &pb.MessageEvent{Text: fmt.Sprint(i)})
-		e.WorkerSeq = i
-		p.event(e)
-	}
-	history, err := call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: id})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var seen []int64
-	stop := errors.New("replay complete")
-	err = h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{SessionId: id, BeforeSeq: history.Events[3].Seq, Limit: 2}, func(u *update) error {
-		if e := u.GetEvent(); e != nil {
-			seen = append(seen, e.WorkerSeq)
-			if e.WorkerSeq == 5 {
-				return stop
-			}
-		}
-		return nil
-	})
-	if !errors.Is(err, stop) || !slices.Equal(seen, []int64{2, 3, 4, 5}) {
-		t.Fatal(seen, err)
-	}
 }
 
 func TestReconnectRollbackKeepsPreviousStream(t *testing.T) {
 	path, ctx := filepath.Join(t.TempDir(), "hub.sqlite"), t.Context()
 	h := testHubAt(t, path)
-	p := testPeer{h, t, connectHost(t, h, "a", "1"), "a", "1"}
+	p, _ := registerHost(t, h, "a", "1")
 	id, _ := p.start(ctx, "parent")
 	if err := h.write(ctx, func(c *change) error { return c.EnqueueReport(id, "pending") }); err != nil {
 		t.Fatal(err)

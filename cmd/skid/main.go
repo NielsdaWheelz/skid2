@@ -7,15 +7,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,8 +26,6 @@ import (
 	"github.com/NielsdaWheelz/skid2/internal/server"
 	"github.com/NielsdaWheelz/skid2/internal/store"
 	"github.com/NielsdaWheelz/skid2/internal/worker"
-	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
@@ -53,9 +50,8 @@ func endpoint(socket, url, command string) (*http.Client, string) {
 		transport, url = server.UnixTransport(cmp.Or(socket, path)), "http://unix"
 	}
 	transport.Protocols = new(http.Protocols)
-	transport.Protocols.SetHTTP1(command == "mcp")
-	transport.Protocols.SetUnencryptedHTTP2(command != "mcp")
-	transport.Protocols.SetHTTP2(command != "mcp")
+	transport.Protocols.SetUnencryptedHTTP2(true)
+	transport.Protocols.SetHTTP2(true)
 	sessionID := os.Getenv("SKID_SESSION_ID")
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		if command != "worker" && sessionID != "" {
@@ -100,7 +96,7 @@ func serve(ctx context.Context, c settings, profiles []driver.Profile) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	h, err := hub.New(st, func(ctx context.Context) []*pb.ProfileQuota {
+	h := hub.New(st, func(ctx context.Context) []*pb.ProfileQuota {
 		var quotas []*pb.ProfileQuota
 		for _, p := range profiles {
 			q, _ := driver.ReadQuota(ctx, p)
@@ -108,9 +104,6 @@ func serve(ctx context.Context, c settings, profiles []driver.Profile) error {
 		}
 		return quotas
 	})
-	if err != nil {
-		return err
-	}
 	ln, err := bindSocket(c.Unix)
 	if err != nil {
 		return err
@@ -127,65 +120,6 @@ func serve(ctx context.Context, c settings, profiles []driver.Profile) error {
 	return server.Serve(ctx, h, c.Config, listeners...)
 }
 
-func bridge(ctx context.Context, client *http.Client, url string) error {
-	stdio, err := (&mcp.StdioTransport{}).Connect(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = stdio.Close() }()
-	remote, err := (&mcp.StreamableClientTransport{HTTPClient: client, Endpoint: url + "/mcp", DisableStandaloneSSE: true}).Connect(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = remote.Close() }()
-	ctx, cancel := context.WithCancel(ctx)
-	var pending atomic.Int32
-	pending.Store(1) // stdin owns one reference until EOF
-	complete := func() {
-		if pending.Add(-1) == 0 {
-			cancel()
-		}
-	}
-	forward := func(from, to mcp.Connection) error {
-		for {
-			msg, err := from.Read(ctx)
-			if err != nil {
-				return err
-			}
-			req, _ := msg.(*jsonrpc.Request)
-			call := from == stdio && req != nil && req.IsCall()
-			if call {
-				pending.Add(1)
-			}
-			err = to.Write(ctx, msg)
-			if call && err != nil {
-				err = stdio.Write(ctx, &jsonrpc.Response{ID: req.ID, Error: err})
-				complete()
-			} else if _, response := msg.(*jsonrpc.Response); response && from == remote {
-				complete()
-			}
-			if err != nil {
-				return err
-			}
-		}
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = forward(remote, stdio)
-		cancel()
-	}()
-	err = forward(stdio, remote)
-	if errors.Is(err, io.EOF) {
-		complete()
-		<-ctx.Done()
-		err = nil
-	}
-	cancel()
-	<-done
-	return err
-}
-
 func parseProfiles(in []profileConfig) ([]driver.Profile, error) {
 	if len(in) == 0 {
 		for _, name := range []string{"codex", "claude", "agy"} {
@@ -195,7 +129,6 @@ func parseProfiles(in []profileConfig) ([]driver.Profile, error) {
 		}
 	}
 	var out []driver.Profile
-	base, homeErr := os.UserHomeDir()
 	seen := map[string]bool{}
 	for _, p := range in {
 		pv := pb.Provider(pb.Provider_value["PROVIDER_"+strings.TrimPrefix(strings.ToUpper(p.Provider), "PROVIDER_")])
@@ -203,11 +136,7 @@ func parseProfiles(in []profileConfig) ([]driver.Profile, error) {
 			return nil, fmt.Errorf("invalid or duplicate profile %q (%s)", p.Key, p.Provider)
 		}
 		seen[p.Key] = true
-		home := cmp.Or(p.Home, os.Getenv([...]string{"", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"}[pv]))
-		if home == "" && homeErr != nil {
-			return nil, homeErr
-		}
-		home, err := filepath.Abs(cmp.Or(home, filepath.Join(base, [...]string{"", ".codex", ".claude", ""}[pv])))
+		home, err := driver.ResolveHome(pv, p.Home)
 		if err == nil && strings.ContainsRune(p.Binary, filepath.Separator) {
 			p.Binary, err = filepath.Abs(p.Binary)
 		}
@@ -253,7 +182,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	command, args := f.Arg(0), f.Args()[1:]
 	textFlags := map[string]string{
-		"hub": "db listen tls-domain", "worker": "host", "start": "host profile cwd model effort title parent", "send": "model effort", "answer": "option",
+		"hub": "db listen tls-domain", "worker": "host", "start": "host profile cwd model effort title parent", "send": "model effort", "answer": "option", "events": "before",
 	}
 	boolFlags := map[string]string{"ls": "all", "start": "worktree", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children"}
 	s, b := map[string]string{}, map[string]*bool{}
@@ -266,7 +195,7 @@ func run(ctx context.Context, args []string) error {
 	var files []*pb.AttachmentUpload
 	var answer server.AnswerInput
 	var cfg settings
-	var after, before int64
+	var after int64
 	var limit uint
 	switch command {
 	case "send", "start":
@@ -282,7 +211,6 @@ func run(ctx context.Context, args []string) error {
 		})
 	case "events":
 		f.Int64Var(&after, "after", 0, "after sequence")
-		f.Int64Var(&before, "before", 0, "before sequence")
 		f.UintVar(&limit, "limit", 0, "page size")
 	case "answer":
 		f.Func("answers", "question answers json", func(v string) error { return json.Unmarshal([]byte(v), &answer.QuestionAnswers) })
@@ -323,7 +251,7 @@ func run(ctx context.Context, args []string) error {
 	var err error
 	switch command {
 	case "mcp":
-		return bridge(ctx, client, base)
+		return server.NewMCPServer(c).Run(ctx, &stdioTransport{})
 	case "hub", "worker":
 		profiles, err := parseProfiles(cfg.Profiles)
 		if err != nil {
@@ -347,14 +275,24 @@ func run(ctx context.Context, args []string) error {
 	case "send":
 		r, err = c.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Model: s["model"], Effort: s["effort"], Text: tail, Attachments: files}))
 	case "events":
-		if limit > 1<<32-1 {
-			return errors.New("limit exceeds uint32")
+		var before int64
+		if raw, ok := s["before"]; ok {
+			if *b["follow"] {
+				return errors.New("--before cannot be used with --follow")
+			}
+			before, err = strconv.ParseInt(raw, 0, 64)
+			if err != nil {
+				return err
+			}
 		}
 		if !*b["follow"] {
+			if limit > 1<<32-1 {
+				return errors.New("limit exceeds uint32")
+			}
 			r, err = c.GetEvents(ctx, connect.NewRequest(&pb.GetEventsRequest{SessionId: id, AfterSeq: after, BeforeSeq: before, Limit: uint32(limit)}))
 			break
 		}
-		stream, err := c.SubscribeEvents(ctx, connect.NewRequest(&pb.SubscribeEventsRequest{SessionId: id, AfterSeq: after, BeforeSeq: before, Limit: uint32(limit)}))
+		stream, err := c.SubscribeEvents(ctx, connect.NewRequest(&pb.SubscribeEventsRequest{SessionId: id, AfterSeq: after}))
 		if err != nil {
 			return err
 		}

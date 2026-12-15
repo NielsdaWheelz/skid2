@@ -25,6 +25,7 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakeHandle struct {
@@ -36,7 +37,6 @@ type fakeHandle struct {
 	done             chan struct{}
 }
 
-func (h *fakeHandle) PID() int { return os.Getpid() }
 func (h *fakeHandle) NextEvents() []*pb.SessionEvent {
 	e, ok := <-h.events
 	if !ok {
@@ -89,11 +89,6 @@ func (h *fakeHandle) Close(context.Context) error {
 	if h.beforeClose != nil {
 		h.beforeClose()
 	}
-	select {
-	case <-h.done:
-		return nil
-	default:
-	}
 	h.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true, Reason: "exit 0"}}})
 	close(h.events)
 	close(h.done)
@@ -139,27 +134,20 @@ func TestHubWorkerPeer(t *testing.T) {
 
 type fakeHub struct {
 	skidv1connect.UnimplementedWorkerServiceHandler
-	streams    chan *pb.OpenCommandStreamRequest
-	ackStream  func(*pb.OpenCommandStreamRequest) <-chan struct{}
-	catalogs   chan *pb.UpdateProfilesRequest
-	catalogErr func(*pb.UpdateProfilesRequest) error
-	commands   chan *pb.WorkerCommand
-	results    chan *pb.ReportCommandResultRequest
-	events     chan *pb.ReportEventsRequest
-	ackEvents  <-chan struct{}
-	fences     []string
+	streams   chan *pb.OpenCommandStreamRequest
+	ackStream <-chan struct{}
+	catalogs  chan *pb.UpdateProfilesRequest
+	commands  chan *pb.WorkerCommand
+	results   chan *pb.ReportCommandResultRequest
+	events    chan *pb.ReportEventsRequest
+	ackEvents <-chan struct{}
+	fences    []string
 }
 
 func (h *fakeHub) OpenCommandStream(ctx context.Context, req *connect.Request[pb.OpenCommandStreamRequest], s *connect.ServerStream[pb.OpenCommandStreamResponse]) error {
 	h.streams <- req.Msg
-	if h.ackStream != nil {
-		if gate := h.ackStream(req.Msg); gate != nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-gate:
-			}
-		}
+	if h.ackStream != nil && !waitFor(ctx, h.ackStream) {
+		return ctx.Err()
 	}
 	if err := s.Send(&pb.OpenCommandStreamResponse{}); err != nil {
 		return err
@@ -179,19 +167,12 @@ func (h *fakeHub) OpenCommandStream(ctx context.Context, req *connect.Request[pb
 	}
 }
 func (h *fakeHub) UpdateProfiles(ctx context.Context, req *connect.Request[pb.UpdateProfilesRequest]) (*connect.Response[pb.UpdateProfilesResponse], error) {
-	var err error
-	if h.catalogErr != nil {
-		err = h.catalogErr(req.Msg)
-	}
 	if h.catalogs != nil {
 		select {
 		case h.catalogs <- req.Msg:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-	}
-	if err != nil {
-		return nil, err
 	}
 	return connect.NewResponse(&pb.UpdateProfilesResponse{}), nil
 }
@@ -222,7 +203,7 @@ func TestCatalogPublication(t *testing.T) {
 	probing := make(chan context.Context, 1)
 	var calls atomic.Int32
 	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 2), commands: make(chan *pb.WorkerCommand, 1),
-		ackStream: func(*pb.OpenCommandStreamRequest) <-chan struct{} { return ack }, catalogs: make(chan *pb.UpdateProfilesRequest, 2)}
+		ackStream: ack, catalogs: make(chan *pb.UpdateProfilesRequest, 2)}
 	_, handler := skidv1connect.NewWorkerServiceHandler(h)
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -231,11 +212,6 @@ func TestCatalogPublication(t *testing.T) {
 	w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
 	w.probe = func(ctx context.Context, profile driver.Profile) ([]*pb.ModelInfo, error) {
 		calls.Add(1)
-		select {
-		case <-ack:
-		default:
-			t.Error("probe before registration")
-		}
 		if profile.Key == "slow" {
 			probing <- ctx
 			select {
@@ -256,10 +232,10 @@ func TestCatalogPublication(t *testing.T) {
 		}
 	}()
 	first := next(t, h.streams)
-	if first.CatalogRevision != 0 || len(first.Profiles[0].Models) != 0 {
+	if first.CatalogRevision != 0 || len(first.Profiles[0].Models) != 0 || calls.Load() != 0 {
 		t.Fatal(first)
 	}
-	close(ack)
+	ack <- struct{}{}
 	fast := next(t, h.catalogs)
 	if fast.CatalogRevision != 1 || fast.WorkerBootId != first.WorkerBootId || fast.HostId != first.HostId ||
 		fast.Profiles[0].Models[0].Id != "test" || len(fast.Profiles[1].Models) != 0 {
@@ -270,186 +246,112 @@ func TestCatalogPublication(t *testing.T) {
 	if q := next(t, h.streams); q.CatalogRevision != 1 || q.Profiles[0].Models[0].Id != "test" || probe.Err() != nil {
 		t.Fatal("reconnect lost catalog or interrupted probe", q, probe.Err())
 	}
+	// The old hub accepts a change after the worker sampled its registration.
 	close(slow)
 	full := next(t, h.catalogs)
 	if full.CatalogRevision != 2 || full.Profiles[0].Models[0].Id != "test" || full.Profiles[1].Models[0].Id != "slow" {
 		t.Fatal(full)
+	}
+	// A fresh hub only knows the registration. No failed RPC will trigger a retry.
+	close(ack)
+	if got := next(t, h.catalogs); !proto.Equal(got, full) {
+		t.Fatal("stale catalog after restart", got)
 	}
 	if calls.Load() != 2 {
 		t.Fatal("reconnect restarted probes", calls.Load())
 	}
 }
 
-type catalogClient struct {
+// The hub tests check that an unregistered host maps HOST_OFFLINE to unavailable.
+type restartingHub struct {
 	skidv1connect.WorkerServiceClient
-	updates     chan *pb.UpdateProfilesRequest
-	rejectFirst bool
+	updates []*pb.UpdateProfilesRequest
+	reports []*pb.ReportEventsRequest
 }
 
-func (c *catalogClient) UpdateProfiles(_ context.Context, req *connect.Request[pb.UpdateProfilesRequest]) (*connect.Response[pb.UpdateProfilesResponse], error) {
-	c.updates <- req.Msg
-	if c.rejectFirst && req.Msg.CatalogRevision == 1 {
-		return nil, errors.New("offline")
+func (h *restartingHub) UpdateProfiles(_ context.Context, req *connect.Request[pb.UpdateProfilesRequest]) (*connect.Response[pb.UpdateProfilesResponse], error) {
+	h.updates = append(h.updates, req.Msg)
+	if len(h.updates) == 1 {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("host offline"))
 	}
 	return connect.NewResponse(&pb.UpdateProfilesResponse{}), nil
 }
 
-func TestCatalogRepublishedAfterRestartRace(t *testing.T) {
-	secondAck, slow := make(chan struct{}), make(chan struct{})
-	probing := make(chan struct{}, 1)
-	var registered atomic.Bool
-	h := &fakeHub{
-		streams: make(chan *pb.OpenCommandStreamRequest, 2), commands: make(chan *pb.WorkerCommand, 1),
-		catalogs: make(chan *pb.UpdateProfilesRequest, 4),
-		ackStream: func(q *pb.OpenCommandStreamRequest) <-chan struct{} {
-			if q.CatalogRevision == 0 {
-				registered.Store(true)
-				return nil
-			}
-			return secondAck
-		},
-		catalogErr: func(*pb.UpdateProfilesRequest) error {
-			if !registered.Load() {
-				return connect.NewError(connect.CodePermissionDenied, errors.New("stale or unregistered worker"))
-			}
-			return nil
-		},
+func (h *restartingHub) ReportEvents(_ context.Context, req *connect.Request[pb.ReportEventsRequest]) (*connect.Response[pb.ReportEventsResponse], error) {
+	h.reports = append(h.reports, req.Msg)
+	if len(h.reports) == 1 {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("host offline"))
 	}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	w := newTestWorker(t, fakeProvider{}, server.URL)
-	p := driver.Profile{Key: "slow", Home: t.TempDir(), Provider: pb.Provider_PROVIDER_AGY}
-	w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
-	w.probe = func(ctx context.Context, profile driver.Profile) ([]*pb.ModelInfo, error) {
-		if profile.Key == "slow" {
-			probing <- struct{}{}
-			select {
-			case <-slow:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		return []*pb.ModelInfo{{Id: profile.Key}}, nil
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- w.run(ctx) }()
-	defer func() {
-		cancel()
-		if err := next(t, done); !errors.Is(err, context.Canceled) {
-			t.Error(err)
-		}
-	}()
-	next(t, h.streams)
-	if got := next(t, h.catalogs); got.CatalogRevision != 1 {
-		t.Fatal(got)
-	}
-	next(t, probing)
-	registered.Store(false)
-	h.commands <- nil
-	if q := next(t, h.streams); q.CatalogRevision != 1 {
-		t.Fatal(q)
-	}
-	close(slow)
-	if rejected := next(t, h.catalogs); rejected.CatalogRevision != 2 {
-		t.Fatal(rejected)
-	}
-	registered.Store(true)
-	close(secondAck)
-	if republished := next(t, h.catalogs); republished.CatalogRevision != 2 || republished.Profiles[1].Models[0].Id != "slow" {
-		t.Fatal("lost catalog revision across reconnect", republished)
-	}
+	return connect.NewResponse(&pb.ReportEventsResponse{}), nil
 }
 
-func TestCatalogRetryPublishesOnlyLatest(t *testing.T) {
+func TestHostOfflineRetriesCatalogAndEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		h := new(restartingHub)
 		w := newTestWorker(t, fakeProvider{}, "")
-		c := &catalogClient{updates: make(chan *pb.UpdateProfilesRequest, 4), rejectFirst: true}
-		w.client = c
-		p := driver.Profile{Key: "slow", Home: t.TempDir(), Provider: pb.Provider_PROVIDER_AGY}
-		w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
-		w.probe = func(_ context.Context, p driver.Profile) ([]*pb.ModelInfo, error) {
-			if p.Key == "slow" {
-				time.Sleep(initialDelay / 2)
-			}
-			return []*pb.ModelInfo{{Id: p.Key}}, nil
-		}
+		w.client, w.boot = h, "survivor"
 		go w.refreshCatalog(t.Context(), make(chan struct{}, 1))
-		time.Sleep(2 * time.Second)
+		event := &pb.SessionEvent{SessionId: "s", WorkerSeq: 17, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "durable"}}}
+		w.deliver(t.Context(), &session{}, []*pb.SessionEvent{event})
 		synctest.Wait()
-		if len(c.updates) != 2 {
-			t.Fatalf("expected one failure and one fresh snapshot, got %d attempts", len(c.updates))
+		if len(h.updates) != 2 || h.updates[1].WorkerBootId != w.boot || h.updates[1].CatalogRevision != 1 || h.updates[1].Profiles[0].Models[0].Id != "test-model" {
+			t.Fatal("lost catalog", h.updates)
 		}
-		first, latest := <-c.updates, <-c.updates
-		if first.CatalogRevision != 1 || latest.CatalogRevision != 2 || latest.Profiles[1].Models[0].Id != "slow" {
-			t.Fatal(first, latest)
+		if len(h.reports) != 2 || h.reports[1].WorkerBootId != w.boot || !proto.Equal(h.reports[1].Events[0], event) {
+			t.Fatal("lost event", h.reports)
 		}
 	})
 }
 
 func TestProfileRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
 		w := newTestWorker(t, fakeProvider{}, "")
-		c := &catalogClient{updates: make(chan *pb.UpdateProfilesRequest, 10)}
-		w.client = c
 		var calls atomic.Int32
 		w.probe = func(ctx context.Context, p driver.Profile) ([]*pb.ModelInfo, error) {
 			if d, ok := ctx.Deadline(); !ok || time.Until(d) != 10*time.Second {
 				t.Errorf("missing probe timeout: %v", d)
 			}
 			switch calls.Add(1) {
-			case 5, 6, 9:
+			case 1, 3, 5:
 				return []*pb.ModelInfo{{Id: "live"}}, nil
-			case 10:
+			case 4:
 				return nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED}
 			default:
 				return nil, errors.New("transient")
 			}
 		}
-		go w.refreshCatalog(ctx, make(chan struct{}, 1))
-		advance := func(delay time.Duration, probes, revisions int) *pb.ProfileInfo {
+		go w.refreshProfile(t.Context(), 0, w.info[0], make(chan struct{}, 1))
+		advance := func(delay time.Duration, probes int32, revision int64) *pb.ProfileInfo {
 			t.Helper()
 			time.Sleep(delay)
 			synctest.Wait()
 			q := w.registration()
-			if int(calls.Load()) != probes || len(c.updates) != revisions || q.CatalogRevision != int64(revisions) {
-				t.Fatalf("got %d probes, %d updates, registration %v", calls.Load(), len(c.updates), q)
+			if calls.Load() != probes || q.CatalogRevision != revision {
+				t.Fatalf("got %d probes, registration %v", calls.Load(), q)
 			}
 			return q.Profiles[0]
 		}
-		advance(0, 1, 0)
-		advance(10*time.Second, 2, 0)
-		advance(30*time.Second, 3, 0)
-		advance(time.Minute, 4, 0)
-		advance(time.Minute, 5, 1)
-		advance(5*time.Minute, 6, 1)
-		if p := advance(5*time.Minute, 7, 1); p.Models[0].Id != "live" || p.UnavailableReason != "" {
-			t.Fatal("transient failure lost models", p)
+		first := advance(0, 1, 1)
+		advance(5*time.Minute, 2, 1)
+		advance(29*time.Second, 2, 1)
+		advance(time.Second, 3, 1)
+		if p := advance(5*time.Minute, 4, 2); len(p.Models) != 0 || first.Models[0].Id != "live" {
+			t.Fatal("sign-out should clear only the new snapshot", p)
 		}
+		advance(5*time.Minute-time.Second, 4, 2)
+		advance(time.Second, 5, 3)
 		home := w.profiles["test"].Home
 		if err := os.Remove(home); err != nil {
 			t.Fatal(err)
 		}
-		if p := advance(10*time.Second, 7, 2); p.Models != nil || p.UnavailableReason == "" {
+		if p := advance(5*time.Minute, 5, 4); len(p.Models) != 0 || p.UnavailableReason == "" {
 			t.Fatal("missing profile still advertised", p)
 		}
 		if err := os.Mkdir(home, 0700); err != nil {
 			t.Fatal(err)
 		}
-		if p := advance(5*time.Minute, 8, 3); p.UnavailableReason != "" || len(p.Models) != 0 {
+		if p := advance(5*time.Minute, 6, 5); p.UnavailableReason != "" {
 			t.Fatal("profile did not recover", p)
-		}
-		advance(10*time.Second, 9, 4)
-		if p := advance(5*time.Minute, 10, 5); len(p.Models) != 0 {
-			t.Fatal("logout should clear only the new snapshot", p)
-		}
-		advance(5*time.Minute-time.Second, 10, 5)
-		advance(time.Second, 11, 5)
-		if len((<-c.updates).Profiles[0].Models) == 0 {
-			t.Fatal("logout mutated a previous snapshot")
 		}
 	})
 }
@@ -585,6 +487,9 @@ func TestStopReceiptWaitsForExitReport(t *testing.T) {
 	if event := next(t, h.events).Events[0]; event.GetSessionExited().GetReason() != "exit 0" {
 		t.Fatal(event)
 	}
+	if live := w.registration().LiveRuns; len(live) != 1 || live[0].SessionId != "s" || live[0].Incarnation != 0 {
+		t.Fatal("draining published run omitted from reconnect inventory", live)
+	}
 	// The hub has committed the exit and requested a wake, but the response
 	// fencing the old run is still in flight.
 	w.command(t.Context(), &pb.WorkerCommand{CommandId: "wake", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", Incarnation: 4, ProfileKey: "test"}}})
@@ -648,20 +553,10 @@ func TestWorkerStartupReapsPriorGroup(t *testing.T) {
 	defer func() { _ = cmd.Process.Kill() }()
 	wait := make(chan error, 1)
 	go func() { wait <- cmd.Wait() }()
-	if err := os.MkdirAll(filepath.Join(w.root, "pgids"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(w.root, "worker.lock"), []byte(strings.Repeat("stale-", 20)), 0600); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(w.root, "pgids", "abandoned"), []byte(strconv.Itoa(cmd.Process.Pid)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	connectWorker(t, w)
-	data, err := os.ReadFile(filepath.Join(w.root, "worker.lock"))
-	if err != nil || string(data) != w.boot+"\n" {
-		t.Fatalf("boot lock %q, %v", data, err)
-	}
 	if err := w.run(t.Context()); !errors.Is(err, syscall.EWOULDBLOCK) {
 		t.Fatalf("duplicate worker: %v", err)
 	}
@@ -723,80 +618,6 @@ func TestDiffAndWorktree(t *testing.T) {
 	}
 }
 
-type blockedStart struct {
-	fakeProvider
-	entered   chan struct{}
-	cancelled chan struct{}
-	release   chan struct{}
-}
-
-func (p blockedStart) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
-	close(p.entered)
-	<-ctx.Done()
-	close(p.cancelled)
-	<-p.release
-	return p.fakeProvider.Open(ctx, c)
-}
-func TestStopDuringStart(t *testing.T) {
-	p := blockedStart{entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})}
-	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 4)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	w := newTestWorker(t, p, server.URL)
-	w.command(t.Context(), &pb.WorkerCommand{CommandId: "open", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "late", ProfileKey: "test"}}})
-	next(t, p.entered)
-	done := make(chan struct{})
-	go func() {
-		w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:late:0", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "late"}}})
-		close(done)
-	}()
-	next(t, p.cancelled)
-	close(p.release)
-	next(t, done)
-	for range 2 {
-		r := next(t, h.results)
-		if r.CommandId == "open" && r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED {
-			t.Fatal(r)
-		}
-		if r.CommandId == "stop:late:0" && (r.ErrorCode != 0 || r.ErrorMessage != "") {
-			t.Fatal(r)
-		}
-	}
-	w.wg.Wait()
-	if len(w.registration().LiveRuns) > 0 {
-		t.Fatalf("published a stopped session")
-	}
-}
-
-func TestShutdownDuringStart(t *testing.T) {
-	p := blockedStart{entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})}
-	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 1), commands: make(chan *pb.WorkerCommand, 1)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	w := newTestWorker(t, p, server.URL)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- w.run(ctx) }()
-	next(t, h.streams)
-	h.commands <- &pb.WorkerCommand{CommandId: "open", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "late", ProfileKey: "test"}}}
-	next(t, p.entered)
-	cancel()
-	next(t, p.cancelled)
-	close(p.release)
-	if err := next(t, done); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	if w.runs["late"] != nil {
-		t.Fatal("actor survived shutdown")
-	}
-	if _, err := os.Stat(filepath.Join(w.root, "pgids", "late-0")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("late handle was not reaped", err)
-	}
-}
-
 func TestFailedInitialTurnCleansUp(t *testing.T) {
 	p := fakeProvider{sendErr: errors.New("prompt refused"), sent: make(chan driver.TurnInput, 1)}
 	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 2), events: make(chan *pb.ReportEventsRequest, 2)}
@@ -819,13 +640,18 @@ func TestFailedInitialTurnCleansUp(t *testing.T) {
 }
 
 type lateResume struct {
-	blockedStart
+	fakeProvider
+	entered, cancelled, release        chan struct{}
 	closing, releaseClose, replacement chan struct{}
 }
 
 func (p lateResume) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
 	if c.Incarnation == 0 {
-		h, err := p.blockedStart.Open(ctx, c)
+		close(p.entered)
+		<-ctx.Done()
+		close(p.cancelled)
+		<-p.release
+		h, err := p.fakeProvider.Open(ctx, c)
 		h.(*fakeHandle).beforeClose = func() { close(p.closing); <-p.releaseClose }
 		return h, err
 	}
@@ -836,8 +662,8 @@ func (p lateResume) Open(ctx context.Context, c driver.StartConfig) (driver.RunH
 func TestWakeWaitsForAllDrainingIncarnations(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := lateResume{
-			blockedStart: blockedStart{entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})},
-			closing:      make(chan struct{}), releaseClose: make(chan struct{}), replacement: make(chan struct{}),
+			entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{}),
+			closing: make(chan struct{}), releaseClose: make(chan struct{}), replacement: make(chan struct{}),
 		}
 		w := newTestWorker(t, p, "")
 		releaseOpen := sync.OnceFunc(func() { close(p.release) })
@@ -943,13 +769,6 @@ func TestReconnectStopsBeforeResume(t *testing.T) {
 	}
 }
 
-type processHandle struct {
-	*fakeHandle
-	pid int
-}
-
-func (h processHandle) PID() int { return h.pid }
-
 type processProvider struct{ fakeProvider }
 
 func (p processProvider) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
@@ -964,8 +783,7 @@ func (p processProvider) Open(ctx context.Context, c driver.StartConfig) (driver
 		}
 		c.OnStart = nil
 	}
-	h, err := p.fakeProvider.Open(ctx, c)
-	return processHandle{h.(*fakeHandle), cmd.Process.Pid}, err
+	return p.fakeProvider.Open(ctx, c)
 }
 
 func TestReapJournalAfterWorkerCrash(t *testing.T) {

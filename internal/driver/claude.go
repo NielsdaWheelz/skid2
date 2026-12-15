@@ -180,14 +180,14 @@ func claudeAsk(r *run, id string, req object) {
 		i.Kind = &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{PlanMarkdown: str(input["plan"])}}
 	default:
 		p := &pb.PermissionPrompt{ToolName: tool, Summary: str(req["description"]), RawInputJson: jsonText(input)}
-		always := maps.Clone(allow)
+		choices := []permissionChoice{{"allow_once", "allow once", "allow_once", allow}}
 		if suggestions := arr(req["permission_suggestions"]); len(suggestions) > 0 {
+			always := maps.Clone(allow)
 			always["updatedPermissions"] = suggestions
+			choices = append(choices, permissionChoice{"allow_always", "allow always", "allow_always", always})
 		}
-		r.permission(id, p, []permissionChoice{
-			{"allow_once", "allow once", "allow_once", allow}, {"allow_always", "allow always", "allow_always", always},
-			{"reject_once", "reject once", "reject_once", deny}, {"reject_always", "reject always", "reject_always", deny},
-		}, deny)
+		choices = append(choices, permissionChoice{"reject_once", "reject once", "reject_once", deny})
+		r.permission(id, p, choices, deny)
 		return
 	}
 	r.ask(id, i, deny, func(a *pb.InteractionAnswer) (object, error) {

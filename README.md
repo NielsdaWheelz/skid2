@@ -42,11 +42,6 @@ do not add any of these to `skid2`. if a requirement seems to demand one, delete
 - no external chat discovery or import by native id. only skid-owned conversations can wake
 - no android client unless explicitly added after swift macos + ios ship
 
-## hard size budget
-
-- entire go repo (`cmd/` + `internal/`, nonblank noncomment prod loc, excluding generated `gen/` and `*_test.go`): **<= 4,000 loc**, enforced by `scripts/check`.
-- if a feature breaks the budget, delete something before merging.
-
 ## living files
 
 - [RULES.md](RULES.md): engineering rules split into `[universal]` and `[skid]`.
