@@ -8,6 +8,8 @@ typealias ViewState<Value> = SwiftUI.State<Value>
     private(set) var hubURL = (ProcessInfo.processInfo.environment["SKID_HUB_URL"] ?? UserDefaults.standard.string(forKey: "hubURL") ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
     private(set) var store: SkidStore?
+    let localMachineID = platformUUID()
+    let editors = EditorApp.discover()
     let notifications = NotificationController()
     private(set) var isMainWindowKey = false
     var mainWindow: NSWindow? { NSApp.windows.first { $0.identifier?.rawValue == "main" } }
@@ -147,7 +149,7 @@ extension Skid_V1_Session {
     }
 }
 
-enum SessionAlert: Equatable { case rename(Skid_V1_Session), close(Skid_V1_Session, children: Bool) }
+enum SessionAlert: Equatable { case rename(Skid_V1_Session), close(Skid_V1_Session, children: Bool), error(String) }
 
 extension AppModel {
     func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
@@ -190,10 +192,14 @@ extension AppModel {
             .toolbar {
                 Button { model.startNewSession() } label: { Label("New Session", systemImage: "plus") }
                     .disabled(model.store?.connection != .connected || model.isQuickSearchPresented)
+                LauncherButtons(model: model)
+                Button { model.showInspector.toggle() } label: { Label("Toggle Inspector", systemImage: "sidebar.right") }
             }
             .modifier(SessionAlertModifier(model: model))
             .onAppear { model.notifications.openMainWindow = { [openWindow] in openWindow(id: "main") } }
-            .inspector(isPresented: $model.showInspector) { InspectorPlaceholderView(model: model) }
+            .inspector(isPresented: $model.showInspector) {
+                if model.showInspector { InspectorView(model: model) }
+            }
             .sheet(isPresented: $model.isQuickSearchPresented) { QuickSearchView(model: model) }
         }
         .defaultSize(width: 1240, height: 780)
@@ -211,7 +217,11 @@ private struct SessionAlertModifier: ViewModifier {
     @ViewState private var renameTitle = ""
 
     func body(content: Content) -> some View {
-        let title = if case .close(let session, _) = model.sessionAlert { "Close " + session.displayTitle + "?" } else { "Rename Session" }
+        let title = switch model.sessionAlert {
+        case .close(let session, _): "Close " + session.displayTitle + "?"
+        case .error: "Launch failed"
+        default: "Rename Session"
+        }
         content
             .onChange(of: model.sessionAlert) { _, alert in
                 if case .rename(let session) = alert { renameTitle = session.manualTitled ? session.title : "" }
@@ -225,9 +235,12 @@ private struct SessionAlertModifier: ViewModifier {
                     Button(children ? "Close with children" : "Close Session", role: .destructive) {
                         model.control(.close(children: children), session)
                     }
+                case .error: EmptyView()
                 }
-                Button("Cancel", role: .cancel) {}
+                if case .error = alert { Button("OK", role: .cancel) {} }
+                else { Button("Cancel", role: .cancel) {} }
             } message: { alert in
+                if case .error(let message) = alert { Text(message) }
                 if case .close(let session, let children) = alert {
                     if children { Text("closing this session will also close its live child sessions.") }
                     else if session.hasActiveTurn { Text("closing this session will interrupt its active turn.") }
@@ -322,10 +335,12 @@ private struct SkidCommands: Commands {
 }
 
 struct SkidPrefs: DynamicProperty {
-    @AppStorage("localHostID") var localHostID = ProcessInfo.processInfo.hostName
     @AppStorage("terminalAppPath") var terminalAppPath = "/Applications/Ghostty.app"
-    @AppStorage("localEditorTemplate") var localEditorTemplate = ""
-    @AppStorage("remoteEditorTemplate") var remoteEditorTemplate = ""
+    @AppStorage("defaultEditorBundleID") var defaultEditorBundleID = ""
+
+    func activeEditor(in editors: [EditorApp]) -> EditorApp? {
+        editors.first { $0.bundleID == defaultEditorBundleID } ?? editors.first
+    }
 }
 
 private struct SettingsView: View {
@@ -336,10 +351,11 @@ private struct SettingsView: View {
         Form {
             Section("Hub") { HubConnection(model: model, draft: model.hubURL).id(model.hubURL) }
             Section("Launchers") {
-                TextField("This Mac host name", text: prefs.$localHostID)
                 TextField("Terminal app path", text: prefs.$terminalAppPath)
-                TextField("Local editor URL template", text: prefs.$localEditorTemplate)
-                TextField("Remote editor URL template", text: prefs.$remoteEditorTemplate)
+                Picker("Default editor", selection: prefs.$defaultEditorBundleID) {
+                    Text("Automatic").tag("")
+                    ForEach(model.editors, id: \.bundleID) { app in Text(app.name).tag(app.bundleID) }
+                }
             }
         }.formStyle(.grouped).frame(width: 480)
     }

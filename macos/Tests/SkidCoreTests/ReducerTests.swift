@@ -91,3 +91,43 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(store.sessions["c"]?.incarnation == 25 && store.sessions["c"]?.phase == .starting)
     store.selectSession(nil)
 }
+
+@Test func localMachineIdentity() {
+    let hosts: [String: Skid_V1_HostInfo] = ["mac": .with { $0.machineID = "uuid" }, "old": .init()]
+    #expect(isLocalHost("mac", hosts: hosts, localMachineID: "uuid", localHostName: "different"))
+    #expect(!isLocalHost("mac", hosts: hosts, localMachineID: "other", localHostName: "mac.local"))
+    #expect(!isLocalHost("mac", hosts: hosts, localMachineID: "", localHostName: "mac"))
+    #expect(isLocalHost("old", hosts: hosts, localMachineID: "uuid", localHostName: "Old.local."))
+    #expect(isLocalHost("MAC.local.", hosts: [:], localMachineID: "", localHostName: "mac."))
+    #expect(!isLocalHost("mac.example", hosts: [:], localMachineID: "", localHostName: "mac"))
+    #expect(!isLocalHost("", hosts: [:], localMachineID: "", localHostName: ""))
+}
+
+@Test func remoteSSHDirectory() {
+    #expect(shellQuote("a'\u{0301}b") == "'a'\\''\u{0301}b'")
+    let dir = #"/-a b/'quoted'\"$HOME"/é"#
+    let command = remoteSSHCommand(dir: dir)
+    #expect(command == #"sh -c 'd=$(printf %s "$1" | base64 -d) && cd -- "$d"; exec "${SHELL:-sh}" -l' _ "# + Data(dir.utf8).base64EncodedString())
+    for invalid in ["", "relative", "/a\0b", "/a\rb", "/a\nb"] {
+        #expect(remoteSSHCommand(dir: invalid).isEmpty)
+    }
+    for invalid in ["", " host", "host ", "a\0b", "a\rb", "a\nb"] {
+        #expect(!validSSHHost(invalid))
+    }
+}
+
+@Test func remoteJetBrainsProject() throws {
+    let host = "dev+alias", dir = "/src/c++/a & b"
+    let url = try #require(jetbrainsRemoteURL(host: host, projectDir: dir, productCode: "IU"))
+    #expect(url.absoluteString.hasPrefix("jetbrains://gateway/ssh/environment?"))
+    #expect(url.absoluteString.contains("c%2B%2B"))
+    let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+    #expect(items == [URLQueryItem(name: "h", value: host), URLQueryItem(name: "launchIde", value: "true"),
+                      URLQueryItem(name: "ideHint", value: "IU"), URLQueryItem(name: "projectHint", value: dir)])
+    for code in ["IC", "PC", "AI", "", nil] {
+        let remote = try #require(jetbrainsRemoteURL(host: host, projectDir: dir, productCode: code))
+        #expect(!remote.absoluteString.contains("ideHint"))
+    }
+    #expect(jetbrainsRemoteURL(host: "bad\nhost", projectDir: dir, productCode: nil) == nil)
+    #expect(jetbrainsRemoteURL(host: host, projectDir: "relative", productCode: nil) == nil)
+}

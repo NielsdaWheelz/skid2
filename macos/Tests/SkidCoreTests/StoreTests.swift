@@ -114,6 +114,7 @@ import Testing
     try await waitUntil { store.selectedPartials[.thought] == "thinkinghmm" }
     try await report(event(19, .turnLifecycle(.with { $0.started = false })))
     try await waitUntil { store.selectedPartials.isEmpty && store.selectedEvents.last?.seq == 19 }
+    #expect(store.liveCompletionCount == 1)
     #expect(notices == [SkidNotice(seq: 19, sessionID: "a", sessionTitle: "session a", kind: .turnCompleted)])
     notices.removeAll()
 
@@ -180,6 +181,7 @@ import Testing
     try await waitUntil { store.sessions["a"]?.readSeq == 26 && !store.isLoadingHistory }
     store.onSessionsChanged = nil
     #expect(store.selectedEvents.map(\.seq) == Array(1...15) + Array(18...25))
+    #expect(store.liveCompletionCount == 1) // exit 25 arrived via history
     #expect(store.selectedFeedItems.map(\.id) == Array(1...15) + [18, 20, 21, 22, 23, 24, 25])
     #expect(notices.isEmpty)
 
@@ -196,6 +198,7 @@ import Testing
     try await waitUntil { !store.isLoadingHistory }
     #expect(store.selectedEvents.map(\.sessionID) == ["b", "b", "b"])
     #expect(store.selectedEvents.map(\.seq) == [16, 17, 26])
+    #expect(store.liveCompletionCount == 0)
     #expect(store.selectedFeedItems.map(\.id) == [17, 26])
 
     let dormant = try #require(store.sessions["b"])
@@ -221,8 +224,25 @@ import Testing
     turn.turnID = "t1"
     try await report(turn)
     try await waitUntil { store.openTurn?.turnID == "t1" }
+    #expect(store.liveCompletionCount == 0)
     resumed.cancel()
     await resumed.value
+}
+
+@Test @MainActor func usageAcrossWake() {
+    func snapshot(_ phase: Skid_V1_SessionPhase, incarnation: Int64) -> SkidStore {
+        let store = SkidStore(client: SkidClient(baseURL: URL(fileURLWithPath: "/")))
+        store.acceptStarted(.with { $0.sessionID = "a"; $0.phase = phase; $0.incarnation = incarnation })
+        store.selectSession("a")
+        store.mergeSelectedEvents([.with { $0.sessionID = "a"; $0.seq = 2; $0.usageUpdated.inputTokens = 42 }])
+        return store
+    }
+    #expect(snapshot(.idle, incarnation: 0).latestUsage?.inputTokens == 42)
+    #expect(snapshot(.ended, incarnation: 3).latestUsage?.inputTokens == 42)
+    let store = snapshot(.starting, incarnation: 3)
+    #expect(store.latestUsage == nil)
+    store.mergeSelectedEvents([.with { $0.sessionID = "a"; $0.seq = 4; $0.incarnation = 3; $0.usageUpdated.inputTokens = 7 }])
+    #expect(store.latestUsage?.inputTokens == 7)
 }
 
 @Test @MainActor func startReceiptUpgradesStarting() {

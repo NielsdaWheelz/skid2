@@ -148,7 +148,7 @@ ask("withdrawn","Bash",{"command":"true"})
 send({"type":"control_cancel_request","request_id":"withdrawn"})
 interrupt = recv()
 assert interrupt["type"] == "control_request" and interrupt["request"]["subtype"] == "interrupt"
-send({"type":"result","subtype":"success","result":"hello\nagain","usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":1}})
+send({"type":"result","subtype":"success","result":"hello\nagain","usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":1,"cache_creation_input_tokens":2}})
 sys.stdin.read()
 `)
 	p.Home = t.TempDir()
@@ -239,7 +239,7 @@ sys.stdin.read()
 	if err := h.Cancel(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if u := next().GetUsageUpdated(); u.GetInputTokens() != 3 || u.GetOutputTokens() != 4 || u.GetCachedTokens() != 1 {
+	if u := next().GetUsageUpdated(); u.GetInputTokens() != 3 || u.GetOutputTokens() != 4 || u.GetCachedTokens() != 3 {
 		t.Fatal(u)
 	}
 	if e := next(); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() || e.TurnId != id {

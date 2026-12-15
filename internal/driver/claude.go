@@ -153,7 +153,7 @@ func claudeFrame(r *run, m object) {
 		if u := obj(m["usage"]); u != nil {
 			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{
 				InputTokens: int64(num(u["input_tokens"])), OutputTokens: int64(num(u["output_tokens"])),
-				CachedTokens: int64(num(u["cache_read_input_tokens"])),
+				CachedTokens: int64(num(u["cache_read_input_tokens"]) + num(u["cache_creation_input_tokens"])),
 			}}})
 		}
 		r.lastText = ""

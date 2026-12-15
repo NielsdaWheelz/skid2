@@ -2,6 +2,7 @@
 package worker
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -11,12 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
@@ -68,6 +71,26 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 		w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
 	}
 	return w.run(ctx)
+}
+
+func detectMachineID() string {
+	switch runtime.GOOS {
+	case "darwin":
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "/usr/sbin/ioreg", "-rd1", "-c", "IOPlatformExpertDevice").Output()
+		if m := regexp.MustCompile(`"IOPlatformUUID"\s*=\s*"([^"]+)"`).FindSubmatch(out); err == nil && m != nil {
+			return string(m[1])
+		}
+	case "linux":
+		for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+			data, err := os.ReadFile(path)
+			if id := strings.TrimSpace(string(data)); err == nil && id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 func (w *worker) registration() *pb.OpenCommandStreamRequest {
@@ -162,9 +185,11 @@ func (w *worker) run(ctx context.Context) error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	machineID := detectMachineID()
 	var changed chan struct{}
 	err = retry(ctx, func(delay *time.Duration) error {
 		reg := w.registration()
+		reg.MachineId = machineID
 		stream, err := w.client.OpenCommandStream(ctx, connect.NewRequest(reg))
 		if err != nil {
 			return err
@@ -295,7 +320,7 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 		return
 	}
 	if d := c.GetReadDiff(); d != nil {
-		w.wg.Go(func() { diff, err := readDiff(ctx, d.Cwd); w.report(ctx, key, "", diff, err) })
+		w.wg.Go(func() { diff, err := readDiff(ctx, d.Cwd, d.Path); w.report(ctx, key, "", diff, err) })
 		return
 	}
 	start := c.GetStartRun()
@@ -486,7 +511,7 @@ func CreateWorktree(ctx context.Context, cwd, id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(strings.TrimSpace(string(root)), ".skid-worktrees", id)
+	dir := filepath.Join(strings.TrimSuffix(string(root), "\n"), ".skid-worktrees", id)
 	if b, err := exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "add", "--detach", dir, "HEAD").CombinedOutput(); err != nil {
 		return "", fmt.Errorf("git worktree: %w: %s", err, b)
 	}
@@ -495,35 +520,128 @@ func CreateWorktree(ctx context.Context, cwd, id string) (string, error) {
 
 const diffLimit = 512 << 10
 
-type diffPrefix []byte
+// Drain stdout even after the prefix fills so git can finish and report errors.
+type diffPrefix struct {
+	limit int
+	data  []byte
+}
 
 func (b *diffPrefix) Write(data []byte) (int, error) {
-	*b = append(*b, data[:min(len(data), diffLimit+1-len(*b))]...)
+	b.data = append(b.data, data[:min(len(data), b.limit+1-len(b.data))]...)
 	return len(data), nil
 }
 
-func readDiff(ctx context.Context, cwd string) (*pb.DiffPayload, error) {
+func readDiff(ctx context.Context, cwd, filterPath string) (*pb.DiffPayload, error) {
+	if fi, err := os.Stat(cwd); err != nil {
+		return nil, err
+	} else if !fi.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", cwd)
+	}
+	if filterPath != "" && (strings.ContainsRune(filterPath, 0) || !filepath.IsLocal(filterPath)) {
+		return nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "invalid diff path"}
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	git := func(args ...string) *exec.Cmd {
-		return exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", cwd}, args...)...)
+	git := func(dir string, args ...string) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-C", dir}, args...)...)
+		// Stable diagnostics and literal filenames, even for names like "[1]" or ":(exclude)x".
+		cmd.Env = append(os.Environ(), "LC_ALL=C", "GIT_GLOB_PATHSPECS=0", "GIT_ICASE_PATHSPECS=0", "GIT_NOGLOB_PATHSPECS=0", "GIT_LITERAL_PATHSPECS=1")
+		return cmd
 	}
-	info, err := git("rev-parse", "--is-inside-work-tree", "--revs-only", "HEAD").Output()
-	inside, revision, _ := strings.Cut(string(info), "\n")
-	if err != nil || inside != "true" {
-		if _, ok := errors.AsType[*exec.ExitError](err); ok {
-			err = ctx.Err()
+	inside, err := git(cwd, "rev-parse", "--is-inside-work-tree").Output()
+	if err != nil {
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+			if strings.HasPrefix(string(exit.Stderr), "fatal: not a git repository (") {
+				return &pb.DiffPayload{}, nil
+			}
+			return nil, fmt.Errorf("git rev-parse: %w: %s", err, exit.Stderr)
 		}
-		return &pb.DiffPayload{}, err
+		return nil, err
 	}
-	branch, be := git("branch", "--show-current").Output()
-	status, se := git("status", "--porcelain").Output()
-	cmd := git(append([]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}, strings.Fields(revision)...)...)
-	var out diffPrefix
+	if string(inside) == "false\n" {
+		return &pb.DiffPayload{}, nil
+	}
+	top, err := git(cwd, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return nil, err
+	}
+	root := strings.TrimSuffix(string(top), "\n")
+	if !utf8.ValidString(root) {
+		return nil, errors.New("repository root is not valid UTF-8")
+	}
+	branch, err := git(root, "branch", "--show-current").Output()
+	if err != nil {
+		return nil, err
+	}
+	base, err := git(root, "rev-parse", "--verify", "-q", "HEAD").Output()
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
+		base, err = git(root, "hash-object", "-t", "tree", "/dev/null").Output()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	status := diffPrefix{limit: 4 << 20}
+	cmd := git(root, "status", "--porcelain=v1", "-z")
+	cmd.Stdout = &status
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	diff := &pb.DiffPayload{IsGitRepo: true, RepoRoot: root, Branch: strings.ToValidUTF8(strings.TrimSuffix(string(branch), "\n"), "\uFFFD")}
+	noIndex, tracked := false, false
+	rest := string(status.data)
+	for rest != "" && len(diff.Files) < 2000 {
+		record, tail, complete := strings.Cut(rest, "\x00")
+		if complete && len(record) >= 4 && strings.ContainsAny(record[:2], "RC") {
+			_, tail, complete = strings.Cut(tail, "\x00") // -z gives the destination first
+		}
+		if !complete {
+			break
+		}
+		rest = tail
+		if len(record) < 4 {
+			continue
+		}
+		xy, path := record[:2], record[3:]
+		fi, err := os.Lstat(filepath.Join(root, path))
+		file := &pb.DiffFile{Status: xy, Path: strings.ToValidUTF8(path, "\uFFFD"),
+			IsDeleted: errors.Is(err, os.ErrNotExist), IsDir: (err == nil && fi.IsDir()) || strings.HasSuffix(path, "/")}
+		diff.Files = append(diff.Files, file)
+		if path == filterPath {
+			if xy != "??" {
+				tracked = true
+			} else if !file.IsDir && err == nil && fi.Mode().IsRegular() {
+				noIndex = true
+			}
+		}
+	}
+
+	untrackedOnly := noIndex && !tracked
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/"}
+	if untrackedOnly {
+		target := filterPath
+		if target == "-" {
+			target = "./-" // --no-index reads "-" from stdin even after --
+		}
+		args = append(args, "--no-index", "--", "/dev/null", target)
+	} else {
+		args = append(args, strings.TrimSuffix(string(base), "\n"))
+		if filterPath != "" {
+			args = append(args, "--", filterPath)
+		}
+	}
+	var stderr bytes.Buffer
+	out := diffPrefix{limit: diffLimit}
+	cmd = git(root, args...)
 	cmd.Stdout = &out
-	err = cmd.Run()
-	return &pb.DiffPayload{IsGitRepo: true, Branch: strings.TrimSpace(string(branch)), StatusPorcelain: string(status),
-		Truncated: len(out) > diffLimit, UnifiedDiff: strings.ToValidUTF8(string(out[:min(len(out), diffLimit)]), "")}, errors.Join(be, se, err)
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil && !(untrackedOnly && cmd.ProcessState.ExitCode() == 1 && len(out.data) > 0) {
+		return nil, fmt.Errorf("git diff: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	diff.Truncated = rest != "" || len(status.data) > status.limit || len(out.data) > diffLimit
+	diff.UnifiedDiff = strings.ToValidUTF8(string(out.data[:min(len(out.data), diffLimit)]), "")
+	return diff, nil
 }
 
 var unsafeFilename = regexp.MustCompile("[^A-Za-z0-9._-]")

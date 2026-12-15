@@ -23,7 +23,7 @@ extension AppModel {
         switch sessionAlert {
         case .close(let session, _), .rename(let session):
             if !session.isLive(in: sessions) { sessionAlert = nil }
-        case nil: break
+        case .error, nil: break
         }
         let pending = Set(sessions.values.flatMap(\.pendingInteractions).map(\.key))
         for key in answers.keys where !pending.contains(key) { answers[key] = nil }

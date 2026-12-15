@@ -30,7 +30,15 @@ public struct SkidNotice: Sendable, Equatable {
     public private(set) var selectedSessionID: String?
     public private(set) var selectedInitialReadSeq: Int64?
     public private(set) var eventsVersion: UInt64 = 0
+    public private(set) var liveCompletionCount: UInt64 = 0
     public private(set) var selectedEvents: [Skid_V1_SessionEvent] = []
+    public var latestUsage: Skid_V1_UsageUpdatedEvent? {
+        guard let id = selectedSessionID, let session = sessions[id] else { return nil }
+        for event in selectedEvents.reversed() where session.isTerminal || event.incarnation == session.incarnation {
+            if case .usageUpdated(let usage) = event.payload { return usage }
+        }
+        return nil
+    }
     private var feed = buildFeed(orderedEvents: [])
     public var selectedFeedItems: [FeedItem] { feed.items }
     public var openTurn: Skid_V1_SessionEvent? {
@@ -179,7 +187,10 @@ public struct SkidNotice: Sendable, Equatable {
         if selected {
             switch event.payload {
             case .message(let message): selectedPartials.removeValue(forKey: message.role)
-            case .toolCall, .turnLifecycle, .error, .sessionExited: selectedPartials.removeAll()
+            case .turnLifecycle where !event.turnLifecycle.started, .sessionExited:
+                liveCompletionCount &+= 1
+                fallthrough
+            case .toolCall, .turnLifecycle, .error: selectedPartials.removeAll()
             default: break
             }
             mergeSelectedEvents([event])
@@ -200,6 +211,7 @@ public struct SkidNotice: Sendable, Equatable {
     public func selectSession(_ id: String?) {
         guard selectedSessionID != id else { return }
         selectedSessionID = id
+        liveCompletionCount = 0
         captureUnreadBoundary()
         if case .loading(let task) = history { task.cancel() }
         history = .incomplete

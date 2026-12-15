@@ -129,3 +129,85 @@ public func hasLiveDescendants(of sessionID: String, in sessions: [String: Skid_
         child.parentID == sessionID && (!child.isTerminal || hasLiveDescendants(of: child.sessionID, in: sessions))
     }
 }
+
+public extension Skid_V1_Session {
+    var effectiveDir: String { worktreePath.isEmpty ? cwd : worktreePath }
+}
+
+public func isLocalHost(_ hostID: String, hosts: [String: Skid_V1_HostInfo], localMachineID: String, localHostName: String) -> Bool {
+    if let host = hosts[hostID], !host.machineID.isEmpty {
+        return host.machineID == localMachineID
+    }
+    guard !hostID.isEmpty else { return false }
+    func name(_ host: String) -> String { host.lowercased().replacing(/\.local\.?$|\.$/, with: "") }
+    return name(hostID) == name(localHostName)
+}
+
+public func shellQuote(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'"
+}
+
+private let invalidSSHCharacters = CharacterSet(charactersIn: "\0\r\n")
+
+public func validSSHHost(_ host: String) -> Bool {
+    !host.isEmpty && host == host.trimmingCharacters(in: .whitespacesAndNewlines) && host.rangeOfCharacter(from: invalidSSHCharacters) == nil
+}
+
+private func validRemoteDirectory(_ dir: String) -> Bool {
+    dir.hasPrefix("/") && dir.rangeOfCharacter(from: invalidSSHCharacters) == nil
+}
+
+public func remoteSSHCommand(dir: String) -> String {
+    guard validRemoteDirectory(dir) else { return "" }
+    let b64 = Data(dir.utf8).base64EncodedString()
+    return #"sh -c 'd=$(printf %s "$1" | base64 -d) && cd -- "$d"; exec "${SHELL:-sh}" -l' _ \#(b64)"#
+}
+
+public func jetbrainsRemoteURL(host: String, projectDir: String, productCode: String?) -> URL? {
+    guard validSSHHost(host), validRemoteDirectory(projectDir) else { return nil }
+    var components = URLComponents()
+    components.scheme = "jetbrains"
+    components.host = "gateway"
+    components.path = "/ssh/environment"
+    var items = [URLQueryItem(name: "h", value: host), URLQueryItem(name: "launchIde", value: "true")]
+    if let productCode, !productCode.isEmpty, EditorApp.supportsRemoteSSH(productCode) {
+        items.append(URLQueryItem(name: "ideHint", value: productCode))
+    }
+    items.append(URLQueryItem(name: "projectHint", value: projectDir))
+    components.queryItems = items
+    components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+    return components.url
+}
+
+public struct EditorApp {
+    public let bundleID, name, productCode: String
+    public let appURL: URL
+    public var supportsRemoteSSH: Bool { Self.supportsRemoteSSH(productCode) }
+    fileprivate static func supportsRemoteSSH(_ code: String) -> Bool { !["IC", "PC", "AI"].contains(code) }
+
+    public static func discover() -> [EditorApp] {
+        let fm = FileManager.default
+        let user = fm.homeDirectoryForCurrentUser.appending(path: "Applications")
+        let system = URL(filePath: "/Applications", directoryHint: .isDirectory)
+        var found: [String: (app: EditorApp, version: String)] = [:]
+        for folder in [system, user, user.appending(path: "JetBrains Toolbox")] {
+            let entries = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            for url in entries where url.pathExtension == "app" {
+                guard let info = Bundle(url: url)?.infoDictionary,
+                      let id = info["CFBundleIdentifier"] as? String, id.hasPrefix("com.jetbrains."),
+                      !["com.jetbrains.toolbox", "com.jetbrains.gateway", "com.jetbrains.jbr"].contains(id),
+                      let build = info["CFBundleVersion"] as? String, !build.hasPrefix("JBC-"),
+                      let match = build.prefixMatch(of: /([A-Z]{2,3})-/) else { continue }
+                let version = info["CFBundleShortVersionString"] as? String ?? ""
+                if let old = found[id] {
+                    if folder != system && old.app.appURL.deletingLastPathComponent() == system { continue }
+                    if version.compare(old.version, options: .numeric) != .orderedDescending { continue }
+                }
+                let rawName = info["CFBundleName"] as? String
+                let name = rawName.flatMap { $0.isEmpty ? nil : $0 } ?? url.deletingPathExtension().lastPathComponent
+                found[id] = (EditorApp(bundleID: id, name: name, productCode: String(match.1), appURL: url), version)
+            }
+        }
+        return found.values.map(\.app).sorted { ($0.name, $0.bundleID) < ($1.name, $1.bundleID) }
+    }
+}

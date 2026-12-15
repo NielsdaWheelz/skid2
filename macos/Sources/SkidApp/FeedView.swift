@@ -310,24 +310,3 @@ private struct LiveTailView: View {
         }.onChange(of: store.selectedPartials) { if !store.selectedPartials.isEmpty { followTail() } }
     }
 }
-
-struct InspectorPlaceholderView: View {
-    let model: AppModel
-    var body: some View {
-        if let store = model.store, let id = store.selectedSessionID, let session = store.sessions[id] {
-            Form {
-                LabeledContent("host", value: session.hostID)
-                LabeledContent("cwd", value: shortPath(session.cwd)).help(session.cwd)
-                if let parent = store.sessions[session.parentID] {
-                    Section("parent") { Button(parent.displayTitle) { model.selectSession(parent.sessionID) } }
-                }
-                let children = store.children(of: id)
-                if !children.isEmpty {
-                    Section("children") {
-                        ForEach(children, id: \.sessionID) { child in Button(child.displayTitle) { model.selectSession(child.sessionID) } }
-                    }
-                }
-            }.formStyle(.grouped)
-        } else { Text("select a session").foregroundStyle(.secondary) }
-    }
-}

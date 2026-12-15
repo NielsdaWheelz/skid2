@@ -220,7 +220,7 @@ func (n *host) stop(id string, inc int64) {
 
 // Called under h.mu. Keep the stream identity for outstanding receipts and
 // replace only the immutable snapshot seen by subscribers.
-func (h *Hub) publishHost(n *host, revision int64, profiles []*pb.ProfileInfo) {
+func (h *Hub) publishHost(n *host, machineID string, revision int64, profiles []*pb.ProfileInfo) {
 	if prev := h.hosts[n.id]; prev != nil && prev != n {
 		if prev.online() {
 			prev.cancel()
@@ -230,7 +230,7 @@ func (h *Hub) publishHost(n *host, revision int64, profiles []*pb.ProfileInfo) {
 		}
 	}
 	n.catalogRevision = revision
-	n.info = &pb.HostInfo{HostId: n.id, Online: n.online(), Profiles: profiles, LastSeenUnixMs: time.Now().UnixMilli()}
+	n.info = &pb.HostInfo{HostId: n.id, MachineId: machineID, Online: n.online(), Profiles: profiles, LastSeenUnixMs: time.Now().UnixMilli()}
 	h.hosts[n.id] = n
 	h.broadcast(&update{Update: &pb.SubscribeEventsResponse_HostUpdated{HostUpdated: n.info}})
 }
@@ -244,7 +244,7 @@ func (h *Hub) UpdateProfiles(_ context.Context, req *connect.Request[pb.UpdatePr
 		return nil, err
 	}
 	if q.CatalogRevision > n.catalogRevision {
-		h.publishHost(n, q.CatalogRevision, q.Profiles)
+		h.publishHost(n, n.info.MachineId, q.CatalogRevision, q.Profiles)
 	}
 	return connect.NewResponse(&pb.UpdateProfilesResponse{}), nil
 }
@@ -272,7 +272,7 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 			live[run.SessionId] = max(live[run.SessionId], run.Incarnation)
 		}
 		c.onCommit(func() {
-			h.publishHost(n, q.CatalogRevision, q.Profiles)
+			h.publishHost(n, q.MachineId, q.CatalogRevision, q.Profiles)
 			n.push(nil) // stream acknowledgement precedes inventory commands
 			for sid, inc := range live {
 				n.stop(sid, inc)
@@ -301,7 +301,7 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.hosts[id] == n {
-			h.publishHost(&host{id: id, boot: n.boot}, n.catalogRevision, n.info.Profiles)
+			h.publishHost(&host{id: id, boot: n.boot}, n.info.MachineId, n.catalogRevision, n.info.Profiles)
 		}
 	}()
 	for {
@@ -924,7 +924,7 @@ func (h *Hub) CloseSession(ctx context.Context, req *connect.Request[pb.CloseSes
 	return connect.NewResponse(out), mapped(err)
 }
 func (h *Hub) GetDiff(ctx context.Context, req *connect.Request[pb.GetDiffRequest]) (*connect.Response[pb.GetDiffResponse], error) {
-	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadDiff{ReadDiff: &pb.ReadDiffCommand{}}}
+	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadDiff{ReadDiff: &pb.ReadDiffCommand{Path: req.Msg.Path}}}
 	res, err := h.sendAndWait(ctx, req.Msg.SessionId, cmd)
 	return connect.NewResponse(&pb.GetDiffResponse{Diff: res.GetDiff()}), err
 }

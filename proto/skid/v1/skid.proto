@@ -172,6 +172,7 @@ message HostInfo {
   bool online = 2;
   int64 last_seen_unix_ms = 3;
   repeated ProfileInfo profiles = 4;
+  string machine_id = 5;
 }
 
 message ProfileInfo {
@@ -504,14 +505,25 @@ message GetEventsResponse {
 
 message GetDiffRequest {
   string session_id = 1;
+  string path = 2; // repo-root-relative, empty for the full diff
+}
+
+message DiffFile {
+  string status = 1; // two-character porcelain v1 status
+  string path = 2; // destination for renames and copies
+  bool is_deleted = 3;
+  bool is_dir = 4;
 }
 
 message DiffPayload {
   bool is_git_repo = 1;
   string branch = 2;
-  string status_porcelain = 3;
+  reserved 3;
+  reserved "status_porcelain";
   string unified_diff = 4;
   bool truncated = 5;
+  string repo_root = 6;
+  repeated DiffFile files = 7;
 }
 
 message GetDiffResponse {
@@ -550,6 +562,7 @@ message OpenCommandStreamRequest {
   reserved "live_session_ids";
   repeated LiveRun live_runs = 6;
   int64 catalog_revision = 7;
+  string machine_id = 8;
 }
 
 message UpdateProfilesRequest {
@@ -619,6 +632,7 @@ message StopSessionCommand {
 
 message ReadDiffCommand {
   string cwd = 1;
+  string path = 2;
 }
 
 message ReportEventsRequest {

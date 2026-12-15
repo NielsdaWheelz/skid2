@@ -374,6 +374,9 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 		}
 	}()
 	first := next(t, h.streams)
+	if first.MachineId != detectMachineID() {
+		t.Fatal("wrong machine id at registration")
+	}
 	command := func(c *pb.WorkerCommand, want pb.RefusalCode) *pb.ReportCommandResultRequest {
 		t.Helper()
 		h.commands <- c
@@ -412,7 +415,7 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 	}
 	h.commands <- nil
 	rec := next(t, h.streams)
-	if len(rec.LiveRuns) != 1 || rec.LiveRuns[0].SessionId != "run" || rec.LiveRuns[0].Incarnation != 31 || rec.WorkerBootId != first.WorkerBootId {
+	if rec.MachineId != first.MachineId || len(rec.LiveRuns) != 1 || rec.LiveRuns[0].SessionId != "run" || rec.LiveRuns[0].Incarnation != 31 || rec.WorkerBootId != first.WorkerBootId {
 		t.Fatal(rec)
 	}
 	command(stop("run", 0), 0) // a late birth stop must leave incarnation 31 usable
@@ -569,8 +572,17 @@ func TestWorkerStartupReapsPriorGroup(t *testing.T) {
 }
 
 func TestDiffAndWorktree(t *testing.T) {
-	dir := t.TempDir()
 	ctx := t.Context()
+	t.Setenv("GIT_GLOB_PATHSPECS", "1")
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "repo\nwith space ")
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
 	git := func(args ...string) {
 		t.Helper()
 		c := exec.CommandContext(ctx, "git", args...)
@@ -579,42 +591,80 @@ func TestDiffAndWorktree(t *testing.T) {
 			t.Fatalf("%v: %v %s", args, err, b)
 		}
 	}
-	diff := func() *pb.DiffPayload {
+	diff := func(path string) *pb.DiffPayload {
 		t.Helper()
-		d, err := readDiff(ctx, dir)
+		d, err := readDiff(ctx, sub, path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return d
 	}
-	if diff().IsGitRepo {
+	if diff("").IsGitRepo {
 		t.Fatal("non-git dir")
 	}
 	git("init", "-b", "trunk")
-	path := filepath.Join(dir, "file")
-	write := func(s string) {
+	git("config", "diff.relative", "true")
+	git("config", "diff.noprefix", "true")
+	git("config", "core.autocrlf", "true")
+	write := func(name, s string) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(s), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(s), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("base\n")
-	git("add", "file")
-	write("unborn\n")
-	if d := diff(); !d.IsGitRepo || d.Branch != "trunk" || !strings.Contains(d.UnifiedDiff, "+unborn") {
+	write("file[1]", "base\n")
+	write("file1", "other\n")
+	git("add", ".")
+	if d := diff(""); !d.IsGitRepo || d.Branch != "trunk" || d.RepoRoot != dir || !strings.Contains(d.UnifiedDiff, "+base") {
 		t.Fatal(d)
 	}
 	git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "first")
-	worktree, err := CreateWorktree(ctx, dir, "session")
-	if err != nil || filepath.Base(worktree) != "session" {
-		t.Fatalf("%s %v", worktree, err)
+	write("file[1]", "changed\n")
+	git("rm", "file1")
+	write("new\nfile", "fresh\n")
+	d := diff("file[1]")
+	if len(d.Files) != 3 || !proto.Equal(d.Files[0], &pb.DiffFile{Status: "D ", Path: "file1", IsDeleted: true}) ||
+		!proto.Equal(d.Files[1], &pb.DiffFile{Status: " M", Path: "file[1]"}) ||
+		!proto.Equal(d.Files[2], &pb.DiffFile{Status: "??", Path: "new\nfile"}) ||
+		!strings.Contains(d.UnifiedDiff, "diff --git a/file[1] b/file[1]") || strings.Contains(d.UnifiedDiff, "-other") {
+		t.Fatal(d)
+	}
+	if d := diff("new\nfile"); !strings.Contains(d.UnifiedDiff, "diff --git \"a/new\\nfile\" \"b/new\\nfile\"") || !strings.Contains(d.UnifiedDiff, "+fresh") || strings.Contains(d.UnifiedDiff, "+changed") {
+		t.Fatal(d)
+	}
+	write("-", "dash\n")
+	if d := diff("-"); !strings.Contains(d.UnifiedDiff, "diff --git a/./- b/./-") || !strings.Contains(d.UnifiedDiff, "+dash") {
+		t.Fatal(d)
+	}
+	write("cached", "keep\n")
+	git("add", "cached")
+	git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "second")
+	git("rm", "--cached", "cached")
+	if d := diff("cached"); !strings.Contains(d.UnifiedDiff, "-keep") {
+		t.Fatal(d)
+	}
+	for _, path := range []string{"../escape", "/absolute", "a\x00b"} {
+		if _, err := readDiff(ctx, sub, path); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+			t.Fatalf("path %q: %v", path, err)
+		}
+	}
+
+	worktree, err := CreateWorktree(ctx, sub, "session")
+	if err != nil || worktree != filepath.Join(dir, ".skid-worktrees", "session") {
+		t.Fatalf("%q %v", worktree, err)
 	}
 	if _, err = CreateWorktree(ctx, dir, "../escape"); err == nil {
 		t.Fatal("invalid worktree id accepted")
 	}
-	write(strings.Repeat("abcdefghijklmnopqrstuvwxyz\n", 30000))
-	if d := diff(); !d.Truncated || len(d.UnifiedDiff) != 512<<10 || !strings.Contains(d.StatusPorcelain, "file") {
-		t.Fatal(fmt.Sprintf("truncation=%v len=%d status=%q", d.Truncated, len(d.UnifiedDiff), d.StatusPorcelain))
+	write("file[1]", strings.Repeat("abcdefghijklmnopqrstuvwxyz\n", 30000))
+	if d := diff(""); !d.Truncated || len(d.UnifiedDiff) != 512<<10 {
+		t.Fatalf("truncation=%v len=%d", d.Truncated, len(d.UnifiedDiff))
+	}
+	if err := os.Remove(sub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readDiff(ctx, sub, ""); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted cwd: %v", err)
 	}
 }
 
