@@ -1902,6 +1902,8 @@ public nonisolated struct Skid_V1_OpenCommandStreamRequest: Sendable {
 
   public var machineID: String = String()
 
+  public var homeDir: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -5353,7 +5355,7 @@ nonisolated extension Skid_V1_LiveRun: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension Skid_V1_OpenCommandStreamRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".OpenCommandStreamRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}worker_boot_id\0\u{2}\u{2}profiles\0\u{4}\u{2}live_runs\0\u{3}catalog_revision\0\u{3}machine_id\0\u{b}live_session_ids\0\u{c}\u{5}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}worker_boot_id\0\u{2}\u{2}profiles\0\u{4}\u{2}live_runs\0\u{3}catalog_revision\0\u{3}machine_id\0\u{3}home_dir\0\u{b}live_session_ids\0\u{c}\u{5}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5367,6 +5369,7 @@ nonisolated extension Skid_V1_OpenCommandStreamRequest: SwiftProtobuf.Message, S
       case 6: try { try decoder.decodeRepeatedMessageField(value: &self.liveRuns) }()
       case 7: try { try decoder.decodeSingularInt64Field(value: &self.catalogRevision) }()
       case 8: try { try decoder.decodeSingularStringField(value: &self.machineID) }()
+      case 9: try { try decoder.decodeSingularStringField(value: &self.homeDir) }()
       default: break
       }
     }
@@ -5391,6 +5394,9 @@ nonisolated extension Skid_V1_OpenCommandStreamRequest: SwiftProtobuf.Message, S
     if !self.machineID.isEmpty {
       try visitor.visitSingularStringField(value: self.machineID, fieldNumber: 8)
     }
+    if !self.homeDir.isEmpty {
+      try visitor.visitSingularStringField(value: self.homeDir, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -5401,6 +5407,7 @@ nonisolated extension Skid_V1_OpenCommandStreamRequest: SwiftProtobuf.Message, S
     if lhs.liveRuns != rhs.liveRuns {return false}
     if lhs.catalogRevision != rhs.catalogRevision {return false}
     if lhs.machineID != rhs.machineID {return false}
+    if lhs.homeDir != rhs.homeDir {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

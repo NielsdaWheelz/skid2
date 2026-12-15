@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -88,6 +89,7 @@ func tailscaleCert(socketPath, domain string) func(*tls.ClientHelloInfo) (*tls.C
 	var mu sync.Mutex
 	var cached *tls.Certificate
 	var fetchedAt time.Time
+	var lastErr string
 	return func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		if chi.ServerName != "" && !strings.EqualFold(strings.TrimSuffix(chi.ServerName, "."), domain) {
 			return nil, errors.New("unexpected TLS server name")
@@ -104,12 +106,16 @@ func tailscaleCert(socketPath, domain string) func(*tls.ClientHelloInfo) (*tls.C
 			cert, err = tls.X509KeyPair(pair, pair)
 		}
 		if err != nil {
+			if msg := err.Error(); msg != lastErr {
+				lastErr = msg
+				log.Printf("tailscale cert %s: %s", domain, msg)
+			}
 			if cached != nil && time.Now().Before(cached.Leaf.NotAfter) {
 				return cached, nil
 			}
 			return nil, err
 		}
-		cached, fetchedAt = &cert, now
+		cached, fetchedAt, lastErr = &cert, now, ""
 		return cached, nil
 	}
 }
@@ -124,7 +130,10 @@ func Serve(ctx context.Context, h *hub.Hub, cfg Config, listeners ...net.Listene
 	p.SetHTTP2(true)
 	p.SetUnencryptedHTTP2(true)
 	handler := newHandler(h, cfg.AllowedLogins, DefaultWhoIs(cfg.TailscaleSocket))
-	s := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }, Protocols: p}
+	s := &http.Server{
+		Handler: handler, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }, Protocols: p,
+		HTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second, WriteByteTimeout: 15 * time.Second},
+	}
 	var tlsConfig *tls.Config
 	if domain := strings.TrimSuffix(strings.TrimSpace(cfg.TLSDomain), "."); domain != "" {
 		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}, GetCertificate: tailscaleCert(cfg.TailscaleSocket, domain)}

@@ -74,14 +74,16 @@ import Testing
         $0.isDefault = true
         $0.defaultEffort = "medium"
     }]
+    var retired = try #require(store.hosts["laptop"]?.profiles.last)
+    retired.unavailableReason = "signed out"
     let catalog = Skid_V1_UpdateProfilesRequest.with {
         $0.hostID = "laptop"
         $0.workerBootID = "boot"
         $0.catalogRevision = 1
-        $0.profiles = [profile]
+        $0.profiles = [profile, retired]
     }
     try await post("skid.v1.WorkerService/UpdateProfiles", catalog.serializedData())
-    try await waitUntil { store.hosts["laptop"]?.profiles.first == profile }
+    try await waitUntil { store.hosts["laptop"]?.profiles == [profile, retired] }
     #expect(store.quotas.map(\.profileKey) == ["local"])
     #expect(store.sessions["a"]?.unread == true)
     #expect(store.sessions["a"]?.readSeq == 0)

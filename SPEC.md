@@ -12,7 +12,7 @@ events have a global sequence for history and a per-session worker sequence for 
 
 ## commands and recovery
 
-start creates a conversation. send delivers input to a live process or wakes a dormant conversation with text or attachments. starting and closing sessions reject sends. wake requires a bound native id and the original online host with an available profile for the same provider. it reuses the worktree or working directory. sends inherit the saved model and effort unless overridden. changing the model clears the previous effort unless the request supplies a new one. a successful receipt commits overrides.
+start creates a conversation. the hub accepts an absolute `cwd` or expands `~` and `~/` against the worker’s registered `home_dir`, preserving `..` for storage, dispatch and fallback titles. send delivers input to a live process or wakes a dormant conversation with text or attachments. starting and closing sessions reject sends. wake requires a bound native id and the original online host with an available profile for the same provider. it reuses the worktree or working directory. sends inherit the saved model and effort unless overridden. changing the model clears the previous effort unless the request supplies a new one. a successful receipt commits overrides.
 
 creation and wake enqueue the start command and register its waiter together after commit, before releasing the writer lock. the hub then waits outside the transaction. each start carries the initial input, incarnation and maximum durable worker sequence. numbering continues across wakes. the hub checks the incarnation on durable events, partials, command settlement, failure cleanup and stop acknowledgements. interaction ids are opaque to clients. drivers prefix the json-encoded provider id with the incarnation, including zero, and keep the original id for replies.
 
@@ -26,7 +26,7 @@ the workers drive codex app-server, claude stream-json, and agy acp. provider-sp
 
 ## clients, model discovery and quota
 
-after the first registration acknowledgement, the worker probes each profile independently without sending prompts. each change advances the revision for this worker boot. one publisher sends the latest complete snapshot. reconnects carry the cached snapshot and leave probes running. the hub keeps the latest revision through disconnects. sign-out clears the profile's models. a missing profile directory also disables starts. transient probe failures keep the last known choices.
+after the first registration acknowledgement, the worker probes each profile independently without sending prompts. each change advances the revision for this worker boot. one publisher sends the latest complete snapshot. reconnects carry the cached snapshot and leave probes running. the hub keeps the latest revision through disconnects. workers probe hourly when healthy, after 5m for a missing directory or `UNAUTHENTICATED` (both set `unavailable_reason` and clear models), after 30s for transient failures (preserving models and sign-out), and immediately on `ReadQuota` sign-out.
 
 the local hub socket is mode 0600. remote client and worker requests require a tailscale whois login on the configured allowlist. a browser origin or fetch-site header receives http 403. clients may supply a session id to default the parent of a new session. worker routes reject that header.
 
@@ -34,7 +34,7 @@ subscribers can replay durable history through a watermark or request a snapshot
 
 the hub schedules quota reads over the worker command stream. it sweeps eligible online profiles every five minutes. an online catalog wakes profiles without a ready reading. a completed turn wakes only its profile. wakes coalesce during a ten-second cooldown. claude workers call `initialize` and then `get_usage` with `skip_behaviors: true` over stream-json without sending a prompt.
 
-for each key the first eligible host by id determines the provider. the hub tries matching workers with models first, then those without, in host id order. the first ready receipt wins. only unanimous definitive failures (signed out or unavailable) clear a ready reading. snapshots and subscriptions share the hub’s in-memory readings. on `hostUpdated` the swift store and hub drop a reading once its key and provider leave every known catalog, including offline hosts.
+for each key the first eligible host by id determines the provider. the hub tries matching workers with models first, then those without, in host id order. the first ready receipt wins. only unanimous definitive failures (signed out or unavailable) clear a ready reading during polling. snapshots and subscriptions share the hub’s in-memory readings. on catalog changes the swift store and hub retain a reading only while some online or offline host advertises its key and provider with `unavailable_reason == ""`.
 
 the cli provides hub, worker, mcp, ls, start, send, events, answer, rename, cancel, close, diff, and quota. mcp exposes nine tools through the same hub operations. the protobuf file defines the wire contract. the sqlite schema defines the storage format.
 

@@ -367,13 +367,14 @@ control(req, json.loads(`+strconv.Quote(reply)+`))
 `)
 		return ReadQuota(testCtx(t), p)
 	}
-	const usage = `{"rate_limits_available":true,"rate_limits":{"limits":[
-		{"kind":"session","resets_at":"2026-01-01T00:00:00Z"},
-		{"kind":"weekly_all","percent":%s},
-		{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable 5"}},"percent":%s,"resets_at":null},
-		{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fablet"}},"percent":1},
-		{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"},"region":"us"},"percent":1}
-	]}}`
+	const usage = `{"rate_limits_available":true,"rate_limits":{
+		"five_hour":{"resets_at":"2026-01-01T00:00:00Z"},
+		"seven_day":{"utilization":%s},
+		"model_scoped":[
+			{"display_name":"Fable 5","utilization":%s,"resets_at":null},
+			{"display_name":"Fablet","utilization":1}
+		]
+	}}`
 	q, err := read(fmt.Sprintf(usage, "81.625", "2.25"))
 	if err != nil || q.State != pb.QuotaState_QUOTA_STATE_READY || q.ManageUrl != "https://claude.ai/settings/usage" || q.TightestId != "7d" || len(q.Meters) != 3 {
 		t.Fatal(q, err)
@@ -385,7 +386,7 @@ control(req, json.loads(`+strconv.Quote(reply)+`))
 	if weekly.Id != "7d" || weekly.DurationMinutes != 10080 || weekly.Refill != nil || weekly.Balance.GetSharePercent() != 18.375 {
 		t.Fatal(weekly)
 	}
-	if fable.Id != "fable:7d" || fable.DurationMinutes != 10080 || !fable.Refill.GetNone() || fable.Balance.GetSharePercent() != 97.75 || fable.GetUsablePercent() != 37 {
+	if fable.Id != "fable:7d" || fable.Pool != "fable" || fable.PoolTag != "fable" || fable.DurationMinutes != 10080 || !fable.Refill.GetNone() || fable.Balance.GetSharePercent() != 97.75 || fable.GetUsablePercent() != 37 {
 		t.Fatal(fable)
 	}
 	for _, tc := range []struct {
@@ -401,19 +402,32 @@ control(req, json.loads(`+strconv.Quote(reply)+`))
 			t.Fatalf("used %+v: %v", tc, q.Meters[2])
 		}
 	}
+	q, err = read(`{"rate_limits_available":true,"rate_limits":{
+		"five_hour":null,"seven_day":{"utilization":25},
+		"model_scoped":[{"display_name":"Fable 5","utilization":1},{"display_name":"Fable","utilization":2}]
+	}}`)
+	if err != nil || len(q.GetMeters()) != 1 || q.Meters[0].Id != "7d" || q.Meters[0].Balance.GetSharePercent() != 75 {
+		t.Fatal(q, err)
+	}
 	for _, reply := range []string{
 		`{"rate_limits_available":false}`,
-		`{"rate_limits_available":true,"rate_limits":{"limits":[
-			{"kind":"session","percent":5},{"kind":"session","percent":6},
-			{"kind":"weekly_all","percent":"2","resets_at":"2026-01-01T00:00:00+00:60"},
-			{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable 5"}},"resets_at":"2026-01-01T00:00:00+24:00"}
-		]}}`,
+		`{"rate_limits_available":true,"rate_limits":{"five_hour":null}}`,
+		`{"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":"2","resets_at":"2026-01-01T00:00:00+00:60"}}}`,
+		`{"rate_limits_available":true,"rate_limits":{"model_scoped":[{"display_name":"Opus","utilization":1}]}}`,
+		`{"rate_limits_available":true,"rate_limits":{
+			"five_hour":{"utilization":-1,"resets_at":"2026-02-30T00:00:00Z"},
+			"model_scoped":[{"display_name":"Fable 5","utilization":101,"resets_at":"2026-01-01T00:00:00+24:00"}]
+		}}`,
 	} {
 		if q, err := read(reply); err != nil || q.State != pb.QuotaState_QUOTA_STATE_UNAVAILABLE || len(q.Meters) != 0 {
 			t.Fatal(q, err)
 		}
 	}
-	for _, reply := range []string{`{"rate_limits":{"limits":[]}}`, `{"rate_limits_available":true,"rate_limits":{"limits":null}}`} {
+	for _, reply := range []string{
+		`{"rate_limits":{"five_hour":null}}`,
+		`{"rate_limits_available":true}`,
+		`{"rate_limits_available":true,"rate_limits":{"limits":[]}}`,
+	} {
 		if q, err := read(reply); err == nil || err.Error() != "claude rate limits unavailable" {
 			t.Fatal(q, err)
 		}
@@ -1145,9 +1159,12 @@ req = recv()
 assert req["request"] == {"subtype":"initialize"}
 rows = [
     {"value":"haiku","displayName":"Haiku","supportsEffort":False,"supportedEffortLevels":["high"]},
-    {"value":"opus","displayName":"Opus","resolvedModel":"opus-v1","supportsEffort":True,"supportedEffortLevels":["low","","max","low"]},
-    {"value":"default","resolvedModel":"opus-v1","supportedEffortLevels":["high"]},
-    {"value":"custom"},{"value":"opus"},{"value":""},{"value":"claude-opus-v1"},
+    {"value":"claude-opus-v1"},
+    {"value":"opus","displayName":"Opus","resolvedModel":"claude-opus-v1","supportsEffort":True,"supportedEffortLevels":["low","","max","low"]},
+    {"value":"default","resolvedModel":"claude-opus-v1","supportedEffortLevels":["high"]},
+    {"value":"custom"},{"value":"opus"},{"value":""},
+    {"value":"claude-legacy","overflow":True},
+    {"value":"claude-fable-5-2","overflow":False},
 ]
 send({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"success","response":{"account":{"tokenSource":"oauth"},"models":rows}}})
 sys.stdin.read()
@@ -1155,6 +1172,7 @@ sys.stdin.read()
 			{Id: "haiku", Label: "Haiku"},
 			{Id: "opus", Label: "Opus", Efforts: []string{"low", "max"}, IsDefault: true},
 			{Id: "custom", Label: "custom"},
+			{Id: "claude-fable-5-2", Label: "claude-fable-5-2"},
 		}},
 		{pb.Provider_PROVIDER_CLAUDE, `
 data = {"account":{"email":"test@example.org"},"models":[{"value":"default","resolvedModel":"claude-v1"},{"value":"claude-v1"}]}
@@ -1213,6 +1231,23 @@ send({"type":"control_response","response":{"request_id":recv()["request_id"],"s
 				t.Fatal(got, err)
 			}
 		})
+	}
+}
+
+func TestAgySignedOutProbes(t *testing.T) {
+	p := fake(t, pb.Provider_PROVIDER_AGY, `
+os.write(2, b"Error: Please sign i")
+os.write(2, b"n\n")
+sys.exit(1)
+`)
+	if models, err := ListModels(testCtx(t), p); len(models) != 0 || ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+		t.Fatal(models, err)
+	}
+	if q, err := ReadQuota(testCtx(t), p); q.GetState() != pb.QuotaState_QUOTA_STATE_UNAVAILABLE || ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+		t.Fatal(q, err)
+	}
+	if h, err := Open(testCtx(t), StartConfig{Profile: p}); h != nil || ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+		t.Fatal(h, err)
 	}
 }
 

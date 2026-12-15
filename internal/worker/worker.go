@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,7 @@ type worker struct {
 	quota            func(context.Context, driver.Profile) (*pb.ProfileQuota, error)
 	client           skidv1connect.WorkerServiceClient
 	profiles         map[string]driver.Profile
+	refreshWake      map[string]chan struct{}
 	info             []*pb.ProfileInfo // immutable snapshots, replaced under mu
 	catalogRevision  int64
 	wg               sync.WaitGroup
@@ -67,9 +69,10 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 		return err
 	}
 	w := &worker{client: client, host: host, open: driver.Open, probe: driver.ListModels, quota: driver.ReadQuota, root: filepath.Join(cache, "skid"),
-		profiles: map[string]driver.Profile{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
+		profiles: map[string]driver.Profile{}, refreshWake: map[string]chan struct{}{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
 	for _, p := range profiles {
 		w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
+		w.refreshWake[p.Key] = make(chan struct{}, 1)
 	}
 	return w.run(ctx)
 }
@@ -187,10 +190,19 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	machineID := detectMachineID()
+	homeDir, _ := os.UserHomeDir()
 	var changed chan struct{}
-	err = retry(ctx, func(delay *time.Duration) error {
+	lastErr := ""
+	err = retry(ctx, func(delay *time.Duration) (err error) {
+		defer func() {
+			if err != nil && ctx.Err() == nil && err.Error() != lastErr {
+				lastErr = err.Error()
+				log.Printf("command stream host=%s err=%s", w.host, lastErr)
+			}
+		}()
 		reg := w.registration()
 		reg.MachineId = machineID
+		reg.HomeDir = homeDir
 		stream, err := w.client.OpenCommandStream(ctx, connect.NewRequest(reg))
 		if err != nil {
 			return err
@@ -199,7 +211,11 @@ func (w *worker) run(ctx context.Context) error {
 			*delay = initialDelay
 			if cmd := stream.Msg().Command; cmd != nil {
 				w.command(ctx, cmd)
-			} else if changed == nil { // first registration acknowledged
+				continue
+			}
+			lastErr = ""
+			log.Printf("command stream connected host=%s boot=%s", w.host, w.boot)
+			if changed == nil { // first registration acknowledged
 				changed = make(chan struct{}, 1)
 				w.wg.Go(func() { w.refreshCatalog(ctx, changed) })
 			} else {
@@ -252,19 +268,41 @@ func (w *worker) refreshCatalog(ctx context.Context, changed chan struct{}) {
 
 func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo, changed chan<- struct{}) {
 	p := w.profiles[old.Key]
+	wake := w.refreshWake[p.Key]
+	signedOut := false
+	lastErr := ""
 	for ctx.Err() == nil {
 		delay := 5 * time.Minute
 		info := profileInfo(p)
-		var err error
-		if info.UnavailableReason == "" {
+		reason := info.UnavailableReason
+		if reason != "" {
+			signedOut = false
+		} else {
 			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-			info.Models, err = w.probe(attempt, p)
+			models, err := w.probe(attempt, p)
 			cancel()
+			switch {
+			case err == nil:
+				signedOut = false
+				info.Models = models
+				delay = time.Hour
+			case driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED:
+				signedOut = true
+				reason = cmp.Or(err.Error(), "signed out")
+				info.UnavailableReason = reason
+			default:
+				reason = err.Error()
+				info.Models = old.Models
+				if signedOut {
+					info.UnavailableReason = old.UnavailableReason
+				}
+				delay = 30 * time.Second
+			}
 		}
-		if err != nil && driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
-			info.Models = old.Models
-			delay = 30 * time.Second
+		if ctx.Err() == nil && reason != "" && reason != lastErr {
+			log.Printf("profile=%s probe err=%s", p.Key, reason)
 		}
+		lastErr = reason
 		if !proto.Equal(old, info) {
 			w.mu.Lock()
 			w.info = slices.Clone(w.info)
@@ -273,7 +311,11 @@ func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo,
 			signalCatalog(changed)
 			w.mu.Unlock()
 		}
-		waitFor(ctx, time.After(delay))
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		case <-wake:
+		}
 	}
 }
 
@@ -330,6 +372,9 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			quota, err := w.quota(probeCtx, p)
 			cancel()
+			if driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+				signalCatalog(w.refreshWake[q.ProfileKey])
+			}
 			if quota != nil {
 				res.Result = &pb.ReportCommandResultRequest_Quota{Quota: quota}
 			}
@@ -482,6 +527,11 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
 		NativeID: c.ResumeNativeId, Incarnation: c.Incarnation, BaseWorkerSeq: c.BaseWorkerSeq,
 		OnStart: func(pid int) error { return os.WriteFile(r.journal, []byte(strconv.Itoa(pid)), 0600) }}
+	if c.Cwd != "" {
+		if fi, err := os.Stat(c.Cwd); err != nil || !fi.IsDir() {
+			return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: fmt.Sprintf("working directory unavailable: %s", c.Cwd)}
+		}
+	}
 	err := os.MkdirAll(r.dir, 0700)
 	if err == nil && c.CreateWorktree {
 		cfg.CWD, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId)
@@ -537,6 +587,9 @@ func CreateWorktree(ctx context.Context, cwd, id string) (string, error) {
 	}
 	root, err := exec.CommandContext(ctx, "git", "-C", cwd, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+			return "", fmt.Errorf("git rev-parse: %w: %s", err, bytes.TrimSpace(exit.Stderr))
+		}
 		return "", err
 	}
 	dir := filepath.Join(strings.TrimSuffix(string(root), "\n"), ".skid-worktrees", id)

@@ -594,6 +594,47 @@ func TestExitBeforeStartReceipt(t *testing.T) {
 	}
 }
 
+func TestStartCWD(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	commands, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", HomeDir: "/home/me///", Profiles: catalogProfiles("model")})
+	p := testPeer{h, t, commands, "a", "1"}
+	for _, tc := range []struct{ raw, cwd, title string }{
+		{"~", "/home/me", "me"},
+		{"~/sub", "/home/me/sub", "sub"},
+		{"~/link/../sub/", "/home/me/link/../sub/", "sub"},
+		{"/link/../dir", "/link/../dir", "dir"},
+	} {
+		q := &pb.StartSessionRequest{HostId: p.id, ProfileKey: "test", Cwd: tc.raw}
+		done := make(chan error, 1)
+		go func() {
+			_, err := call(h.StartSession, ctx, q)
+			done <- err
+		}()
+		cmd := next(t, commands)
+		p.ack(cmd, done)
+		run := cmd.GetStartRun()
+		s := p.session(run.SessionId)
+		if q.Cwd != tc.raw || run.Cwd != tc.cwd || s.Cwd != tc.cwd || s.Title != tc.title {
+			t.Fatalf("%q: request %v, run %v, stored %v", tc.raw, q, run, s)
+		}
+	}
+	registerHost(t, h, "b", "1")
+	if got, err := resolveHostCWD("~/sub", "/"); err != nil || got != "/sub" {
+		t.Fatalf("root home: %q, %v", got, err)
+	}
+	for _, tc := range []struct{ host, cwd, reason string }{
+		{"a", "~user/sub", "cwd must be an absolute path or start with ~/"},
+		{"a", "sub", "cwd must be an absolute path or start with ~/"},
+		{"b", "~", "host home directory unavailable"},
+	} {
+		_, err := call(h.StartSession, ctx, &pb.StartSessionRequest{HostId: tc.host, ProfileKey: "test", Cwd: tc.cwd})
+		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+		if !strings.Contains(err.Error(), tc.reason) {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestStartFailureAndTimeout(t *testing.T) {
 	for _, mode := range []string{"failure", "timeout"} {
 		t.Run(mode, func(t *testing.T) {
@@ -867,7 +908,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 
 func TestQuotaFailover(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
-	a, _ := registerHost(t, h, "a", "1")
+	a, dropA := registerHost(t, h, "a", "1")
 	b, _ := registerHost(t, h, "b", "1")
 	c, _ := registerHost(t, h, "c", "1")
 	// Prefer b's models to a's empty catalog. c's conflicting provider is ineligible.
@@ -921,6 +962,18 @@ func TestQuotaFailover(t *testing.T) {
 	wg.Wait()
 	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 1 || q.Quotas[0].Label != "b-fast" {
 		t.Fatal("accepted malformed quota receipt", q)
+	}
+	signedOut := []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CODEX, UnavailableReason: "signed out"}}
+	if _, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{HostId: "b", WorkerBootId: "1", CatalogRevision: 2, Profiles: signedOut}); err != nil {
+		t.Fatal(err)
+	}
+	dropA()
+	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 1 || q.Quotas[0].Label != "b-fast" {
+		t.Fatal("lost reading advertised by offline host", q)
+	}
+	registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", Profiles: signedOut})
+	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 0 {
+		t.Fatal("retained reading after last matching host signed out", q)
 	}
 }
 

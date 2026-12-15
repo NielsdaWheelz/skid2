@@ -53,6 +53,7 @@ func endpoint(socket, url, command string) (*http.Client, string) {
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetUnencryptedHTTP2(true)
 	transport.Protocols.SetHTTP2(true)
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second, WriteByteTimeout: 15 * time.Second}
 	sessionID := os.Getenv("SKID_SESSION_ID")
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		if command != "worker" && sessionID != "" {
@@ -247,6 +248,9 @@ func run(ctx context.Context, args []string) error {
 	}
 	target := cmp.Or(*url, cfg.Hub)
 	cfg.Unix, cfg.DB, cfg.Listen, cfg.TLSDomain = cmp.Or(*socket, cfg.Unix), cmp.Or(s["db"], cfg.DB), cmp.Or(s["listen"], cfg.Listen), cmp.Or(s["tls-domain"], cfg.TLSDomain)
+	if command != "hub" && cfg.Unix == "" && target == "" {
+		target = strings.TrimSpace(os.Getenv("SKID_HUB_URL"))
+	}
 	needsSocket := cfg.Unix == "" && (target == "" || command == "hub")
 	if needsSocket || (command == "hub" && cfg.DB == "") || (command == "worker" && cfg.CacheDir == "") {
 		cache, err := os.UserCacheDir()

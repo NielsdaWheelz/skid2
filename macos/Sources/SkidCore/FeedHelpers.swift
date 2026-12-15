@@ -44,6 +44,7 @@ public extension Skid_V1_Session {
     var pendingCard: Skid_V1_Interaction? { pendingInteractions.first(where: \.isBlocking) ?? pendingInteractions.first }
     var displayTitle: String { title.isEmpty ? sessionID : title }
     var isTerminal: Bool { phase == .ended || phase == .failed }
+    var hasReusableCwd: Bool { !cwd.isEmpty && !(isTerminal && nativeID.isEmpty) }
     var isOpen: Bool { !isTerminal && phase != .closing }
     var hasActiveTurn: Bool { phase == .working || phase == .awaitingInteraction }
     var canCompose: Bool { isOpen || (isTerminal && !nativeID.isEmpty) }

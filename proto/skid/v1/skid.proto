@@ -563,6 +563,7 @@ message OpenCommandStreamRequest {
   repeated LiveRun live_runs = 6;
   int64 catalog_revision = 7;
   string machine_id = 8;
+  string home_dir = 9;
 }
 
 message UpdateProfilesRequest {

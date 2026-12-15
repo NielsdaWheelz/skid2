@@ -33,7 +33,7 @@ func (s *loginSniffer) Write(p []byte) (int, error) {
 	if s.ctx.Err() == nil {
 		const prefix = "\nOpen the following link"
 		line := s.tail + string(p)
-		if strings.Contains(line, prefix) || strings.Contains(line, "\nOpen this URL") {
+		if strings.Contains(line, prefix) || strings.Contains(line, "\nOpen this URL") || strings.Contains(line, "\nError: Please sign in") {
 			s.cancel(&RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "agy requires sign-in"})
 		}
 		s.tail = strings.Clone(line[max(0, len(line)-len(prefix)+1):])

@@ -30,7 +30,7 @@ extension AppModel {
             : store.sortedHosts.first(where: \.online) ?? preferred
         form.selectHost(host, preferring: selectedSession?.profileKey)
         form.request.parentID = parentID ?? ""
-        if let session = selectedSession, session.hostID == form.request.hostID { form.request.cwd = session.cwd }
+        if let session = selectedSession, session.hostID == form.request.hostID, session.hasReusableCwd { form.request.cwd = session.cwd }
         selectSession(nil)
         newSession = form
     }
@@ -86,7 +86,7 @@ struct NewSessionView: View {
                 }
                 HStack {
                     TextField("cwd", text: $form.request.cwd)
-                    let paths = Set(store.sessions.values.lazy.filter { $0.hostID == form.request.hostID && !$0.cwd.isEmpty }.map(\.cwd))
+                    let paths = Set(store.sessions.values.lazy.filter { $0.hostID == form.request.hostID && $0.hasReusableCwd }.map(\.cwd))
                     if !paths.isEmpty {
                         Menu("▾") {
                             ForEach(paths.sorted(), id: \.self) { path in Button(path) { form.request.cwd = path } }

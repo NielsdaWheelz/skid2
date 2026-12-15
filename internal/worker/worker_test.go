@@ -107,7 +107,8 @@ func newTestWorker(t *testing.T, p opener, url string) *worker {
 	profile := driver.Profile{Key: "test", Home: t.TempDir(), Provider: pb.Provider_PROVIDER_CODEX}
 	w := &worker{
 		host: "laptop", root: filepath.Join(t.TempDir(), "skid"), open: p.Open, client: skidv1connect.NewWorkerServiceClient(http.DefaultClient, url),
-		quota: driver.ReadQuota,
+		quota:       driver.ReadQuota,
+		refreshWake: map[string]chan struct{}{profile.Key: make(chan struct{}, 1)},
 		probe: func(context.Context, driver.Profile) ([]*pb.ModelInfo, error) {
 			return []*pb.ModelInfo{{Id: "test-model"}}, nil
 		},
@@ -386,16 +387,19 @@ func TestHostOfflineRetriesCatalogAndEvents(t *testing.T) {
 func TestProfileRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newTestWorker(t, fakeProvider{}, "")
+		w.client = &flakyResults{attempts: map[string]int{}}
+		signedOut := &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED}
+		w.quota = func(context.Context, driver.Profile) (*pb.ProfileQuota, error) { return nil, signedOut }
 		var calls atomic.Int32
 		w.probe = func(ctx context.Context, p driver.Profile) ([]*pb.ModelInfo, error) {
 			if d, ok := ctx.Deadline(); !ok || time.Until(d) != 10*time.Second {
 				t.Errorf("missing probe timeout: %v", d)
 			}
 			switch calls.Add(1) {
-			case 1, 3, 5:
+			case 1, 3, 6:
 				return []*pb.ModelInfo{{Id: "live"}}, nil
 			case 4:
-				return nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED}
+				return nil, signedOut
 			default:
 				return nil, errors.New("transient")
 			}
@@ -412,25 +416,32 @@ func TestProfileRefresh(t *testing.T) {
 			return q.Profiles[0]
 		}
 		first := advance(0, 1, 1)
-		advance(5*time.Minute, 2, 1)
+		advance(time.Hour-time.Second, 1, 1)
+		advance(time.Second, 2, 1)
 		advance(29*time.Second, 2, 1)
 		advance(time.Second, 3, 1)
-		if p := advance(5*time.Minute, 4, 2); len(p.Models) != 0 || first.Models[0].Id != "live" {
+		w.command(t.Context(), &pb.WorkerCommand{CommandId: "quota", Kind: &pb.WorkerCommand_ReadQuota{ReadQuota: &pb.ReadQuotaCommand{ProfileKey: "test"}}})
+		if p := advance(0, 4, 2); p.UnavailableReason != "signed out" || len(p.Models) != 0 || first.Models[0].Id != "live" {
 			t.Fatal("sign-out should clear only the new snapshot", p)
 		}
 		advance(5*time.Minute-time.Second, 4, 2)
-		advance(time.Second, 5, 3)
+		if p := advance(time.Second, 5, 2); p.UnavailableReason != "signed out" {
+			t.Fatal("transient error cleared sign-out", p)
+		}
+		if p := advance(30*time.Second, 6, 3); p.UnavailableReason != "" || len(p.Models) != 1 {
+			t.Fatal("sign-in did not restore profile", p)
+		}
 		home := w.profiles["test"].Home
 		if err := os.Remove(home); err != nil {
 			t.Fatal(err)
 		}
-		if p := advance(5*time.Minute, 5, 4); len(p.Models) != 0 || p.UnavailableReason == "" {
+		if p := advance(time.Hour, 6, 4); len(p.Models) != 0 || p.UnavailableReason == "" {
 			t.Fatal("missing profile still advertised", p)
 		}
 		if err := os.Mkdir(home, 0700); err != nil {
 			t.Fatal(err)
 		}
-		if p := advance(5*time.Minute, 6, 5); p.UnavailableReason != "" {
+		if p := advance(5*time.Minute, 7, 5); p.UnavailableReason != "" {
 			t.Fatal("profile did not recover", p)
 		}
 	})
@@ -454,8 +465,8 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 		}
 	}()
 	first := next(t, h.streams)
-	if first.MachineId != detectMachineID() {
-		t.Fatal("wrong machine id at registration")
+	if home, _ := os.UserHomeDir(); first.MachineId != detectMachineID() || first.HomeDir != home {
+		t.Fatal("wrong machine id or home at registration", first)
 	}
 	command := func(c *pb.WorkerCommand, want pb.RefusalCode) *pb.ReportCommandResultRequest {
 		t.Helper()
@@ -651,8 +662,32 @@ func TestWorkerStartupReapsPriorGroup(t *testing.T) {
 	}
 }
 
+func TestWorkerCWD(t *testing.T) {
+	dir := t.TempDir()
+	w := newTestWorker(t, fakeProvider{}, "")
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cwd      string
+		worktree bool
+	}{
+		{filepath.Join(dir, "missing"), true},
+		{filepath.Join(dir, "missing"), false},
+		{filepath.Join(dir, "file"), false},
+	} {
+		start := &pb.StartRunCommand{SessionId: "test", ProfileKey: "test", Cwd: tc.cwd, CreateWorktree: tc.worktree}
+		cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_StartRun{StartRun: start}}
+		err := w.runSession(t.Context(), &session{ctx: t.Context(), dir: t.TempDir()}, cmd, nil)
+		if driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || err.Error() != "working directory unavailable: "+tc.cwd {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestDiffAndWorktree(t *testing.T) {
 	ctx := t.Context()
+	t.Setenv("LC_ALL", "C")
 	t.Setenv("GIT_GLOB_PATHSPECS", "1")
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -681,6 +716,9 @@ func TestDiffAndWorktree(t *testing.T) {
 	}
 	if diff("").IsGitRepo {
 		t.Fatal("non-git dir")
+	}
+	if _, err := CreateWorktree(ctx, sub, "session"); err == nil || !strings.Contains(err.Error(), "not a git repository") {
+		t.Fatal("missing git stderr", err)
 	}
 	git("init", "-b", "trunk")
 	git("config", "diff.relative", "true")

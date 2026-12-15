@@ -394,9 +394,9 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	if err == nil && session {
 		err = implementation(b, codexOpen, claudeOpen, agyOpen)(ctx, r, c)
 	}
-	if err = cmp.Or(context.Cause(ctx), err); err != nil {
+	if err != nil || context.Cause(ctx) != nil {
 		r.stop()
-		return nil, err
+		return nil, cmp.Or(context.Cause(ctx), err)
 	}
 	return r, nil
 }

@@ -117,6 +117,7 @@ public struct SkidNotice: Sendable, Equatable {
     public func run() async {
         defer {
             if case .loading(let task) = history { task.cancel(); history = .incomplete }
+            if connection == .connected { connection = .reconnecting("connection reset") }
         }
         var request = Skid_V1_SubscribeEventsRequest()
         request.snapshot.includeEnded = true
@@ -147,7 +148,7 @@ public struct SkidNotice: Sendable, Equatable {
                         onSessionsChanged?(sessions)
                     case .hostUpdated(let host):
                         hosts[host.hostID] = host
-                        quotas.removeAll { q in !hosts.values.contains { $0.profiles.contains { $0.key == q.profileKey && $0.provider == q.provider } } }
+                        quotas.removeAll { q in !hosts.values.contains { $0.profiles.contains { $0.key == q.profileKey && $0.provider == q.provider && $0.unavailableReason.isEmpty } } }
                     case .quotaUpdated(let quota):
                         quotas.removeAll { $0.profileKey == quota.profileKey }
                         quotas.append(quota)

@@ -25,6 +25,19 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(step.inputJSON == "input" && step.outputJSON == "output" && step.status == .completed)
 }
 
+@Test func reusableCwd() {
+    var session = Skid_V1_Session.with { $0.phase = .starting }
+    #expect(!session.hasReusableCwd)
+    session.cwd = "/repo"
+    #expect(session.hasReusableCwd)
+    session.phase = .failed
+    #expect(!session.hasReusableCwd)
+    session.phase = .ended
+    #expect(!session.hasReusableCwd)
+    session.nativeID = "thread"
+    #expect(session.hasReusableCwd)
+}
+
 @Test func finishedChildrenAndOrphans() {
     func session(_ id: String, _ parent: String, _ phase: Skid_V1_SessionPhase) -> Skid_V1_Session {
         .with { $0.sessionID = id; $0.parentID = parent; $0.phase = phase }

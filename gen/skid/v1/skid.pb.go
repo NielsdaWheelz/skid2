@@ -4757,6 +4757,7 @@ type OpenCommandStreamRequest struct {
 	LiveRuns        []*LiveRun             `protobuf:"bytes,6,rep,name=live_runs,json=liveRuns,proto3" json:"live_runs,omitempty"`
 	CatalogRevision int64                  `protobuf:"varint,7,opt,name=catalog_revision,json=catalogRevision,proto3" json:"catalog_revision,omitempty"`
 	MachineId       string                 `protobuf:"bytes,8,opt,name=machine_id,json=machineId,proto3" json:"machine_id,omitempty"`
+	HomeDir         string                 `protobuf:"bytes,9,opt,name=home_dir,json=homeDir,proto3" json:"home_dir,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -4829,6 +4830,13 @@ func (x *OpenCommandStreamRequest) GetCatalogRevision() int64 {
 func (x *OpenCommandStreamRequest) GetMachineId() string {
 	if x != nil {
 		return x.MachineId
+	}
+	return ""
+}
+
+func (x *OpenCommandStreamRequest) GetHomeDir() string {
+	if x != nil {
+		return x.HomeDir
 	}
 	return ""
 }
@@ -6222,7 +6230,7 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\aLiveRun\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12 \n" +
-	"\vincarnation\x18\x02 \x01(\x03R\vincarnation\"\x9c\x02\n" +
+	"\vincarnation\x18\x02 \x01(\x03R\vincarnation\"\xb7\x02\n" +
 	"\x18OpenCommandStreamRequest\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12$\n" +
 	"\x0eworker_boot_id\x18\x02 \x01(\tR\fworkerBootId\x120\n" +
@@ -6230,7 +6238,8 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\tlive_runs\x18\x06 \x03(\v2\x10.skid.v1.LiveRunR\bliveRuns\x12)\n" +
 	"\x10catalog_revision\x18\a \x01(\x03R\x0fcatalogRevision\x12\x1d\n" +
 	"\n" +
-	"machine_id\x18\b \x01(\tR\tmachineIdJ\x04\b\x05\x10\x06R\x10live_session_ids\"\xb3\x01\n" +
+	"machine_id\x18\b \x01(\tR\tmachineId\x12\x19\n" +
+	"\bhome_dir\x18\t \x01(\tR\ahomeDirJ\x04\b\x05\x10\x06R\x10live_session_ids\"\xb3\x01\n" +
 	"\x15UpdateProfilesRequest\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12$\n" +
 	"\x0eworker_boot_id\x18\x02 \x01(\tR\fworkerBootId\x12)\n" +

@@ -140,7 +140,16 @@ echo '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"
 	if st, err := os.Stat(socket); err != nil || st.Mode().Perm() != 0600 || st.Mode().Type() != os.ModeSocket {
 		t.Fatalf("socket %v, err %v", st, err)
 	}
-	daemon("worker", "--unix", socket, "--host", "lab")
+	t.Setenv("SKID_HUB_URL", "  unix://"+socket+"  ")
+	if out, err := command("ls").CombinedOutput(); err != nil {
+		t.Fatalf("SKID_HUB_URL: %v: %s", err, out)
+	}
+	t.Setenv("SKID_HUB_URL", "unix://"+socket+".missing")
+	workerCfg := filepath.Join(dir, "worker.json")
+	if err := os.WriteFile(workerCfg, []byte(`{"unix":"`+socket+`"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	daemon("worker", "--config", workerCfg, "--host", "lab")
 	run := func(args ...string) []byte {
 		t.Helper()
 		b, err := command(append([]string{"--unix", socket, "--json"}, args...)...).CombinedOutput()

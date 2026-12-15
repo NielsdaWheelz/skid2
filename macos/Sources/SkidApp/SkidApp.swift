@@ -160,9 +160,23 @@ extension AppModel {
                      NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(updateVisibility), name: name, object: nil)
         }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         updateVisibility(notification)
         if let url = httpURL(hubURL) { connect(url, save: false) }
         NSApp.activate()
+    }
+
+    @objc private func didWake(_ notification: Notification) {
+        guard let store else { return }
+        let old = runTask
+        old?.cancel()
+        runTask = Task {
+            _ = await old?.value
+            guard !Task.isCancelled else { return }
+            await store.client.resetConnections()
+            guard !Task.isCancelled else { return }
+            await store.run()
+        }
     }
 
     @objc private func updateVisibility(_ notification: Notification) {

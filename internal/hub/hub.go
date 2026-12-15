@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -77,12 +78,12 @@ func sanitizeTitle(raw string) string {
 type update = pb.SubscribeEventsResponse
 type host struct {
 	// Only the catalog changes during a stream. Both fields are guarded by h.mu.
-	info            *pb.HostInfo
-	catalogRevision int64
-	id, boot        string
-	commands        chan []*pb.WorkerCommand
-	ctx             context.Context
-	cancel          context.CancelFunc
+	info              *pb.HostInfo
+	catalogRevision   int64
+	id, boot, homeDir string
+	commands          chan []*pb.WorkerCommand
+	ctx               context.Context
+	cancel            context.CancelFunc
 }
 type owner struct {
 	host        string
@@ -261,14 +262,15 @@ func (h *Hub) UpdateProfiles(_ context.Context, req *connect.Request[pb.UpdatePr
 func (h *Hub) OpenCommandStream(ctx context.Context, q *connect.Request[pb.OpenCommandStreamRequest], stream *connect.ServerStream[pb.OpenCommandStreamResponse]) error {
 	return h.openCommandStream(ctx, q.Msg, stream.Send)
 }
-func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequest, send func(*pb.OpenCommandStreamResponse) error) error {
+func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequest, send func(*pb.OpenCommandStreamResponse) error) (err error) {
 	id := q.HostId
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	n := &host{id: id, boot: q.WorkerBootId,
+	n := &host{id: id, boot: q.WorkerBootId, homeDir: q.HomeDir,
 		commands: make(chan []*pb.WorkerCommand, 1), ctx: ctx, cancel: cancel}
-	err := h.write(ctx, func(c *change) error {
+	err = h.write(ctx, func(c *change) error {
 		if prev := h.node(id); id == "" || n.boot == "" || (prev != nil && prev.boot > n.boot) {
+			log.Printf("worker identity or boot rejected host=%s boot=%s", id, n.boot)
 			return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "worker identity or boot mismatch")
 		}
 		c.reconnect = n
@@ -306,7 +308,9 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 	if err != nil {
 		return mapped(err)
 	}
+	log.Printf("worker connected host=%s boot=%s", id, n.boot)
 	defer func() {
+		log.Printf("worker disconnected host=%s boot=%s err=%v", id, n.boot, err)
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if h.hosts[id] == n {
@@ -694,10 +698,6 @@ func (h *Hub) StartSession(ctx context.Context, req *connect.Request[pb.StartSes
 	if q.ManualTitle != sanitizeTitle(q.ManualTitle) {
 		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
 	}
-	if parent, _ := ctx.Value(callerKey{}).(string); q.ParentId == "" && parent != "" {
-		q = proto.CloneOf(q)
-		q.ParentId = parent
-	}
 	input := &pb.SendInputCommand{SessionId: uuid.Must(uuid.NewV7()).String(), Text: q.InitialPrompt, Attachments: q.Attachments, Model: q.Model, Effort: q.Effort}
 	out, err := h.submit(ctx, input, q)
 	return connect.NewResponse(out), err
@@ -740,6 +740,25 @@ func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, cr
 	return run, err
 }
 
+func resolveHostCWD(raw, home string) (string, error) {
+	const invalid = pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		if !strings.HasPrefix(home, "/") {
+			return "", RefusalError(invalid, "host home directory unavailable")
+		}
+		base := strings.TrimRight(home, "/")
+		rest := strings.TrimPrefix(strings.TrimPrefix(raw, "~"), "/")
+		if rest == "" {
+			return cmp.Or(base, "/"), nil
+		}
+		return base + "/" + rest, nil
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", RefusalError(invalid, "cwd must be an absolute path or start with ~/")
+	}
+	return raw, nil
+}
+
 // Decide between input and startup under the writer lock. A close or reconnect
 // can only observe a starting row after its command has a waiter and a stream slot.
 func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.StartSessionResponse, error) {
@@ -755,7 +774,7 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 	err = h.write(ctx, func(c *change) error {
 		var s *pb.Session
 		if create != nil {
-			s = &pb.Session{SessionId: id, HostId: create.HostId, ProfileKey: create.ProfileKey, Cwd: create.Cwd}
+			s = &pb.Session{SessionId: id, HostId: create.HostId, ProfileKey: create.ProfileKey}
 		} else {
 			var err error
 			s, err = c.GetSession(id)
@@ -781,6 +800,18 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 		n := h.node(s.HostId)
 		if !n.online() {
 			return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
+		}
+		if create != nil {
+			cwd, err := resolveHostCWD(create.Cwd, n.homeDir)
+			if err != nil {
+				return err
+			}
+			parent, _ := ctx.Value(callerKey{}).(string)
+			create = &pb.StartSessionRequest{
+				HostId: create.HostId, ProfileKey: create.ProfileKey, Cwd: cwd, CreateWorktree: create.CreateWorktree,
+				Model: create.Model, Effort: create.Effort, ParentId: cmp.Or(create.ParentId, parent), ManualTitle: create.ManualTitle,
+			}
+			s.Cwd = cwd
 		}
 		cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_SendInput{SendInput: input}}
 		if starting {
@@ -1079,7 +1110,7 @@ func (h *Hub) probeQuota(ctx context.Context, key string, poll *quotaPoll) (*pb.
 func (h *Hub) advertises(key string, provider pb.Provider) bool {
 	for _, n := range h.hosts {
 		for _, p := range n.info.Profiles {
-			if p.Key == key && p.Provider == provider {
+			if p.Key == key && p.Provider == provider && p.UnavailableReason == "" {
 				return true
 			}
 		}

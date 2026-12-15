@@ -37,6 +37,8 @@ public final class SkidClient: Sendable {
 
     deinit { session.invalidateAndCancel() }
 
+    public func resetConnections() async { await session.flush() }
+
     private func request(_ method: String, contentType: String, timeout: TimeInterval) -> URLRequest {
         var request = URLRequest(url: serviceURL.appending(path: method), timeoutInterval: timeout)
         request.httpMethod = "POST"
@@ -120,9 +122,30 @@ public final class SkidClient: Sendable {
             var bytes: URLSession.AsyncBytes.Iterator
 
             init(_ subscription: Subscription) async throws {
-                client = subscription.client
+                let client = subscription.client
+                self.client = client
                 let request = try client.subscriptionRequest(subscription.request)
-                let (stream, response) = try await client.session.bytes(for: request, delegate: client.noRedirect)
+                let (stream, response): (URLSession.AsyncBytes, URLResponse)
+                if subscription.request.hasSnapshot {
+                    (stream, response) = try await withThrowingTaskGroup(of: (URLSession.AsyncBytes, URLResponse).self) { group in
+                        group.addTask { try await client.session.bytes(for: request, delegate: client.noRedirect) }
+                        group.addTask {
+                            try await Task.sleep(for: .seconds(15))
+                            throw URLError(.timedOut)
+                        }
+                        do {
+                            let result = try await group.next()!
+                            group.cancelAll()
+                            return result
+                        } catch {
+                            group.cancelAll()
+                            if let result = try? await group.next() { result.0.task.cancel() }
+                            throw error
+                        }
+                    }
+                } else {
+                    (stream, response) = try await client.session.bytes(for: request, delegate: client.noRedirect)
+                }
                 task = stream.task
                 bytes = stream.makeAsyncIterator()
                 if let status = try errorStatus(response, expecting: "application/connect+proto") {

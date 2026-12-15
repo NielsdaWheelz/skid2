@@ -230,21 +230,22 @@ func claudeModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
 		return nil, err
 	}
 	rows := arr(init["models"])
-	recommended, aliases := "", false
-	for _, raw := range rows {
-		row := obj(raw)
-		if id := str(row["value"]); id == "default" {
-			recommended = str(row["resolvedModel"])
-		} else if id != "" && !strings.HasPrefix(id, "claude-") {
-			aliases = true
-		}
-	}
-	var models []*pb.ModelInfo
+	recommended := ""
 	seen := map[string]bool{"": true, "default": true}
 	for _, raw := range rows {
 		row := obj(raw)
+		id, resolved := str(row["value"]), str(row["resolvedModel"])
+		if id == "default" {
+			recommended = resolved
+		} else if id != "" && row["overflow"] != true && !strings.HasPrefix(id, "claude-") && strings.HasPrefix(resolved, "claude-") {
+			seen[resolved] = true
+		}
+	}
+	var models []*pb.ModelInfo
+	for _, raw := range rows {
+		row := obj(raw)
 		id := str(row["value"])
-		if seen[id] || (aliases && strings.HasPrefix(id, "claude-")) {
+		if row["overflow"] == true || seen[id] {
 			continue
 		}
 		seen[id] = true
@@ -275,29 +276,18 @@ func claudeQuota(ctx context.Context, r *run) ([]*pb.QuotaMeter, error) {
 	if reply["rate_limits_available"] == false {
 		return nil, nil
 	}
-	limits := arr(obj(reply["rate_limits"])["limits"])
-	if reply["rate_limits_available"] != true || limits == nil {
+	rl := obj(reply["rate_limits"])
+	five, hasFive := rl["five_hour"]
+	seven, hasSeven := rl["seven_day"]
+	scoped, hasScoped := rl["model_scoped"]
+	if reply["rate_limits_available"] != true || (!hasFive && !hasSeven && !hasScoped) {
 		return nil, errors.New("claude rate limits unavailable")
 	}
-	meters := map[string]*pb.QuotaMeter{
-		"session": {Id: "5h", DurationMinutes: 300}, "weekly_all": {Id: "7d", DurationMinutes: 10080},
-		"weekly_scoped": {Id: "fable:7d", Pool: "fable", PoolTag: "fable", DurationMinutes: 10080},
-	}
-	counts := map[*pb.QuotaMeter]int{}
-	for _, v := range limits {
-		row := obj(v)
-		scope := obj(row["scope"])
-		maps.DeleteFunc(scope, func(_ string, v any) bool { return v == nil })
-		m := meters[str(row["kind"])]
-		fable := len(scope) == 1 && fableFamily.MatchString(str(obj(scope["model"])["display_name"]))
-		if m == nil || (m.Pool == "fable" && !fable) || (m.Pool == "" && len(scope) > 0) {
-			continue
-		}
-		counts[m]++
-		if n, ok := row["percent"].(json.Number); ok {
-			if used, err := n.Float64(); err == nil && used >= 0 && used <= 100 {
-				m.Balance = &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: 100 - used}}
-			}
+	var meters []*pb.QuotaMeter
+	add := func(row object, m *pb.QuotaMeter) {
+		n, _ := row["utilization"].(json.Number)
+		if used, err := n.Float64(); err == nil && used >= 0 && used <= 100 {
+			m.Balance = &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: 100 - used}}
 		}
 		if reset, exists := row["resets_at"]; exists && reset == nil {
 			m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_None{None: true}}
@@ -306,7 +296,22 @@ func claudeQuota(ctx context.Context, r *run) ([]*pb.QuotaMeter, error) {
 				m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_AtUnixMs{AtUnixMs: t.UnixMilli()}}
 			}
 		}
+		if m.Balance != nil || m.Refill != nil {
+			meters = append(meters, m)
+		}
 	}
-	maps.DeleteFunc(meters, func(_ string, m *pb.QuotaMeter) bool { return counts[m] != 1 || (m.Refill == nil && m.Balance == nil) })
-	return slices.Collect(maps.Values(meters)), nil
+	add(obj(five), &pb.QuotaMeter{Id: "5h", DurationMinutes: 300})
+	add(obj(seven), &pb.QuotaMeter{Id: "7d", DurationMinutes: 10080})
+	var fable object
+	for _, v := range arr(scoped) {
+		row := obj(v)
+		if fableFamily.MatchString(str(row["display_name"])) {
+			if fable != nil {
+				return meters, nil
+			}
+			fable = row
+		}
+	}
+	add(fable, &pb.QuotaMeter{Id: "fable:7d", Pool: "fable", PoolTag: "fable", DurationMinutes: 10080})
+	return meters, nil
 }
