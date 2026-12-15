@@ -174,7 +174,6 @@ extension AppModel {
             _ = await old?.value
             guard !Task.isCancelled else { return }
             await store.client.resetConnections()
-            guard !Task.isCancelled else { return }
             await store.run()
         }
     }

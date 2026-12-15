@@ -109,7 +109,9 @@ struct NewSessionView: View {
             }.padding()
         }
         .onChange(of: profile?.models, initial: true) {
-            draft.selectModel(profile?.model(draft.stagedModel) ?? profile?.defaultModel, keeping: draft.stagedEffort)
+            if let model = profile?.model(draft.stagedModel) ?? profile?.defaultModel {
+                draft.selectModel(model, keeping: draft.stagedEffort)
+            }
         }
     }
 

@@ -36,14 +36,18 @@ type worker struct {
 	probe            func(context.Context, driver.Profile) ([]*pb.ModelInfo, error)
 	quota            func(context.Context, driver.Profile) (*pb.ProfileQuota, error)
 	client           skidv1connect.WorkerServiceClient
-	profiles         map[string]driver.Profile
-	refreshWake      map[string]chan struct{}
+	profiles         map[string]profileSlot
 	info             []*pb.ProfileInfo // immutable snapshots, replaced under mu
 	catalogRevision  int64
 	wg               sync.WaitGroup
 	mu               sync.Mutex
 	runs             map[string]*session
 	draining         map[*session]struct{} // until done, including superseded runs
+}
+
+type profileSlot struct {
+	driver.Profile
+	wake chan struct{}
 }
 
 type session struct {
@@ -69,10 +73,10 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 		return err
 	}
 	w := &worker{client: client, host: host, open: driver.Open, probe: driver.ListModels, quota: driver.ReadQuota, root: filepath.Join(cache, "skid"),
-		profiles: map[string]driver.Profile{}, refreshWake: map[string]chan struct{}{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
+		profiles: map[string]profileSlot{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
 	for _, p := range profiles {
-		w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
-		w.refreshWake[p.Key] = make(chan struct{}, 1)
+		w.profiles[p.Key] = profileSlot{p, make(chan struct{}, 1)}
+		w.info = append(w.info, profileInfo(p))
 	}
 	return w.run(ctx)
 }
@@ -195,7 +199,7 @@ func (w *worker) run(ctx context.Context) error {
 	lastErr := ""
 	err = retry(ctx, func(delay *time.Duration) (err error) {
 		defer func() {
-			if err != nil && ctx.Err() == nil && err.Error() != lastErr {
+			if ctx.Err() == nil && err.Error() != lastErr {
 				lastErr = err.Error()
 				log.Printf("command stream host=%s err=%s", w.host, lastErr)
 			}
@@ -237,8 +241,10 @@ func (w *worker) run(ctx context.Context) error {
 
 func profileInfo(p driver.Profile) *pb.ProfileInfo {
 	info := &pb.ProfileInfo{Key: p.Key, Label: p.Label, Provider: p.Provider}
-	if _, err := os.Stat(p.Home); err != nil {
+	if fi, err := os.Stat(p.Home); err != nil {
 		info.UnavailableReason = err.Error()
+	} else if !fi.IsDir() {
+		info.UnavailableReason = "profile directory unavailable"
 	}
 	return info
 }
@@ -268,18 +274,17 @@ func (w *worker) refreshCatalog(ctx context.Context, changed chan struct{}) {
 
 func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo, changed chan<- struct{}) {
 	p := w.profiles[old.Key]
-	wake := w.refreshWake[p.Key]
 	signedOut := false
 	lastErr := ""
 	for ctx.Err() == nil {
 		delay := 5 * time.Minute
-		info := profileInfo(p)
+		info := profileInfo(p.Profile)
 		reason := info.UnavailableReason
 		if reason != "" {
 			signedOut = false
 		} else {
 			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-			models, err := w.probe(attempt, p)
+			models, err := w.probe(attempt, p.Profile)
 			cancel()
 			switch {
 			case err == nil:
@@ -314,7 +319,7 @@ func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo,
 		select {
 		case <-ctx.Done():
 		case <-time.After(delay):
-		case <-wake:
+		case <-p.wake:
 		}
 	}
 }
@@ -370,10 +375,10 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 				return
 			}
 			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			quota, err := w.quota(probeCtx, p)
+			quota, err := w.quota(probeCtx, p.Profile)
 			cancel()
 			if driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
-				signalCatalog(w.refreshWake[q.ProfileKey])
+				signalCatalog(p.wake)
 			}
 			if quota != nil {
 				res.Result = &pb.ReportCommandResultRequest_Quota{Quota: quota}
@@ -520,7 +525,7 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 		return err
 	}
 	c := cmd.GetStartRun()
-	p := w.profiles[c.ProfileKey]
+	p := w.profiles[c.ProfileKey].Profile
 	if p.Home == "" {
 		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
 	}

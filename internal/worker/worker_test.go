@@ -107,12 +107,11 @@ func newTestWorker(t *testing.T, p opener, url string) *worker {
 	profile := driver.Profile{Key: "test", Home: t.TempDir(), Provider: pb.Provider_PROVIDER_CODEX}
 	w := &worker{
 		host: "laptop", root: filepath.Join(t.TempDir(), "skid"), open: p.Open, client: skidv1connect.NewWorkerServiceClient(http.DefaultClient, url),
-		quota:       driver.ReadQuota,
-		refreshWake: map[string]chan struct{}{profile.Key: make(chan struct{}, 1)},
+		quota: driver.ReadQuota,
 		probe: func(context.Context, driver.Profile) ([]*pb.ModelInfo, error) {
 			return []*pb.ModelInfo{{Id: "test-model"}}, nil
 		},
-		profiles: map[string]driver.Profile{profile.Key: profile}, info: []*pb.ProfileInfo{{Key: profile.Key, Provider: profile.Provider}}, runs: map[string]*session{}, draining: map[*session]struct{}{},
+		profiles: map[string]profileSlot{profile.Key: {profile, make(chan struct{}, 1)}}, info: []*pb.ProfileInfo{{Key: profile.Key, Provider: profile.Provider}}, runs: map[string]*session{}, draining: map[*session]struct{}{},
 	}
 	if err := os.MkdirAll(filepath.Join(w.root, "pgids"), 0700); err != nil {
 		t.Fatal(err)
@@ -222,7 +221,7 @@ func TestReadQuotaCommand(t *testing.T) {
 	var err error
 	w.quota = func(ctx context.Context, p driver.Profile) (*pb.ProfileQuota, error) {
 		probe = ctx
-		if p != w.profiles["test"] || ctx.Err() != nil {
+		if p != w.profiles["test"].Profile || ctx.Err() != nil {
 			t.Error(p, ctx.Err())
 		}
 		return q, err
@@ -290,7 +289,8 @@ func TestCatalogPublication(t *testing.T) {
 	defer server.Close()
 	w := newTestWorker(t, fakeProvider{}, server.URL)
 	p := driver.Profile{Key: "slow", Home: t.TempDir(), Provider: pb.Provider_PROVIDER_AGY}
-	w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
+	w.profiles[p.Key] = profileSlot{p, make(chan struct{}, 1)}
+	w.info = append(w.info, profileInfo(p))
 	w.probe = func(ctx context.Context, profile driver.Profile) ([]*pb.ModelInfo, error) {
 		calls.Add(1)
 		if profile.Key == "slow" {
@@ -665,8 +665,12 @@ func TestWorkerStartupReapsPriorGroup(t *testing.T) {
 func TestWorkerCWD(t *testing.T) {
 	dir := t.TempDir()
 	w := newTestWorker(t, fakeProvider{}, "")
-	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0600); err != nil {
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
+	}
+	if profileInfo(driver.Profile{Home: file}).UnavailableReason == "" {
+		t.Fatal("regular file advertised as a profile directory")
 	}
 	for _, tc := range []struct {
 		cwd      string
@@ -674,7 +678,7 @@ func TestWorkerCWD(t *testing.T) {
 	}{
 		{filepath.Join(dir, "missing"), true},
 		{filepath.Join(dir, "missing"), false},
-		{filepath.Join(dir, "file"), false},
+		{file, false},
 	} {
 		start := &pb.StartRunCommand{SessionId: "test", ProfileKey: "test", Cwd: tc.cwd, CreateWorktree: tc.worktree}
 		cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_StartRun{StartRun: start}}
