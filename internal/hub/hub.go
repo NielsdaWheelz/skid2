@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -93,21 +94,21 @@ type receipt struct {
 	result chan *pb.ReportCommandResultRequest
 }
 type Hub struct {
-	st        *store.Store
-	mu        sync.Mutex
-	hosts     map[string]*host
-	waiters   sync.Map // command ID to *receipt
-	answers   sync.Map
-	owners    map[string]owner
-	subs      map[chan *update]*pb.SubscribeEventsRequest
-	readQuota func(context.Context) []*pb.ProfileQuota
-	quotas    []*pb.ProfileQuota
-	poll      *time.Timer
+	st         *store.Store
+	mu         sync.Mutex
+	hosts      map[string]*host
+	waiters    sync.Map // command ID to *receipt
+	answers    sync.Map
+	owners     map[string]owner
+	subs       map[chan *update]*pb.SubscribeEventsRequest
+	quotas     []*pb.ProfileQuota
+	pollWake   chan struct{}
+	dirtyQuota map[string]bool
 }
 
-func New(st *store.Store, readQuota func(context.Context) []*pb.ProfileQuota) *Hub {
-	return &Hub{st: st, readQuota: readQuota, poll: time.NewTimer(0), hosts: map[string]*host{},
-		owners: map[string]owner{}, subs: map[chan *update]*pb.SubscribeEventsRequest{}}
+func New(st *store.Store) *Hub {
+	return &Hub{st: st, hosts: map[string]*host{}, owners: map[string]owner{}, subs: map[chan *update]*pb.SubscribeEventsRequest{},
+		pollWake: make(chan struct{}, 1), dirtyQuota: map[string]bool{}}
 }
 
 // The store serializes writers. Publish RAM changes only after their transaction commits.
@@ -232,6 +233,14 @@ func (h *Hub) publishHost(n *host, machineID string, revision int64, profiles []
 	n.catalogRevision = revision
 	n.info = &pb.HostInfo{HostId: n.id, MachineId: machineID, Online: n.online(), Profiles: profiles, LastSeenUnixMs: time.Now().UnixMilli()}
 	h.hosts[n.id] = n
+	quotas := h.publishQuotas(nil)
+	if n.online() {
+		for _, p := range profiles {
+			if p.UnavailableReason == "" && (quotas[p.Key].GetState() != pb.QuotaState_QUOTA_STATE_READY || quotas[p.Key].GetProvider() != p.Provider) {
+				h.wakeQuota(p.Key)
+			}
+		}
+	}
 	h.broadcast(&update{Update: &pb.SubscribeEventsResponse_HostUpdated{HostUpdated: n.info}})
 }
 
@@ -524,7 +533,7 @@ func (c *change) apply(s *pb.Session, hostID string, e *pb.SessionEvent) error {
 	}
 	fresh, err := c.appendEvent(e)
 	if turn := e.GetTurnLifecycle(); fresh && turn != nil && !turn.Started {
-		c.onCommit(func() { c.poll.Reset(0) })
+		c.onCommit(func() { c.wakeQuota(s.ProfileKey) })
 	}
 	return err
 }
@@ -928,31 +937,178 @@ func (h *Hub) GetDiff(ctx context.Context, req *connect.Request[pb.GetDiffReques
 	res, err := h.sendAndWait(ctx, req.Msg.SessionId, cmd)
 	return connect.NewResponse(&pb.GetDiffResponse{Diff: res.GetDiff()}), err
 }
-func (h *Hub) RunQuota(ctx context.Context) {
-	if h.readQuota == nil {
-		return
+
+// Called under h.mu. The channel only wakes the scheduler. The map holds the work.
+func (h *Hub) wakeQuota(key string) {
+	h.dirtyQuota[key] = true
+	select {
+	case h.pollWake <- struct{}{}:
+	default:
 	}
-	defer h.poll.Stop()
+}
+
+func (h *Hub) RunQuota(ctx context.Context) {
+	// Turn traffic must never postpone the periodic sweep of idle profiles.
+	const interval, cooldown = 5 * time.Minute, 10 * time.Second
+	sweep := time.Now().Add(interval)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-h.poll.C:
+		case <-h.pollWake:
+		case <-timer.C:
 		}
-		h.poll.Reset(5 * time.Minute)
-		poll, cancel := context.WithTimeout(ctx, time.Minute)
-		quotas := h.readQuota(poll)
-		cancel()
-		h.mu.Lock()
-		for _, q := range quotas {
-			if !slices.ContainsFunc(h.quotas, func(old *pb.ProfileQuota) bool { return proto.Equal(old, q) }) {
-				h.broadcast(&update{Update: &pb.SubscribeEventsResponse_QuotaUpdated{QuotaUpdated: q}})
-			}
+		now := time.Now()
+		all := !now.Before(sweep)
+		if all {
+			sweep = now.Add(interval)
 		}
-		h.quotas = quotas
-		h.mu.Unlock()
+		h.pollQuota(ctx, all)
+
+		// Leave wakes buffered while the provider cools down.
+		timer.Reset(cooldown)
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		timer.Reset(time.Until(sweep))
 	}
 }
+
+type quotaPoll struct {
+	provider                  pb.Provider
+	withModels, withoutModels []*host
+	result                    *pb.ProfileQuota
+	transient                 bool
+}
+
+func (h *Hub) pollQuota(ctx context.Context, all bool) {
+	pollCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	h.mu.Lock()
+	// Coalesce any wake that raced the timer or acquisition of the lock.
+	select {
+	case <-h.pollWake:
+	default:
+	}
+	polls := map[string]*quotaPoll{}
+	for _, id := range slices.Sorted(maps.Keys(h.hosts)) {
+		n := h.hosts[id]
+		if !n.online() {
+			continue
+		}
+		for _, p := range n.info.Profiles {
+			if p.UnavailableReason != "" || (!all && !h.dirtyQuota[p.Key]) {
+				continue
+			}
+			// The first eligible host fixes the provider before model preference.
+			poll := polls[p.Key]
+			if poll == nil {
+				poll = &quotaPoll{provider: p.Provider}
+				polls[p.Key] = poll
+			}
+			if poll.provider != p.Provider {
+				continue
+			}
+			if len(p.Models) > 0 {
+				poll.withModels = append(poll.withModels, n)
+			} else {
+				poll.withoutModels = append(poll.withoutModels, n)
+			}
+		}
+	}
+	clear(h.dirtyQuota)
+	h.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for key, poll := range polls {
+		wg.Go(func() {
+			poll.result, poll.transient = h.probeQuota(pollCtx, key, poll)
+		})
+	}
+	wg.Wait()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ctx.Err() == nil {
+		h.publishQuotas(polls)
+	}
+}
+
+func (h *Hub) probeQuota(ctx context.Context, key string, poll *quotaPoll) (*pb.ProfileQuota, bool) {
+	var unavailable *pb.ProfileQuota
+	var transient bool
+	for _, n := range append(poll.withModels, poll.withoutModels...) {
+		h.mu.Lock()
+		if ctx.Err() != nil {
+			h.mu.Unlock()
+			transient = true
+			break
+		}
+		if h.hosts[n.id] != n || n.ctx.Err() != nil || !slices.ContainsFunc(n.info.Profiles, func(p *pb.ProfileInfo) bool {
+			return p.Key == key && p.Provider == poll.provider && p.UnavailableReason == ""
+		}) {
+			h.mu.Unlock()
+			transient = true
+			continue
+		}
+		w := h.enqueue(n, &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadQuota{ReadQuota: &pb.ReadQuotaCommand{ProfileKey: key}}})
+		h.mu.Unlock()
+
+		res, err := h.wait(ctx, w, 18*time.Second)
+		q := res.GetQuota()
+		if q != nil && (q.ProfileKey != key || q.Provider != poll.provider) {
+			q = nil
+		}
+		switch {
+		case err == nil && q.GetState() == pb.QuotaState_QUOTA_STATE_READY:
+			return q, false
+		case err == nil && q.GetState() == pb.QuotaState_QUOTA_STATE_UNAVAILABLE || res.GetErrorCode() == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED:
+		default:
+			transient = true
+		}
+		if q.GetState() == pb.QuotaState_QUOTA_STATE_UNAVAILABLE {
+			unavailable = cmp.Or(unavailable, q)
+		}
+	}
+	return unavailable, transient
+}
+
+func (h *Hub) advertises(key string, provider pb.Provider) bool {
+	for _, n := range h.hosts {
+		for _, p := range n.info.Profiles {
+			if p.Key == key && p.Provider == provider {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Called under h.mu. Snapshots retain the previous slice after unlocking.
+func (h *Hub) publishQuotas(polls map[string]*quotaPoll) map[string]*pb.ProfileQuota {
+	next := map[string]*pb.ProfileQuota{}
+	for _, q := range h.quotas {
+		if h.advertises(q.ProfileKey, q.Provider) {
+			next[q.ProfileKey] = q
+		}
+	}
+	for key, poll := range polls {
+		old, q := next[key], poll.result
+		if q == nil || (poll.transient && old.GetState() == pb.QuotaState_QUOTA_STATE_READY) || !h.advertises(key, poll.provider) {
+			continue
+		}
+		if !proto.Equal(old, q) {
+			next[key] = q
+			h.broadcast(&update{Update: &pb.SubscribeEventsResponse_QuotaUpdated{QuotaUpdated: q}})
+		}
+	}
+	h.quotas = slices.SortedFunc(maps.Values(next), func(a, b *pb.ProfileQuota) int { return cmp.Compare(a.ProfileKey, b.ProfileKey) })
+	return next
+}
+
 func (h *Hub) GetQuota(context.Context, *connect.Request[pb.GetQuotaRequest]) (*connect.Response[pb.GetQuotaResponse], error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

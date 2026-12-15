@@ -342,110 +342,80 @@ sys.stdin.read()
 	}
 }
 
-func TestClaudeCachedQuota(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	config := `{"oauthAccount":{"accountUuid":"a"},"cachedUsageUtilization":{"accountUuid":"a","fetchedAtMs":123,"utilization":{"limits":[
-	{"kind":"session","resets_at":"2026-01-01T00:00:00Z"},
-	{"kind":"weekly_all","percent":81.6},
-	{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable 5"}},"percent":2,"resets_at":null}
-	]}}}`
-	ctx := testCtx(t)
-	write := func(path, body string) {
+func TestClaudeQuota(t *testing.T) {
+	const init = `
+assert "--no-session-persistence" in sys.argv
+def control(request, result):
+    send({"type":"control_response","response":{"subtype":"success","request_id":request["request_id"],"response":result}})
+req = recv()
+assert req["type"] == "control_request" and req["request"] == {"subtype":"initialize"}
+`
+	signedOut := fake(t, pb.Provider_PROVIDER_CLAUDE, init+`
+control(req, {"account":{"tokenSource":"none","email":"stale@example.org"}})
+`)
+	if q, err := ReadQuota(testCtx(t), signedOut); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED || q.GetState() != pb.QuotaState_QUOTA_STATE_UNAVAILABLE {
+		t.Fatal(q, err)
+	}
+	read := func(reply string) (*pb.ProfileQuota, error) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
-			t.Fatal(err)
-		}
+		p := fake(t, pb.Provider_PROVIDER_CLAUDE, init+`
+control(req, {"account":{"tokenSource":"oauth"}})
+send({"type":"system","subtype":"init","session_id":"unsolicited"})
+req = recv()
+assert req["type"] == "control_request" and req["request"] == {"subtype":"get_usage","skip_behaviors":True}
+control(req, json.loads(`+strconv.Quote(reply)+`))
+`)
+		return ReadQuota(testCtx(t), p)
 	}
-	for _, dir := range []string{"", filepath.Join(home, ".claude"), t.TempDir()} {
-		p := Profile{Provider: pb.Provider_PROVIDER_CLAUDE, Key: "p", Label: "profile", Home: dir}
-		path := filepath.Join(home, ".claude.json")
-		if dir != "" && dir != filepath.Join(home, ".claude") {
-			path = filepath.Join(dir, ".config.json")
-		}
-		write(path, config)
-		out, err := ReadQuota(ctx, p)
-		if err != nil || out.State != pb.QuotaState_QUOTA_STATE_READY || out.ManageUrl != "https://claude.ai/settings/usage" || out.TightestId != "7d" || len(out.Meters) != 3 {
-			t.Fatal(out, err)
-		}
-		short, weekly, fable := out.Meters[0], out.Meters[1], out.Meters[2]
-		if short.Id != "5h" || short.Balance != nil || short.Refill.GetAtUnixMs() != 1767225600000 {
-			t.Fatal(short)
-		}
-		if weekly.Id != "7d" || weekly.Refill != nil || weekly.Balance.GetSharePercent() < 18 {
-			t.Fatal(weekly)
-		}
-		if fable.Id != "fable:7d" || !fable.Refill.GetNone() || fable.GetUsablePercent() != 37 {
-			t.Fatal(fable)
-		}
-		write(path, strings.Replace(config, `"oauthAccount":{"accountUuid":"a"}`, `"oauthAccount":{"accountUuid":"b"}`, 1))
-		if out, err := ReadQuota(ctx, p); err != nil || len(out.Meters) != 0 || out.State != pb.QuotaState_QUOTA_STATE_UNAVAILABLE {
-			t.Fatal(out, err)
-		}
+	const usage = `{"rate_limits_available":true,"rate_limits":{"limits":[
+		{"kind":"session","resets_at":"2026-01-01T00:00:00Z"},
+		{"kind":"weekly_all","percent":%s},
+		{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable 5"}},"percent":%s,"resets_at":null},
+		{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fablet"}},"percent":1},
+		{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"},"region":"us"},"percent":1}
+	]}}`
+	q, err := read(fmt.Sprintf(usage, "81.625", "2.25"))
+	if err != nil || q.State != pb.QuotaState_QUOTA_STATE_READY || q.ManageUrl != "https://claude.ai/settings/usage" || q.TightestId != "7d" || len(q.Meters) != 3 {
+		t.Fatal(q, err)
 	}
-	p := Profile{Provider: pb.Provider_PROVIDER_CLAUDE, Home: t.TempDir()}
+	short, weekly, fable := q.Meters[0], q.Meters[1], q.Meters[2]
+	if short.Id != "5h" || short.DurationMinutes != 300 || short.Balance != nil || short.Refill.GetAtUnixMs() != 1767225600000 {
+		t.Fatal(short)
+	}
+	if weekly.Id != "7d" || weekly.DurationMinutes != 10080 || weekly.Refill != nil || weekly.Balance.GetSharePercent() != 18.375 {
+		t.Fatal(weekly)
+	}
+	if fable.Id != "fable:7d" || fable.DurationMinutes != 10080 || !fable.Refill.GetNone() || fable.Balance.GetSharePercent() != 97.75 || fable.GetUsablePercent() != 37 {
+		t.Fatal(fable)
+	}
 	for _, tc := range []struct {
-		weeklyUsed string
-		wantCap    int
-	}{{"0", -1}, {"99.9", 1}, {"50.1", 99}, {"100", 0}} {
-		body := strings.NewReplacer("81.6", tc.weeklyUsed, `"percent":2,`, `"percent":0,`).Replace(config)
-		write(filepath.Join(p.Home, ".claude.json"), body)
-		out, err := ReadQuota(ctx, p)
-		if err != nil || len(out.GetMeters()) != 3 {
-			t.Fatal(out, err)
+		weekly, fable string
+		wantCap       int
+	}{{"0", "0", -1}, {"99.9", "99.8", -1}, {"99.9", "0", 1}, {"50.1", "0", 99}, {"100", "0", 0}} {
+		q, err := read(fmt.Sprintf(usage, tc.weekly, tc.fable))
+		if err != nil || len(q.GetMeters()) != 3 {
+			t.Fatal(q, err)
 		}
-		cap := out.Meters[2].UsablePercent
+		cap := q.Meters[2].UsablePercent
 		if (tc.wantCap < 0 && cap != nil) || (tc.wantCap >= 0 && (cap == nil || int(*cap) != tc.wantCap)) {
-			t.Fatalf("weekly used %s: %v", tc.weeklyUsed, out.Meters[2])
+			t.Fatalf("used %+v: %v", tc, q.Meters[2])
 		}
 	}
-	p = Profile{Provider: pb.Provider_PROVIDER_CLAUDE, Home: t.TempDir()}
-	if err := syscall.Mkfifo(filepath.Join(p.Home, ".config.json"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { _, err := ReadQuota(ctx, p); done <- err }()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("admitted FIFO")
+	for _, reply := range []string{
+		`{"rate_limits_available":false}`,
+		`{"rate_limits_available":true,"rate_limits":{"limits":[
+			{"kind":"session","percent":5},{"kind":"session","percent":6},
+			{"kind":"weekly_all","percent":"2","resets_at":"2026-01-01T00:00:00+00:60"},
+			{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable 5"}},"resets_at":"2026-01-01T00:00:00+24:00"}
+		]}}`,
+	} {
+		if q, err := read(reply); err != nil || q.State != pb.QuotaState_QUOTA_STATE_UNAVAILABLE || len(q.Meters) != 0 {
+			t.Fatal(q, err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("quota blocked on FIFO")
 	}
-}
-
-func TestClaudeQuotaPrecedence(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	defaultConfig := filepath.Join(home, ".claude")
-	if err := os.Mkdir(defaultConfig, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, custom := range []bool{false, true} {
-		global, config := home, defaultConfig
-		p := Profile{Provider: pb.Provider_PROVIDER_CLAUDE}
-		if custom {
-			config = t.TempDir()
-			global, p.Home = config, config
-		}
-		writeAccount := func(path, account string) {
-			t.Helper()
-			body := ""
-			if account != "" {
-				body = fmt.Sprintf(`{"oauthAccount":{"accountUuid":%q},"cachedUsageUtilization":{"fetchedAtMs":123,"accountUuid":"preferred","utilization":{"limits":[{"kind":"session","percent":50}]}}}`, account)
-			}
-			if err := os.WriteFile(path, []byte(body), 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		writeAccount(filepath.Join(global, ".claude.json"), "fallback")
-		for _, account := range []string{"", "preferred"} {
-			writeAccount(filepath.Join(config, ".config.json"), account)
-			q, err := ReadQuota(testCtx(t), p)
-			if err != nil || (len(q.Meters) == 1) != (account == "preferred") {
-				t.Fatalf("custom=%v, account=%q: %v, %v", custom, account, q, err)
-			}
+	for _, reply := range []string{`{"rate_limits":{"limits":[]}}`, `{"rate_limits_available":true,"rate_limits":{"limits":null}}`} {
+		if q, err := read(reply); err == nil || err.Error() != "claude rate limits unavailable" {
+			t.Fatal(q, err)
 		}
 	}
 }

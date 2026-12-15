@@ -107,6 +107,7 @@ func newTestWorker(t *testing.T, p opener, url string) *worker {
 	profile := driver.Profile{Key: "test", Home: t.TempDir(), Provider: pb.Provider_PROVIDER_CODEX}
 	w := &worker{
 		host: "laptop", root: filepath.Join(t.TempDir(), "skid"), open: p.Open, client: skidv1connect.NewWorkerServiceClient(http.DefaultClient, url),
+		quota: driver.ReadQuota,
 		probe: func(context.Context, driver.Profile) ([]*pb.ModelInfo, error) {
 			return []*pb.ModelInfo{{Id: "test-model"}}, nil
 		},
@@ -196,6 +197,85 @@ func next[T any](t *testing.T, c <-chan T) T {
 		t.Fatalf("waiting for %T", c)
 		return *new(T)
 	}
+}
+
+func TestReadQuotaCommand(t *testing.T) {
+	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 1)}
+	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	w := newTestWorker(t, fakeProvider{}, server.URL)
+	w.boot = "boot"
+	read := func(key string) *pb.ReportCommandResultRequest {
+		t.Helper()
+		w.command(t.Context(), &pb.WorkerCommand{CommandId: "quota", Kind: &pb.WorkerCommand_ReadQuota{ReadQuota: &pb.ReadQuotaCommand{ProfileKey: key}}})
+		w.wg.Wait()
+		r := next(t, h.results)
+		if r.HostId != w.host || r.WorkerBootId != w.boot || r.CommandId != "quota" {
+			t.Fatal(r)
+		}
+		return r
+	}
+	var probe context.Context
+	q := &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CODEX, State: pb.QuotaState_QUOTA_STATE_READY, ManageUrl: "https://example.org/usage"}
+	var err error
+	w.quota = func(ctx context.Context, p driver.Profile) (*pb.ProfileQuota, error) {
+		probe = ctx
+		if p != w.profiles["test"] || ctx.Err() != nil {
+			t.Error(p, ctx.Err())
+		}
+		return q, err
+	}
+	if r := read("test"); r.ErrorCode != 0 || !proto.Equal(r.GetQuota(), q) || probe.Err() != context.Canceled {
+		t.Fatal(r)
+	}
+	q.State = pb.QuotaState_QUOTA_STATE_UNAVAILABLE
+	err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, Message: "signed out"}
+	if r := read("test"); r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED || r.ErrorMessage != err.Error() || !proto.Equal(r.GetQuota(), q) {
+		t.Fatal(r)
+	}
+	q, err = nil, errors.New("boom")
+	if r := read("test"); r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || r.Result != nil {
+		t.Fatal(r)
+	}
+	probe = nil
+	if r := read("unknown"); r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || r.ErrorMessage != "unknown profile" || probe != nil {
+		t.Fatal(r)
+	}
+	home := w.profiles["test"].Home
+	if err := os.Remove(home); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []bool{false, true} {
+		if file {
+			if err := os.WriteFile(home, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r := read("test"); r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || r.ErrorMessage != "profile directory unavailable" || probe != nil {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestReadQuotaShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newTestWorker(t, fakeProvider{}, "")
+		ctx, cancel := context.WithCancel(t.Context())
+		var probe context.Context
+		w.quota = func(ctx context.Context, _ driver.Profile) (*pb.ProfileQuota, error) {
+			probe = ctx
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		w.command(ctx, &pb.WorkerCommand{CommandId: "quota", Kind: &pb.WorkerCommand_ReadQuota{ReadQuota: &pb.ReadQuotaCommand{ProfileKey: "test"}}})
+		synctest.Wait()
+		cancel()
+		w.wg.Wait()
+		if deadline, ok := probe.Deadline(); !ok || time.Until(deadline) != 15*time.Second || probe.Err() != context.Canceled {
+			t.Fatal(probe)
+		}
+	})
 }
 
 func TestCatalogPublication(t *testing.T) {
@@ -466,7 +546,7 @@ func TestLateBirthStopRetriesOnlyItsReceipt(t *testing.T) {
 		if ctx.Err() != nil || client.attempts["stop:s:0"] != 2 {
 			t.Fatalf("birth stop on incarnation 31: %v, receipts %v", ctx.Err(), client.attempts)
 		}
-		w.report(t.Context(), "input", "turn", nil, nil)
+		w.report(t.Context(), &pb.ReportCommandResultRequest{CommandId: "input"}, nil)
 		w.wg.Wait()
 		if client.attempts["input"] != 1 {
 			t.Fatal(client.attempts)

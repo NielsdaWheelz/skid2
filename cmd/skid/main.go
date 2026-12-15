@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -37,7 +38,7 @@ type settings struct {
 	DB, Unix, Listen, Hub string
 	Host                  string `json:"host_id"`
 	CacheDir              string `json:"cache_dir"`
-	Profiles              []profileConfig
+	Profiles              json.RawMessage
 }
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -89,21 +90,14 @@ func bindSocket(path string) (net.Listener, error) {
 	return net.Listen("unix", path)
 }
 
-func serve(ctx context.Context, c settings, profiles []driver.Profile) error {
+func serve(ctx context.Context, c settings) error {
 	syscall.Umask(0077)
 	st, err := store.Open(c.DB)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	h := hub.New(st, func(ctx context.Context) []*pb.ProfileQuota {
-		var quotas []*pb.ProfileQuota
-		for _, p := range profiles {
-			q, _ := driver.ReadQuota(ctx, p)
-			quotas = append(quotas, q)
-		}
-		return quotas
-	})
+	h := hub.New(st)
 	ln, err := bindSocket(c.Unix)
 	if err != nil {
 		return err
@@ -148,11 +142,28 @@ func parseProfiles(in []profileConfig) ([]driver.Profile, error) {
 	return out, nil
 }
 
+// readRegular rejects non-regular files and files larger than maxBytes.
+func readRegular(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("attachments exceed 12 MiB")
+	}
+	return data, err
+}
+
 func attachFile(path string, files *[]*pb.AttachmentUpload, total *int64) error {
 	if len(*files) >= 8 {
 		return errors.New("at most 8 attachments allowed")
 	}
-	data, err := driver.ReadRegular(path, (12<<20)-*total, "attachments exceed 12 MiB")
+	data, err := readRegular(path, (12<<20)-*total)
 	if err != nil {
 		return err
 	}
@@ -245,6 +256,9 @@ func run(ctx context.Context, args []string) error {
 		cfg.CacheDir = cmp.Or(cfg.CacheDir, cache)
 		cfg.Unix, cfg.DB = cmp.Or(cfg.Unix, filepath.Join(cache, "skid", "hub.sock")), cmp.Or(cfg.DB, filepath.Join(cache, "skid", "hub.sqlite"))
 	}
+	if command == "hub" {
+		return serve(ctx, cfg)
+	}
 	client, base := endpoint(*socket, cmp.Or(target, "unix://"+cfg.Unix), command)
 	c := rpc.NewSkidServiceClient(client, base)
 	var r connect.AnyResponse
@@ -252,13 +266,16 @@ func run(ctx context.Context, args []string) error {
 	switch command {
 	case "mcp":
 		return server.NewMCPServer(c).Run(ctx, &stdioTransport{})
-	case "hub", "worker":
-		profiles, err := parseProfiles(cfg.Profiles)
+	case "worker":
+		var in []profileConfig
+		if cfg.Profiles != nil {
+			if err := json.Unmarshal(cfg.Profiles, &in); err != nil {
+				return err
+			}
+		}
+		profiles, err := parseProfiles(in)
 		if err != nil {
 			return err
-		}
-		if command == "hub" {
-			return serve(ctx, cfg, profiles)
 		}
 		peer := rpc.NewWorkerServiceClient(client, base, connect.WithReadMaxBytes(16<<20))
 		return worker.Run(ctx, peer, cmp.Or(s["host"], cfg.Host), cfg.CacheDir, profiles)

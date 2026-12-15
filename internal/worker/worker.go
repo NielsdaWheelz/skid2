@@ -33,6 +33,7 @@ type worker struct {
 	host, boot, root string
 	open             func(context.Context, driver.StartConfig) (driver.RunHandle, error)
 	probe            func(context.Context, driver.Profile) ([]*pb.ModelInfo, error)
+	quota            func(context.Context, driver.Profile) (*pb.ProfileQuota, error)
 	client           skidv1connect.WorkerServiceClient
 	profiles         map[string]driver.Profile
 	info             []*pb.ProfileInfo // immutable snapshots, replaced under mu
@@ -65,7 +66,7 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 	if err != nil {
 		return err
 	}
-	w := &worker{client: client, host: host, open: driver.Open, probe: driver.ListModels, root: filepath.Join(cache, "skid"),
+	w := &worker{client: client, host: host, open: driver.Open, probe: driver.ListModels, quota: driver.ReadQuota, root: filepath.Join(cache, "skid"),
 		profiles: map[string]driver.Profile{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
 	for _, p := range profiles {
 		w.profiles[p.Key], w.info = p, append(w.info, profileInfo(p))
@@ -289,21 +290,16 @@ func (w *worker) deliver(ctx context.Context, r *session, events []*pb.SessionEv
 	})
 }
 
-func (w *worker) report(ctx context.Context, key string, turn string, diff *pb.DiffPayload, err error) {
-	if key == "" {
+func (w *worker) report(ctx context.Context, res *pb.ReportCommandResultRequest, err error) {
+	if res.CommandId == "" {
 		return
 	}
-	res := &pb.ReportCommandResultRequest{CommandId: key, HostId: w.host, WorkerBootId: w.boot}
-	switch {
-	case err != nil:
+	res.HostId, res.WorkerBootId = w.host, w.boot
+	if err != nil {
 		res.ErrorCode, res.ErrorMessage = driver.ErrorCode(err), err.Error()
-	case diff != nil:
-		res.Result = &pb.ReportCommandResultRequest_Diff{Diff: diff}
-	case turn != "":
-		res.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: turn}
 	}
 	w.wg.Go(func() {
-		post(ctx, strings.HasPrefix(key, "stop:"), func(attempt context.Context) error {
+		post(ctx, strings.HasPrefix(res.CommandId, "stop:"), func(attempt context.Context) error {
 			_, err := w.client.ReportCommandResult(attempt, connect.NewRequest(res))
 			return err
 		})
@@ -319,8 +315,36 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 	if key == "" {
 		return
 	}
+	res := &pb.ReportCommandResultRequest{CommandId: key}
+	if q := c.GetReadQuota(); q != nil {
+		p, ok := w.profiles[q.ProfileKey]
+		if !ok {
+			w.report(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "unknown profile"})
+			return
+		}
+		w.wg.Go(func() {
+			if info, err := os.Stat(p.Home); err != nil || !info.IsDir() {
+				w.report(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile directory unavailable"})
+				return
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			quota, err := w.quota(probeCtx, p)
+			cancel()
+			if quota != nil {
+				res.Result = &pb.ReportCommandResultRequest_Quota{Quota: quota}
+			}
+			w.report(ctx, res, err)
+		})
+		return
+	}
 	if d := c.GetReadDiff(); d != nil {
-		w.wg.Go(func() { diff, err := readDiff(ctx, d.Cwd, d.Path); w.report(ctx, key, "", diff, err) })
+		w.wg.Go(func() {
+			diff, err := readDiff(ctx, d.Cwd, d.Path)
+			if diff != nil {
+				res.Result = &pb.ReportCommandResultRequest_Diff{Diff: diff}
+			}
+			w.report(ctx, res, err)
+		})
 		return
 	}
 	start := c.GetStartRun()
@@ -330,16 +354,16 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 	r := w.runs[id]
 	switch {
 	case !validID(id):
-		w.report(ctx, key, "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "invalid session id"})
+		w.report(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "invalid session id"})
 	case start != nil && (r == nil || r.incarnation < start.Incarnation):
 		w.start(ctx, c)
 	case r == nil || r.ctx.Err() != nil || start != nil:
-		w.report(ctx, key, "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session unavailable"})
+		w.report(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session unavailable"})
 	default:
 		select {
 		case r.jobs <- c:
 		default:
-			w.report(ctx, key, "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED, Message: "session queue full"})
+			w.report(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED, Message: "session queue full"})
 		}
 	}
 }
@@ -353,7 +377,7 @@ func (w *worker) stop(ctx context.Context, id string, inc int64, key string) {
 			r.stopKeys = append(r.stopKeys, key)
 		}
 	} else {
-		w.report(ctx, key, "", nil, nil)
+		w.report(ctx, &pb.ReportCommandResultRequest{CommandId: key}, nil)
 	}
 }
 
@@ -397,13 +421,13 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 		close(r.jobs)
 		w.mu.Unlock()
 		for _, key := range r.stopKeys {
-			w.report(ctx, key, "", nil, closeErr)
+			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: key}, closeErr)
 		}
 		if err != nil {
-			w.report(ctx, cmd.CommandId, "", nil, errors.Join(err, closeErr))
+			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: cmd.CommandId}, errors.Join(err, closeErr))
 		}
 		for job := range r.jobs {
-			w.report(ctx, job.CommandId, "", nil, r.ctx.Err())
+			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: job.CommandId}, r.ctx.Err())
 		}
 	})
 }
@@ -490,7 +514,11 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 		if job == cmd && err != nil {
 			return err
 		}
-		w.report(ctx, job.CommandId, turn, nil, err)
+		res := &pb.ReportCommandResultRequest{CommandId: job.CommandId}
+		if turn != "" {
+			res.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: turn}
+		}
+		w.report(ctx, res, err)
 		select {
 		case job = <-r.jobs:
 		case <-r.ctx.Done():

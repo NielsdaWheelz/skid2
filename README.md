@@ -17,13 +17,13 @@ clients: skid cli · jarvis/nexus & agent mcp · swift (macos / ios)
                            │ auth: Tailscale Serve / LocalClient.WhoIs
                            ▼
                skid hub (dev-server)
-       1 SQLite WAL DB (4 tables) · event log · mcp · quota
+       1 SQLite WAL DB (4 tables) · event log · mcp · quota scheduling
                            │
                            │ 1 outbound command stream + unary reports per host
          ┌─────────────────┼─────────────────┐
          ▼                 ▼                 ▼
   worker (macbook)  worker (dev-server)  worker (desktop)
-  3 native go drivers · attachments · worktree/diff
+  3 native go drivers · quota probes · attachments · worktree/diff
 ```
 
 ## hard non-goals (ban list)

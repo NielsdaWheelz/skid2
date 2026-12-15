@@ -53,7 +53,7 @@ func TestSwiftWire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := hub.New(st, nil)
+	h := hub.New(st)
 	who := func(context.Context, string) (string, error) { return "me", nil }
 	unauthed, _ := newHTTPHub(t, nil, who)
 	authed := newHandler(h, []string{"me"}, who)
@@ -241,7 +241,7 @@ func newStoreWireServer(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	realHub := hub.New(st, nil)
+	realHub := hub.New(st)
 	h := &storeWireHub{Hub: realHub, t: t, drop: make(chan context.CancelFunc, 1), disconnected: make(chan struct{}), resume: make(chan struct{}),
 		arm: make(chan struct{}), olderA: make(chan struct{}), readB: make(chan struct{})}
 	mux := http.NewServeMux()
@@ -281,7 +281,7 @@ func newStoreWireServer(t *testing.T) string {
 	worker := rpc.NewWorkerServiceClient(srv.Client(), srv.URL)
 	stream, err := worker.OpenCommandStream(ctx, connect.NewRequest(&pb.OpenCommandStreamRequest{
 		HostId: "laptop", WorkerBootId: "boot", LiveRuns: []*pb.LiveRun{{SessionId: "a"}, {SessionId: "b"}},
-		Profiles: []*pb.ProfileInfo{{Key: "local", Provider: pb.Provider_PROVIDER_CODEX}},
+		Profiles: []*pb.ProfileInfo{{Key: "local", Provider: pb.Provider_PROVIDER_CODEX}, {Key: "retired", Provider: pb.Provider_PROVIDER_CODEX}},
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -292,23 +292,30 @@ func newStoreWireServer(t *testing.T) string {
 	}
 	var wg sync.WaitGroup
 	t.Cleanup(wg.Wait)
+	wg.Go(func() { realHub.RunQuota(ctx) })
 	wg.Go(func() {
 		for stream.Receive() {
 			cmd := stream.Msg().Command
 			if cmd.GetStopSession() != nil {
 				continue // Swift reports the exit itself.
 			}
+			res := &pb.ReportCommandResultRequest{HostId: "laptop", WorkerBootId: "boot", CommandId: cmd.CommandId}
 			run := cmd.GetStartRun()
-			if run.GetSessionId() != "b" || run.ResumeNativeId != "thread-b" || run.InitialPrompt != "continue" || run.Incarnation != 26 || run.BaseWorkerSeq != 3 {
+			switch {
+			case cmd.GetReadQuota() != nil:
+				res.Result = &pb.ReportCommandResultRequest_Quota{Quota: &pb.ProfileQuota{ProfileKey: cmd.GetReadQuota().ProfileKey, Provider: pb.Provider_PROVIDER_CODEX, State: pb.QuotaState_QUOTA_STATE_READY}}
+			case run != nil && run.SessionId == "b" && run.ResumeNativeId == "thread-b" && run.InitialPrompt == "continue" && run.Incarnation == 26 && run.BaseWorkerSeq == 3:
+				res.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: "wake"}
+			default:
 				t.Errorf("unexpected wake command: %v", cmd)
 			}
-			_, err := worker.ReportCommandResult(ctx, connect.NewRequest(&pb.ReportCommandResultRequest{
-				HostId: "laptop", WorkerBootId: "boot", CommandId: cmd.CommandId, Result: &pb.ReportCommandResultRequest_TurnId{TurnId: "wake"},
-			}))
+			_, err := worker.ReportCommandResult(ctx, connect.NewRequest(res))
 			if err != nil {
 				t.Error(err)
 			}
-			return
+			if run != nil {
+				return
+			}
 		}
 		t.Error("worker did not receive wake", stream.Err())
 	})

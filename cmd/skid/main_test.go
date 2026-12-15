@@ -29,6 +29,23 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestReadRegularRejectsFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := readRegular(path, 1024); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked opening FIFO")
+	}
+}
+
 func TestUnixDaemonsAndCLI(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
@@ -50,7 +67,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	}
 
 	cfg := filepath.Join(dir, "test.json")
-	body, err := json.Marshal(map[string]any{"cache_dir": dir, "unix": socket, "db": filepath.Join(dir, "fresh", "state.db"), "host_id": "lab"})
+	body, err := json.Marshal(map[string]any{"unix": socket, "db": filepath.Join(dir, "fresh", "state.db"), "profiles": false})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +75,10 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	profile := filepath.Join(dir, "agy")
-	if err = os.WriteFile(profile, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+	if err = os.WriteFile(profile, []byte(`#!/bin/sh
+[ "$*" = "usage --json" ] || exit 1
+echo '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.625}]}]}}}'
+`), 0700); err != nil {
 		t.Fatal(err)
 	}
 	exe, err := os.Executable()
@@ -67,12 +87,15 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	}
 	command := func(args ...string) *exec.Cmd {
 		c := exec.CommandContext(ctx, exe, args...)
-		c.Env = append(os.Environ(), "SKID_TEST_BINARY=1", "GORACE=atexit_sleep_ms=0", "HOME="+dir, "PATH="+dir, "SKID_SESSION_ID=parent")
+		c.Env = append(os.Environ(), "SKID_TEST_BINARY=1", "GORACE=atexit_sleep_ms=0", "HOME="+dir, "XDG_CACHE_HOME="+dir, "PATH=", "SKID_SESSION_ID=parent")
 		return c
 	}
 	daemon := func(args ...string) {
 		t.Helper()
 		c := command(args...)
+		if args[0] == "worker" {
+			c.Env = append(c.Env, "PATH="+dir)
+		}
 		var log bytes.Buffer
 		c.Stderr = &log
 		if err := c.Start(); err != nil {
@@ -117,7 +140,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	if st, err := os.Stat(socket); err != nil || st.Mode().Perm() != 0600 || st.Mode().Type() != os.ModeSocket {
 		t.Fatalf("socket %v, err %v", st, err)
 	}
-	daemon("worker", "--config", cfg)
+	daemon("worker", "--unix", socket, "--host", "lab")
 	run := func(args ...string) []byte {
 		t.Helper()
 		b, err := command(append([]string{"--unix", socket, "--json"}, args...)...).CombinedOutput()
@@ -161,9 +184,20 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	if out, err := command("--unix", socket, "answer", id, "q", "--reject-plan", "--cancel").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("exactly one answer")) {
 		t.Fatalf("lost explicit false plan answer: %v %s", err, out)
 	}
-	if err := protojson.Unmarshal(run("quota"), new(pb.GetQuotaResponse)); err != nil {
-		t.Fatal(err)
-	}
+	wait(func() bool {
+		var result pb.GetQuotaResponse
+		if err := protojson.Unmarshal(run("quota"), &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Quotas) == 0 {
+			return false
+		}
+		q := result.Quotas[0]
+		if q.ProfileKey != "agy" || q.State != pb.QuotaState_QUOTA_STATE_READY || len(q.Meters) != 1 || q.Meters[0].Balance.GetSharePercent() != 62.5 {
+			t.Fatal(&result)
+		}
+		return true
+	})
 	mc := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
 	session, err := mc.Connect(ctx, &mcp.CommandTransport{Command: command("mcp", "--hub", "unix://"+socket)}, nil)
 	if err != nil {

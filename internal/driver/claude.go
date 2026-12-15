@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -93,7 +91,7 @@ func claudeFrame(r *run, m object) {
 	case "control_cancel_request":
 		r.resolved(reqID, pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
 	case "system":
-		if id := str(m["session_id"]); m["subtype"] == "init" && id != "" && id != r.NativeID {
+		if id := str(m["session_id"]); m["subtype"] == "init" && r.NativeID != "" && id != "" && id != r.NativeID {
 			r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.NativeID))
 			r.halt()
 		}
@@ -214,7 +212,7 @@ func claudeAsk(r *run, id string, req object) {
 	})
 }
 
-func claudeModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
+func claudeInit(ctx context.Context, r *run) (object, error) {
 	init, err := r.call(ctx, "initialize", object{}, nil)
 	if err != nil {
 		return nil, err
@@ -222,6 +220,14 @@ func claudeModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
 	acct := obj(init["account"])
 	if acct["tokenSource"] == "none" || (str(acct["tokenSource"]) == "" && str(acct["email"]) == "") {
 		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "claude requires sign-in"}
+	}
+	return init, nil
+}
+
+func claudeModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
+	init, err := claudeInit(ctx, r)
+	if err != nil {
+		return nil, err
 	}
 	rows := arr(init["models"])
 	recommended, aliases := "", false
@@ -253,40 +259,32 @@ func claudeModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
 	return models, nil
 }
 
-func claudeQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
-	home, homeErr := os.UserHomeDir()
-	if err := ctx.Err(); err != nil || (p.Home == "" && homeErr != nil) {
-		return nil, cmp.Or(err, homeErr)
+var (
+	fableFamily   = regexp.MustCompile(`(?i)^fable\b`)
+	strictRFC3339 = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+)
+
+func claudeQuota(ctx context.Context, r *run) ([]*pb.QuotaMeter, error) {
+	if _, err := claudeInit(ctx, r); err != nil {
+		return nil, err
 	}
-	globalDir, configDir := p.Home, p.Home
-	if p.Home == "" || filepath.Clean(p.Home) == filepath.Join(home, ".claude") {
-		globalDir, configDir = home, filepath.Join(home, ".claude")
-	}
-	path, local := filepath.Join(globalDir, ".claude.json"), filepath.Join(configDir, ".config.json")
-	if info, err := os.Stat(local); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-		path = local
-	}
-	data, err := ReadRegular(path, 8<<20, "claude config exceeds 8 MiB")
+	reply, err := r.call(ctx, "get_usage", object{"skip_behaviors": true}, nil)
 	if err != nil {
 		return nil, err
 	}
-	var config object
-	if err := json.Unmarshal(data, &config); err != nil {
-		return nil, err
-	}
-	account := str(obj(config["oauthAccount"])["accountUuid"])
-	cache := obj(config["cachedUsageUtilization"])
-	at := int64(num(cache["fetchedAtMs"]))
-	if account == "" || account != str(cache["accountUuid"]) || at <= 0 || at > time.Now().UnixMilli() {
+	if reply["rate_limits_available"] == false {
 		return nil, nil
+	}
+	limits := arr(obj(reply["rate_limits"])["limits"])
+	if reply["rate_limits_available"] != true || limits == nil {
+		return nil, errors.New("claude rate limits unavailable")
 	}
 	meters := map[string]*pb.QuotaMeter{
 		"session": {Id: "5h", DurationMinutes: 300}, "weekly_all": {Id: "7d", DurationMinutes: 10080},
 		"weekly_scoped": {Id: "fable:7d", Pool: "fable", PoolTag: "fable", DurationMinutes: 10080},
 	}
 	counts := map[*pb.QuotaMeter]int{}
-	fableFamily := regexp.MustCompile(`(?i)^fable\b`)
-	for _, v := range arr(obj(cache["utilization"])["limits"]) {
+	for _, v := range limits {
 		row := obj(v)
 		scope := obj(row["scope"])
 		maps.DeleteFunc(scope, func(_ string, v any) bool { return v == nil })
@@ -296,13 +294,17 @@ func claudeQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
 			continue
 		}
 		counts[m]++
-		if used, ok := row["percent"].(float64); ok && used >= 0 && used <= 100 {
-			m.Balance = &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: 100 - used}}
+		if n, ok := row["percent"].(json.Number); ok {
+			if used, err := n.Float64(); err == nil && used >= 0 && used <= 100 {
+				m.Balance = &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: 100 - used}}
+			}
 		}
 		if reset, exists := row["resets_at"]; exists && reset == nil {
 			m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_None{None: true}}
-		} else if t, err := time.Parse(time.RFC3339, str(reset)); err == nil {
-			m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_AtUnixMs{AtUnixMs: t.UnixMilli()}}
+		} else if s := str(reset); strictRFC3339.MatchString(s) {
+			if t, err := time.Parse(time.RFC3339, s); err == nil {
+				m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_AtUnixMs{AtUnixMs: t.UnixMilli()}}
+			}
 		}
 	}
 	maps.DeleteFunc(meters, func(_ string, m *pb.QuotaMeter) bool { return counts[m] != 1 || (m.Refill == nil && m.Balance == nil) })

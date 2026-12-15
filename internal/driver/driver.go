@@ -218,23 +218,6 @@ func num(v any) float64           { f, _ := strconv.ParseFloat(fmt.Sprint(v), 64
 func jsonText(v any) string       { b, _ := json.Marshal(v); return string(b) }
 func truncate16K(s string) string { return strings.ToValidUTF8(s[:min(len(s), 16<<10)], "") }
 
-// ReadRegular rejects non-regular files and files larger than maxBytes.
-func ReadRegular(path string, maxBytes int64, tooLarge string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if int64(len(data)) > maxBytes {
-		return nil, errors.New(tooLarge)
-	}
-	return data, err
-}
-
 func inputBlocks(msg TurnInput, provider pb.Provider) []object {
 	var blocks []object
 	if msg.Text != "" || len(msg.Attachments) == 0 {
@@ -766,7 +749,7 @@ func ReadQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 		return nil, err
 	}
 	b := p.Provider
-	meters, err := implementation(b, withProbe(codexQuota), claudeQuota, agyQuota)(ctx, p)
+	meters, err := implementation(b, withProbe(codexQuota), withProbe(claudeQuota), agyQuota)(ctx, p)
 	q := &pb.ProfileQuota{ProfileKey: p.Key, Label: p.Label, Provider: b, Meters: meters,
 		ManageUrl: implementation(b, "https://chatgpt.com/codex/settings/usage", "https://claude.ai/settings/usage", ""),
 		State:     pb.QuotaState_QUOTA_STATE_UNAVAILABLE}
@@ -781,7 +764,7 @@ func ReadQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 		if b == pb.Provider_PROVIDER_CLAUDE && m.Id == "7d" {
 			capPercent = 2 * v
 		}
-		if b == pb.Provider_PROVIDER_CLAUDE && m.Id == "fable:7d" && capPercent < v {
+		if b == pb.Provider_PROVIDER_CLAUDE && m.Id == "fable:7d" && capPercent+1e-9 < v {
 			v = capPercent
 			m.UsablePercent = new(uint32)
 			if v > 0 {

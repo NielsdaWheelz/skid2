@@ -1,6 +1,6 @@
 # skid
 
-skid runs one hub and a worker on each provider host. the hub owns sqlite and implements both connectrpc services directly. the mcp tools call those same handlers. the worker owns its provider processes, staged files, git worktrees, and process-group journal. the hub reads quotas through a function supplied by the cli. it has no dependency on provider drivers.
+skid runs one hub and a worker on each provider host. the hub owns sqlite and implements both connectrpc services directly. the mcp tools call those same handlers. only workers parse profiles, run provider clis and use provider credentials. each worker owns its provider processes, staged files, git worktrees, and process-group journal.
 
 ## state and ownership
 
@@ -30,7 +30,11 @@ after the first registration acknowledgement, the worker probes each profile ind
 
 the local hub socket is mode 0600. remote client and worker requests require a tailscale whois login on the configured allowlist. a browser origin or fetch-site header receives http 403. clients may supply a session id to default the parent of a new session. worker routes reject that header.
 
-subscribers can replay durable history through a watermark or request a snapshot as their first frame. the hub captures the snapshot and registers the subscriber under the same writer lock. subsequent frames carry live updates. the swift store pages selected history separately, so backfill and reconnect catchup never raise notices. partial output travels in memory. a subscriber that falls behind receives a resync request. quotas live in hub memory. the hub reads profiles at startup, every five minutes, and after turn completion. snapshots and subscriptions expose the same readings.
+subscribers can replay durable history through a watermark or request a snapshot as their first frame. the hub captures the snapshot and registers the subscriber under the same writer lock. subsequent frames carry live updates. the swift store pages selected history separately, so backfill and reconnect catchup never raise notices. partial output travels in memory. a subscriber that falls behind receives a resync request.
+
+the hub schedules quota reads over the worker command stream. it sweeps eligible online profiles every five minutes. an online catalog wakes profiles without a ready reading. a completed turn wakes only its profile. wakes coalesce during a ten-second cooldown. claude workers call `initialize` and then `get_usage` with `skip_behaviors: true` over stream-json without sending a prompt.
+
+for each key the first eligible host by id determines the provider. the hub tries matching workers with models first, then those without, in host id order. the first ready receipt wins. only unanimous definitive failures (signed out or unavailable) clear a ready reading. snapshots and subscriptions share the hub’s in-memory readings. on `hostUpdated` the swift store and hub drop a reading once its key and provider leave every known catalog, including offline hosts.
 
 the cli provides hub, worker, mcp, ls, start, send, events, answer, rename, cancel, close, diff, and quota. mcp exposes nine tools through the same hub operations. the protobuf file defines the wire contract. the sqlite schema defines the storage format.
 

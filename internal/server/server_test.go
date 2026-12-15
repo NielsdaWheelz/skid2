@@ -42,7 +42,7 @@ func newHTTPHub(t *testing.T, allowed []string, whoIs func(context.Context, stri
 			t.Error(err)
 		}
 	})
-	h := hub.New(st, nil)
+	h := hub.New(st)
 	srv := httptest.NewUnstartedServer(newHandler(h, allowed, whoIs))
 	srv.Config.Protocols = new(http.Protocols)
 	srv.Config.Protocols.SetHTTP1(true)
@@ -69,7 +69,7 @@ func serveUnixAndTCP(t *testing.T, cfg Config) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	h := hub.New(st, nil)
+	h := hub.New(st)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- Serve(ctx, h, cfg, unix, tcp) }()

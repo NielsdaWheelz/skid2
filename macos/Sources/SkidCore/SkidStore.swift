@@ -145,7 +145,9 @@ public struct SkidNotice: Sendable, Equatable {
                             }
                         }
                         onSessionsChanged?(sessions)
-                    case .hostUpdated(let host): hosts[host.hostID] = host
+                    case .hostUpdated(let host):
+                        hosts[host.hostID] = host
+                        quotas.removeAll { q in !hosts.values.contains { $0.profiles.contains { $0.key == q.profileKey && $0.provider == q.provider } } }
                     case .quotaUpdated(let quota):
                         quotas.removeAll { $0.profileKey == quota.profileKey }
                         quotas.append(quota)

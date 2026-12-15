@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -46,7 +47,7 @@ func testHubAt(t *testing.T, path string) *Hub {
 			t.Error(err)
 		}
 	})
-	return New(st, nil)
+	return New(st)
 }
 func registerHost(t *testing.T, h *Hub, id, boot string, live ...string) (testPeer, func()) {
 	t.Helper()
@@ -755,61 +756,206 @@ func TestReconnectStopsBeforeDrain(t *testing.T) {
 	err = h.openCommandStream(t.Context(), &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1"}, nil)
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED)
 }
+
+func (p testPeer) quota(cmd *pb.WorkerCommand, state pb.QuotaState, code pb.RefusalCode, label string) {
+	p.t.Helper()
+	key := cmd.GetReadQuota().GetProfileKey()
+	if key == "" {
+		p.t.Fatal("expected quota command", cmd)
+	}
+	q := &pb.ProfileQuota{ProfileKey: key, Provider: pb.Provider_PROVIDER_CODEX, State: state, Label: label}
+	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, ErrorCode: code, Result: &pb.ReportCommandResultRequest_Quota{Quota: q}})
+}
+
 func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
-	h := newTestHub(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "s")
-	calls := 0
-	h.readQuota = func(context.Context) []*pb.ProfileQuota {
-		calls++
-		return []*pb.ProfileQuota{{ProfileKey: "test", Label: fmt.Sprint(calls), State: pb.QuotaState_QUOTA_STATE_READY}}
-	}
-	sub := make(chan *pb.ProfileQuota, 8)
-	ready := make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		done <- h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{}, func(u *update) error {
-			if u.GetHostUpdated() != nil {
-				close(ready)
-			}
-			if q := u.GetQuotaUpdated(); q != nil {
-				sub <- q
-			}
-			return nil
-		})
-	}()
-	<-ready
-	polled := make(chan struct{})
-	go func() { defer close(polled); h.RunQuota(ctx) }()
-	for i := 1; i <= 2; i++ {
-		select {
-		case q := <-sub:
-			if q.Label != fmt.Sprint(i) {
-				t.Fatal(q)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("missing quota update")
+	synctest.Test(t, func(t *testing.T) {
+		h, ctx := newTestHub(t), t.Context()
+		sub := make(chan *update, 32)
+		if _, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{}, sub); err != nil {
+			t.Fatal(err)
 		}
+		go h.RunQuota(ctx)
+		profiles := []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CODEX}, {Key: "other", Provider: pb.Provider_PROVIDER_CODEX},
+			{Key: "missing", Provider: pb.Provider_PROVIDER_CODEX, UnavailableReason: "no directory"}}
+		commands, drop := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", Profiles: profiles})
+		p := testPeer{h, t, commands, "a", "1"}
+		// Both reads must be in flight before either receipt.
+		sweep := func() {
+			t.Helper()
+			a, b := next(t, commands), next(t, commands)
+			for _, c := range []*pb.WorkerCommand{a, b} {
+				p.quota(c, pb.QuotaState_QUOTA_STATE_READY, 0, c.GetReadQuota().GetProfileKey())
+			}
+			synctest.Wait()
+		}
+		sweep()
 		snap, err := call(h.GetSnapshot, ctx, &pb.GetSnapshotRequest{})
-		q, e := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
-		if err != nil || e != nil || snap.Quotas[0].Label != fmt.Sprint(i) || q.Quotas[0].Label != fmt.Sprint(i) {
-			t.Fatal(snap, q, err, e)
+		if err != nil || len(snap.Quotas) != 2 || snap.Quotas[0].ProfileKey != "other" || snap.Quotas[1].ProfileKey != "test" {
+			t.Fatal(snap, err)
 		}
-		if i == 1 {
-			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, TurnId: "turn", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{}}})
+		id, _ := p.start(ctx, "s")
+		for seq := range int64(2) {
+			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: seq + 1, TurnId: "turn", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{}}})
+		}
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		if len(commands) != 0 {
+			t.Fatal("ignored quota cooldown")
+		}
+		time.Sleep(time.Second)
+		cmd := next(t, commands)
+		if cmd.GetReadQuota().GetProfileKey() != "test" {
+			t.Fatal(cmd)
+		}
+		p.quota(cmd, pb.QuotaState_QUOTA_STATE_READY, 0, "refreshed")
+		synctest.Wait()
+		q, err := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
+		if err != nil || len(commands) != 0 || q.Quotas[1].Label != "refreshed" || snap.Quotas[1].Label != "test" {
+			t.Fatal(snap, q, err)
+		}
+		time.Sleep(5*time.Minute - 10*time.Second)
+		sweep()
+		var changes int
+		for len(sub) > 0 {
+			if (<-sub).GetQuotaUpdated() != nil {
+				changes++
+			}
+		}
+		if changes != 4 {
+			t.Fatal("expected two initial readings and two changes", changes)
+		}
+		if _, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{HostId: "a", WorkerBootId: "1", CatalogRevision: 1, Profiles: profiles[:1]}); err != nil {
+			t.Fatal(err)
+		}
+		current, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
+		if len(current.Quotas) != 1 || current.Quotas[0].ProfileKey != "test" || q.Quotas[0].ProfileKey != "other" {
+			t.Fatal("pruned wrong snapshot", current, q)
+		}
+		// Replacing a key's provider drops the old provider's reading and wakes a new read.
+		switched := []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CLAUDE}}
+		if _, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{HostId: "a", WorkerBootId: "1", CatalogRevision: 2, Profiles: switched}); err != nil {
+			t.Fatal(err)
+		}
+		if after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(after.Quotas) != 0 {
+			t.Fatal("retained stale provider quota", after)
+		}
+		time.Sleep(10 * time.Second)
+		cmd = next(t, commands)
+		p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, Result: &pb.ReportCommandResultRequest_Quota{
+			Quota: &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CLAUDE, State: pb.QuotaState_QUOTA_STATE_READY, Label: "claude"},
+		}})
+		synctest.Wait()
+		if after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(after.Quotas) != 1 || after.Quotas[0].Provider != pb.Provider_PROVIDER_CLAUDE {
+			t.Fatal("failed to wake switched provider", after)
+		}
+		// An offline host keeping CLAUDE ready must not suppress waking an online host with CODEX under the same key.
+		drop()
+		bCmds, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "b", WorkerBootId: "1", Profiles: profiles[:1]})
+		time.Sleep(10 * time.Second)
+		bPeer := testPeer{h, t, bCmds, "b", "1"}
+		bPeer.quota(next(t, bCmds), pb.QuotaState_QUOTA_STATE_READY, 0, "b-codex")
+		synctest.Wait()
+		if after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(after.Quotas) != 1 || after.Quotas[0].Provider != pb.Provider_PROVIDER_CODEX || after.Quotas[0].Label != "b-codex" {
+			t.Fatal("offline provider suppressed replacement wake", after)
+		}
+		fresh, _ := call(New(h.st).GetQuota, ctx, &pb.GetQuotaRequest{})
+		if len(fresh.Quotas) != 0 {
+			t.Fatal(fresh)
+		}
+	})
+}
+
+func TestQuotaFailover(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	a, _ := registerHost(t, h, "a", "1")
+	b, _ := registerHost(t, h, "b", "1")
+	c, _ := registerHost(t, h, "c", "1")
+	// Prefer b's models to a's empty catalog. c's conflicting provider is ineligible.
+	for id, provider := range map[string]pb.Provider{"b": pb.Provider_PROVIDER_CODEX, "c": pb.Provider_PROVIDER_CLAUDE} {
+		profiles := catalogProfiles("available")
+		profiles[0].Provider = provider
+		if _, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{HostId: id, WorkerBootId: "1", CatalogRevision: 1, Profiles: profiles}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	cancel()
-	<-polled
-	if err := <-done; !errors.Is(err, context.Canceled) {
+	const ready, unavailable = pb.QuotaState_QUOTA_STATE_READY, pb.QuotaState_QUOTA_STATE_UNAVAILABLE
+	const auth, transient = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
+	for _, tc := range []struct {
+		first, second pb.RefusalCode
+		state, want   pb.QuotaState
+		label         string
+	}{
+		{auth, transient, unavailable, unavailable, "b"},
+		{auth, 0, ready, ready, "a"},
+		{transient, auth, unavailable, ready, "a"},
+		{transient, transient, unavailable, ready, "a"},
+		{auth, 0, unavailable, unavailable, "b"},
+		{transient, 0, ready, ready, "a"},
+	} {
+		var wg sync.WaitGroup
+		wg.Go(func() { h.pollQuota(ctx, true) })
+		b.quota(next(t, b.commands), unavailable, tc.first, "b")
+		a.quota(next(t, a.commands), tc.state, tc.second, "a")
+		wg.Wait()
+		q, err := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
+		if err != nil || len(q.Quotas) != 1 || q.Quotas[0].State != tc.want || q.Quotas[0].Label != tc.label || len(c.commands) != 0 {
+			t.Fatalf("%+v: %v %v", tc, q, err)
+		}
+	}
+	// First-candidate READY short-circuits without probing the fallback host.
+	var wg sync.WaitGroup
+	wg.Go(func() { h.pollQuota(ctx, true) })
+	b.quota(next(t, b.commands), ready, 0, "b-fast")
+	wg.Wait()
+	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(a.commands) != 0 || len(q.Quotas) != 1 || q.Quotas[0].Label != "b-fast" {
+		t.Fatal("failed to short-circuit on ready", q, len(a.commands))
+	}
+	// Mismatched receipt identity and error-bearing READY payloads are rejected.
+	wg.Go(func() { h.pollQuota(ctx, true) })
+	b.result(&pb.ReportCommandResultRequest{CommandId: next(t, b.commands).CommandId, Result: &pb.ReportCommandResultRequest_Quota{
+		Quota: &pb.ProfileQuota{ProfileKey: "other", Provider: pb.Provider_PROVIDER_CODEX, State: ready, Label: "wrong"},
+	}})
+	a.result(&pb.ReportCommandResultRequest{CommandId: next(t, a.commands).CommandId, ErrorCode: transient, Result: &pb.ReportCommandResultRequest_Quota{
+		Quota: &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CODEX, State: ready, Label: "bogus"},
+	}})
+	wg.Wait()
+	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 1 || q.Quotas[0].Label != "b-fast" {
+		t.Fatal("accepted malformed quota receipt", q)
+	}
+}
+
+func TestQuotaDisconnectAndRemoval(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	profiles := catalogProfiles("available")
+	for i := range 16 {
+		profiles = append(profiles, &pb.ProfileInfo{Key: fmt.Sprint(i), Provider: pb.Provider_PROVIDER_CODEX})
+	}
+	commands, drop := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", Profiles: profiles})
+	b, _ := registerHost(t, h, "b", "1")
+	var wg sync.WaitGroup
+	wg.Go(func() { h.pollQuota(ctx, true) })
+	next(t, commands)
+	drop() // race the remaining enqueues, and interrupt any outstanding waits
+	b.quota(next(t, b.commands), pb.QuotaState_QUOTA_STATE_READY, 0, "b")
+	wg.Wait()
+	q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
+	if len(q.Quotas) != 1 || q.Quotas[0].Label != "b" {
+		t.Fatal(q)
+	}
+	h.waiters.Range(func(key, _ any) bool {
+		t.Errorf("leaked receipt %v", key)
+		return true
+	})
+	registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2"})
+	wg.Go(func() { h.pollQuota(ctx, true) })
+	late := next(t, b.commands)
+	if _, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{HostId: "b", WorkerBootId: "1", CatalogRevision: 1}); err != nil {
 		t.Fatal(err)
 	}
-	fresh := New(h.st, nil)
-	q, _ := call(fresh.GetQuota, t.Context(), &pb.GetQuotaRequest{})
-	if len(q.Quotas) != 0 {
-		t.Fatal(q)
+	b.quota(late, pb.QuotaState_QUOTA_STATE_READY, 0, "late")
+	wg.Wait()
+	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 0 {
+		t.Fatal("late quota resurrected removed profile", q)
 	}
 }
 

@@ -2013,6 +2013,14 @@ public nonisolated struct Skid_V1_WorkerCommand: Sendable {
     set {kind = .readDiff(newValue)}
   }
 
+  public var readQuota: Skid_V1_ReadQuotaCommand {
+    get {
+      if case .readQuota(let v)? = kind {return v}
+      return Skid_V1_ReadQuotaCommand()
+    }
+    set {kind = .readQuota(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Kind: Equatable, Sendable {
@@ -2022,6 +2030,7 @@ public nonisolated struct Skid_V1_WorkerCommand: Sendable {
     case answerInteraction(Skid_V1_AnswerInteractionCommand)
     case stopSession(Skid_V1_StopSessionCommand)
     case readDiff(Skid_V1_ReadDiffCommand)
+    case readQuota(Skid_V1_ReadQuotaCommand)
 
   }
 
@@ -2151,6 +2160,18 @@ public nonisolated struct Skid_V1_ReadDiffCommand: Sendable {
   public init() {}
 }
 
+public nonisolated struct Skid_V1_ReadQuotaCommand: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var profileKey: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct Skid_V1_ReportEventsRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -2213,11 +2234,20 @@ public nonisolated struct Skid_V1_ReportCommandResultRequest: Sendable {
     set {result = .diff(newValue)}
   }
 
+  public var quota: Skid_V1_ProfileQuota {
+    get {
+      if case .quota(let v)? = result {return v}
+      return Skid_V1_ProfileQuota()
+    }
+    set {result = .quota(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Result: Equatable, Sendable {
     case turnID(String)
     case diff(Skid_V1_DiffPayload)
+    case quota(Skid_V1_ProfileQuota)
 
   }
 
@@ -5476,7 +5506,7 @@ nonisolated extension Skid_V1_OpenCommandStreamResponse: SwiftProtobuf.Message, 
 
 nonisolated extension Skid_V1_WorkerCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WorkerCommand"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}command_id\0\u{3}start_run\0\u{3}send_input\0\u{3}cancel_turn\0\u{3}answer_interaction\0\u{3}stop_session\0\u{3}read_diff\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}command_id\0\u{3}start_run\0\u{3}send_input\0\u{3}cancel_turn\0\u{3}answer_interaction\0\u{3}stop_session\0\u{3}read_diff\0\u{3}read_quota\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5563,6 +5593,19 @@ nonisolated extension Skid_V1_WorkerCommand: SwiftProtobuf.Message, SwiftProtobu
           self.kind = .readDiff(v)
         }
       }()
+      case 8: try {
+        var v: Skid_V1_ReadQuotaCommand?
+        var hadOneofValue = false
+        if let current = self.kind {
+          hadOneofValue = true
+          if case .readQuota(let m) = current {v = m; self.kind = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.kind = .readQuota(v)
+        }
+      }()
       default: break
       }
     }
@@ -5600,6 +5643,10 @@ nonisolated extension Skid_V1_WorkerCommand: SwiftProtobuf.Message, SwiftProtobu
     case .readDiff?: try {
       guard case .readDiff(let v)? = self.kind else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    }()
+    case .readQuota?: try {
+      guard case .readQuota(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
     }()
     case nil: break
     }
@@ -5893,6 +5940,36 @@ nonisolated extension Skid_V1_ReadDiffCommand: SwiftProtobuf.Message, SwiftProto
   }
 }
 
+nonisolated extension Skid_V1_ReadQuotaCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ReadQuotaCommand"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}profile_key\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.profileKey) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.profileKey.isEmpty {
+      try visitor.visitSingularStringField(value: self.profileKey, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Skid_V1_ReadQuotaCommand, rhs: Skid_V1_ReadQuotaCommand) -> Bool {
+    if lhs.profileKey != rhs.profileKey {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Skid_V1_ReportEventsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReportEventsRequest"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}worker_boot_id\0\u{1}events\0")
@@ -5965,7 +6042,7 @@ nonisolated extension Skid_V1_ReportEventsResponse: SwiftProtobuf.Message, Swift
 
 nonisolated extension Skid_V1_ReportCommandResultRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReportCommandResultRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}worker_boot_id\0\u{3}command_id\0\u{3}error_code\0\u{3}error_message\0\u{3}turn_id\0\u{1}diff\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}worker_boot_id\0\u{3}command_id\0\u{3}error_code\0\u{3}error_message\0\u{3}turn_id\0\u{1}diff\0\u{1}quota\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5997,6 +6074,19 @@ nonisolated extension Skid_V1_ReportCommandResultRequest: SwiftProtobuf.Message,
         if let v = v {
           if hadOneofValue {try decoder.handleConflictingOneOf()}
           self.result = .diff(v)
+        }
+      }()
+      case 8: try {
+        var v: Skid_V1_ProfileQuota?
+        var hadOneofValue = false
+        if let current = self.result {
+          hadOneofValue = true
+          if case .quota(let m) = current {v = m; self.result = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.result = .quota(v)
         }
       }()
       default: break
@@ -6032,6 +6122,10 @@ nonisolated extension Skid_V1_ReportCommandResultRequest: SwiftProtobuf.Message,
     case .diff?: try {
       guard case .diff(let v)? = self.result else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    }()
+    case .quota?: try {
+      guard case .quota(let v)? = self.result else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
     }()
     case nil: break
     }

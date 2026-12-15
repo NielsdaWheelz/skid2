@@ -64,6 +64,7 @@ import Testing
     defer { run.cancel() }
     try await waitUntil { store.connection == .connected && store.sessions.count == 2 }
     #expect(store.hosts["laptop"]?.online == true)
+    try await waitUntil { store.quotas.map(\.profileKey) == ["local", "retired"] }
     var profile = try #require(store.hosts["laptop"]?.profiles.first)
     #expect(profile.models.isEmpty)
     profile.models = [.with {
@@ -81,6 +82,7 @@ import Testing
     }
     try await post("skid.v1.WorkerService/UpdateProfiles", catalog.serializedData())
     try await waitUntil { store.hosts["laptop"]?.profiles.first == profile }
+    #expect(store.quotas.map(\.profileKey) == ["local"])
     #expect(store.sessions["a"]?.unread == true)
     #expect(store.sessions["a"]?.readSeq == 0)
     store.selectSession("a")

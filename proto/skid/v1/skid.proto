@@ -587,6 +587,7 @@ message WorkerCommand {
     AnswerInteractionCommand answer_interaction = 5;
     StopSessionCommand stop_session = 6;
     ReadDiffCommand read_diff = 7;
+    ReadQuotaCommand read_quota = 8;
   }
 }
 
@@ -635,6 +636,10 @@ message ReadDiffCommand {
   string path = 2;
 }
 
+message ReadQuotaCommand {
+  string profile_key = 1;
+}
+
 message ReportEventsRequest {
   string host_id = 1;
   string worker_boot_id = 2;
@@ -654,6 +659,7 @@ message ReportCommandResultRequest {
   oneof result {
     string turn_id = 6;
     DiffPayload diff = 7;
+    ProfileQuota quota = 8;
   }
 }
 
