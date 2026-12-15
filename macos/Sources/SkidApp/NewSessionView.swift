@@ -4,7 +4,6 @@ import SwiftUI
 @MainActor @Observable final class NewSessionForm {
     var request = Skid_V1_StartSessionRequest()
     let draft = SessionDraft()
-    private(set) var provider: Skid_V1_Provider?
 
     func selectHost(_ host: Skid_V1_HostInfo?, preferring key: String? = nil) {
         if request.hostID != host?.hostID { request.cwd = "" }
@@ -15,7 +14,6 @@ import SwiftUI
 
     func selectProfile(_ profile: Skid_V1_ProfileInfo?) {
         request.profileKey = profile?.key ?? ""
-        provider = profile?.provider
         draft.selectModel(profile?.defaultModel)
     }
 }
@@ -24,12 +22,12 @@ extension AppModel {
     func startNewSession(parentID: String? = nil) {
         guard let store, store.connection == .connected, !isQuickSearchPresented else { return }
         if let parentID, store.sessions[parentID]?.isOpen != true { return }
-        if parentID == nil, newSession != nil { return }
+        if parentID == nil, newSession?.request.parentID.isEmpty == true { return }
 
         let form = NewSessionForm()
         let preferred = selectedSession.flatMap { store.hosts[$0.hostID] }
         let host = preferred?.online == true ? preferred
-            : store.hosts.values.filter(\.online).min { $0.hostID < $1.hostID } ?? preferred
+            : store.sortedHosts.first(where: \.online) ?? preferred
         form.selectHost(host, preferring: selectedSession?.profileKey)
         form.request.parentID = parentID ?? ""
         if let session = selectedSession, session.hostID == form.request.hostID { form.request.cwd = session.cwd }
@@ -45,7 +43,7 @@ struct NewSessionView: View {
     private var host: Skid_V1_HostInfo? { store.hosts[form.request.hostID] }
     private var profile: Skid_V1_ProfileInfo? { host?.profiles.first { $0.key == form.request.profileKey } }
     private var canStart: Bool {
-        guard let profile, profile.unavailableReason.isEmpty, profile.provider == form.provider else { return false }
+        guard let profile, profile.unavailableReason.isEmpty else { return false }
         return form.draft.canDeliver && store.connection == .connected && host?.online == true
             && (profile.models.isEmpty || profile.model(form.draft.stagedModel) != nil)
             && (form.request.parentID.isEmpty || store.sessions[form.request.parentID]?.isOpen == true)
@@ -70,7 +68,7 @@ struct NewSessionView: View {
                         let id = form.request.hostID
                         Text(id.isEmpty ? "select host" : id + " · offline").tag(id).disabled(true)
                     }
-                    ForEach(store.hosts.values.sorted { $0.hostID < $1.hostID }, id: \.hostID) { host in
+                    ForEach(store.sortedHosts, id: \.hostID) { host in
                         Text(host.hostID + (host.online ? "" : " · offline")).tag(host.hostID).disabled(!host.online)
                     }
                 }
@@ -82,7 +80,7 @@ struct NewSessionView: View {
                     ForEach(host?.profiles ?? [], id: \.key) { profile in
                         let quota = store.quotas.first { $0.profileKey == profile.key && $0.provider == profile.provider }
                         let balance = quota?.tightest.flatMap { $0.percent == nil ? nil : $0.value + " left" }
-                        let label = [profile.label.isEmpty ? profile.key : profile.label, profile.unavailableReason, balance ?? ""]
+                        let label = [profile.displayLabel, profile.unavailableReason, balance ?? ""]
                         Text(label.filter { !$0.isEmpty }.joined(separator: " · ")).tag(profile.key).disabled(!profile.unavailableReason.isEmpty)
                     }
                 }
@@ -100,7 +98,7 @@ struct NewSessionView: View {
                 Section("initial prompt") {
                     ComposerTextView(draft: draft, text: draft.text, onSubmit: start)
                     attachmentStrip(draft)
-                    ModelEffortMenus(profile: profile, currentModel: "", currentEffort: "", draft: draft)
+                    ModelEffortMenus(profile: host?.online == true ? profile : nil, currentModel: "", currentEffort: "", draft: draft)
                 }
             }.formStyle(.grouped).disabled(draft.inFlight)
             HStack {
@@ -119,16 +117,16 @@ struct NewSessionView: View {
         guard canStart, model.store === store, model.newSession === form else { return }
         let draft = form.draft
         var request = form.request
-        request.cwd = request.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        request.cwd = request.cwd.trimmingCharacters(in: .newlines)
         request.manualTitle = sanitizeTitleInput(request.manualTitle)
-        (request.model, request.effort) = draft.overrides(in: profile)
+        (request.model, request.effort) = draft.selection(in: profile).overrides
         request.initialPrompt = draft.text
-        request.attachments = draft.uploads
-        draft.deliver {
+        request.attachments = draft.attachments.map(\.upload)
+        draft.deliver(.start, hostID: request.hostID) {
             let response = try await store.client.startSession(request)
             guard model.store === store else { return }
             store.acceptStarted(response.session)
             if model.newSession === form { model.selectSession(response.session.sessionID) }
-        } failure: { describeError($0, action: .start, hostID: request.hostID) }
+        }
     }
 }

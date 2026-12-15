@@ -30,13 +30,25 @@ public func formatElapsed(seconds: Int) -> String {
     return String(format: "%d:%02d", seconds / 60, seconds % 60)
 }
 
+public extension Skid_V1_SessionEvent {
+    var affectsFeed: Bool {
+        switch payload {
+        case .message(let message): !message.partial
+        case .usageUpdated, .titleUpdated, .nativeIDBound, .worktreeBound, nil: false
+        default: true
+        }
+    }
+}
+
 public extension Skid_V1_Session {
     var pendingCard: Skid_V1_Interaction? { pendingInteractions.first(where: \.isBlocking) ?? pendingInteractions.first }
     var displayTitle: String { title.isEmpty ? sessionID : title }
     var isTerminal: Bool { phase == .ended || phase == .failed }
     var isOpen: Bool { !isTerminal && phase != .closing }
     var hasActiveTurn: Bool { phase == .working || phase == .awaitingInteraction }
-    var canSendMessage: Bool { (isOpen && phase != .starting) || (isTerminal && !nativeID.isEmpty) }
+    var canCompose: Bool { isOpen || (isTerminal && !nativeID.isEmpty) }
+    var canSendMessage: Bool { canCompose && phase != .starting }
+    var canChangeSettings: Bool { provider == .claude || !hasActiveTurn }
 }
 
 public struct SessionTreeNode: Identifiable, Sendable {
@@ -73,7 +85,7 @@ public func buildSessionTree(sessions: [Skid_V1_Session], selectedID: String?, e
         rows.append(.session(.init(session: session, parent: parent, depth: depth)))
         let id = session.sessionID
         guard liveIDs.contains(id), let family = children[id] else { return }
-        let childDepth = min(depth + 1, 4)
+        let childDepth = depth + 1
         var finished: [Skid_V1_Session] = []
         for child in family {
             if liveIDs.contains(child.sessionID) || child.unread {
@@ -137,10 +149,9 @@ public struct WorkRun: Identifiable, Sendable {
     public fileprivate(set) var isRunning = false
 
     public var summary: String {
-        guard let last = steps.last else { return isRunning ? "thinking …" : "thinking" }
+        guard !steps.isEmpty else { return isRunning ? "thinking …" : "thinking" }
         let count = "\(steps.count) \(steps.count == 1 ? "step" : "steps")"
-        if isRunning {
-            let active = steps.last { $0.status == .inProgress || $0.status == .pending } ?? last
+        if isRunning, let active = steps.last(where: { $0.status == .inProgress || $0.status == .pending }) {
             return "\(count) · running \(active.label)"
         }
         var names: [String] = []
@@ -160,16 +171,12 @@ public struct WorkRun: Identifiable, Sendable {
 
 public struct ChildReportRef: Sendable {
     public let sessionID: String
-    public let title: String
-    public let phase: Skid_V1_SessionPhase
-
-    public var displayLabel: String { "\(title.isEmpty ? sessionID : title) · \(phase == .failed ? "failed" : "ended")" }
+    public let displayLabel: String
 
     fileprivate init?(_ text: String) {
         guard let match = text.wholeMatch(of: /session (\S+) \(([\s\S]*)\) (failed|ended)/) else { return nil }
         sessionID = String(match.1)
-        title = String(match.2)
-        phase = match.3 == "failed" ? .failed : .ended
+        displayLabel = "\(match.2.isEmpty ? sessionID : String(match.2)) · \(match.3)"
     }
 }
 
@@ -182,7 +189,6 @@ public struct FeedItem: Identifiable, Sendable {
     public let id: Int64
     public fileprivate(set) var content: Content
     public fileprivate(set) var elapsedSeconds: Int?
-    public fileprivate(set) var planRequestID: String?
 }
 
 private func dispositionWord(_ disposition: Skid_V1_InteractionDisposition, plan: Bool = false) -> String {
@@ -197,10 +203,10 @@ private func dispositionWord(_ disposition: Skid_V1_InteractionDisposition, plan
 }
 
 public func buildFeedItems(events: [Skid_V1_SessionEvent]) -> [FeedItem] {
-    buildFeedItems(orderedEvents: events.sorted { $0.seq < $1.seq })
+    buildFeed(orderedEvents: events.sorted { $0.seq < $1.seq }).items
 }
 
-func buildFeedItems(orderedEvents events: [Skid_V1_SessionEvent]) -> [FeedItem] {
+func buildFeed(orderedEvents events: [Skid_V1_SessionEvent]) -> (items: [FeedItem], openTurn: Skid_V1_SessionEvent?) {
     // An approval or a prose message can separate a tool's input from its output.
     var firstToolSeq: [String: Int64] = [:]
     var steps: [Int64: ToolStep] = [:]
@@ -225,7 +231,7 @@ func buildFeedItems(orderedEvents events: [Skid_V1_SessionEvent]) -> [FeedItem] 
         if let run { items.append(.init(id: run.id, content: .work(run))) }
         run = nil
     }
-    for event in events {
+    for event in events where event.affectsFeed {
         let content: FeedItem.Content
         switch event.payload {
         case .toolCall:
@@ -234,26 +240,24 @@ func buildFeedItems(orderedEvents events: [Skid_V1_SessionEvent]) -> [FeedItem] 
             run?.steps.append(step)
             if event.seq > lastTurnBoundary && (step.status == .inProgress || step.status == .pending) { run?.isRunning = true }
             continue
+        case .message(let message) where message.role == .thought:
+            if run == nil { run = WorkRun(id: event.seq) }
+            run?.thoughts.append(message.text)
+            continue
+        default: break
+        }
+        flush()
+        switch event.payload {
         case .message(let message):
-            guard !message.partial else { continue }
-            if message.role == .thought {
-                if run == nil { run = WorkRun(id: event.seq) }
-                run?.thoughts.append(message.text)
-                continue
-            }
             if message.role == .childReport, let ref = ChildReportRef(message.text) { content = .childReport(ref) }
             else { content = .message(message) }
         case .interactionOpened(let prompt):
-            flush()
             let details = [prompt.permission.toolName, prompt.permission.summary].filter { !$0.isEmpty }
             opened[prompt.providerRequestID] = (items.count, details)
             if case .planExit(let plan) = prompt.kind, !plan.planMarkdown.isEmpty {
-                items.append(.init(id: event.seq, content: .plan(markdown: plan.planMarkdown, status: "plan"), planRequestID: prompt.providerRequestID))
-                continue
-            }
-            content = .receipt(([waitingWord(for: prompt)] + details).joined(separator: " · "))
+                content = .plan(markdown: plan.planMarkdown, status: "plan")
+            } else { content = .receipt(([waitingWord(for: prompt)] + details).joined(separator: " · ")) }
         case .interactionResolved(let resolution):
-            flush()
             let word = dispositionWord(resolution.disposition)
             if let open = opened.removeValue(forKey: resolution.providerRequestID) {
                 if case .plan(let markdown, _) = items[open.index].content {
@@ -263,9 +267,8 @@ func buildFeedItems(orderedEvents events: [Skid_V1_SessionEvent]) -> [FeedItem] 
             }
             content = .receipt(word)
         case .turnLifecycle(let turn):
-            flush()
             if turn.started { turnStart = event }
-            else if let start = turnStart {
+            else if let start = turnStart, start.turnID == event.turnID {
                 let seconds = Int(max(0, event.tsUnixMs - start.tsUnixMs) / 1000)
                 if case .message(let msg) = items.last?.content, msg.role == .assistant,
                    let last = items.indices.last, items[last].id > start.seq {
@@ -281,10 +284,9 @@ func buildFeedItems(orderedEvents events: [Skid_V1_SessionEvent]) -> [FeedItem] 
             content = .exit(exit)
         default: continue
         }
-        flush()
         items.append(.init(id: event.seq, content: content))
     }
     if let tail = run, tail.steps.isEmpty, tail.id > lastTurnBoundary { run?.isRunning = true }
     flush()
-    return items
+    return (items, turnStart)
 }

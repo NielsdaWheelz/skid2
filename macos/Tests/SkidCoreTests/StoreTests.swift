@@ -17,6 +17,7 @@ import Testing
     let address = try #require(ProcessInfo.processInfo.environment["SKID_TEST_STORE_HUB_URL"])
     let url = try #require(URL(string: address))
     let store = SkidStore(client: SkidClient(baseURL: url), pageSize: 4, reconnectDelay: .zero)
+    store.isForeground = true
     var notices: [SkidNotice] = []
     store.onNotice = { notices.append($0) }
 
@@ -80,7 +81,6 @@ import Testing
     }
     try await post("skid.v1.WorkerService/UpdateProfiles", catalog.serializedData())
     try await waitUntil { store.hosts["laptop"]?.profiles.first == profile }
-    #expect(store.latestSeq == 17)
     #expect(store.sessions["a"]?.unread == true)
     #expect(store.sessions["a"]?.readSeq == 0)
     store.selectSession("a")
@@ -107,6 +107,9 @@ import Testing
     store.isForeground = true
     try await waitUntil { store.sessions["a"]?.unread == false }
     #expect(store.selectedInitialReadSeq == 17)
+    store.isForeground = false
+    store.isForeground = true
+    #expect(store.selectedInitialReadSeq == nil)
     try await report(message(0, "hmm", item: "t1", role: .thought))
     try await waitUntil { store.selectedPartials[.thought] == "thinkinghmm" }
     try await report(event(19, .turnLifecycle(.with { $0.started = false })))
@@ -117,19 +120,23 @@ import Testing
     // Commit inside a proven disconnect, while A can still accept worker events.
     try await post("drop")
     try await waitUntil { if case .reconnecting = store.connection { true } else { false } }
-    try await report(message(20, "missed", item: "missed"), event(21, .error(.with { $0.message = "missed-error" })))
+    try await report(message(20, "missed", item: "missed"))
     try await post("resume")
-    try await waitUntil { store.connection == .connected && !store.isLoadingHistory && store.selectedEvents.last?.seq == 21 }
+    try await waitUntil { store.selectedEvents.last?.seq == 20 && store.sessions["a"]?.readSeq == 20 }
     #expect(store.hosts["laptop"]?.profiles.first == profile)
-    #expect(store.selectedEvents.map(\.seq) == Array(1...15) + Array(18...21))
-    #expect(store.selectedFeedItems.map(\.id) == Array(1...15) + [18, 20, 21])
-    #expect(store.selectedEvents.suffix(2).first?.message.text == "missed")
-    #expect(store.selectedEvents.last?.error.message == "missed-error")
+    #expect(store.selectedEvents.last?.message.text == "missed")
     #expect(notices.isEmpty)
-    try await report(event(22, .error(.with { $0.message = "after reconnect" })))
-    try await waitUntil { store.selectedEvents.last?.seq == 22 }
-    #expect(notices == [SkidNotice(seq: 22, sessionID: "a", sessionTitle: "session a", kind: .error("after reconnect"))])
-    notices.removeAll()
+    try await post("arm")
+    run.cancel()
+    await run.value
+
+    // Leave A selected across a second disconnect. A separate subscriber sees the live notices.
+    let listener = SkidStore(client: store.client)
+    listener.onNotice = { notices.append($0) }
+    let listening = Task { await listener.run() }
+    defer { listening.cancel() }
+    try await waitUntil { listener.connection == .connected }
+    try await report(event(21, .error(.with { $0.message = "missed-error" })), event(22, .error(.with { $0.message = "after reconnect" })))
 
     let opened = Skid_V1_Interaction.with {
         $0.sessionID = "a"
@@ -139,20 +146,45 @@ import Testing
     }
     try await report(event(23, .interactionOpened(opened)), event(24, .error(.with { $0.message = "live error" })),
                      event(25, .sessionExited(.with { $0.ok = true; $0.reason = "done" })))
-    try await waitUntil { store.sessions["a"]?.phase == .ended }
+    try await waitUntil { listener.sessions["a"]?.phase == .ended }
     _ = try await store.client.closeSession(.with { $0.sessionID = "b" })
-    try await waitUntil { store.sessions["b"]?.phase == .closing }
+    try await waitUntil { listener.sessions["b"]?.phase == .closing }
     try await report(event(3, .sessionExited(.with { $0.reason = "stopped" }), id: "b"))
-    try await waitUntil { store.sessions["b"]?.phase == .ended }
+    try await waitUntil { listener.sessions["b"]?.phase == .ended }
     #expect(notices == [
+        SkidNotice(seq: 21, sessionID: "a", sessionTitle: "session a", kind: .error("missed-error")),
+        SkidNotice(seq: 22, sessionID: "a", sessionTitle: "session a", kind: .error("after reconnect")),
         SkidNotice(seq: 23, sessionID: "a", sessionTitle: "session a", kind: .interactionOpened(opened)),
         SkidNotice(seq: 24, sessionID: "a", sessionTitle: "session a", kind: .error("live error")),
         SkidNotice(seq: 25, sessionID: "a", sessionTitle: "session a", kind: .sessionExited(ok: true, reason: "done")),
     ])
 
+    listening.cancel()
+    await listening.value
+    notices.removeAll()
+
+    // Snapshot 26 needs pages 21…24 and 25. Check the sent watermark at the
+    // loading → complete transition, before a final acknowledgement can mask an early one.
+    store.onSessionsChanged = { [unowned store] _ in
+        withObservationTracking {
+            _ = store.isLoadingHistory
+        } onChange: {
+            MainActor.assumeIsolated {
+                #expect(store.lastMarkReadSent == 0)
+                #expect(store.selectedEvents.last?.seq == 25)
+            }
+        }
+    }
+    let resumed = Task { await store.run() }
+    defer { resumed.cancel() }
+    try await waitUntil { store.sessions["a"]?.readSeq == 26 && !store.isLoadingHistory }
+    store.onSessionsChanged = nil
+    #expect(store.selectedEvents.map(\.seq) == Array(1...15) + Array(18...25))
+    #expect(store.selectedFeedItems.map(\.id) == Array(1...15) + [18, 20, 21, 22, 23, 24, 25])
+    #expect(notices.isEmpty)
+
     _ = try await store.client.markRead(.with { $0.sessionID = "b"; $0.throughSeq = 16 })
     try await waitUntil { store.sessions["b"]?.readSeq == 16 && store.sessions["b"]?.unread == true }
-    try await post("arm")
     store.selectSession("b")
     #expect(store.selectedInitialReadSeq == 16)
     store.selectSession("a")
@@ -184,6 +216,44 @@ import Testing
     }
     #expect(messages.map(\.role) == [.assistant, .user, .assistant])
     #expect(messages.map(\.text) == ["2", "continue", "back"])
-    run.cancel()
-    await run.value
+    var turn = event(5, .turnLifecycle(.with { $0.started = true }), id: "b")
+    turn.incarnation = dormant.incarnation
+    turn.turnID = "t1"
+    try await report(turn)
+    try await waitUntil { store.openTurn?.turnID == "t1" }
+    resumed.cancel()
+    await resumed.value
+}
+
+@Test @MainActor func startReceiptUpgradesStarting() {
+    let store = SkidStore(client: SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    store.acceptStarted(.with { $0.sessionID = "a"; $0.phase = .starting })
+    store.acceptStarted(.with { $0.sessionID = "a"; $0.phase = .idle })
+    #expect(store.sessions["a"]?.phase == .idle)
+}
+
+@Test @MainActor func feedIgnoresReplayMetadataAndStaleTurnCompletion() {
+    let store = SkidStore(client: SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    store.acceptStarted(.with { $0.sessionID = "a"; $0.phase = .working; $0.incarnation = 4 })
+    store.selectSession("a")
+    let start = Skid_V1_SessionEvent.with {
+        $0.sessionID = "a"; $0.incarnation = 4; $0.seq = 5; $0.turnID = "current"
+        $0.turnLifecycle.started = true; $0.tsUnixMs = 1234
+    }
+    store.mergeSelectedEvents([start])
+    let version = store.eventsVersion
+    store.mergeSelectedEvents([start, .with { $0.seq = 6; $0.usageUpdated = .init() }])
+    store.mergeSelectedEvents([start])
+    #expect(store.eventsVersion == version)
+    var end = start
+    end.seq = 7
+    end.turnID = "older"
+    end.turnLifecycle.started = false
+    store.mergeSelectedEvents([end])
+    #expect(store.openTurn == nil)
+    #expect(buildFeed(orderedEvents: store.selectedEvents).openTurn == start)
+    end.seq = 8
+    end.turnID = start.turnID
+    store.mergeSelectedEvents([end])
+    #expect(buildFeed(orderedEvents: store.selectedEvents).openTurn == nil)
 }

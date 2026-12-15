@@ -33,6 +33,10 @@ struct ComposerTextView: NSViewRepresentable {
         let editor = context.coordinator
         editor.parent = self
         editor.isEditable = !draft.inFlight && context.environment.isEnabled
+        if text.isEmpty && !editor.string.isEmpty {
+            editor.inputContext?.discardMarkedText()
+            editor.unmarkText()
+        }
         if !editor.hasMarkedText(), editor.string != text {
             editor.string = text
             editor.undoManager?.removeAllActions()
@@ -98,10 +102,10 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
         let png = board.data(forType: .png)
         let tiff = png == nil && board.string(forType: .string)?.isEmpty != false ? board.data(forType: .tiff) : nil
         guard png != nil || tiff != nil else { return super.pasteAsPlainText(sender) }
-        draft.attach { count, bytes in
+        draft.attach { @concurrent count, bytes in
             let data = png ?? tiff.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
-            guard let data else { return .failure(.init(message: "could not read the clipboard image")) }
-            return makeImageAttachment(pngData: data, currentCount: count, currentBytes: bytes)
+            guard let data else { throw CocoaError(.fileReadCorruptFile) }
+            return try makeImageAttachment(pngData: data, currentCount: count, currentBytes: bytes)
         }
     }
 
@@ -127,54 +131,41 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
     var stagedModel = ""
     var stagedEffort = ""
     var inFlight = false
-    var failure: ActionFailure?
-    var statusNote: String?
-    private(set) var loading = 0
-    var canDeliver: Bool { !inFlight && loading == 0 }
-    @ObservationIgnored private var loadTask: Task<Void, Never>?
-    @ObservationIgnored private var noteTask: Task<Void, Never>?
+    var failure: String?
+    private var pending: [@Sendable (Int, Int) async throws -> AttachmentDraft] = []
+    var canDeliver: Bool { !inFlight && pending.isEmpty }
 
     func selectModel(_ model: Skid_V1_ModelInfo?, keeping effort: String = "") {
         stagedModel = model?.id ?? ""
         stagedEffort = model?.preferredEffort(keeping: effort) ?? ""
     }
 
-    func overrides(in profile: Skid_V1_ProfileInfo?, current: String = "", currentEffort: String = "") -> (model: String, effort: String) {
-        modelOverrides(in: profile, current: current, currentEffort: currentEffort, model: stagedModel, effort: stagedEffort)
-    }
-
-    var uploads: [Skid_V1_AttachmentUpload] {
-        attachments.map { file in .with { $0.filename = file.filename; $0.mimeType = file.mimeType; $0.data = file.data } }
-    }
-
-    func showNote(_ note: String) {
-        noteTask?.cancel()
-        statusNote = note
-        noteTask = Task {
-            try? await Task.sleep(for: .seconds(2))
-            if !Task.isCancelled { statusNote = nil }
-        }
+    func selection(in profile: Skid_V1_ProfileInfo?, current: String = "", currentEffort: String = "")
+        -> (model: String, effort: String, overrides: (model: String, effort: String)) {
+        modelSelection(in: profile, current: current, currentEffort: currentEffort, model: stagedModel, effort: stagedEffort)
     }
 
     func addFiles(_ urls: [URL]) {
-        for url in urls { attach { loadAttachment(from: url, currentCount: $0, currentBytes: $1) } }
+        for url in urls { attach { @concurrent in try loadAttachment(from: url, currentCount: $0, currentBytes: $1) } }
     }
 
-    fileprivate func attach(_ read: @escaping @Sendable (Int, Int) -> Result<AttachmentDraft, ActionFailure>) {
+    fileprivate func attach(_ read: @escaping @Sendable (Int, Int) async throws -> AttachmentDraft) {
         guard !inFlight else { return }
-        loading += 1
-        loadTask = Task { [previous = loadTask] in
-            await previous?.value
-            let count = attachments.count, bytes = attachments.reduce(0) { $0 + $1.sizeBytes }
-            switch await Task.detached(priority: .userInitiated, operation: { read(count, bytes) }).value {
-            case .failure(let error): failure = error
-            case .success(let file): attachments.append(file)
+        pending.append(read)
+        guard pending.count == 1 else { return }
+        Task {
+            // Count the head until it finishes. The next file gets the remaining byte budget.
+            while let next = pending.first {
+                do {
+                    let file = try await next(attachments.count, attachments.reduce(0) { $0 + $1.upload.data.count })
+                    attachments.append(file)
+                } catch { failure = error.localizedDescription }
+                pending.removeFirst()
             }
-            loading -= 1
         }
     }
 
-    func deliver(clearSettings: Bool = true, _ operation: @escaping () async throws -> Void, failure describe: @escaping (Error) -> ActionFailure) {
+    func deliver(_ action: ActionKind, hostID: String, clearSettings: Bool = true, operation: @escaping () async throws -> Void) {
         guard canDeliver else { return }
         inFlight = true
         failure = nil
@@ -185,7 +176,7 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
                 text = ""
                 attachments.removeAll()
                 if clearSettings { selectModel(nil) }
-            } catch { failure = describe(error) }
+            } catch { failure = describeError(error, action: action, hostID: hostID) }
         }
     }
 }
@@ -205,9 +196,9 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
         ScrollView(.horizontal) {
             HStack {
                 ForEach(draft.attachments) { file in
-                    Button("\(file.filename) · \(file.sizeBytes.formatted(.byteCount(style: .file)))", systemImage: "xmark.circle") {
+                    Button("\(file.upload.filename) · \(file.upload.data.count.formatted(.byteCount(style: .file)))", systemImage: "xmark.circle") {
                         draft.attachments.removeAll { $0.id == file.id }
-                    }.help("remove " + file.filename)
+                    }.help("remove " + file.upload.filename)
                 }
             }
         }
@@ -222,33 +213,29 @@ struct ModelEffortMenus: View {
 
     var body: some View {
         let models = profile?.models ?? []
-        let staged = draft.overrides(in: profile, current: currentModel, currentEffort: currentEffort)
-        let model = staged.model.isEmpty ? currentModel : staged.model
-        let effort = staged.model.isEmpty && staged.effort.isEmpty ? currentEffort : staged.effort
+        let selection = draft.selection(in: profile, current: currentModel, currentEffort: currentEffort)
+        let model = selection.model, effort = selection.effort
         let efforts = profile?.model(model)?.efforts ?? []
-        let placeholder = profile?.unavailableReason.isEmpty == false ? "models unavailable" : "loading models…"
+        let placeholder = profile?.unavailableReason.isEmpty == true ? "loading models…" : "models unavailable"
         HStack {
-            Menu(model.isEmpty ? (models.isEmpty ? placeholder : "model") : model) {
+            Menu(models.isEmpty ? placeholder : (model.isEmpty ? "model" : model)) {
                 ForEach(models, id: \.id) { choice in
                     Button(choice.label.isEmpty ? choice.id : choice.label) { draft.selectModel(choice, keeping: effort) }
                 }
             }.disabled(models.isEmpty)
             Menu(effort.isEmpty ? "effort" : effort) {
                 ForEach(efforts, id: \.self) { choice in
-                    Button(choice) { (draft.stagedModel, draft.stagedEffort) = (staged.model, choice) }
+                    Button(choice) { (draft.stagedModel, draft.stagedEffort) = (selection.overrides.model, choice) }
                 }
             }.disabled(efforts.isEmpty)
         }.fixedSize().controlSize(.small).disabled(draft.inFlight)
     }
 }
 
-@MainActor func actionStatus(_ draft: SessionDraft) -> some View {
-    Group {
-        if let note = draft.statusNote { Text(note).foregroundStyle(.secondary) }
-        else if let failure = draft.failure {
-            Text(failure.message).foregroundStyle(.red).lineLimit(1).help(failure.message).textSelection(.enabled)
-        }
-    }.font(.caption)
+@MainActor @ViewBuilder func actionStatus(_ draft: SessionDraft) -> some View {
+    if let failure = draft.failure {
+        Text(failure).font(.caption).foregroundStyle(.red).lineLimit(1).help(failure).textSelection(.enabled)
+    }
 }
 
 struct ComposerBar: View {
@@ -257,9 +244,9 @@ struct ComposerBar: View {
     let session: Skid_V1_Session
     private var draft: SessionDraft { model.draft(for: session.sessionID) }
     private var profile: Skid_V1_ProfileInfo? {
-        store.hosts[session.hostID]?.profiles.first { $0.key == session.profileKey && $0.provider == session.provider }
+        guard let host = store.hosts[session.hostID], host.online else { return nil }
+        return host.profiles.first { $0.key == session.profileKey && $0.provider == session.provider }
     }
-    private var canChangeSettings: Bool { session.provider == .claude || !session.hasActiveTurn }
     private var canSubmit: Bool {
         draft.canDeliver && session.canSendMessage && store.hosts[session.hostID]?.online == true
             && (!draft.attachments.isEmpty || draft.text.contains { !$0.isWhitespace })
@@ -267,23 +254,25 @@ struct ComposerBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if session.isTerminal && session.nativeID.isEmpty {
+            if session.isTerminal && !session.canCompose {
                 Text("session failed before starting").font(.caption).foregroundStyle(.secondary)
             } else {
-                attachmentStrip(draft).disabled(session.phase == .closing)
+                attachmentStrip(draft).disabled(!session.canCompose)
                 ComposerTextView(draft: draft, text: draft.text, onSubmit: submit) {
                     guard let last = store.selectedEvents.last(where: { $0.message.role == .user && !$0.message.text.isEmpty }) else { return false }
                     draft.text = last.message.text
                     return true
-                }.opacity(draft.inFlight ? 0.5 : 1).disabled(session.phase == .closing)
-                if !canChangeSettings {
+                }.focusedValue(\.editingTranscript, true).opacity(draft.inFlight ? 0.5 : 1).disabled(!session.canCompose)
+                if !session.canChangeSettings {
                     Text("wait for idle turn to change model/effort").font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
                     ModelEffortMenus(profile: profile, currentModel: session.model, currentEffort: session.effort, draft: draft)
-                        .disabled(!canChangeSettings || session.phase == .closing)
+                        .disabled(!session.canChangeSettings || !session.canCompose)
                     Spacer()
-                    if session.hasActiveTurn { Button("stop") { model.control(.cancel, session) } }
+                    if session.hasActiveTurn {
+                        Button("stop") { model.control(.cancel, session) }.disabled(model.cancelTurnID(for: session) == nil)
+                    }
                     Button("send", action: submit).disabled(!canSubmit)
                 }.controlSize(.small)
             }
@@ -293,14 +282,15 @@ struct ComposerBar: View {
 
     private func submit() {
         guard canSubmit, model.store === store, store.selectedSessionID == session.sessionID,
-              let live = store.sessions[session.sessionID], live.phase == session.phase else { return }
+              let live = store.sessions[session.sessionID], live.canSendMessage else { return }
+        let canChange = live.canChangeSettings
         let draft = draft
         let request = Skid_V1_SendMessageRequest.with {
-            $0.sessionID = session.sessionID; $0.text = draft.text; $0.attachments = draft.uploads
-            if canChangeSettings { ($0.model, $0.effort) = draft.overrides(in: profile, current: live.model, currentEffort: live.effort) }
+            $0.sessionID = session.sessionID; $0.text = draft.text; $0.attachments = draft.attachments.map(\.upload)
+            if canChange { ($0.model, $0.effort) = draft.selection(in: profile, current: live.model, currentEffort: live.effort).overrides }
         }
-        draft.deliver(clearSettings: canChangeSettings) {
+        draft.deliver(.send, hostID: session.hostID, clearSettings: canChange) {
             _ = try await store.client.sendMessage(request)
-        } failure: { session.failure($0, action: .send) }
+        }
     }
 }

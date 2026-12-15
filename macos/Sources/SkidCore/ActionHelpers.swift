@@ -1,9 +1,10 @@
 import Foundation
 import UniformTypeIdentifiers
 
-public enum ActionKind: Sendable { case start, send, answer, rename, cancel, close }
+public enum ActionKind: Sendable { case start, send, answer, control }
 
 public extension Skid_V1_ProfileInfo {
+    var displayLabel: String { label.isEmpty ? key : label }
     var defaultModel: Skid_V1_ModelInfo? { models.first(where: \.isDefault) ?? models.first }
     func model(_ id: String) -> Skid_V1_ModelInfo? { models.first { $0.id == id } }
 }
@@ -16,52 +17,59 @@ public extension Skid_V1_ModelInfo {
     }
 }
 
-public func modelOverrides(in profile: Skid_V1_ProfileInfo?, current: String, currentEffort: String = "",
-                           model: String, effort: String) -> (model: String, effort: String) {
-    if let target = profile?.model(model) { return (model, target.preferredEffort(keeping: effort)) }
-    guard let target = profile?.model(current) else { return ("", "") }
-    if model.isEmpty && target.efforts.contains(effort) { return ("", effort) }
-    if !currentEffort.isEmpty && !target.efforts.contains(currentEffort) { return ("", target.preferredEffort()) }
-    return ("", "")
+public func modelSelection(in profile: Skid_V1_ProfileInfo?, current: String, currentEffort: String = "",
+                           model: String, effort: String) -> (model: String, effort: String, overrides: (model: String, effort: String)) {
+    if let target = profile?.model(model) {
+        let level = target.preferredEffort(keeping: effort)
+        return (model, level, (model, level))
+    }
+    if let target = profile?.model(current) {
+        if model.isEmpty && target.efforts.contains(effort) { return (current, effort, ("", effort)) }
+        if !currentEffort.isEmpty && !target.efforts.contains(currentEffort) {
+            let level = target.preferredEffort()
+            return (current, level, ("", level))
+        }
+    }
+    return (current, currentEffort, ("", ""))
 }
 
-public struct ActionFailure: LocalizedError, Equatable, Sendable {
-    public let message: String
-    public var errorDescription: String? { message }
-
-    public init(message: String) { self.message = message }
-}
-
-public func describeError(_ error: Error, action: ActionKind, hostID: String) -> ActionFailure {
+public func describeError(_ error: Error, action: ActionKind, hostID: String) -> String {
     let host = hostID.isEmpty ? "host" : hostID
     let deadline: Bool
     switch error {
     case SkidError.refusal(let code, let raw):
-        let suffix = raw.firstRange(of: /(?i)(?:(?:unique|check|not null|foreign key) )?constraint failed/)
-        let detail = suffix.map { raw[..<$0.lowerBound].trimmingCharacters(in: CharacterSet(charactersIn: ": \t\n")) }
-            ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         func detailOr(_ fallback: String) -> String { detail.isEmpty ? fallback : detail }
-        let messages: [Skid_V1_RefusalCode: String] = [
-            .hostOffline: "\(host) is offline. nothing was sent.",
-            .sessionClosing: "this session is closing. nothing was sent.", .sessionEnded: detailOr("this session has ended."),
-            .interactionNotPending: "this request was already settled.", .hasChildren: "this session has live child sessions.",
-            .permissionDenied: "permission denied by hub.", .notFound: "the hub no longer has this session.",
-            .limitExceeded: action == .start ? "tree limit reached (4 levels or 16 live sessions)." : detailOr("session command queue is full."),
-            .unauthenticated: detailOr("not authenticated with hub."), .invalidArgument: detailOr("invalid request."),
-            .providerError: detailOr("provider error."), .spawnFailed: detailOr("session failed to start."),
-        ]
-        return .init(message: messages[code] ?? detailOr("hub request failed."))
+        switch code {
+        case .hostOffline:
+            switch action {
+            case .start: return "\(host) is offline. nothing was sent."
+            case .send, .answer: return "\(host) went offline; delivery is uncertain — check the transcript before resending."
+            case .control: return "\(host) is offline."
+            }
+        case .sessionClosing: return "this session is closing. nothing was sent."
+        case .sessionEnded: return detailOr("this session has ended.")
+        case .interactionNotPending: return "this request is already settled or being answered."
+        case .hasChildren: return "this session has live child sessions."
+        case .permissionDenied: return "permission denied by hub."
+        case .notFound: return "the hub no longer has this session."
+        case .limitExceeded: return action == .start ? "tree limit reached (4 levels or 16 live sessions)." : detailOr("session command queue is full.")
+        case .unauthenticated: return detailOr("not authenticated with hub.")
+        case .invalidArgument: return detailOr("invalid request.")
+        case .providerError: return detailOr("provider error.")
+        case .spawnFailed: return detailOr("session failed to start.")
+        default: return detailOr("hub request failed.")
+        }
     case SkidError.rpc(code: "deadline_exceeded", message: _): deadline = true
     case let urlError as URLError where [.timedOut, .networkConnectionLost, .notConnectedToInternet,
                                         .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed].contains(urlError.code): deadline = false
-    default: return .init(message: error.localizedDescription)
+    default: return error.localizedDescription
     }
-    let message = switch action {
+    return switch action {
     case .start: deadline ? "start timed out on \(host); session failed." : "start unconfirmed; check the session list before trying again."
     case .send, .answer: "delivery unconfirmed\(deadline ? " from " + host : ""); sending again may duplicate it."
-    default: deadline ? "request timed out." : error.localizedDescription
+    case .control: deadline ? "request timed out." : error.localizedDescription
     }
-    return .init(message: message)
 }
 
 public func sanitizeTitleInput(_ input: String) -> String {
@@ -74,57 +82,50 @@ public func sanitizeTitleInput(_ input: String) -> String {
     return String(title)
 }
 
-public let maxAttachmentCount = 8
-public let maxAttachmentBytes = 12 << 20
-
-public struct AttachmentDraft: Identifiable, Equatable, Sendable {
+public struct AttachmentDraft: Identifiable, Sendable {
     public let id = UUID()
-    public let filename: String
-    public let mimeType: String
-    public let data: Data
-    public var sizeBytes: Int { data.count }
+    public let upload: Skid_V1_AttachmentUpload
 }
 
-private let sizeFailure = ActionFailure(message: "attachments exceed 12 mib total.")
-
-private func checkedAttachment(_ currentCount: Int, _ currentBytes: Int, load: (Int) throws -> AttachmentDraft)
-    -> Result<AttachmentDraft, ActionFailure> {
-    guard currentCount < maxAttachmentCount else { return .failure(.init(message: "at most 8 attachments per message.")) }
-    guard (0...maxAttachmentBytes).contains(currentBytes) else { return .failure(sizeFailure) }
-    let remaining = maxAttachmentBytes - currentBytes
-    do {
-        let draft = try load(remaining)
-        return draft.sizeBytes <= remaining ? .success(draft) : .failure(sizeFailure)
-    } catch { return .failure(.init(message: error.localizedDescription)) }
+private struct AttachmentError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }
 
-public func loadAttachment(from url: URL, currentCount: Int, currentBytes: Int) -> Result<AttachmentDraft, ActionFailure> {
-    checkedAttachment(currentCount, currentBytes) { remaining in
-        let target = url.resolvingSymlinksInPath()
-        let info = try target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-        guard info.isRegularFile == true else { throw ActionFailure(message: "choose a regular file.") }
-        guard let size = info.fileSize else { throw ActionFailure(message: "could not determine file size.") }
-        guard size <= remaining else { throw sizeFailure }
-        let type = (try? target.resourceValues(forKeys: [.contentTypeKey]).contentType) ?? UTType(filenameExtension: target.pathExtension)
-        let file = try FileHandle(forReadingFrom: target)
-        defer { try? file.close() }
-        let data = try file.read(upToCount: remaining + 1) ?? Data()
-        guard data.count >= size else { throw ActionFailure(message: "could not read the complete file.") }
-        return .init(filename: url.lastPathComponent, mimeType: type?.preferredMIMEType ?? "application/octet-stream", data: data)
+private let sizeFailure = AttachmentError(message: "attachments exceed 12 mib total.")
+
+private func remainingBytes(_ count: Int, _ bytes: Int) throws -> Int {
+    guard count < 8 else { throw AttachmentError(message: "at most 8 attachments per message.") }
+    return (12 << 20) - bytes
+}
+
+public func loadAttachment(from url: URL, currentCount: Int, currentBytes: Int) throws -> AttachmentDraft {
+    let remaining = try remainingBytes(currentCount, currentBytes)
+    let target = url.resolvingSymlinksInPath()
+    let info = try target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    guard info.isRegularFile == true else { throw AttachmentError(message: "choose a regular file.") }
+    guard let size = info.fileSize else { throw AttachmentError(message: "could not determine file size.") }
+    guard size <= remaining else { throw sizeFailure }
+    let type = (try? target.resourceValues(forKeys: [.contentTypeKey]).contentType) ?? UTType(filenameExtension: target.pathExtension)
+    let file = try FileHandle(forReadingFrom: target)
+    defer { try? file.close() }
+    let data = try file.read(upToCount: remaining + 1) ?? Data()
+    guard data.count >= size else { throw AttachmentError(message: "could not read the complete file.") }
+    guard data.count <= remaining else { throw sizeFailure }
+    return AttachmentDraft(upload: .with {
+        $0.filename = url.lastPathComponent
+        $0.mimeType = type?.preferredMIMEType ?? "application/octet-stream"
+        $0.data = data
+    })
+}
+
+public func makeImageAttachment(pngData: Data, currentCount: Int, currentBytes: Int) throws -> AttachmentDraft {
+    guard pngData.count <= (try remainingBytes(currentCount, currentBytes)) else { throw sizeFailure }
+    return AttachmentDraft(upload: .with { $0.filename = "image.png"; $0.mimeType = "image/png"; $0.data = pngData })
+}
+
+public func hasLiveDescendants(of sessionID: String, in sessions: [String: Skid_V1_Session]) -> Bool {
+    sessions.values.contains { child in
+        child.parentID == sessionID && (!child.isTerminal || hasLiveDescendants(of: child.sessionID, in: sessions))
     }
-}
-
-public func makeImageAttachment(pngData: Data, filename: String = "image.png", currentCount: Int,
-                                currentBytes: Int) -> Result<AttachmentDraft, ActionFailure> {
-    checkedAttachment(currentCount, currentBytes) { _ in
-        .init(filename: filename, mimeType: "image/png", data: pngData)
-    }
-}
-
-public func liveDescendantCount(of sessionID: String, in sessions: [String: Skid_V1_Session]) -> Int {
-    let children = Dictionary(grouping: sessions.values, by: \.parentID)
-    func count(_ id: String) -> Int {
-        (children[id] ?? []).reduce(0) { $0 + ($1.isTerminal ? 0 : 1) + count($1.sessionID) }
-    }
-    return count(sessionID)
 }

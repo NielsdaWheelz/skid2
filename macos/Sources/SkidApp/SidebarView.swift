@@ -46,7 +46,7 @@ struct SidebarView: View {
             if let store {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
-                    HostsRow(hosts: store.hosts.values.sorted { $0.hostID < $1.hostID })
+                    HostsRow(hosts: store.sortedHosts)
                     if !store.quotas.isEmpty {
                         TimelineView(.everyMinute) { clock in
                             ForEach(store.quotas, id: \.profileKey) { quota in
@@ -82,7 +82,7 @@ private struct HostsRow: View {
                 HStack { Text(host.hostID).bold(); Spacer(); Text(host.online ? "online" : "offline") }
                 ForEach(host.profiles, id: \.key) { profile in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(profile.label.isEmpty ? profile.key : profile.label)
+                        Text(profile.displayLabel)
                         if !profile.unavailableReason.isEmpty { Text(profile.unavailableReason).foregroundStyle(.secondary) }
                     }.padding(.leading, 8)
                 }

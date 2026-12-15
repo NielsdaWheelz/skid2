@@ -162,10 +162,10 @@ func (r *run) Cancel(ctx context.Context, id string) error {
 	r.mu.Unlock()
 	switch r.Profile.Provider {
 	case pb.Provider_PROVIDER_CODEX:
-		if id = cmp.Or(id, active); id == "" {
-			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "no turn to interrupt"}
+		if active == "" || (id != "" && id != active) {
+			return nil
 		}
-		_, err := r.call(ctx, "turn/interrupt", object{"threadId": r.NativeID, "turnId": id}, nil)
+		_, err := r.call(ctx, "turn/interrupt", object{"threadId": r.NativeID, "turnId": active}, nil)
 		return err
 	case pb.Provider_PROVIDER_CLAUDE:
 		return r.writeFrame(ctx, claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{}))

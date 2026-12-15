@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 @testable import SkidCore
 import Testing
 
@@ -48,21 +49,32 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
         event(4, .toolCall(.with { $0.status = .pending; $0.detailJson = "hit" }), item: "x"),
         event(5, .toolCall(.with { $0.status = .completed; $0.detailJson = "hit" }), item: "x"),
     ])
-    #expect(await findMatches(in: rows, query: "hit") == [
-        SearchMatch(itemID: 1, stepID: nil, segmentKey: "b0", occurrence: 0),
-        .init(itemID: 1, stepID: nil, segmentKey: "b0", occurrence: 1),
-        .init(itemID: 1, stepID: nil, segmentKey: "b2", occurrence: 0),
-        .init(itemID: 3, stepID: nil, segmentKey: "t0", occurrence: 0),
-        .init(itemID: 3, stepID: 4, segmentKey: "s4.in", occurrence: 0),
-        .init(itemID: 3, stepID: 4, segmentKey: "s4.out", occurrence: 0),
-    ])
-    #expect(await findMatches(in: rows, query: "hidden").isEmpty)
+    let hits = await findMatches(in: rows, query: "hit")
+    #expect(hits.matches.map(\.itemID) == [1, 1, 1, 3, 3, 3])
+    #expect(hits.matches.map(\.segment) == [.block(0), .block(0), .block(2), .thought(0), .step(4, .input), .step(4, .output)])
+    #expect(hits.matches.map(\.range) == [0, 4, 0, 0, 0, 0].map { NSRange(location: $0, length: 3) })
+    #expect(await findMatches(in: rows, query: "hidden").matches.isEmpty)
+}
+
+@Test func highlightRepeatedMatches() async throws {
+    let text = String(repeating: "Hit ", count: 65_536)
+    let rows = buildFeedItems(events: [event(1, .message(.with { $0.role = .assistant; $0.text = text }))])
+    let start = ContinuousClock.now
+    let hits = await findMatches(in: rows, query: "hit")
+    let styled = hits.highlights(for: 1, active: hits.matches.last)[.block(0)]
+    let elapsed = start.duration(to: .now)
+    #expect(elapsed < .milliseconds(400))
+    #expect(hits.matches.count == 65_536)
+    #expect(hits.matches.last?.range == NSRange(location: 262_140, length: 3))
+    let runs = try #require(styled).runs
+    #expect(runs.first?.swiftUI.backgroundColor == Color.accentColor.opacity(0.16))
+    #expect(runs.dropLast().last?.swiftUI.backgroundColor == Color.accentColor.opacity(0.35))
 }
 
 @Test func replaceOnlyRetiredEffort() {
     let profile = Skid_V1_ProfileInfo.with { $0.models = [.with { $0.id = "m"; $0.efforts = ["low"] }] }
-    #expect(modelOverrides(in: profile, current: "m", currentEffort: "high", model: "", effort: "").effort == "low")
-    #expect(modelOverrides(in: profile, current: "m", currentEffort: "low", model: "", effort: "").effort.isEmpty)
+    #expect(modelSelection(in: profile, current: "m", currentEffort: "high", model: "", effort: "").overrides.effort == "low")
+    #expect(modelSelection(in: profile, current: "m", currentEffort: "low", model: "", effort: "").overrides.effort.isEmpty)
 }
 
 @Test @MainActor func lateStartPreservesAttention() {
@@ -74,5 +86,8 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(store.nextAttentionSessionID() == nil)
     store.acceptStarted(.with { $0.sessionID = "b"; $0.phase = .working; $0.unread = true })
     #expect(store.nextAttentionSessionID() == "b")
+    store.acceptStarted(.with { $0.sessionID = "c"; $0.phase = .starting; $0.incarnation = 25 })
+    store.acceptStarted(.with { $0.sessionID = "c"; $0.phase = .idle; $0.incarnation = 0 })
+    #expect(store.sessions["c"]?.incarnation == 25 && store.sessions["c"]?.phase == .starting)
     store.selectSession(nil)
 }

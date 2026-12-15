@@ -31,12 +31,6 @@ public final class SkidClient: Sendable {
     public init(baseURL: URL) {
         serviceURL = baseURL.appending(path: "skid.v1.SkidService", directoryHint: .isDirectory)
         let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        config.httpCookieStorage = nil
-        config.httpShouldSetCookies = false
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.httpMaximumConnectionsPerHost = 8
-        config.timeoutIntervalForRequest = Self.streamTimeout
         config.timeoutIntervalForResource = Self.streamTimeout
         session = URLSession(configuration: config)
     }
@@ -44,7 +38,7 @@ public final class SkidClient: Sendable {
     deinit { session.invalidateAndCancel() }
 
     private func request(_ method: String, contentType: String, timeout: TimeInterval) -> URLRequest {
-        var request = URLRequest(url: serviceURL.appending(path: method), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        var request = URLRequest(url: serviceURL.appending(path: method), timeoutInterval: timeout)
         request.httpMethod = "POST"
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
@@ -71,39 +65,77 @@ public final class SkidClient: Sendable {
     public func closeSession(_ req: Skid_V1_CloseSessionRequest) async throws -> Skid_V1_CloseSessionResponse { try await unary("CloseSession", req) }
     public func getEvents(_ req: Skid_V1_GetEventsRequest) async throws -> Skid_V1_GetEventsResponse { try await unary("GetEvents", req) }
     public func getDiff(_ req: Skid_V1_GetDiffRequest) async throws -> Skid_V1_GetDiffResponse { try await unary("GetDiff", req) }
-    public func getQuota(_ req: Skid_V1_GetQuotaRequest) async throws -> Skid_V1_GetQuotaResponse { try await unary("GetQuota", req) }
     public func markRead(_ req: Skid_V1_MarkReadRequest) async throws -> Skid_V1_MarkReadResponse { try await unary("MarkRead", req) }
 
     private func subscriptionRequest(_ req: Skid_V1_SubscribeEventsRequest) throws -> URLRequest {
         var request = request("SubscribeEvents", contentType: "application/connect+proto", timeout: Self.streamTimeout)
         request.setValue("identity", forHTTPHeaderField: "Connect-Accept-Encoding")
         let payload = try req.serializedData()
-        guard let length = UInt32(exactly: payload.count) else { throw SkidError.protocolError("request too large") }
         var body = Data([0])
-        withUnsafeBytes(of: length.bigEndian) { body.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(payload.count).bigEndian) { body.append(contentsOf: $0) }
         body.append(payload)
         request.httpBody = body
         return request
     }
 
-    /// To stop a retained stream early, cancel its consuming task or release the stream and iterator.
-    public func subscribeEvents(_ req: Skid_V1_SubscribeEventsRequest) -> AsyncThrowingStream<Skid_V1_SubscribeEventsResponse, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
+    public func subscribeEvents(_ req: Skid_V1_SubscribeEventsRequest) -> some AsyncSequence<Skid_V1_SubscribeEventsResponse, Error> & Sendable {
+        Subscription(client: self, request: req)
+    }
+
+    private struct Subscription: AsyncSequence, Sendable {
+        let client: SkidClient
+        let request: Skid_V1_SubscribeEventsRequest
+
+        func makeAsyncIterator() -> Iterator { .opening(self) }
+
+        // Each next() pulls one envelope. Releasing the iterator closes even a resync'd stream.
+        enum Iterator: AsyncIteratorProtocol {
+            case opening(Subscription), reading(Reader), finished
+
+            mutating func next() async throws -> Skid_V1_SubscribeEventsResponse? {
+                let reader: Reader
                 do {
-                    let (bytes, response) = try await session.bytes(for: subscriptionRequest(req), delegate: noRedirect)
-                    try await withTaskCancellationHandler {
-                        defer { bytes.task.cancel() }
-                        try await readEvents(bytes, response: response, into: continuation)
-                    } onCancel: {
-                        bytes.task.cancel()
+                    switch self {
+                    case .opening(let subscription): reader = try await Reader(subscription)
+                    case .reading(let current): reader = current
+                    case .finished: return nil
                     }
-                    continuation.finish()
+                    let event = try await withTaskCancellationHandler {
+                        try Task.checkCancellation()
+                        return try await readEvent(&reader.bytes)
+                    } onCancel: { [task = reader.task] in task.cancel() }
+                    self = event == nil ? .finished : .reading(reader)
+                    return event
                 } catch {
-                    continuation.finish(throwing: error)
+                    self = .finished
+                    if Task.isCancelled { return nil }
+                    throw error
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+        }
+
+        final class Reader {
+            let client: SkidClient
+            let task: URLSessionDataTask
+            var bytes: URLSession.AsyncBytes.Iterator
+
+            init(_ subscription: Subscription) async throws {
+                client = subscription.client
+                let request = try client.subscriptionRequest(subscription.request)
+                let (stream, response) = try await client.session.bytes(for: request, delegate: client.noRedirect)
+                task = stream.task
+                bytes = stream.makeAsyncIterator()
+                if let status = try errorStatus(response, expecting: "application/connect+proto") {
+                    let body = try await withTaskCancellationHandler {
+                        var data = Data()
+                        for try await byte in stream.prefix(1 << 20) { data.append(byte) }
+                        return data
+                    } onCancel: { [task] in task.cancel() }
+                    throw httpError(status, body)
+                }
+            }
+
+            deinit { task.cancel() }
         }
     }
 }
@@ -142,40 +174,27 @@ private func nextByte(_ iterator: inout URLSession.AsyncBytes.Iterator) async th
     return byte
 }
 
-private func readEvents(_ bytes: URLSession.AsyncBytes, response: URLResponse,
-                        into continuation: AsyncThrowingStream<Skid_V1_SubscribeEventsResponse, Error>.Continuation) async throws {
-    if let status = try errorStatus(response, expecting: "application/connect+proto") {
-        var body = Data()
-        for try await byte in bytes.prefix(1 << 20) { body.append(byte) }
-        throw httpError(status, body)
+private func readEvent(_ iterator: inout URLSession.AsyncBytes.Iterator) async throws -> Skid_V1_SubscribeEventsResponse? {
+    let flags = try await nextByte(&iterator)
+    guard flags == 0 || flags == 2 else { throw SkidError.protocolError("unsupported envelope flags \(flags)") }
+    var length: UInt32 = 0
+    for _ in 0..<4 {
+        length = (length << 8) | UInt32(try await nextByte(&iterator))
     }
-    var iterator = bytes.makeAsyncIterator()
-    while true {
-        try Task.checkCancellation()
-        let flags = try await nextByte(&iterator)
-        guard flags == 0 || flags == 2 else { throw SkidError.protocolError("unsupported envelope flags \(flags)") }
-        var length: UInt32 = 0
-        for _ in 0..<4 {
-            length = (length << 8) | UInt32(try await nextByte(&iterator))
-        }
-        guard length <= 16 << 20 else { throw SkidError.protocolError("envelope exceeds 16 MiB") }
-        var payload = Data()
-        payload.reserveCapacity(Int(length))
-        for _ in 0..<length {
-            payload.append(try await nextByte(&iterator))
-        }
-        if flags == 0 {
-            continuation.yield(try Skid_V1_SubscribeEventsResponse(serializedBytes: payload))
-            continue
-        }
-        guard try await iterator.next() == nil else { throw SkidError.protocolError("trailing bytes after EndStream") }
-        guard let end = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] else {
-            throw SkidError.protocolError("invalid EndStream JSON")
-        }
-        if let value = end["error"], !(value is NSNull) {
-            guard let error = rpcError(value) else { throw SkidError.protocolError("invalid EndStream error") }
-            throw error
-        }
-        return
+    guard length <= 16 << 20 else { throw SkidError.protocolError("envelope exceeds 16 MiB") }
+    var payload = Data()
+    payload.reserveCapacity(Int(length))
+    for _ in 0..<length {
+        payload.append(try await nextByte(&iterator))
     }
+    if flags == 0 { return try Skid_V1_SubscribeEventsResponse(serializedBytes: payload) }
+    guard try await iterator.next() == nil else { throw SkidError.protocolError("trailing bytes after EndStream") }
+    guard let end = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] else {
+        throw SkidError.protocolError("invalid EndStream JSON")
+    }
+    if let value = end["error"], !(value is NSNull) {
+        guard let error = rpcError(value) else { throw SkidError.protocolError("invalid EndStream error") }
+        throw error
+    }
+    return nil
 }

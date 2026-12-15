@@ -7,7 +7,6 @@ import UserNotifications
     private weak var model: AppModel?
     private var pendingIDs: Set<String>?
     var openMainWindow: (() -> Void)?
-    private var mainWindow: NSWindow? { NSApp.windows.first { $0.identifier?.rawValue == "main" } }
 
     func start(model: AppModel) {
         self.model = model
@@ -18,9 +17,10 @@ import UserNotifications
     func syncSessions(waiting: Int, pending: Set<String>?) {
         let next = waiting > 0 ? String(waiting) : nil
         if let dock = NSApp?.dockTile, dock.badgeLabel != next { dock.badgeLabel = next }
+        guard let center, pending != pendingIDs else { return }
         let previous = pendingIDs
         pendingIDs = pending
-        guard let center, let pending, previous != pending else { return }
+        guard pending != nil else { return }
         if let previous { return removeResolved(previous) }
         Task { removeResolved(await center.deliveredNotifications().map(\.request.identifier)) }
     }
@@ -34,7 +34,7 @@ import UserNotifications
     }
 
     private func isViewingSession(_ id: String) -> Bool {
-        model?.store?.selectedSessionID == id && NSApp.isActive && mainWindow?.isKeyWindow == true
+        model?.isMainWindowKey == true && model?.store?.selectedSessionID == id
     }
 
     func post(_ notice: SkidNotice) {
@@ -81,12 +81,13 @@ import UserNotifications
     }
 
     private func showSession(_ id: String) {
-        if let window = mainWindow, window.isMiniaturized { window.deminiaturize(nil) }
+        guard let model, model.store?.sessions[id] != nil else { return }
+        if let window = model.mainWindow, window.isMiniaturized { window.deminiaturize(nil) }
         else { openMainWindow?() }
         NSApp.activate()
-        mainWindow?.makeKeyAndOrderFront(nil)
-        model?.isQuickSearchPresented = false
-        model?.selectSession(id)
+        model.mainWindow?.makeKeyAndOrderFront(nil)
+        model.isQuickSearchPresented = false
+        model.selectSession(id)
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {

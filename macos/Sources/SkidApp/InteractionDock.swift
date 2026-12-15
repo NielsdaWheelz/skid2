@@ -1,8 +1,15 @@
 import SkidCore
 import SwiftUI
 
+struct InteractionState {
+    enum Status: Equatable { case editing, sending, failed(String) }
+    var status = Status.editing
+    var questions: [String: QuestionDraftValue] = [:]
+}
+
 struct QuestionDraftValue {
-    var selected: Set<String> = []
+    enum Choice: Hashable { case option(String), other }
+    var selected: Set<Choice> = []
     var text = ""
 }
 
@@ -13,12 +20,15 @@ extension Skid_V1_Interaction {
 
 extension AppModel {
     func syncSessions(_ sessions: [String: Skid_V1_Session]) {
-        if case .close(let session, _) = sessionAlert, !session.isLive(in: sessions) { sessionAlert = nil }
+        switch sessionAlert {
+        case .close(let session, _), .rename(let session):
+            if !session.isLive(in: sessions) { sessionAlert = nil }
+        case nil: break
+        }
         let pending = Set(sessions.values.flatMap(\.pendingInteractions).map(\.key))
-        inFlightAnswers.formIntersection(pending)
-        questionDrafts = questionDrafts.filter { pending.contains($0.key) }
-        answerFailures = answerFailures.filter { pending.contains($0.key) }
-        if otherWaiting == 0 { lastAnsweredSessionID = nil }
+        for key in answers.keys where !pending.contains(key) { answers[key] = nil }
+        for id in expandedFinishedParents where sessions[id] == nil { expandedFinishedParents.remove(id) }
+        if lastAnsweredSessionID != nil && otherWaiting == 0 { lastAnsweredSessionID = nil }
         notifications.syncSessions(waiting: store?.waitingCount ?? 0, pending: store == nil ? nil : pending)
     }
 
@@ -27,7 +37,7 @@ extension AppModel {
     var answerableCard: Skid_V1_Interaction? {
         guard !isQuickSearchPresented, newSession == nil, let session = selectedSession,
               store?.hosts[session.hostID]?.online == true, let card = session.pendingCard,
-              !inFlightAnswers.contains(card.key) else { return nil }
+              answers[card.key]?.status != .sending else { return nil }
         return card
     }
 
@@ -36,10 +46,10 @@ extension AppModel {
         if case .planExit = card.kind { return .approvePlan(true) }
         guard case .question(let prompt) = card.kind else { return nil }
         var map = Skid_V1_QuestionAnswerMap()
-        let drafts = questionDrafts[card.key]
+        let drafts = answers[card.key]?.questions
         for item in prompt.items {
             guard let draft = drafts?[item.id] else { return nil }
-            var values = item.options.map(\.value).filter(draft.selected.contains)
+            var values = item.options.map(\.value).filter { draft.selected.contains(.option($0)) }
             if !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { values.append(draft.text) }
             guard !values.isEmpty else { return nil }
             map.answers[item.id] = .with { $0.values = values }
@@ -50,8 +60,7 @@ extension AppModel {
     func answer(_ kind: AnswerKind?, to request: Skid_V1_Interaction?) {
         guard let store, let session = selectedSession, let kind, let request, request == answerableCard else { return }
         let key = request.key
-        inFlightAnswers.insert(key)
-        answerFailures[key] = nil
+        answers[key, default: .init()].status = .sending
         let rpc = Skid_V1_AnswerInteractionRequest.with {
             $0.sessionID = session.sessionID
             $0.providerRequestID = request.providerRequestID
@@ -64,8 +73,8 @@ extension AppModel {
                     lastAnsweredSessionID = session.sessionID
                 }
             } catch {
-                guard self.store === store, inFlightAnswers.remove(key) != nil else { return }
-                answerFailures[key] = session.failure(error, action: .answer)
+                guard self.store === store else { return }
+                answers[key]?.status = .failed(session.failure(error, action: .answer))
             }
         }
     }
@@ -78,12 +87,13 @@ struct InteractionDock: View {
         VStack(alignment: .leading, spacing: 0) {
             if let card = session.pendingCard {
                 let key = card.key
+                let disabled = model.answerableCard == nil
                 let respond = { (kind: AnswerKind?) in model.answer(kind, to: card) }
                 VStack(alignment: .leading, spacing: 6) {
                     if session.pendingInteractions.count > 1 { Text("1 of \(session.pendingInteractions.count)").font(.caption) }
                     switch card.kind {
                     case .permission(let prompt):
-                        Text("\(prompt.toolName) wants permission").fontWeight(.semibold)
+                        Text("\(prompt.toolName.isEmpty ? "tool" : prompt.toolName) wants permission").fontWeight(.semibold)
                         if !prompt.summary.isEmpty { Text(verbatim: prompt.summary).font(.body.monospaced()).lineLimit(6).textSelection(.enabled) }
                         if !["", "null", "{}", "[]"].contains(prompt.rawInputJson.trimmingCharacters(in: .whitespacesAndNewlines)) {
                             DisclosureGroup("input") {
@@ -92,35 +102,35 @@ struct InteractionDock: View {
                             }
                         }
                         let buttons = ForEach(Array(prompt.options.enumerated()), id: \.element.optionID) { index, option in
-                            Button((option.label.isEmpty ? "choose" : option.label) + (index < 4 ? " ⌘\(index + 1)" : "")) { respond(.permissionOptionID(option.optionID)) }
+                            Button(option.label + (index < 4 ? " ⌘\(index + 1)" : "")) { respond(.permissionOptionID(option.optionID)) }
                         }
-                        ViewThatFits(in: .horizontal) { HStack { buttons }; VStack(alignment: .leading) { buttons } }
+                        ViewThatFits(in: .horizontal) { HStack { buttons }; VStack(alignment: .leading) { buttons } }.disabled(disabled)
                     case .question(let prompt):
                         ScrollView {
                             VStack(alignment: .leading, spacing: 8) {
                                 if !prompt.message.isEmpty { Text(verbatim: prompt.message).fontWeight(.semibold) }
                                 ForEach(prompt.items, id: \.id) { item in
-                                    QuestionField(item: item, draft: Binding(get: { model.questionDrafts[key]?[item.id] ?? .init() },
-                                        set: { model.questionDrafts[key, default: [:]][item.id] = $0 }))
+                                    QuestionField(item: item, draft: Binding(get: { model.answers[key]?.questions[item.id] ?? .init() },
+                                        set: { model.answers[key, default: .init()].questions[item.id] = $0 })).disabled(disabled)
                                 }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }.frame(maxHeight: 260)
                         HStack {
                             Button("answer ⌘↩") { respond(model.primaryAnswer) }.disabled(model.primaryAnswer == nil)
                             Button("dismiss") { respond(.cancel(true)) }
-                        }
+                        }.disabled(disabled)
                     case .planExit:
                         HStack {
                             Text("plan ready for review")
-                            Button("approve ⌘↩") { respond(.approvePlan(true)) }
-                            Button("keep planning") { respond(.approvePlan(false)) }
+                            Button("approve ⌘↩") { respond(.approvePlan(true)) }.disabled(disabled)
+                            Button("keep planning") { respond(.approvePlan(false)) }.disabled(disabled)
                         }
                     case nil: EmptyView()
                     }
                     if model.store?.hosts[session.hostID]?.online != true { Text("\(session.hostID) is offline.").font(.caption) }
-                    if let error = model.answerFailures[key] { Text(verbatim: error.message).foregroundStyle(.red).textSelection(.enabled) }
+                    if case .failed(let error) = model.answers[key]?.status { Text(verbatim: error).foregroundStyle(.red).textSelection(.enabled) }
                 }
-                .disabled(model.answerableCard == nil).controlSize(.small).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                .controlSize(.small).padding(10).frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .leading) { if case .permission = card.kind { Rectangle().fill(.orange).frame(width: 2.5) } }
                 .id(key)
             }
@@ -141,19 +151,19 @@ private struct QuestionField: View {
             if item.prompt != item.header { Text(verbatim: item.prompt) }
             if item.multiSelect {
                 ForEach(item.options, id: \.value) { option in
-                    Toggle(option.label, isOn: $draft.selected[contains: option.value]).toggleStyle(.checkbox).help(option.description_p)
+                    Toggle(option.label, isOn: $draft.selected[contains: .option(option.value)]).toggleStyle(.checkbox).help(option.description_p)
                 }
             } else if !item.options.isEmpty {
-                Picker("answer", selection: Binding<String?>(get: { draft.selected.first }, set: { option in
+                Picker("answer", selection: Binding<QuestionDraftValue.Choice?>(get: { draft.selected.first }, set: { option in
                     draft.selected = option.map { [$0] } ?? []
-                    if option != nil { draft.text = "" }
+                    if case .option = option { draft.text = "" }
                 })) {
-                    ForEach(item.options, id: \.value) { Text(verbatim: $0.label).tag(Optional($0.value)).help($0.description_p) }
-                    if item.allowOther { Text("other").tag(String?.none) }
+                    ForEach(item.options, id: \.value) { Text(verbatim: $0.label).tag(QuestionDraftValue.Choice.option($0.value)).help($0.description_p) }
+                    if item.allowOther { Text("other").tag(QuestionDraftValue.Choice.other) }
                 }.pickerStyle(.radioGroup).labelsHidden()
             }
             if item.allowOther || item.options.isEmpty {
-                let text = Binding(get: { draft.text }, set: { draft.text = $0; if !item.multiSelect { draft.selected.removeAll() } })
+                let text = Binding(get: { draft.text }, set: { draft.text = $0; if !item.multiSelect { draft.selected = [.other] } })
                 let label = item.options.isEmpty ? "answer" : "other answer"
                 if item.secret { SecureField(label, text: text) } else { TextField(label, text: text, axis: .vertical).lineLimit(1...4) }
             }

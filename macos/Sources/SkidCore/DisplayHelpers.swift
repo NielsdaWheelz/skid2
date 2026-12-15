@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 public struct MarkdownBlock: Equatable, Sendable {
     public enum Kind: Equatable, Sendable { case heading(Int), paragraph, listItem(String), quote, code }
@@ -84,61 +85,90 @@ public extension Skid_V1_SessionExitedEvent {
     var displayLabel: String { ok ? "ended" : (reason.isEmpty ? "failed" : "failed · \(reason)") }
 }
 
+public enum SearchSegment: Hashable, Sendable {
+    public enum StepPart: Sendable { case label, input, output }
+    case body, attachments, block(Int), thought(Int), step(Int64, StepPart)
+}
+
 public struct SearchMatch: Equatable, Sendable {
     public let itemID: Int64
-    public let stepID: Int64?
-    public let segmentKey: String
-    public let occurrence: Int
+    public let segment: SearchSegment
+    public let range: NSRange
 
     public var workRowID: String? {
-        if let stepID { return "s\(stepID)" }
-        return segmentKey.hasPrefix("t") ? "t\(itemID).\(segmentKey.dropFirst())" : nil
+        switch segment {
+        case .thought(let index): "t\(itemID).\(index)"
+        case .step(let id, _): "s\(id)"
+        default: nil
+        }
     }
 }
 
-@concurrent public func findMatches(in items: [FeedItem], query: String) async -> [SearchMatch] {
-    guard !query.isEmpty else { return [] }
+public struct SearchResults: Sendable {
+    public let query: String
+    public let matches: [SearchMatch]
+    // One styled copy per matching segment, shared across every next/previous command.
+    fileprivate let highlights: [Int64: [SearchSegment: AttributedString]]
+
+    public func highlights(for itemID: Int64, active: SearchMatch?) -> [SearchSegment: AttributedString] {
+        guard var segments = highlights[itemID] else { return [:] }
+        if let active, active.itemID == itemID, let text = segments[active.segment],
+           let range = Range(active.range, in: text) {
+            segments[active.segment]?[range].backgroundColor = Color.accentColor.opacity(0.35)
+        }
+        return segments
+    }
+}
+
+@concurrent public func findMatches(in items: [FeedItem], query: String) async -> SearchResults {
     var matches: [SearchMatch] = []
+    var highlights: [Int64: [SearchSegment: AttributedString]] = [:]
+    let key = NSAttributedString.Key(AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.name)
+    let color = Color.accentColor.opacity(0.16)
     for item in items {
-        if Task.isCancelled { return [] }
-        func collect(_ text: String, key: String = "body", stepID: Int64? = nil) {
-            var start = text.startIndex
-            var occurrence = 0
-            while start < text.endIndex,
-                  let hit = text.range(of: query, options: .caseInsensitive, range: start..<text.endIndex), !hit.isEmpty {
-                matches.append(.init(itemID: item.id, stepID: stepID, segmentKey: key, occurrence: occurrence))
-                start = hit.upperBound
-                occurrence += 1
+        if Task.isCancelled || query.isEmpty { break }
+        func collect(_ source: AttributedString, _ segment: SearchSegment = .body) {
+            let text = String(source.characters) as NSString
+            let first = matches.count
+            var start = 0
+            while start < text.length {
+                let hit = text.range(of: query, options: .caseInsensitive, range: NSRange(location: start, length: text.length - start))
+                guard hit.location != NSNotFound, hit.length > 0 else { break }
+                matches.append(.init(itemID: item.id, segment: segment, range: hit))
+                start = NSMaxRange(hit)
             }
+            guard matches.count > first else { return }
+            let result = NSMutableAttributedString(attributedString: NSAttributedString(source))
+            result.beginEditing()
+            for hit in matches[first...] { result.addAttribute(key, value: color, range: hit.range) }
+            result.endEditing()
+            highlights[item.id, default: [:]][segment] = AttributedString(result)
         }
         func collectMarkdown(_ text: String) {
             for (index, block) in parseMarkdownBlocks(text).enumerated() {
-                collect(String(block.rendered.characters), key: "b\(index)")
+                collect(block.rendered, .block(index))
             }
         }
         switch item.content {
         case .message(let message):
             if message.role == .assistant { collectMarkdown(message.text) }
-            else { collect(message.text) }
-            collect(message.attachmentLabel, key: "att")
+            else { collect(AttributedString(message.text)) }
+            collect(AttributedString(message.attachmentLabel), .attachments)
         case .plan(let markdown, _): collectMarkdown(markdown)
         case .work(let run):
-            for (index, thought) in run.thoughts.enumerated() {
-                collect(thought, key: "t\(index)")
-            }
+            for (index, thought) in run.thoughts.enumerated() { collect(AttributedString(thought), .thought(index)) }
             for step in run.steps {
-                let key = "s\(step.id)"
-                collect(step.displayLabel, key: key + ".label", stepID: step.id)
-                collect(step.inputJSON, key: key + ".in", stepID: step.id)
-                collect(step.outputJSON, key: key + ".out", stepID: step.id)
+                collect(AttributedString(step.displayLabel), .step(step.id, .label))
+                collect(AttributedString(step.inputJSON), .step(step.id, .input))
+                collect(AttributedString(step.outputJSON), .step(step.id, .output))
             }
-        case .childReport(let ref): collect(ref.displayLabel)
-        case .receipt(let text), .error(let text): collect(text)
-        case .exit(let exit): collect(exit.displayLabel)
+        case .childReport(let ref): collect(AttributedString(ref.displayLabel))
+        case .receipt(let text), .error(let text): collect(AttributedString(text))
+        case .exit(let exit): collect(AttributedString(exit.displayLabel))
         case .turnFooter: break
         }
     }
-    return matches
+    return SearchResults(query: query, matches: matches, highlights: highlights)
 }
 
 public enum QuotaTone: Equatable, Sendable { case neutral, low, empty }
@@ -150,6 +180,8 @@ public extension Skid_V1_QuotaMeter {
         return share
     }
 
+    private func roundsToZero(_ percent: Double) -> Bool { percent < 0.05 }
+
     var value: String {
         guard let percent else {
             if case .disabled = balance.kind { return "off" }
@@ -157,12 +189,12 @@ public extension Skid_V1_QuotaMeter {
         }
         let format = FloatingPointFormatStyle<Double>.number.locale(Locale(identifier: "en_US_POSIX"))
             .precision(.fractionLength(0...1)).rounded(rule: .toNearestOrAwayFromZero)
-        return percent < 0.05 ? "0%" : percent.formatted(format) + "%"
+        return roundsToZero(percent) ? "0%" : percent.formatted(format) + "%"
     }
 
     var tone: QuotaTone {
         guard let percent, percent <= 25 else { return .neutral }
-        return percent < 0.05 ? .empty : .low
+        return roundsToZero(percent) ? .empty : .low
     }
 }
 

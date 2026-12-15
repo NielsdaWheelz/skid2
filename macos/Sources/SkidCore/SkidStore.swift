@@ -26,25 +26,30 @@ public struct SkidNotice: Sendable, Equatable {
     public private(set) var hosts: [String: Skid_V1_HostInfo] = [:]
     public private(set) var sessions: [String: Skid_V1_Session] = [:]
     public private(set) var quotas: [Skid_V1_ProfileQuota] = []
-    public private(set) var latestSeq: Int64 = 0
+    @ObservationIgnored private var latestSeq: Int64 = 0
     public private(set) var selectedSessionID: String?
     public private(set) var selectedInitialReadSeq: Int64?
     public private(set) var eventsVersion: UInt64 = 0
-    public private(set) var selectedEvents: [Skid_V1_SessionEvent] = [] {
-        didSet {
-            selectedFeedItems = buildFeedItems(orderedEvents: selectedEvents)
-            eventsVersion &+= 1
-        }
+    public private(set) var selectedEvents: [Skid_V1_SessionEvent] = []
+    private var feed = buildFeed(orderedEvents: [])
+    public var selectedFeedItems: [FeedItem] { feed.items }
+    public var openTurn: Skid_V1_SessionEvent? {
+        guard hasCompleteHistory, let turn = feed.openTurn, turn.incarnation == sessions[turn.sessionID]?.incarnation else { return nil }
+        return turn
     }
-    public private(set) var selectedFeedItems: [FeedItem] = []
     public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
-    public private(set) var isLoadingHistory = false
-    public var isForeground = true {
+    private enum History { case incomplete, loading(Task<Void, Never>), complete }
+    private var history = History.incomplete
+    public var isLoadingHistory: Bool { if case .loading = history { true } else { false } }
+    private var hasCompleteHistory: Bool { if case .complete = history { true } else { false } }
+
+    @ObservationIgnored public var isForeground = false {
         didSet {
-            if isForeground && !oldValue {
+            guard isForeground != oldValue else { return }
+            if isForeground {
                 captureUnreadBoundary()
                 markReadIfNeeded()
-            }
+            } else { cancelMarkRead() }
         }
     }
 
@@ -53,11 +58,8 @@ public struct SkidNotice: Sendable, Equatable {
     @ObservationIgnored private let pageSize: UInt32
     @ObservationIgnored private let endedLimit: UInt32
     @ObservationIgnored private let reconnectDelay: Duration
-    @ObservationIgnored private var historyTask: Task<Void, Never>?
     @ObservationIgnored private var markReadTask: Task<Void, Never>?
-    @ObservationIgnored private var selectionGen: UInt64 = 0
-    @ObservationIgnored private var oldestLoadedComplete = false
-    @ObservationIgnored private var lastMarkReadSent: (String, Int64)?
+    @ObservationIgnored private(set) var lastMarkReadSent: Int64 = 0
 
     public init(client: SkidClient, pageSize: UInt32 = 500, endedLimit: UInt32 = 50, reconnectDelay: Duration = .milliseconds(500)) {
         self.client = client
@@ -67,12 +69,12 @@ public struct SkidNotice: Sendable, Equatable {
     }
 
     public var orderedPartials: [(role: Skid_V1_MessageRole, text: String)] {
-        let priority: [Skid_V1_MessageRole: Int] = [.thought: 0, .assistant: 1]
-        func order(_ role: Skid_V1_MessageRole) -> (Int, Int) { (priority[role] ?? 2, role.rawValue) }
-        return selectedPartials.filter { !$0.value.isEmpty }
-            .sorted { order($0.key) < order($1.key) }
-            .map { ($0.key, $0.value) }
+        [.thought, .assistant].compactMap { role in
+            selectedPartials[role].map { (role, $0) }
+        }
     }
+
+    public var sortedHosts: [Skid_V1_HostInfo] { hosts.values.sorted { $0.hostID < $1.hostID } }
 
     public var waitingCount: Int { sessions.values.count { $0.phase == .awaitingInteraction } }
 
@@ -84,12 +86,8 @@ public struct SkidNotice: Sendable, Equatable {
         }
     }
 
-    public func parent(of id: String) -> Skid_V1_Session? {
-        sessions[id].flatMap { sessions[$0.parentID] }
-    }
-
     public func children(of id: String) -> [Skid_V1_Session] {
-        sessions.values.filter { !$0.parentID.isEmpty && $0.parentID == id }.sorted {
+        sessions.values.filter { $0.parentID == id }.sorted {
             ($0.createdAtUnixMs, $0.sessionID) < ($1.createdAtUnixMs, $1.sessionID)
         }
     }
@@ -103,16 +101,14 @@ public struct SkidNotice: Sendable, Equatable {
     }
 
     public func acceptStarted(_ session: Skid_V1_Session) {
-        guard sessions[session.sessionID] == nil else { return }
+        if let current = sessions[session.sessionID],
+           current.phase != .starting || current.incarnation != session.incarnation { return }
         sessions[session.sessionID] = session
-        onSessionsChanged?(sessions)
     }
 
     public func run() async {
         defer {
-            historyTask?.cancel()
-            markReadTask?.cancel()
-            selectedPartials.removeAll()
+            if case .loading(let task) = history { task.cancel(); history = .incomplete }
         }
         var request = Skid_V1_SubscribeEventsRequest()
         request.snapshot.includeEnded = true
@@ -128,15 +124,14 @@ public struct SkidNotice: Sendable, Equatable {
                     case .snapshot(let snap):
                         backoff = reconnectDelay
                         connection = .connected
-                        selectedPartials.removeAll()
-                        lastMarkReadSent = nil
-                        hosts = Dictionary(uniqueKeysWithValues: snap.hosts.map { ($0.hostID, $0) })
-                        sessions = Dictionary(uniqueKeysWithValues: snap.sessions.map { ($0.sessionID, $0) })
+                        hosts = Dictionary(snap.hosts.map { ($0.hostID, $0) }, uniquingKeysWith: { _, new in new })
+                        sessions = Dictionary(snap.sessions.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, new in new })
                         quotas = snap.quotas.sorted { $0.profileKey < $1.profileKey }
                         latestSeq = max(latestSeq, snap.latestSeq)
                         if let id = selectedSessionID {
                             if sessions[id] != nil {
-                                startHistoryLoad(id: id, forwardOnly: oldestLoadedComplete && !selectedEvents.isEmpty)
+                                if selectedInitialReadSeq == nil { captureUnreadBoundary() }
+                                startHistoryLoad(id: id)
                             } else {
                                 selectSession(nil)
                             }
@@ -149,10 +144,7 @@ public struct SkidNotice: Sendable, Equatable {
                         quotas.sort { $0.profileKey < $1.profileKey }
                     case .sessionUpsert(let session):
                         sessions[session.sessionID] = session
-                        if session.sessionID == selectedSessionID {
-                            if session.isTerminal { selectedPartials.removeAll() }
-                            if session.unread { markReadIfNeeded() }
-                        }
+                        if session.sessionID == selectedSessionID { markReadIfNeeded() }
                         onSessionsChanged?(sessions)
                     case .readUpdated(let read):
                         if var session = sessions[read.sessionID] {
@@ -169,8 +161,9 @@ public struct SkidNotice: Sendable, Equatable {
                     }
                 }
             } catch { reason = error.localizedDescription }
-            if Task.isCancelled { break }
             selectedPartials.removeAll()
+            cancelMarkRead()
+            if Task.isCancelled { break }
             connection = .reconnecting(reason)
             if !immediateReconnect { await waitForRetry(&backoff) }
         }
@@ -182,7 +175,6 @@ public struct SkidNotice: Sendable, Equatable {
             if selected { selectedPartials[message.role, default: ""] += message.text }
             return
         }
-        guard event.seq > 0 else { return }
         latestSeq = max(latestSeq, event.seq)
         if selected {
             switch event.payload {
@@ -208,54 +200,45 @@ public struct SkidNotice: Sendable, Equatable {
     public func selectSession(_ id: String?) {
         guard selectedSessionID != id else { return }
         selectedSessionID = id
-        selectedInitialReadSeq = nil
         captureUnreadBoundary()
-        selectionGen &+= 1
-        historyTask?.cancel()
-        markReadTask?.cancel()
+        if case .loading(let task) = history { task.cancel() }
+        history = .incomplete
+        cancelMarkRead()
         selectedEvents = []
+        feed = buildFeed(orderedEvents: [])
         selectedPartials = [:]
-        oldestLoadedComplete = false
-        isLoadingHistory = false
-        lastMarkReadSent = nil
-        if let id { startHistoryLoad(id: id, forwardOnly: false) }
+        if let id, connection == .connected { startHistoryLoad(id: id) }
     }
 
-    private func startHistoryLoad(id: String, forwardOnly: Bool) {
-        selectionGen &+= 1
-        let gen = selectionGen
-        historyTask?.cancel()
-        isLoadingHistory = true
-        // Pin the cursor before live events can append beyond the gap.
+    private func startHistoryLoad(id: String) {
+        // Only a complete previous load gives us a gap-free forward cursor.
+        let forwardOnly = hasCompleteHistory
+        if case .loading(let task) = history { task.cancel() }
         var cursor = forwardOnly ? selectedEvents.last?.seq ?? 0 : Int64.max
-        oldestLoadedComplete = false
-        historyTask = Task {
-            defer { if selectionGen == gen { isLoadingHistory = false } }
+        history = .loading(Task {
             var retryWait = reconnectDelay
-            while !Task.isCancelled && selectionGen == gen {
+            while !Task.isCancelled {
                 do {
                     let page = try await client.getEvents(.with {
                         $0.sessionID = id
                         $0.limit = pageSize
                         if forwardOnly { $0.afterSeq = cursor } else { $0.beforeSeq = cursor }
                     })
-                    guard !Task.isCancelled, selectionGen == gen else { return }
+                    guard !Task.isCancelled else { return }
                     retryWait = reconnectDelay
                     mergeSelectedEvents(page.events)
-                    markReadIfNeeded()
-                    let next = forwardOnly ? page.events.last?.seq : page.events.first?.seq
-                    guard page.hasMore_p, let next, forwardOnly ? next > cursor : next < cursor else {
-                        oldestLoadedComplete = true
+                    guard page.hasMore_p, let next = (forwardOnly ? page.events.last?.seq : page.events.first?.seq) else {
+                        history = .complete
+                        markReadIfNeeded()
                         return
                     }
                     cursor = next
-                } catch SkidError.refusal { return }
-                catch {
-                    guard !Task.isCancelled, selectionGen == gen else { return }
-                    await waitForRetry(&retryWait)
-                }
+                } catch SkidError.refusal {
+                    if !Task.isCancelled { history = .incomplete }
+                    return
+                } catch { await waitForRetry(&retryWait) }
             }
-        }
+        })
     }
 
     private func waitForRetry(_ delay: inout Duration) async {
@@ -269,30 +252,43 @@ public struct SkidNotice: Sendable, Equatable {
         // A hub page contains every durable event for this session between its two cursors.
         let lower = selectedEvents.lastIndex { $0.seq < first.seq }.map { $0 + 1 } ?? 0
         let upper = selectedEvents[lower...].firstIndex { $0.seq > last.seq } ?? selectedEvents.endIndex
+        let old = selectedEvents[lower..<upper]
+        guard !old.elementsEqual(page) else { return }
+        let changed = !old.lazy.filter(\.affectsFeed).elementsEqual(page.lazy.filter(\.affectsFeed))
         selectedEvents.replaceSubrange(lower..<upper, with: page)
-    }
-
-    private func captureUnreadBoundary() {
-        if let id = selectedSessionID, let s = sessions[id], s.unread, s.readSeq > 0 {
-            selectedInitialReadSeq = s.readSeq
+        if changed {
+            feed = buildFeed(orderedEvents: selectedEvents)
+            eventsVersion &+= 1
         }
     }
 
+    private func captureUnreadBoundary() {
+        selectedInitialReadSeq = selectedSessionID.flatMap { sessions[$0] }.flatMap {
+            $0.unread && $0.readSeq > 0 ? $0.readSeq : nil
+        }
+    }
+
+    private func cancelMarkRead() {
+        markReadTask?.cancel()
+        lastMarkReadSent = 0
+    }
+
     private func markReadIfNeeded() {
-        guard isForeground, let id = selectedSessionID, let s = sessions[id], s.unread else { return }
+        guard isForeground, connection == .connected, hasCompleteHistory,
+              let id = selectedSessionID, let s = sessions[id], s.unread else { return }
         let target = max(latestSeq, selectedEvents.last?.seq ?? 0)
-        guard target > s.readSeq else { return }
-        if let last = lastMarkReadSent, last.0 == id && last.1 >= target { return }
-        lastMarkReadSent = (id, target)
+        guard target > max(s.readSeq, lastMarkReadSent) else { return }
+        lastMarkReadSent = target
         markReadTask?.cancel()
         markReadTask = Task {
             do {
+                try Task.checkCancellation()
                 _ = try await client.markRead(.with {
                     $0.sessionID = id
                     $0.throughSeq = target
                 })
             } catch {
-                if !Task.isCancelled, let last = lastMarkReadSent, last == (id, target) { lastMarkReadSent = nil }
+                if !Task.isCancelled { lastMarkReadSent = 0 }
             }
         }
     }

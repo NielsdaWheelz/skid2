@@ -905,8 +905,7 @@ sys.stdin.read()
 	if e := next(); e.GetNativeIdBound().GetNativeId() != "thread" || e.WorkerSeq != 1 {
 		t.Fatal(e)
 	}
-	var refusal *RefusalError
-	if err := h.Cancel(ctx, ""); !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+	if err := h.Cancel(ctx, ""); err != nil {
 		t.Fatalf("idle cancel = %v", err)
 	}
 	if _, err := h.SendTurn(ctx, TurnInput{Model: "invalid", Effort: "low"}); err == nil {
@@ -941,7 +940,7 @@ sys.stdin.read()
 	}
 	for _, m := range []TurnInput{{Model: "invalid"}, {Effort: "low"}} {
 		_, err := h.SendTurn(ctx, m)
-		if !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+		if refusal, ok := errors.AsType[*RefusalError](err); !ok || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
 			t.Fatalf("active switch = %v", err)
 		}
 	}
