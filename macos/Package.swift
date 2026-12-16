@@ -16,7 +16,7 @@ let package = Package(
     dependencies: [.package(url: "https://github.com/apple/swift-protobuf.git", exact: "1.43.0")],
     targets: [
         .target(name: "SkidCore", dependencies: [.product(name: "SwiftProtobuf", package: "swift-protobuf")]),
-        .executableTarget(name: "SkidApp", dependencies: ["SkidCore"]),
+        .executableTarget(name: "SkidApp", dependencies: ["SkidCore"], resources: [.copy("Fonts")]),
         .testTarget(name: "SkidCoreTests", dependencies: ["SkidCore"], swiftSettings: testSettings),
     ]
 )

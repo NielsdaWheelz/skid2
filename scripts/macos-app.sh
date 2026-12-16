@@ -45,13 +45,15 @@ swift build --package-path macos -c "$config" --product SkidApp --only-use-versi
 bin_dir=$(swift build --package-path macos -c "$config" --show-bin-path --only-use-versions-from-resolved-file)
 app=macos/.build/Skid.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin_dir/SkidApp" "$app/Contents/MacOS/SkidApp"
+cp -R macos/Sources/SkidApp/Fonts "$app/Contents/Resources/Fonts"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>ATSApplicationFontsPath</key><string>Fonts</string>
     <key>CFBundleIdentifier</key><string>com.skid2.app</string>
     <key>CFBundleName</key><string>Skid</string>
     <key>CFBundleExecutable</key><string>SkidApp</string>
