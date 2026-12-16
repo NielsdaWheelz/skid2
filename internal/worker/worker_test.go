@@ -217,7 +217,7 @@ func TestReadQuotaCommand(t *testing.T) {
 		return r
 	}
 	var probe context.Context
-	q := &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CODEX, State: pb.QuotaState_QUOTA_STATE_READY, ManageUrl: "https://example.org/usage"}
+	q := &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CODEX, RemainingPercent: new(0.0)}
 	var err error
 	w.quota = func(ctx context.Context, p driver.Profile) (*pb.ProfileQuota, error) {
 		probe = ctx
@@ -229,7 +229,7 @@ func TestReadQuotaCommand(t *testing.T) {
 	if r := read("test"); r.ErrorCode != 0 || !proto.Equal(r.GetQuota(), q) || probe.Err() != context.Canceled {
 		t.Fatal(r)
 	}
-	q.State = pb.QuotaState_QUOTA_STATE_UNAVAILABLE
+	q.RemainingPercent = nil
 	err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, Message: "signed out"}
 	if r := read("test"); r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED || r.ErrorMessage != err.Error() || !proto.Equal(r.GetQuota(), q) {
 		t.Fatal(r)
@@ -689,6 +689,36 @@ func TestWorkerCWD(t *testing.T) {
 	}
 }
 
+func TestReadDiffFilesOnly(t *testing.T) {
+	dir := t.TempDir()
+	// Only the repository metadata and porcelain commands are allowed.
+	const git = `#!/bin/sh
+cd "$3" || exit 1
+shift 3
+case "$*" in
+  "rev-parse --is-inside-work-tree") echo true ;;
+  "rev-parse --show-toplevel") pwd ;;
+  "branch --show-current") echo main ;;
+  "status --porcelain=v1 -z") cat status ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(git), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	for _, n := range []int{1, 2001} {
+		if err := os.WriteFile(filepath.Join(dir, "status"), []byte(strings.Repeat(" M file\x00", n)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d, err := readDiff(t.Context(), dir, "", true)
+		if err != nil || d.Branch != "main" || len(d.Files) != min(n, 2000) || d.Files[0].Path != "file" ||
+			d.Truncated != (n > 2000) || d.UnifiedDiff != "" {
+			t.Fatalf("files=%d, truncated=%v, error=%v", len(d.GetFiles()), d.GetTruncated(), err)
+		}
+	}
+}
+
 func TestDiffAndWorktree(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("LC_ALL", "C")
@@ -712,7 +742,7 @@ func TestDiffAndWorktree(t *testing.T) {
 	}
 	diff := func(path string) *pb.DiffPayload {
 		t.Helper()
-		d, err := readDiff(ctx, sub, path)
+		d, err := readDiff(ctx, sub, path, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -766,7 +796,7 @@ func TestDiffAndWorktree(t *testing.T) {
 		t.Fatal(d)
 	}
 	for _, path := range []string{"../escape", "/absolute", "a\x00b"} {
-		if _, err := readDiff(ctx, sub, path); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+		if _, err := readDiff(ctx, sub, path, false); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
 			t.Fatalf("path %q: %v", path, err)
 		}
 	}
@@ -785,7 +815,7 @@ func TestDiffAndWorktree(t *testing.T) {
 	if err := os.Remove(sub); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readDiff(ctx, sub, ""); !errors.Is(err, os.ErrNotExist) {
+	if _, err := readDiff(ctx, sub, "", false); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("deleted cwd: %v", err)
 	}
 }

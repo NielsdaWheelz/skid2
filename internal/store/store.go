@@ -14,7 +14,6 @@ import (
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -71,6 +70,8 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	memory := base == ":memory:" || base == "file::memory:" || params.Get("mode") == "memory"
+	params.Del("_journal_mode")
+	params.Del("_pragma")
 	params.Add("_pragma", "foreign_keys(1)")
 	params.Add("_pragma", "busy_timeout(5000)")
 	params.Set("_txlock", "immediate")
@@ -82,16 +83,90 @@ func Open(path string) (*Store, error) {
 	if memory {
 		db.SetMaxOpenConns(1)
 	}
-	if _, err = db.Exec(schema); err != nil {
+	if err = initialize(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return &Store{db: db}, nil
 }
 
+// Identify the database before even changing its journal mode.
+func initialize(db *sql.DB) error {
+	var version, tables, known, views int
+	err := db.QueryRow(`SELECT (SELECT user_version FROM pragma_user_version),
+		count(*) FILTER (WHERE type='table'),
+		count(*) FILTER (WHERE type='table' AND name IN ('sessions','events','pending_interactions','pending_reports')),
+		count(*) FILTER (WHERE type='view' AND name='session_snapshots')
+		FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'`).Scan(&version, &tables, &known, &views)
+	if err != nil {
+		return err
+	}
+	if version < 0 || version > 1 || (version == 1 && views == 0) || ((version != 0 || tables != 0) && known != 4) {
+		return errors.New("incompatible skid database")
+	}
+	if tables != 0 {
+		columns := "e.item_id"
+		if version == 1 {
+			columns = "s.active_turn_started_ms,s.attention_seq,s.context_used,s.context_size"
+			if _, err := db.Exec("SELECT id,host_id,lifecycle,created_at_ms,snapshot FROM session_snapshots LIMIT 0"); err != nil {
+				return err
+			}
+		}
+		if _, err := db.Exec(`SELECT s.id,s.parent_id,s.host_id,s.provider,s.profile_key,s.native_id,s.cwd,s.worktree_path,
+			s.lifecycle,s.active_turn,s.auto_title,s.manual_title,s.model,s.effort,s.read_seq,s.end_reason,s.created_at_ms,s.updated_at_ms,
+			e.seq,e.session_id,e.worker_seq,e.turn_id,e.kind,e.event_json,e.ts_ms,
+			i.session_id,i.provider_request_id,i.is_blocking,i.payload_json,i.created_at_ms,p.id,p.to_session_id,p.body_text,` + columns + `
+			FROM sessions s, events e, pending_interactions i, pending_reports p LIMIT 0`); err != nil {
+			return err
+		}
+	}
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 1 {
+		return err
+	}
+	tx, err := db.Begin() // _txlock=immediate
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if tables != 0 {
+		if _, err := tx.Exec(upgradeV0); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// A terminal row's latest exit ends its final incarnation. Only the preceding exit fences its usage.
+const usageWindow = ` FROM events WHERE session_id=sessions.id AND kind='usage_updated'
+	AND seq > CASE WHEN lifecycle IN ('ended','failed') THEN coalesce((SELECT seq FROM events
+		WHERE session_id=sessions.id AND kind='session_exited' ORDER BY seq DESC LIMIT 1 OFFSET 1),0)
+		ELSE ` + incarnation + ` END ORDER BY seq DESC LIMIT 1`
+
+const upgradeV0 = `
+ALTER TABLE sessions ADD COLUMN active_turn_started_ms INTEGER NOT NULL DEFAULT 0 CHECK(active_turn_started_ms >= 0);
+ALTER TABLE sessions ADD COLUMN attention_seq INTEGER NOT NULL DEFAULT 0 CHECK(attention_seq >= 0);
+ALTER TABLE sessions ADD COLUMN context_used INTEGER NOT NULL DEFAULT 0 CHECK(context_used >= 0);
+ALTER TABLE sessions ADD COLUMN context_size INTEGER NOT NULL DEFAULT 0 CHECK(context_size >= 0);
+ALTER TABLE events DROP COLUMN item_id;
+UPDATE sessions SET
+	attention_seq = coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id AND
+		(kind IN ('interaction_opened','error','session_exited') OR
+		(kind='message' AND event_json->>'$.message.role' IN ('MESSAGE_ROLE_ASSISTANT','MESSAGE_ROLE_CHILD_REPORT')))),0),
+	context_used = max(0,coalesce((SELECT CAST(event_json->>'$.usageUpdated.contextUsed' AS INTEGER)` + usageWindow + `),0)),
+	context_size = max(0,coalesce((SELECT CAST(event_json->>'$.usageUpdated.contextSize' AS INTEGER)` + usageWindow + `),0));
+UPDATE sessions SET active_turn_started_ms = max(0,coalesce((SELECT ts_ms FROM events
+	WHERE session_id=sessions.id AND kind='turn_lifecycle' AND turn_id=sessions.active_turn
+	AND seq > ` + incarnation + ` AND event_json->>'$.turnLifecycle.started'
+	ORDER BY seq DESC LIMIT 1),0)) WHERE active_turn != '';
+DROP TRIGGER IF EXISTS apply_worker_metadata;
+DROP VIEW IF EXISTS session_snapshots;`
+
 func (s *Store) Close() error { return s.db.Close() }
 
-type reader struct {
+type Reader struct {
 	ctx context.Context
 	q   interface {
 		ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -100,9 +175,18 @@ type reader struct {
 	}
 }
 
-type Tx struct{ reader }
+type Tx struct{ Reader }
 
-func (s *Store) Read(ctx context.Context) reader { return reader{ctx, s.db} }
+func (s *Store) Read(ctx context.Context) Reader { return Reader{ctx, s.db} }
+
+func (s *Store) ReadTx(ctx context.Context, fn func(Reader) error) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn(Reader{ctx, tx})
+}
 
 // WriteTx holds the writer lock through fanout. A callback may read committed data,
 // but must not start another write. Return any operation error to roll back the unit.
@@ -114,7 +198,7 @@ func (s *Store) WriteTx(ctx context.Context, fn func(*Tx) (func(), error)) error
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	after, err := fn(&Tx{reader{ctx, tx}})
+	after, err := fn(&Tx{Reader{ctx, tx}})
 	if err != nil {
 		return err
 	}
@@ -132,7 +216,7 @@ func value[T any](row scanner) (T, error) {
 	return v, normalize(err)
 }
 
-func list[T any](r reader, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
+func list[T any](r Reader, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
 	rows, err := r.q.QueryContext(r.ctx, query, args...)
 	if err != nil {
 		return nil, normalize(err)
@@ -154,6 +238,21 @@ func (t *Tx) exec(query string, args ...any) error {
 	return normalize(err)
 }
 
+// Savepoint isolates a fenced event. Every other error aborts the enclosing write.
+func (t *Tx) Savepoint(fn func() error) (fenced bool, err error) {
+	if err := t.exec("SAVEPOINT sp"); err != nil {
+		return false, err
+	}
+	switch err := fn(); err {
+	case nil:
+		return false, t.exec("RELEASE SAVEPOINT sp")
+	case ErrNotFound, ErrInvalidState, ErrConflict:
+		return true, t.exec("ROLLBACK TO SAVEPOINT sp; RELEASE SAVEPOINT sp")
+	default:
+		return false, err
+	}
+}
+
 func (t *Tx) change(query string, args ...any) error {
 	_, err := value[int](t.q.QueryRowContext(t.ctx, query+" RETURNING 1", args...))
 	if err == ErrNotFound {
@@ -169,25 +268,20 @@ const tree = `WITH RECURSIVE tree(id) AS (
 	SELECT s.id FROM sessions s JOIN tree ON s.parent_id=tree.id) `
 const now = "CAST(round(unixepoch('subsec')*1000) AS INTEGER)"
 
-// A JSON column containing a protobuf message, including its oneof fields.
-func decode[P any, M interface {
-	*P
-	proto.Message
-}](row scanner) (M, error) {
+func decodeSession(row scanner) (*pb.Session, error) {
 	b, err := value[[]byte](row)
 	if err != nil {
 		return nil, err
 	}
-	out := M(new(P))
+	out := new(pb.Session)
 	return out, protojson.Unmarshal(b, out)
 }
 
-// Both sessions and the original snapshot view expose the conversation as id.
 const incarnation = `coalesce((SELECT max(seq) FROM events WHERE session_id=id AND kind='session_exited'),0)`
-const sessionSelect = "SELECT json_set(snapshot,'$.incarnation'," + incarnation + ") FROM session_snapshots WHERE "
+const sessionSelect = "SELECT snapshot FROM session_snapshots WHERE "
 
-func (r reader) GetSession(id string) (*pb.Session, error) {
-	return decode[pb.Session](r.q.QueryRowContext(r.ctx, sessionSelect+"id=?", id))
+func (r Reader) GetSession(id string) (*pb.Session, error) {
+	return decodeSession(r.q.QueryRowContext(r.ctx, sessionSelect+"id=?", id))
 }
 
 func OpenOnly(s *pb.Session, err error) (*pb.Session, error) {
@@ -200,18 +294,18 @@ func OpenOnly(s *pb.Session, err error) (*pb.Session, error) {
 	return s, err
 }
 
-func (r reader) ListSessions(includeEnded bool, endedLimit int) ([]*pb.Session, error) {
-	return list(r, decode[pb.Session], sessionSelect+live+` OR (? AND id IN (
+func (r Reader) ListSessions(includeEnded bool, endedLimit int) ([]*pb.Session, error) {
+	return list(r, decodeSession, sessionSelect+live+` OR (? AND id IN (
 		SELECT id FROM sessions WHERE lifecycle IN ('ended','failed') ORDER BY updated_at_ms DESC,id LIMIT ?))
 		ORDER BY created_at_ms,id`, includeEnded, max(0, endedLimit))
 }
 
-func (r reader) ListNonTerminalByHost(host string) ([]*pb.Session, error) {
-	return list(r, decode[pb.Session], sessionSelect+"host_id=? AND "+live+" ORDER BY id", host)
+func (r Reader) ListNonTerminalByHost(host string) ([]*pb.Session, error) {
+	return list(r, decodeSession, sessionSelect+"host_id=? AND "+live+" ORDER BY id", host)
 }
 
 // A wake may pass through dormant ancestors, but never a closing subtree.
-func (r reader) checkTree(parent string, wake bool) error {
+func (r Reader) checkTree(parent string, wake bool) error {
 	var open, fits bool
 	err := r.q.QueryRowContext(r.ctx, `WITH RECURSIVE ancestors(id,parent_id,depth) AS (
 		SELECT id,parent_id,0 FROM sessions WHERE id=?1 UNION ALL
@@ -252,7 +346,7 @@ func (t *Tx) ReopenSession(s *pb.Session) (int64, error) {
 			return 0, err
 		}
 	}
-	base, err := value[int64](t.q.QueryRowContext(t.ctx, `UPDATE sessions SET lifecycle='starting',end_reason='',updated_at_ms=`+now+`
+	base, err := value[int64](t.q.QueryRowContext(t.ctx, `UPDATE sessions SET lifecycle='starting',end_reason='',context_used=0,context_size=0,updated_at_ms=`+now+`
 		WHERE id=?1 AND lifecycle IN ('ended','failed') AND native_id!='' AND `+incarnation+`=?2
 		RETURNING (SELECT coalesce(max(worker_seq),0) FROM events WHERE session_id=?1)`, s.SessionId, s.Incarnation))
 	if err == ErrNotFound {
@@ -264,21 +358,23 @@ func (t *Tx) ReopenSession(s *pb.Session) (int64, error) {
 // Only open sessions accept these updates. On a failed guard, distinguish a missing row from a closed session.
 func (t *Tx) updateSession(id, assignment string, args ...any) (*pb.Session, error) {
 	query := "UPDATE sessions SET " + assignment + ",updated_at_ms=" + now + " WHERE id=?1 AND " + openPhase + " RETURNING (" + sessionSelect + "id=?1)"
-	s, err := decode[pb.Session](t.q.QueryRowContext(t.ctx, query, append([]any{id}, args...)...))
+	s, err := decodeSession(t.q.QueryRowContext(t.ctx, query, append([]any{id}, args...)...))
 	if err == ErrNotFound {
 		return OpenOnly(t.GetSession(id))
 	}
 	return s, err
 }
 
-func (t *Tx) Activate(id string, reconnect bool) (*pb.Session, error) {
-	return t.updateSession(id, "lifecycle='active',active_turn=iif(?2,'',active_turn)", reconnect)
+func (t *Tx) Activate(id string) (*pb.Session, error) {
+	return t.updateSession(id, "lifecycle='active'")
 }
 
-func (t *Tx) UpdateModelEffort(id, model, effort string) error {
-	return t.change(`UPDATE sessions SET model=coalesce(nullif(?2,''),model),
-		effort=iif(?3!='' OR (?2!='' AND ?2!=model),?3,effort),
-		updated_at_ms=`+now+" WHERE id=?1 AND "+openPhase, id, model, effort)
+func (t *Tx) UpdateModelEffort(s *pb.Session, model, effort string) (bool, error) {
+	if s.Model == model && s.Effort == effort {
+		return false, nil
+	}
+	err := t.change("UPDATE sessions SET model=?2,effort=?3,updated_at_ms="+now+" WHERE id=?1 AND "+openPhase, s.SessionId, model, effort)
+	return err == nil, err
 }
 
 func (t *Tx) SetManualTitle(id, manual string) (*pb.Session, error) {
@@ -287,7 +383,7 @@ func (t *Tx) SetManualTitle(id, manual string) (*pb.Session, error) {
 
 func (t *Tx) MarkRead(id string, through int64) (readSeq int64, unread bool, err error) {
 	err = t.q.QueryRowContext(t.ctx, `UPDATE sessions SET read_seq=max(read_seq,min(?,(SELECT coalesce(max(seq),0) FROM events)))
-		WHERE id=?2 RETURNING read_seq,(SELECT unread FROM session_snapshots WHERE id=?2)`, through, id).Scan(&readSeq, &unread)
+		WHERE id=?2 RETURNING read_seq,read_seq < attention_seq`, through, id).Scan(&readSeq, &unread)
 	return readSeq, unread, normalize(err)
 }
 
@@ -300,16 +396,16 @@ func (t *Tx) FenceSubtreeClosing(id string, includeChildren bool) ([]string, err
 	if !includeChildren && children {
 		return nil, ErrHasChildren
 	}
-	return list(t.reader, value[string], tree+`UPDATE sessions SET lifecycle='closing',updated_at_ms=`+now+`
+	return list(t.Reader, value[string], tree+`UPDATE sessions SET lifecycle='closing',updated_at_ms=`+now+`
 		WHERE id IN tree AND `+live+" RETURNING id", id)
 }
 
 func (t *Tx) FinishSession(id string, p pb.SessionPhase, reason string) error {
-	return t.change(`UPDATE sessions SET lifecycle=?1,active_turn='',end_reason=?2,updated_at_ms=`+now+`
+	return t.change(`UPDATE sessions SET lifecycle=?1,active_turn='',active_turn_started_ms=0,end_reason=?2,updated_at_ms=`+now+`
 		WHERE id=?3 AND `+live+` AND ?1 IN ('ended','failed')`, strings.ToLower(strings.TrimPrefix(p.String(), "SESSION_PHASE_")), reason, id)
 }
 
-func (r reader) LatestSeq() (int64, error) {
+func (r Reader) LatestSeq() (int64, error) {
 	return value[int64](r.q.QueryRowContext(r.ctx, "SELECT coalesce(max(seq),0) FROM events"))
 }
 
@@ -333,10 +429,10 @@ func (t *Tx) AppendEvent(e *pb.SessionEvent) (bool, error) {
 	}
 	payload := e.ProtoReflect()
 	field := payload.WhichOneof(payload.Descriptor().Oneofs().ByName("payload"))
-	err = t.q.QueryRowContext(t.ctx, `INSERT INTO events(session_id,worker_seq,turn_id,item_id,kind,event_json,ts_ms)
-		SELECT id,nullif(?2,0),iif(?2=0 AND ?5='interaction_resolved',active_turn,?3),?4,?5,?6,?7 FROM sessions
-		WHERE id=?1 AND ((?5 IN ('session_exited','native_id_bound','worktree_bound') AND `+live+`) OR (`+openPhase+`)) RETURNING seq,turn_id`,
-		e.SessionId, e.WorkerSeq, e.TurnId, e.ItemId, string(field.Name()), string(data), e.TsUnixMs).Scan(&e.Seq, &e.TurnId)
+	err = t.q.QueryRowContext(t.ctx, `INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms)
+		SELECT id,nullif(?2,0),iif(?2=0 AND ?4='interaction_resolved',active_turn,?3),?4,?5,?6 FROM sessions
+		WHERE id=?1 AND ((?4 IN ('session_exited','native_id_bound','worktree_bound') AND `+live+`) OR (`+openPhase+`)) RETURNING seq,turn_id`,
+		e.SessionId, e.WorkerSeq, e.TurnId, string(field.Name()), string(data), e.TsUnixMs).Scan(&e.Seq, &e.TurnId)
 	if err == sql.ErrNoRows {
 		err = ErrInvalidState
 	}
@@ -344,7 +440,7 @@ func (t *Tx) AppendEvent(e *pb.SessionEvent) (bool, error) {
 }
 
 // Both page directions return chronological rows. An empty session filter reads the global log.
-func (r reader) ListEvents(sessionID string, afterSeq, beforeSeq int64, limit uint32) ([]*pb.SessionEvent, bool, error) {
+func (r Reader) ListEvents(sessionID string, afterSeq, beforeSeq int64, limit uint32) ([]*pb.SessionEvent, bool, error) {
 	query := `SELECT json_set(event_json,'$.seq',seq,'$.turnId',turn_id) FROM events WHERE seq>?`
 	args := []any{afterSeq}
 	if sessionID != "" {
@@ -357,7 +453,14 @@ func (r reader) ListEvents(sessionID string, afterSeq, beforeSeq int64, limit ui
 		order += " DESC"
 		args = append(args, beforeSeq)
 	}
-	events, err := list(r, decode[pb.SessionEvent], query+order+" LIMIT ?", append(args, int64(limit)+1)...)
+	events, err := list(r, func(row scanner) (*pb.SessionEvent, error) {
+		b, err := value[[]byte](row)
+		if err != nil {
+			return nil, err
+		}
+		e := new(pb.SessionEvent)
+		return e, (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(b, e)
+	}, query+order+" LIMIT ?", append(args, int64(limit)+1)...)
 	more := int64(len(events)) > int64(limit)
 	events = events[:min(int64(len(events)), int64(limit))]
 	if beforeSeq > 0 {
@@ -378,7 +481,7 @@ func (t *Tx) EnqueueReport(id, body string) error {
 }
 
 func (t *Tx) TakePendingReports(id string) ([]string, error) {
-	reports, err := list(t.reader, value[string], "SELECT body_text FROM pending_reports WHERE to_session_id=? ORDER BY id", id)
+	reports, err := list(t.Reader, value[string], "SELECT body_text FROM pending_reports WHERE to_session_id=? ORDER BY id", id)
 	if err == nil && len(reports) > 0 {
 		err = t.exec("DELETE FROM pending_reports WHERE to_session_id=?", id)
 	}

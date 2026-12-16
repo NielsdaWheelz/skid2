@@ -154,14 +154,14 @@ private final class SnapshotWindow: NSWindow {
             }
             snap.quotas = [
                 .with {
-                    $0.profileKey = "claude-work"; $0.provider = .claude; $0.state = .ready
-                    $0.meters = [.with { $0.usablePercent = 62 }]
+                    $0.profileKey = "claude-work"; $0.provider = .claude
+                    $0.remainingPercent = 62
                 },
                 .with {
-                    $0.profileKey = "codex-work"; $0.provider = .codex; $0.state = .ready
-                    $0.meters = [.with { $0.usablePercent = 18; $0.refill.atUnixMs = now / 60_000 * 60_000 + 41 * 60_000 }]
+                    $0.profileKey = "codex-work"; $0.provider = .codex
+                    $0.remainingPercent = 18; $0.refillAtUnixMs = now / 60_000 * 60_000 + 41 * 60_000
                 },
-                .with { $0.profileKey = "google"; $0.label = "agy"; $0.provider = .agy; $0.state = .unavailable }
+                .with { $0.profileKey = "google"; $0.label = "agy"; $0.provider = .agy }
             ]
         }))
         let cards = sessions.flatMap(\.pendingInteractions)

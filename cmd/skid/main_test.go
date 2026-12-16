@@ -202,7 +202,7 @@ echo '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"
 			return false
 		}
 		q := result.Quotas[0]
-		if q.ProfileKey != "agy" || q.State != pb.QuotaState_QUOTA_STATE_READY || len(q.Meters) != 1 || q.Meters[0].Balance.GetSharePercent() != 62.5 {
+		if q.ProfileKey != "agy" || q.GetRemainingPercent() != 62.5 {
 			t.Fatal(&result)
 		}
 		return true

@@ -125,44 +125,6 @@ public nonisolated enum Skid_V1_SessionPhase: SwiftProtobuf.Enum, Swift.CaseIter
 
 }
 
-public nonisolated enum Skid_V1_QuotaState: SwiftProtobuf.Enum, Swift.CaseIterable {
-  public typealias RawValue = Int
-  case unspecified // = 0
-  case ready // = 1
-  case unavailable // = 2
-  case UNRECOGNIZED(Int)
-
-  public init() {
-    self = .unspecified
-  }
-
-  public init?(rawValue: Int) {
-    switch rawValue {
-    case 0: self = .unspecified
-    case 1: self = .ready
-    case 2: self = .unavailable
-    default: self = .UNRECOGNIZED(rawValue)
-    }
-  }
-
-  public var rawValue: Int {
-    switch self {
-    case .unspecified: return 0
-    case .ready: return 1
-    case .unavailable: return 2
-    case .UNRECOGNIZED(let i): return i
-    }
-  }
-
-  // The compiler won't synthesize support with the UNRECOGNIZED case.
-  public static let allCases: [Skid_V1_QuotaState] = [
-    .unspecified,
-    .ready,
-    .unavailable,
-  ]
-
-}
-
 public nonisolated enum Skid_V1_PermissionOptionKind: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
@@ -215,7 +177,6 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
   case user // = 1
   case assistant // = 2
   case thought // = 3
-  case system // = 4
   case childReport // = 5
   case UNRECOGNIZED(Int)
 
@@ -229,7 +190,6 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
     case 1: self = .user
     case 2: self = .assistant
     case 3: self = .thought
-    case 4: self = .system
     case 5: self = .childReport
     default: self = .UNRECOGNIZED(rawValue)
     }
@@ -241,7 +201,6 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
     case .user: return 1
     case .assistant: return 2
     case .thought: return 3
-    case .system: return 4
     case .childReport: return 5
     case .UNRECOGNIZED(let i): return i
     }
@@ -253,7 +212,6 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
     .user,
     .assistant,
     .thought,
-    .system,
     .childReport,
   ]
 
@@ -262,7 +220,6 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
 public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
-  case pending // = 1
   case inProgress // = 2
   case completed // = 3
   case failed // = 4
@@ -275,7 +232,6 @@ public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIt
   public init?(rawValue: Int) {
     switch rawValue {
     case 0: self = .unspecified
-    case 1: self = .pending
     case 2: self = .inProgress
     case 3: self = .completed
     case 4: self = .failed
@@ -286,7 +242,6 @@ public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIt
   public var rawValue: Int {
     switch self {
     case .unspecified: return 0
-    case .pending: return 1
     case .inProgress: return 2
     case .completed: return 3
     case .failed: return 4
@@ -297,7 +252,6 @@ public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIt
   // The compiler won't synthesize support with the UNRECOGNIZED case.
   public static let allCases: [Skid_V1_ToolCallStatus] = [
     .unspecified,
-    .pending,
     .inProgress,
     .completed,
     .failed,
@@ -308,7 +262,6 @@ public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIt
 public nonisolated enum Skid_V1_InteractionDisposition: SwiftProtobuf.Enum, Swift.CaseIterable {
   public typealias RawValue = Int
   case unspecified // = 0
-  case pending // = 1
   case accepted // = 2
   case declined // = 3
   case answered // = 4
@@ -323,7 +276,6 @@ public nonisolated enum Skid_V1_InteractionDisposition: SwiftProtobuf.Enum, Swif
   public init?(rawValue: Int) {
     switch rawValue {
     case 0: self = .unspecified
-    case 1: self = .pending
     case 2: self = .accepted
     case 3: self = .declined
     case 4: self = .answered
@@ -336,7 +288,6 @@ public nonisolated enum Skid_V1_InteractionDisposition: SwiftProtobuf.Enum, Swif
   public var rawValue: Int {
     switch self {
     case .unspecified: return 0
-    case .pending: return 1
     case .accepted: return 2
     case .declined: return 3
     case .answered: return 4
@@ -349,7 +300,6 @@ public nonisolated enum Skid_V1_InteractionDisposition: SwiftProtobuf.Enum, Swif
   // The compiler won't synthesize support with the UNRECOGNIZED case.
   public static let allCases: [Skid_V1_InteractionDisposition] = [
     .unspecified,
-    .pending,
     .accepted,
     .declined,
     .answered,
@@ -481,11 +431,7 @@ public nonisolated struct Skid_V1_AttachmentMeta: Sendable {
 
   public var filename: String = String()
 
-  public var mimeType: String = String()
-
   public var sizeBytes: Int64 = 0
-
-  public var sha256: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -550,11 +496,6 @@ public nonisolated struct Skid_V1_Session: @unchecked Sendable {
     set {_uniqueStorage()._title = newValue}
   }
 
-  public var manualTitled: Bool {
-    get {_storage._manualTitled}
-    set {_uniqueStorage()._manualTitled = newValue}
-  }
-
   public var model: String {
     get {_storage._model}
     set {_uniqueStorage()._model = newValue}
@@ -601,6 +542,26 @@ public nonisolated struct Skid_V1_Session: @unchecked Sendable {
     set {_uniqueStorage()._incarnation = newValue}
   }
 
+  public var activeTurnID: String {
+    get {_storage._activeTurnID}
+    set {_uniqueStorage()._activeTurnID = newValue}
+  }
+
+  public var activeTurnStartedAtUnixMs: Int64 {
+    get {_storage._activeTurnStartedAtUnixMs}
+    set {_uniqueStorage()._activeTurnStartedAtUnixMs = newValue}
+  }
+
+  public var contextUsed: Int64 {
+    get {_storage._contextUsed}
+    set {_uniqueStorage()._contextUsed = newValue}
+  }
+
+  public var contextSize: Int64 {
+    get {_storage._contextSize}
+    set {_uniqueStorage()._contextSize = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -616,8 +577,6 @@ public nonisolated struct Skid_V1_HostInfo: Sendable {
   public var hostID: String = String()
 
   public var online: Bool = false
-
-  public var lastSeenUnixMs: Int64 = 0
 
   public var profiles: [Skid_V1_ProfileInfo] = []
 
@@ -1058,9 +1017,6 @@ public nonisolated struct Skid_V1_ToolCallEvent: Sendable {
 
   public var summary: String = String()
 
-  /// truncated to 16 KiB at driver edge
-  public var detailJson: String = String()
-
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1087,8 +1043,6 @@ public nonisolated struct Skid_V1_TitleUpdatedEvent: Sendable {
 
   public var title: String = String()
 
-  public var manualTitled: Bool = false
-
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1102,12 +1056,6 @@ public nonisolated struct Skid_V1_UsageUpdatedEvent: Sendable {
   public var contextUsed: Int64 = 0
 
   public var contextSize: Int64 = 0
-
-  public var inputTokens: Int64 = 0
-
-  public var outputTokens: Int64 = 0
-
-  public var cachedTokens: Int64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1179,144 +1127,6 @@ public nonisolated struct Skid_V1_TurnLifecycleEvent: Sendable {
   public init() {}
 }
 
-public nonisolated struct Skid_V1_MeterBalance: Sendable {
-  // SwiftProtobuf.Message conformance is added in an extension below. See the
-  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
-  // methods supported on all messages.
-
-  public var kind: Skid_V1_MeterBalance.OneOf_Kind? = nil
-
-  /// 0..100 remaining
-  public var sharePercent: Double {
-    get {
-      if case .sharePercent(let v)? = kind {return v}
-      return 0
-    }
-    set {kind = .sharePercent(newValue)}
-  }
-
-  public var disabled: Bool {
-    get {
-      if case .disabled(let v)? = kind {return v}
-      return false
-    }
-    set {kind = .disabled(newValue)}
-  }
-
-  public var unread: Bool {
-    get {
-      if case .unread(let v)? = kind {return v}
-      return false
-    }
-    set {kind = .unread(newValue)}
-  }
-
-  public var unknownFields = SwiftProtobuf.UnknownStorage()
-
-  public nonisolated enum OneOf_Kind: Equatable, Sendable {
-    /// 0..100 remaining
-    case sharePercent(Double)
-    case disabled(Bool)
-    case unread(Bool)
-
-  }
-
-  public init() {}
-}
-
-public nonisolated struct Skid_V1_MeterRefill: Sendable {
-  // SwiftProtobuf.Message conformance is added in an extension below. See the
-  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
-  // methods supported on all messages.
-
-  public var kind: Skid_V1_MeterRefill.OneOf_Kind? = nil
-
-  public var atUnixMs: Int64 {
-    get {
-      if case .atUnixMs(let v)? = kind {return v}
-      return 0
-    }
-    set {kind = .atUnixMs(newValue)}
-  }
-
-  public var none: Bool {
-    get {
-      if case .none(let v)? = kind {return v}
-      return false
-    }
-    set {kind = .none(newValue)}
-  }
-
-  public var unknown: Bool {
-    get {
-      if case .unknown(let v)? = kind {return v}
-      return false
-    }
-    set {kind = .unknown(newValue)}
-  }
-
-  public var unknownFields = SwiftProtobuf.UnknownStorage()
-
-  public nonisolated enum OneOf_Kind: Equatable, Sendable {
-    case atUnixMs(Int64)
-    case none(Bool)
-    case unknown(Bool)
-
-  }
-
-  public init() {}
-}
-
-public nonisolated struct Skid_V1_QuotaMeter: Sendable {
-  // SwiftProtobuf.Message conformance is added in an extension below. See the
-  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
-  // methods supported on all messages.
-
-  public var id: String = String()
-
-  public var pool: String = String()
-
-  public var poolTag: String = String()
-
-  public var durationMinutes: UInt32 = 0
-
-  public var balance: Skid_V1_MeterBalance {
-    get {_balance ?? Skid_V1_MeterBalance()}
-    set {_balance = newValue}
-  }
-  /// Returns true if `balance` has been explicitly set.
-  public var hasBalance: Bool {self._balance != nil}
-  /// Clears the value of `balance`. Subsequent reads from it will return its default value.
-  public mutating func clearBalance() {self._balance = nil}
-
-  public var refill: Skid_V1_MeterRefill {
-    get {_refill ?? Skid_V1_MeterRefill()}
-    set {_refill = newValue}
-  }
-  /// Returns true if `refill` has been explicitly set.
-  public var hasRefill: Bool {self._refill != nil}
-  /// Clears the value of `refill`. Subsequent reads from it will return its default value.
-  public mutating func clearRefill() {self._refill = nil}
-
-  /// claude fable 2*7d cap
-  public var usablePercent: UInt32 {
-    get {_usablePercent ?? 0}
-    set {_usablePercent = newValue}
-  }
-  /// Returns true if `usablePercent` has been explicitly set.
-  public var hasUsablePercent: Bool {self._usablePercent != nil}
-  /// Clears the value of `usablePercent`. Subsequent reads from it will return its default value.
-  public mutating func clearUsablePercent() {self._usablePercent = nil}
-
-  public var unknownFields = SwiftProtobuf.UnknownStorage()
-
-  public init() {}
-
-  fileprivate var _balance: Skid_V1_MeterBalance? = nil
-  fileprivate var _refill: Skid_V1_MeterRefill? = nil
-  fileprivate var _usablePercent: UInt32? = nil
-}
-
 public nonisolated struct Skid_V1_ProfileQuota: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -1328,17 +1138,24 @@ public nonisolated struct Skid_V1_ProfileQuota: Sendable {
 
   public var label: String = String()
 
-  public var state: Skid_V1_QuotaState = .unspecified
+  /// absent when unavailable
+  public var remainingPercent: Double {
+    get {_remainingPercent ?? 0}
+    set {_remainingPercent = newValue}
+  }
+  /// Returns true if `remainingPercent` has been explicitly set.
+  public var hasRemainingPercent: Bool {self._remainingPercent != nil}
+  /// Clears the value of `remainingPercent`. Subsequent reads from it will return its default value.
+  public mutating func clearRemainingPercent() {self._remainingPercent = nil}
 
-  public var meters: [Skid_V1_QuotaMeter] = []
-
-  public var tightestID: String = String()
-
-  public var manageURL: String = String()
+  /// zero if unknown or none
+  public var refillAtUnixMs: Int64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _remainingPercent: Double? = nil
 }
 
 public nonisolated struct Skid_V1_GetSnapshotRequest: Sendable {
@@ -1653,8 +1470,6 @@ public nonisolated struct Skid_V1_RenameSessionResponse: Sendable {
 
   public var title: String = String()
 
-  public var manualTitled: Bool = false
-
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1753,6 +1568,8 @@ public nonisolated struct Skid_V1_GetDiffRequest: Sendable {
 
   /// repo-root-relative, empty for the full diff
   public var path: String = String()
+
+  public var filesOnly: Bool = false
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1862,8 +1679,6 @@ public nonisolated struct Skid_V1_MarkReadResponse: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
-
-  public var readSeq: Int64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -2157,6 +1972,8 @@ public nonisolated struct Skid_V1_ReadDiffCommand: Sendable {
 
   public var path: String = String()
 
+  public var filesOnly: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2278,24 +2095,20 @@ nonisolated extension Skid_V1_SessionPhase: SwiftProtobuf._ProtoNameProviding {
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SESSION_PHASE_UNSPECIFIED\0\u{1}SESSION_PHASE_STARTING\0\u{1}SESSION_PHASE_IDLE\0\u{1}SESSION_PHASE_WORKING\0\u{1}SESSION_PHASE_AWAITING_INTERACTION\0\u{1}SESSION_PHASE_CLOSING\0\u{1}SESSION_PHASE_ENDED\0\u{1}SESSION_PHASE_FAILED\0")
 }
 
-nonisolated extension Skid_V1_QuotaState: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0QUOTA_STATE_UNSPECIFIED\0\u{1}QUOTA_STATE_READY\0\u{1}QUOTA_STATE_UNAVAILABLE\0")
-}
-
 nonisolated extension Skid_V1_PermissionOptionKind: SwiftProtobuf._ProtoNameProviding {
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0PERMISSION_OPTION_KIND_UNSPECIFIED\0\u{1}PERMISSION_OPTION_KIND_ALLOW_ONCE\0\u{1}PERMISSION_OPTION_KIND_ALLOW_ALWAYS\0\u{1}PERMISSION_OPTION_KIND_REJECT_ONCE\0\u{1}PERMISSION_OPTION_KIND_REJECT_ALWAYS\0")
 }
 
 nonisolated extension Skid_V1_MessageRole: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0MESSAGE_ROLE_UNSPECIFIED\0\u{1}MESSAGE_ROLE_USER\0\u{1}MESSAGE_ROLE_ASSISTANT\0\u{1}MESSAGE_ROLE_THOUGHT\0\u{1}MESSAGE_ROLE_SYSTEM\0\u{1}MESSAGE_ROLE_CHILD_REPORT\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0MESSAGE_ROLE_UNSPECIFIED\0\u{1}MESSAGE_ROLE_USER\0\u{1}MESSAGE_ROLE_ASSISTANT\0\u{1}MESSAGE_ROLE_THOUGHT\0\u{2}\u{2}MESSAGE_ROLE_CHILD_REPORT\0")
 }
 
 nonisolated extension Skid_V1_ToolCallStatus: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0TOOL_CALL_STATUS_UNSPECIFIED\0\u{1}TOOL_CALL_STATUS_PENDING\0\u{1}TOOL_CALL_STATUS_IN_PROGRESS\0\u{1}TOOL_CALL_STATUS_COMPLETED\0\u{1}TOOL_CALL_STATUS_FAILED\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0TOOL_CALL_STATUS_UNSPECIFIED\0\u{2}\u{2}TOOL_CALL_STATUS_IN_PROGRESS\0\u{1}TOOL_CALL_STATUS_COMPLETED\0\u{1}TOOL_CALL_STATUS_FAILED\0")
 }
 
 nonisolated extension Skid_V1_InteractionDisposition: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0INTERACTION_DISPOSITION_UNSPECIFIED\0\u{1}INTERACTION_DISPOSITION_PENDING\0\u{1}INTERACTION_DISPOSITION_ACCEPTED\0\u{1}INTERACTION_DISPOSITION_DECLINED\0\u{1}INTERACTION_DISPOSITION_ANSWERED\0\u{1}INTERACTION_DISPOSITION_CANCELLED\0\u{1}INTERACTION_DISPOSITION_EXPIRED\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0INTERACTION_DISPOSITION_UNSPECIFIED\0\u{2}\u{2}INTERACTION_DISPOSITION_ACCEPTED\0\u{1}INTERACTION_DISPOSITION_DECLINED\0\u{1}INTERACTION_DISPOSITION_ANSWERED\0\u{1}INTERACTION_DISPOSITION_CANCELLED\0\u{1}INTERACTION_DISPOSITION_EXPIRED\0")
 }
 
 nonisolated extension Skid_V1_RefusalCode: SwiftProtobuf._ProtoNameProviding {
@@ -2379,7 +2192,7 @@ nonisolated extension Skid_V1_AttachmentUpload: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AttachmentMeta"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}filename\0\u{3}mime_type\0\u{3}size_bytes\0\u{1}sha256\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}filename\0\u{4}\u{2}size_bytes\0\u{b}mime_type\0\u{b}sha256\0\u{c}\u{2}\u{1}\u{c}\u{4}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2388,9 +2201,7 @@ nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtob
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.filename) }()
-      case 2: try { try decoder.decodeSingularStringField(value: &self.mimeType) }()
       case 3: try { try decoder.decodeSingularInt64Field(value: &self.sizeBytes) }()
-      case 4: try { try decoder.decodeSingularStringField(value: &self.sha256) }()
       default: break
       }
     }
@@ -2400,23 +2211,15 @@ nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtob
     if !self.filename.isEmpty {
       try visitor.visitSingularStringField(value: self.filename, fieldNumber: 1)
     }
-    if !self.mimeType.isEmpty {
-      try visitor.visitSingularStringField(value: self.mimeType, fieldNumber: 2)
-    }
     if self.sizeBytes != 0 {
       try visitor.visitSingularInt64Field(value: self.sizeBytes, fieldNumber: 3)
-    }
-    if !self.sha256.isEmpty {
-      try visitor.visitSingularStringField(value: self.sha256, fieldNumber: 4)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_AttachmentMeta, rhs: Skid_V1_AttachmentMeta) -> Bool {
     if lhs.filename != rhs.filename {return false}
-    if lhs.mimeType != rhs.mimeType {return false}
     if lhs.sizeBytes != rhs.sizeBytes {return false}
-    if lhs.sha256 != rhs.sha256 {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -2424,7 +2227,7 @@ nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Session"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{3}parent_id\0\u{3}host_id\0\u{1}provider\0\u{3}profile_key\0\u{3}native_id\0\u{1}cwd\0\u{3}worktree_path\0\u{1}phase\0\u{2}\u{2}title\0\u{3}manual_titled\0\u{1}model\0\u{1}effort\0\u{1}unread\0\u{3}read_seq\0\u{4}\u{5}created_at_unix_ms\0\u{3}updated_at_unix_ms\0\u{3}pending_interactions\0\u{3}end_reason\0\u{1}incarnation\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{3}parent_id\0\u{3}host_id\0\u{1}provider\0\u{3}profile_key\0\u{3}native_id\0\u{1}cwd\0\u{3}worktree_path\0\u{1}phase\0\u{2}\u{2}title\0\u{2}\u{2}model\0\u{1}effort\0\u{1}unread\0\u{3}read_seq\0\u{4}\u{5}created_at_unix_ms\0\u{3}updated_at_unix_ms\0\u{3}pending_interactions\0\u{3}end_reason\0\u{1}incarnation\0\u{3}active_turn_id\0\u{3}active_turn_started_at_unix_ms\0\u{3}context_used\0\u{3}context_size\0\u{b}manual_titled\0\u{c}\u{c}\u{1}")
 
   fileprivate class _StorageClass {
     var _sessionID: String = String()
@@ -2437,7 +2240,6 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
     var _worktreePath: String = String()
     var _phase: Skid_V1_SessionPhase = .unspecified
     var _title: String = String()
-    var _manualTitled: Bool = false
     var _model: String = String()
     var _effort: String = String()
     var _unread: Bool = false
@@ -2447,6 +2249,10 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
     var _pendingInteractions: [Skid_V1_Interaction] = []
     var _endReason: String = String()
     var _incarnation: Int64 = 0
+    var _activeTurnID: String = String()
+    var _activeTurnStartedAtUnixMs: Int64 = 0
+    var _contextUsed: Int64 = 0
+    var _contextSize: Int64 = 0
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -2467,7 +2273,6 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
       _worktreePath = source._worktreePath
       _phase = source._phase
       _title = source._title
-      _manualTitled = source._manualTitled
       _model = source._model
       _effort = source._effort
       _unread = source._unread
@@ -2477,6 +2282,10 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
       _pendingInteractions = source._pendingInteractions
       _endReason = source._endReason
       _incarnation = source._incarnation
+      _activeTurnID = source._activeTurnID
+      _activeTurnStartedAtUnixMs = source._activeTurnStartedAtUnixMs
+      _contextUsed = source._contextUsed
+      _contextSize = source._contextSize
     }
   }
 
@@ -2505,7 +2314,6 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
         case 8: try { try decoder.decodeSingularStringField(value: &_storage._worktreePath) }()
         case 9: try { try decoder.decodeSingularEnumField(value: &_storage._phase) }()
         case 11: try { try decoder.decodeSingularStringField(value: &_storage._title) }()
-        case 12: try { try decoder.decodeSingularBoolField(value: &_storage._manualTitled) }()
         case 13: try { try decoder.decodeSingularStringField(value: &_storage._model) }()
         case 14: try { try decoder.decodeSingularStringField(value: &_storage._effort) }()
         case 15: try { try decoder.decodeSingularBoolField(value: &_storage._unread) }()
@@ -2515,6 +2323,10 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
         case 23: try { try decoder.decodeRepeatedMessageField(value: &_storage._pendingInteractions) }()
         case 24: try { try decoder.decodeSingularStringField(value: &_storage._endReason) }()
         case 25: try { try decoder.decodeSingularInt64Field(value: &_storage._incarnation) }()
+        case 26: try { try decoder.decodeSingularStringField(value: &_storage._activeTurnID) }()
+        case 27: try { try decoder.decodeSingularInt64Field(value: &_storage._activeTurnStartedAtUnixMs) }()
+        case 28: try { try decoder.decodeSingularInt64Field(value: &_storage._contextUsed) }()
+        case 29: try { try decoder.decodeSingularInt64Field(value: &_storage._contextSize) }()
         default: break
         }
       }
@@ -2553,9 +2365,6 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
       if !_storage._title.isEmpty {
         try visitor.visitSingularStringField(value: _storage._title, fieldNumber: 11)
       }
-      if _storage._manualTitled != false {
-        try visitor.visitSingularBoolField(value: _storage._manualTitled, fieldNumber: 12)
-      }
       if !_storage._model.isEmpty {
         try visitor.visitSingularStringField(value: _storage._model, fieldNumber: 13)
       }
@@ -2583,6 +2392,18 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
       if _storage._incarnation != 0 {
         try visitor.visitSingularInt64Field(value: _storage._incarnation, fieldNumber: 25)
       }
+      if !_storage._activeTurnID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._activeTurnID, fieldNumber: 26)
+      }
+      if _storage._activeTurnStartedAtUnixMs != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._activeTurnStartedAtUnixMs, fieldNumber: 27)
+      }
+      if _storage._contextUsed != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._contextUsed, fieldNumber: 28)
+      }
+      if _storage._contextSize != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._contextSize, fieldNumber: 29)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -2602,7 +2423,6 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
         if _storage._worktreePath != rhs_storage._worktreePath {return false}
         if _storage._phase != rhs_storage._phase {return false}
         if _storage._title != rhs_storage._title {return false}
-        if _storage._manualTitled != rhs_storage._manualTitled {return false}
         if _storage._model != rhs_storage._model {return false}
         if _storage._effort != rhs_storage._effort {return false}
         if _storage._unread != rhs_storage._unread {return false}
@@ -2612,6 +2432,10 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
         if _storage._pendingInteractions != rhs_storage._pendingInteractions {return false}
         if _storage._endReason != rhs_storage._endReason {return false}
         if _storage._incarnation != rhs_storage._incarnation {return false}
+        if _storage._activeTurnID != rhs_storage._activeTurnID {return false}
+        if _storage._activeTurnStartedAtUnixMs != rhs_storage._activeTurnStartedAtUnixMs {return false}
+        if _storage._contextUsed != rhs_storage._contextUsed {return false}
+        if _storage._contextSize != rhs_storage._contextSize {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -2623,7 +2447,7 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
 
 nonisolated extension Skid_V1_HostInfo: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".HostInfo"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{1}online\0\u{3}last_seen_unix_ms\0\u{1}profiles\0\u{3}machine_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{1}online\0\u{2}\u{2}profiles\0\u{3}machine_id\0\u{b}last_seen_unix_ms\0\u{c}\u{3}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2633,7 +2457,6 @@ nonisolated extension Skid_V1_HostInfo: SwiftProtobuf.Message, SwiftProtobuf._Me
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.hostID) }()
       case 2: try { try decoder.decodeSingularBoolField(value: &self.online) }()
-      case 3: try { try decoder.decodeSingularInt64Field(value: &self.lastSeenUnixMs) }()
       case 4: try { try decoder.decodeRepeatedMessageField(value: &self.profiles) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self.machineID) }()
       default: break
@@ -2648,9 +2471,6 @@ nonisolated extension Skid_V1_HostInfo: SwiftProtobuf.Message, SwiftProtobuf._Me
     if self.online != false {
       try visitor.visitSingularBoolField(value: self.online, fieldNumber: 2)
     }
-    if self.lastSeenUnixMs != 0 {
-      try visitor.visitSingularInt64Field(value: self.lastSeenUnixMs, fieldNumber: 3)
-    }
     if !self.profiles.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.profiles, fieldNumber: 4)
     }
@@ -2663,7 +2483,6 @@ nonisolated extension Skid_V1_HostInfo: SwiftProtobuf.Message, SwiftProtobuf._Me
   public static func ==(lhs: Skid_V1_HostInfo, rhs: Skid_V1_HostInfo) -> Bool {
     if lhs.hostID != rhs.hostID {return false}
     if lhs.online != rhs.online {return false}
-    if lhs.lastSeenUnixMs != rhs.lastSeenUnixMs {return false}
     if lhs.profiles != rhs.profiles {return false}
     if lhs.machineID != rhs.machineID {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
@@ -3573,7 +3392,7 @@ nonisolated extension Skid_V1_MessageEvent: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Skid_V1_ToolCallEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ToolCallEvent"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}tool_name\0\u{1}status\0\u{1}summary\0\u{3}detail_json\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}tool_name\0\u{1}status\0\u{1}summary\0\u{b}detail_json\0\u{c}\u{4}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3584,7 +3403,6 @@ nonisolated extension Skid_V1_ToolCallEvent: SwiftProtobuf.Message, SwiftProtobu
       case 1: try { try decoder.decodeSingularStringField(value: &self.toolName) }()
       case 2: try { try decoder.decodeSingularEnumField(value: &self.status) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.summary) }()
-      case 4: try { try decoder.decodeSingularStringField(value: &self.detailJson) }()
       default: break
       }
     }
@@ -3600,9 +3418,6 @@ nonisolated extension Skid_V1_ToolCallEvent: SwiftProtobuf.Message, SwiftProtobu
     if !self.summary.isEmpty {
       try visitor.visitSingularStringField(value: self.summary, fieldNumber: 3)
     }
-    if !self.detailJson.isEmpty {
-      try visitor.visitSingularStringField(value: self.detailJson, fieldNumber: 4)
-    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -3610,7 +3425,6 @@ nonisolated extension Skid_V1_ToolCallEvent: SwiftProtobuf.Message, SwiftProtobu
     if lhs.toolName != rhs.toolName {return false}
     if lhs.status != rhs.status {return false}
     if lhs.summary != rhs.summary {return false}
-    if lhs.detailJson != rhs.detailJson {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3653,7 +3467,7 @@ nonisolated extension Skid_V1_InteractionResolvedEvent: SwiftProtobuf.Message, S
 
 nonisolated extension Skid_V1_TitleUpdatedEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TitleUpdatedEvent"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}title\0\u{3}manual_titled\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}title\0\u{b}manual_titled\0\u{c}\u{2}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3662,7 +3476,6 @@ nonisolated extension Skid_V1_TitleUpdatedEvent: SwiftProtobuf.Message, SwiftPro
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.title) }()
-      case 2: try { try decoder.decodeSingularBoolField(value: &self.manualTitled) }()
       default: break
       }
     }
@@ -3672,15 +3485,11 @@ nonisolated extension Skid_V1_TitleUpdatedEvent: SwiftProtobuf.Message, SwiftPro
     if !self.title.isEmpty {
       try visitor.visitSingularStringField(value: self.title, fieldNumber: 1)
     }
-    if self.manualTitled != false {
-      try visitor.visitSingularBoolField(value: self.manualTitled, fieldNumber: 2)
-    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_TitleUpdatedEvent, rhs: Skid_V1_TitleUpdatedEvent) -> Bool {
     if lhs.title != rhs.title {return false}
-    if lhs.manualTitled != rhs.manualTitled {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3688,7 +3497,7 @@ nonisolated extension Skid_V1_TitleUpdatedEvent: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Skid_V1_UsageUpdatedEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".UsageUpdatedEvent"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}context_used\0\u{3}context_size\0\u{3}input_tokens\0\u{3}output_tokens\0\u{3}cached_tokens\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}context_used\0\u{3}context_size\0\u{b}input_tokens\0\u{b}output_tokens\0\u{b}cached_tokens\0\u{c}\u{3}\u{1}\u{c}\u{4}\u{1}\u{c}\u{5}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3698,9 +3507,6 @@ nonisolated extension Skid_V1_UsageUpdatedEvent: SwiftProtobuf.Message, SwiftPro
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularInt64Field(value: &self.contextUsed) }()
       case 2: try { try decoder.decodeSingularInt64Field(value: &self.contextSize) }()
-      case 3: try { try decoder.decodeSingularInt64Field(value: &self.inputTokens) }()
-      case 4: try { try decoder.decodeSingularInt64Field(value: &self.outputTokens) }()
-      case 5: try { try decoder.decodeSingularInt64Field(value: &self.cachedTokens) }()
       default: break
       }
     }
@@ -3713,24 +3519,12 @@ nonisolated extension Skid_V1_UsageUpdatedEvent: SwiftProtobuf.Message, SwiftPro
     if self.contextSize != 0 {
       try visitor.visitSingularInt64Field(value: self.contextSize, fieldNumber: 2)
     }
-    if self.inputTokens != 0 {
-      try visitor.visitSingularInt64Field(value: self.inputTokens, fieldNumber: 3)
-    }
-    if self.outputTokens != 0 {
-      try visitor.visitSingularInt64Field(value: self.outputTokens, fieldNumber: 4)
-    }
-    if self.cachedTokens != 0 {
-      try visitor.visitSingularInt64Field(value: self.cachedTokens, fieldNumber: 5)
-    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_UsageUpdatedEvent, rhs: Skid_V1_UsageUpdatedEvent) -> Bool {
     if lhs.contextUsed != rhs.contextUsed {return false}
     if lhs.contextSize != rhs.contextSize {return false}
-    if lhs.inputTokens != rhs.inputTokens {return false}
-    if lhs.outputTokens != rhs.outputTokens {return false}
-    if lhs.cachedTokens != rhs.cachedTokens {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3896,211 +3690,9 @@ nonisolated extension Skid_V1_TurnLifecycleEvent: SwiftProtobuf.Message, SwiftPr
   }
 }
 
-nonisolated extension Skid_V1_MeterBalance: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".MeterBalance"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}share_percent\0\u{1}disabled\0\u{1}unread\0")
-
-  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try {
-        var v: Double?
-        try decoder.decodeSingularDoubleField(value: &v)
-        if let v = v {
-          if self.kind != nil {try decoder.handleConflictingOneOf()}
-          self.kind = .sharePercent(v)
-        }
-      }()
-      case 2: try {
-        var v: Bool?
-        try decoder.decodeSingularBoolField(value: &v)
-        if let v = v {
-          if self.kind != nil {try decoder.handleConflictingOneOf()}
-          self.kind = .disabled(v)
-        }
-      }()
-      case 3: try {
-        var v: Bool?
-        try decoder.decodeSingularBoolField(value: &v)
-        if let v = v {
-          if self.kind != nil {try decoder.handleConflictingOneOf()}
-          self.kind = .unread(v)
-        }
-      }()
-      default: break
-      }
-    }
-  }
-
-  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    switch self.kind {
-    case .sharePercent?: try {
-      guard case .sharePercent(let v)? = self.kind else { preconditionFailure() }
-      try visitor.visitSingularDoubleField(value: v, fieldNumber: 1)
-    }()
-    case .disabled?: try {
-      guard case .disabled(let v)? = self.kind else { preconditionFailure() }
-      try visitor.visitSingularBoolField(value: v, fieldNumber: 2)
-    }()
-    case .unread?: try {
-      guard case .unread(let v)? = self.kind else { preconditionFailure() }
-      try visitor.visitSingularBoolField(value: v, fieldNumber: 3)
-    }()
-    case nil: break
-    }
-    try unknownFields.traverse(visitor: &visitor)
-  }
-
-  public static func ==(lhs: Skid_V1_MeterBalance, rhs: Skid_V1_MeterBalance) -> Bool {
-    if lhs.kind != rhs.kind {return false}
-    if lhs.unknownFields != rhs.unknownFields {return false}
-    return true
-  }
-}
-
-nonisolated extension Skid_V1_MeterRefill: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".MeterRefill"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}at_unix_ms\0\u{1}none\0\u{1}unknown\0")
-
-  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try {
-        var v: Int64?
-        try decoder.decodeSingularInt64Field(value: &v)
-        if let v = v {
-          if self.kind != nil {try decoder.handleConflictingOneOf()}
-          self.kind = .atUnixMs(v)
-        }
-      }()
-      case 2: try {
-        var v: Bool?
-        try decoder.decodeSingularBoolField(value: &v)
-        if let v = v {
-          if self.kind != nil {try decoder.handleConflictingOneOf()}
-          self.kind = .none(v)
-        }
-      }()
-      case 3: try {
-        var v: Bool?
-        try decoder.decodeSingularBoolField(value: &v)
-        if let v = v {
-          if self.kind != nil {try decoder.handleConflictingOneOf()}
-          self.kind = .unknown(v)
-        }
-      }()
-      default: break
-      }
-    }
-  }
-
-  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    switch self.kind {
-    case .atUnixMs?: try {
-      guard case .atUnixMs(let v)? = self.kind else { preconditionFailure() }
-      try visitor.visitSingularInt64Field(value: v, fieldNumber: 1)
-    }()
-    case .none?: try {
-      guard case .none(let v)? = self.kind else { preconditionFailure() }
-      try visitor.visitSingularBoolField(value: v, fieldNumber: 2)
-    }()
-    case .unknown?: try {
-      guard case .unknown(let v)? = self.kind else { preconditionFailure() }
-      try visitor.visitSingularBoolField(value: v, fieldNumber: 3)
-    }()
-    case nil: break
-    }
-    try unknownFields.traverse(visitor: &visitor)
-  }
-
-  public static func ==(lhs: Skid_V1_MeterRefill, rhs: Skid_V1_MeterRefill) -> Bool {
-    if lhs.kind != rhs.kind {return false}
-    if lhs.unknownFields != rhs.unknownFields {return false}
-    return true
-  }
-}
-
-nonisolated extension Skid_V1_QuotaMeter: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".QuotaMeter"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}pool\0\u{3}pool_tag\0\u{3}duration_minutes\0\u{1}balance\0\u{2}\u{2}refill\0\u{4}\u{2}usable_percent\0")
-
-  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.id) }()
-      case 2: try { try decoder.decodeSingularStringField(value: &self.pool) }()
-      case 3: try { try decoder.decodeSingularStringField(value: &self.poolTag) }()
-      case 4: try { try decoder.decodeSingularUInt32Field(value: &self.durationMinutes) }()
-      case 5: try { try decoder.decodeSingularMessageField(value: &self._balance) }()
-      case 7: try { try decoder.decodeSingularMessageField(value: &self._refill) }()
-      case 9: try { try decoder.decodeSingularUInt32Field(value: &self._usablePercent) }()
-      default: break
-      }
-    }
-  }
-
-  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.id.isEmpty {
-      try visitor.visitSingularStringField(value: self.id, fieldNumber: 1)
-    }
-    if !self.pool.isEmpty {
-      try visitor.visitSingularStringField(value: self.pool, fieldNumber: 2)
-    }
-    if !self.poolTag.isEmpty {
-      try visitor.visitSingularStringField(value: self.poolTag, fieldNumber: 3)
-    }
-    if self.durationMinutes != 0 {
-      try visitor.visitSingularUInt32Field(value: self.durationMinutes, fieldNumber: 4)
-    }
-    try { if let v = self._balance {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
-    } }()
-    try { if let v = self._refill {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
-    } }()
-    try { if let v = self._usablePercent {
-      try visitor.visitSingularUInt32Field(value: v, fieldNumber: 9)
-    } }()
-    try unknownFields.traverse(visitor: &visitor)
-  }
-
-  public static func ==(lhs: Skid_V1_QuotaMeter, rhs: Skid_V1_QuotaMeter) -> Bool {
-    if lhs.id != rhs.id {return false}
-    if lhs.pool != rhs.pool {return false}
-    if lhs.poolTag != rhs.poolTag {return false}
-    if lhs.durationMinutes != rhs.durationMinutes {return false}
-    if lhs._balance != rhs._balance {return false}
-    if lhs._refill != rhs._refill {return false}
-    if lhs._usablePercent != rhs._usablePercent {return false}
-    if lhs.unknownFields != rhs.unknownFields {return false}
-    return true
-  }
-}
-
 nonisolated extension Skid_V1_ProfileQuota: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProfileQuota"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}profile_key\0\u{1}provider\0\u{1}label\0\u{1}state\0\u{2}\u{2}meters\0\u{3}tightest_id\0\u{3}manage_url\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}profile_key\0\u{1}provider\0\u{1}label\0\u{4}\u{6}remaining_percent\0\u{3}refill_at_unix_ms\0\u{b}state\0\u{b}meters\0\u{b}tightest_id\0\u{b}manage_url\0\u{c}\u{4}\u{1}\u{c}\u{6}\u{1}\u{c}\u{7}\u{1}\u{c}\u{8}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4111,16 +3703,18 @@ nonisolated extension Skid_V1_ProfileQuota: SwiftProtobuf.Message, SwiftProtobuf
       case 1: try { try decoder.decodeSingularStringField(value: &self.profileKey) }()
       case 2: try { try decoder.decodeSingularEnumField(value: &self.provider) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.label) }()
-      case 4: try { try decoder.decodeSingularEnumField(value: &self.state) }()
-      case 6: try { try decoder.decodeRepeatedMessageField(value: &self.meters) }()
-      case 7: try { try decoder.decodeSingularStringField(value: &self.tightestID) }()
-      case 8: try { try decoder.decodeSingularStringField(value: &self.manageURL) }()
+      case 9: try { try decoder.decodeSingularDoubleField(value: &self._remainingPercent) }()
+      case 10: try { try decoder.decodeSingularInt64Field(value: &self.refillAtUnixMs) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.profileKey.isEmpty {
       try visitor.visitSingularStringField(value: self.profileKey, fieldNumber: 1)
     }
@@ -4130,17 +3724,11 @@ nonisolated extension Skid_V1_ProfileQuota: SwiftProtobuf.Message, SwiftProtobuf
     if !self.label.isEmpty {
       try visitor.visitSingularStringField(value: self.label, fieldNumber: 3)
     }
-    if self.state != .unspecified {
-      try visitor.visitSingularEnumField(value: self.state, fieldNumber: 4)
-    }
-    if !self.meters.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.meters, fieldNumber: 6)
-    }
-    if !self.tightestID.isEmpty {
-      try visitor.visitSingularStringField(value: self.tightestID, fieldNumber: 7)
-    }
-    if !self.manageURL.isEmpty {
-      try visitor.visitSingularStringField(value: self.manageURL, fieldNumber: 8)
+    try { if let v = self._remainingPercent {
+      try visitor.visitSingularDoubleField(value: v, fieldNumber: 9)
+    } }()
+    if self.refillAtUnixMs != 0 {
+      try visitor.visitSingularInt64Field(value: self.refillAtUnixMs, fieldNumber: 10)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -4149,10 +3737,8 @@ nonisolated extension Skid_V1_ProfileQuota: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.profileKey != rhs.profileKey {return false}
     if lhs.provider != rhs.provider {return false}
     if lhs.label != rhs.label {return false}
-    if lhs.state != rhs.state {return false}
-    if lhs.meters != rhs.meters {return false}
-    if lhs.tightestID != rhs.tightestID {return false}
-    if lhs.manageURL != rhs.manageURL {return false}
+    if lhs._remainingPercent != rhs._remainingPercent {return false}
+    if lhs.refillAtUnixMs != rhs.refillAtUnixMs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4803,7 +4389,7 @@ nonisolated extension Skid_V1_RenameSessionRequest: SwiftProtobuf.Message, Swift
 
 nonisolated extension Skid_V1_RenameSessionResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".RenameSessionResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}title\0\u{3}manual_titled\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}title\0\u{b}manual_titled\0\u{c}\u{2}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4812,7 +4398,6 @@ nonisolated extension Skid_V1_RenameSessionResponse: SwiftProtobuf.Message, Swif
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.title) }()
-      case 2: try { try decoder.decodeSingularBoolField(value: &self.manualTitled) }()
       default: break
       }
     }
@@ -4822,15 +4407,11 @@ nonisolated extension Skid_V1_RenameSessionResponse: SwiftProtobuf.Message, Swif
     if !self.title.isEmpty {
       try visitor.visitSingularStringField(value: self.title, fieldNumber: 1)
     }
-    if self.manualTitled != false {
-      try visitor.visitSingularBoolField(value: self.manualTitled, fieldNumber: 2)
-    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_RenameSessionResponse, rhs: Skid_V1_RenameSessionResponse) -> Bool {
     if lhs.title != rhs.title {return false}
-    if lhs.manualTitled != rhs.manualTitled {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5037,7 +4618,7 @@ nonisolated extension Skid_V1_GetEventsResponse: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Skid_V1_GetDiffRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GetDiffRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{1}path\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{1}path\0\u{3}files_only\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5047,6 +4628,7 @@ nonisolated extension Skid_V1_GetDiffRequest: SwiftProtobuf.Message, SwiftProtob
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.sessionID) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.path) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.filesOnly) }()
       default: break
       }
     }
@@ -5059,12 +4641,16 @@ nonisolated extension Skid_V1_GetDiffRequest: SwiftProtobuf.Message, SwiftProtob
     if !self.path.isEmpty {
       try visitor.visitSingularStringField(value: self.path, fieldNumber: 2)
     }
+    if self.filesOnly != false {
+      try visitor.visitSingularBoolField(value: self.filesOnly, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_GetDiffRequest, rhs: Skid_V1_GetDiffRequest) -> Bool {
     if lhs.sessionID != rhs.sessionID {return false}
     if lhs.path != rhs.path {return false}
+    if lhs.filesOnly != rhs.filesOnly {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5290,29 +4876,18 @@ nonisolated extension Skid_V1_MarkReadRequest: SwiftProtobuf.Message, SwiftProto
 
 nonisolated extension Skid_V1_MarkReadResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".MarkReadResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}read_seq\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{b}read_seq\0\u{c}\u{1}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularInt64Field(value: &self.readSeq) }()
-      default: break
-      }
-    }
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    if self.readSeq != 0 {
-      try visitor.visitSingularInt64Field(value: self.readSeq, fieldNumber: 1)
-    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_MarkReadResponse, rhs: Skid_V1_MarkReadResponse) -> Bool {
-    if lhs.readSeq != rhs.readSeq {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5914,7 +5489,7 @@ nonisolated extension Skid_V1_StopSessionCommand: SwiftProtobuf.Message, SwiftPr
 
 nonisolated extension Skid_V1_ReadDiffCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReadDiffCommand"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}cwd\0\u{1}path\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}cwd\0\u{1}path\0\u{3}files_only\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5924,6 +5499,7 @@ nonisolated extension Skid_V1_ReadDiffCommand: SwiftProtobuf.Message, SwiftProto
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.cwd) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.path) }()
+      case 3: try { try decoder.decodeSingularBoolField(value: &self.filesOnly) }()
       default: break
       }
     }
@@ -5936,12 +5512,16 @@ nonisolated extension Skid_V1_ReadDiffCommand: SwiftProtobuf.Message, SwiftProto
     if !self.path.isEmpty {
       try visitor.visitSingularStringField(value: self.path, fieldNumber: 2)
     }
+    if self.filesOnly != false {
+      try visitor.visitSingularBoolField(value: self.filesOnly, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_ReadDiffCommand, rhs: Skid_V1_ReadDiffCommand) -> Bool {
     if lhs.cwd != rhs.cwd {return false}
     if lhs.path != rhs.path {return false}
+    if lhs.filesOnly != rhs.filesOnly {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

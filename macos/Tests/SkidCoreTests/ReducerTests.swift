@@ -64,7 +64,7 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     let feed = buildFeed(orderedEvents: [
         event(1, .turnLifecycle(.with { $0.started = true })),
         event(2, .message(.with { $0.role = .thought; $0.text = "first" })),
-        event(3, .toolCall(.with { $0.status = .pending; $0.toolName = "bash" }), item: a),
+        event(3, .toolCall(.with { $0.status = .unspecified; $0.toolName = "bash" }), item: a),
         event(4, .message(.with { $0.role = .thought; $0.text = "next" })),
         event(5, .toolCall(.with { $0.status = .inProgress; $0.toolName = "read" }), item: b),
         event(6, .interactionOpened(.with { $0.providerRequestID = "q"; $0.question = .init() })),
@@ -73,7 +73,7 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
         event(9, .message(.with { $0.role = .assistant; $0.text = "done" })),
         event(10, .toolCall(.with { $0.status = .completed; $0.summary = "go test" }), item: a),
         event(11, .turnLifecycle(.init())),
-        event(12, .toolCall(.with { $0.status = .pending }), item: a),
+        event(12, .toolCall(.with { $0.status = .unspecified }), item: a),
         event(13, .sessionExited(.init())),
         event(14, .interactionResolved(.with { $0.providerRequestID = "q"; $0.disposition = .cancelled })),
     ])
@@ -95,7 +95,7 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
 @Test func pendingAndInProgressStopOnTurnEndOrExit() {
     let events = [
         event(1, .turnLifecycle(.with { $0.started = true })),
-        event(2, .toolCall(.with { $0.status = .pending }), item: "p"),
+        event(2, .toolCall(.with { $0.status = .unspecified }), item: "p"),
         event(3, .toolCall(.with { $0.status = .inProgress })),
     ]
     guard case .work(let live) = buildFeed(orderedEvents: events).items.first?.content else { Issue.record(); return }

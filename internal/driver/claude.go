@@ -127,7 +127,7 @@ func claudeFrame(r *run, m object) {
 				id, name := str(b["id"]), str(b["name"])
 				summary := claudeToolSummary(obj(b["input"]))
 				r.tools[id] = [2]string{name, summary}
-				r.tool(r.active, id, name, summary, b["input"], pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
+				r.tool(r.active, id, name, summary, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			case "tool_result":
 				id := str(b["tool_use_id"])
 				status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
@@ -135,7 +135,7 @@ func claudeFrame(r *run, m object) {
 					status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 				}
 				t := r.tools[id]
-				r.tool(r.active, id, t[0], t[1], b["content"], status)
+				r.tool(r.active, id, t[0], t[1], status)
 			}
 		}
 		if !partial && len(texts) > 0 {
@@ -147,12 +147,6 @@ func claudeFrame(r *run, m object) {
 			r.fail(errors.New(strings.TrimSpace(subtype + " " + result + " " + fmt.Sprintln(problems...))))
 		} else if result != "" && result != r.lastText {
 			r.message(r.active, item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
-		}
-		if u := obj(m["usage"]); u != nil {
-			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{
-				InputTokens: int64(num(u["input_tokens"])), OutputTokens: int64(num(u["output_tokens"])),
-				CachedTokens: int64(num(u["cache_read_input_tokens"]) + num(u["cache_creation_input_tokens"])),
-			}}})
 		}
 		r.lastText = ""
 		clear(r.tools)
@@ -265,7 +259,7 @@ var (
 	strictRFC3339 = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 )
 
-func claudeQuota(ctx context.Context, r *run) ([]*pb.QuotaMeter, error) {
+func claudeQuota(ctx context.Context, r *run) (*pb.ProfileQuota, error) {
 	if _, err := claudeInit(ctx, r); err != nil {
 		return nil, err
 	}
@@ -283,35 +277,25 @@ func claudeQuota(ctx context.Context, r *run) ([]*pb.QuotaMeter, error) {
 	if reply["rate_limits_available"] != true || (!hasFive && !hasSeven && !hasScoped) {
 		return nil, errors.New("claude rate limits unavailable")
 	}
-	var meters []*pb.QuotaMeter
-	add := func(row object, m *pb.QuotaMeter) {
+	q := new(pb.ProfileQuota)
+	add := func(row object) {
 		n, _ := row["utilization"].(json.Number)
-		if used, err := n.Float64(); err == nil && used >= 0 && used <= 100 {
-			m.Balance = &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: 100 - used}}
+		used, err := n.Float64()
+		if err != nil || used < 0 || used > 100 {
+			return
 		}
-		if reset, exists := row["resets_at"]; exists && reset == nil {
-			m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_None{None: true}}
-		} else if s := str(reset); strictRFC3339.MatchString(s) {
-			if t, err := time.Parse(time.RFC3339, s); err == nil {
-				m.Refill = &pb.MeterRefill{Kind: &pb.MeterRefill_AtUnixMs{AtUnixMs: t.UnixMilli()}}
-			}
+		var reset time.Time
+		if s := str(row["resets_at"]); strictRFC3339.MatchString(s) {
+			reset, _ = time.Parse(time.RFC3339, s)
 		}
-		if m.Balance != nil || m.Refill != nil {
-			meters = append(meters, m)
-		}
+		limitQuota(q, 100-used, reset.UnixMilli())
 	}
-	add(obj(five), &pb.QuotaMeter{Id: "5h", DurationMinutes: 300})
-	add(obj(seven), &pb.QuotaMeter{Id: "7d", DurationMinutes: 10080})
-	var fable object
+	add(obj(five))
+	add(obj(seven))
 	for _, v := range arr(scoped) {
-		row := obj(v)
-		if fableFamily.MatchString(str(row["display_name"])) {
-			if fable != nil {
-				return meters, nil
-			}
-			fable = row
+		if row := obj(v); fableFamily.MatchString(str(row["display_name"])) {
+			add(row)
 		}
 	}
-	add(fable, &pb.QuotaMeter{Id: "fable:7d", Pool: "fable", PoolTag: "fable", DurationMinutes: 10080})
-	return meters, nil
+	return q, nil
 }

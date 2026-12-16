@@ -95,15 +95,14 @@ func codexFrame(r *run, m object) {
 			} else if slices.Contains([]string{"failed", "declined", "interrupted"}, str(it["status"])) || it["success"] == false || it["failure"] != nil {
 				status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 			}
-			r.tool(turn, id, name, str(it["command"]), it, status)
+			r.tool(turn, id, name, str(it["command"]), status)
 		}
 	case "thread/name/updated":
 		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: str(p["threadName"])}}})
 	case "thread/tokenUsage/updated":
 		u := obj(p["tokenUsage"])
-		total, last := obj(u["total"]), obj(u["last"])
-		r.emit(&pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(last["totalTokens"])), ContextSize: int64(num(u["modelContextWindow"])),
-			InputTokens: int64(num(total["inputTokens"])), OutputTokens: int64(num(total["outputTokens"])), CachedTokens: int64(num(total["cachedInputTokens"]))}}})
+		last := obj(u["last"])
+		r.emit(&pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(last["totalTokens"])), ContextSize: int64(num(u["modelContextWindow"]))}}})
 	case "serverRequest/resolved":
 		r.resolved(p["requestId"], pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
 	case "mcpServer/elicitation/request":
@@ -238,25 +237,23 @@ func codexModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
 	return nil, errors.New("codex model list exceeded 10 pages")
 }
 
-func codexQuota(ctx context.Context, r *run) ([]*pb.QuotaMeter, error) {
+func codexQuota(ctx context.Context, r *run) (*pb.ProfileQuota, error) {
 	limits, err := r.call(ctx, "account/rateLimits/read", object{}, nil)
 	if err != nil {
 		return nil, err
 	}
-	var meters []*pb.QuotaMeter
+	q := new(pb.ProfileQuota)
 	buckets := obj(limits["rateLimitsByLimitId"])
 	if len(buckets) == 0 {
-		b := obj(limits["rateLimits"])
-		buckets = object{cmp.Or(str(b["limitId"]), "codex"): b}
+		buckets = object{"": obj(limits["rateLimits"])}
 	}
-	for pool, bucket := range buckets {
+	for _, pool := range slices.Sorted(maps.Keys(buckets)) {
 		for _, slot := range []string{"primary", "secondary"} {
-			w := obj(obj(bucket)[slot])
-			if minutes := num(w["windowDurationMins"]); minutes > 0 && w["usedPercent"] != nil {
-				meters = append(meters, meter(pool+":"+slot, pool, uint32(minutes),
-					100-num(w["usedPercent"]), int64(num(w["resetsAt"]))*1000))
+			w := obj(obj(buckets[pool])[slot])
+			if used, ok := w["usedPercent"].(json.Number); ok && num(w["windowDurationMins"]) > 0 {
+				limitQuota(q, 100-num(used), int64(num(w["resetsAt"]))*1000)
 			}
 		}
 	}
-	return meters, nil
+	return q, nil
 }

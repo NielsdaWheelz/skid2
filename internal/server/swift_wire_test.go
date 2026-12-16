@@ -214,7 +214,7 @@ func newStoreWireServer(t *testing.T) string {
 			if err := tx.CreateSession(id, req, pb.Provider_PROVIDER_CODEX, "session "+id); err != nil {
 				return nil, err
 			}
-			if _, err := tx.Activate(id, false); err != nil {
+			if _, err := tx.Activate(id); err != nil {
 				return nil, err
 			}
 			count := 15
@@ -302,7 +302,7 @@ func newStoreWireServer(t *testing.T) string {
 			run := cmd.GetStartRun()
 			switch {
 			case cmd.GetReadQuota() != nil:
-				res.Result = &pb.ReportCommandResultRequest_Quota{Quota: &pb.ProfileQuota{ProfileKey: cmd.GetReadQuota().ProfileKey, Provider: pb.Provider_PROVIDER_CODEX, State: pb.QuotaState_QUOTA_STATE_READY}}
+				res.Result = &pb.ReportCommandResultRequest_Quota{Quota: &pb.ProfileQuota{ProfileKey: cmd.GetReadQuota().ProfileKey, Provider: pb.Provider_PROVIDER_CODEX, RemainingPercent: new(0.0)}}
 			case run != nil && run.SessionId == "b" && run.ResumeNativeId == "thread-b" && run.InitialPrompt == "continue" && run.Incarnation == 26 && run.BaseWorkerSeq == 3:
 				res.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: "wake"}
 			default:

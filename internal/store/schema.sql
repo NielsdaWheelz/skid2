@@ -1,6 +1,4 @@
 PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
-BEGIN IMMEDIATE;
 
 CREATE TABLE IF NOT EXISTS sessions (
     id                 TEXT PRIMARY KEY CHECK(id != ''), -- uuidv7, stable conversation id
@@ -14,6 +12,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     worktree_path      TEXT NOT NULL DEFAULT '',
     lifecycle          TEXT NOT NULL CHECK(lifecycle IN ('starting','active','closing','ended','failed')),
     active_turn        TEXT NOT NULL DEFAULT '',
+    active_turn_started_ms INTEGER NOT NULL DEFAULT 0 CHECK(active_turn_started_ms >= 0),
+    attention_seq      INTEGER NOT NULL DEFAULT 0 CHECK(attention_seq >= 0),
+    context_used       INTEGER NOT NULL DEFAULT 0 CHECK(context_used >= 0),
+    context_size       INTEGER NOT NULL DEFAULT 0 CHECK(context_size >= 0),
     auto_title         TEXT NOT NULL DEFAULT '',
     manual_title       TEXT NOT NULL DEFAULT '', -- non-empty overrides auto_title
     model              TEXT NOT NULL DEFAULT '',
@@ -25,10 +27,6 @@ CREATE TABLE IF NOT EXISTS sessions (
 
     CHECK(CASE WHEN lifecycle IN ('ended','failed') THEN 1 ELSE end_reason = '' END)
 ) STRICT;
-
--- Fail before initializing new tables on a database from the six-table prototype.
-SELECT end_reason FROM sessions LIMIT 0;
-SELECT lifecycle, active_turn FROM sessions LIMIT 0;
 
 -- Single-writer exclusion across all callers; stays held through 'closing' until exit confirmed.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sessions_live_writer
@@ -44,7 +42,6 @@ CREATE TABLE IF NOT EXISTS events (
     session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     worker_seq      INTEGER CHECK(worker_seq IS NULL OR worker_seq > 0),
     turn_id         TEXT NOT NULL DEFAULT '',
-    item_id         TEXT NOT NULL DEFAULT '',
     kind            TEXT NOT NULL CHECK(kind IN (
                         'message', 'tool_call', 'interaction_opened', 'interaction_resolved',
                         'title_updated', 'usage_updated', 'session_exited', 'error', 'native_id_bound',
@@ -53,9 +50,6 @@ CREATE TABLE IF NOT EXISTS events (
     event_json      TEXT NOT NULL CHECK(json_valid(event_json)),
     ts_ms           INTEGER NOT NULL
 ) STRICT;
-
--- Earlier event tables used short kind names and called the envelope payload_json.
-SELECT event_json FROM events LIMIT 0;
 
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_exit ON events(session_id, seq) WHERE kind = 'session_exited';
@@ -74,9 +68,24 @@ BEGIN
         active_turn = CASE WHEN NEW.kind != 'turn_lifecycle' THEN active_turn
                            WHEN NEW.event_json->>'$.turnLifecycle.started' THEN NEW.turn_id
                            WHEN active_turn = NEW.turn_id THEN '' ELSE active_turn END,
+        active_turn_started_ms = CASE WHEN NEW.kind != 'turn_lifecycle' THEN active_turn_started_ms
+                           WHEN NEW.event_json->>'$.turnLifecycle.started' THEN iif(NEW.turn_id != '', max(0, NEW.ts_ms), 0)
+                           WHEN active_turn = NEW.turn_id THEN 0 ELSE active_turn_started_ms END,
         updated_at_ms = CAST(round(unixepoch('subsec')*1000) AS INTEGER)
     WHERE id = NEW.session_id AND (NEW.kind != 'native_id_bound' OR native_id IN ('', NEW.event_json->>'$.nativeIdBound.nativeId'));
     SELECT CASE WHEN changes() = 0 THEN raise(ABORT, 'native id already bound') END;
+END;
+
+-- Both worker events and hub reports/exits advance attention.
+CREATE TRIGGER IF NOT EXISTS apply_session_metrics AFTER INSERT ON events
+WHEN NEW.kind IN ('interaction_opened','error','session_exited','usage_updated')
+  OR (NEW.kind='message' AND NEW.event_json->>'$.message.role' IN ('MESSAGE_ROLE_ASSISTANT','MESSAGE_ROLE_CHILD_REPORT'))
+BEGIN
+    UPDATE sessions SET
+        attention_seq = iif(NEW.kind != 'usage_updated', NEW.seq, attention_seq),
+        context_used = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextUsed' AS INTEGER),0)), context_used),
+        context_size = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextSize' AS INTEGER),0)), context_size)
+    WHERE id = NEW.session_id;
 END;
 
 CREATE TABLE IF NOT EXISTS pending_interactions (
@@ -115,11 +124,14 @@ END;
 
 -- The lifecycle fence, current turn and blocking requests determine the public phase.
 CREATE VIEW IF NOT EXISTS session_snapshots AS
-SELECT id, host_id, lifecycle, created_at_ms, updated_at_ms, phase, unread, json_object(
+SELECT id, host_id, lifecycle, created_at_ms, json_object(
     'sessionId',id,'parentId',parent_id,'hostId',host_id,'provider','PROVIDER_'||upper(provider),
     'profileKey',profile_key,'nativeId',native_id,'cwd',cwd,'worktreePath',worktree_path,
     'phase','SESSION_PHASE_'||upper(phase),'title',coalesce(nullif(manual_title,''),auto_title),
-    'manualTitled',json(iif(manual_title!='','true','false')),'model',model,'effort',effort,
+    'model',model,'effort',effort,
+    'activeTurnId',active_turn,'activeTurnStartedAtUnixMs',active_turn_started_ms,
+    'contextUsed',context_used,'contextSize',context_size,
+    'incarnation',coalesce((SELECT max(seq) FROM events WHERE session_id=state.id AND kind='session_exited'),0),
     'readSeq',read_seq,'unread',json(iif(unread,'true','false')),'endReason',end_reason,
     'createdAtUnixMs',created_at_ms,'updatedAtUnixMs',updated_at_ms,
     'pendingInteractions',json((SELECT json_group_array(json(payload_json) ORDER BY created_at_ms,provider_request_id)
@@ -130,10 +142,8 @@ FROM (
         CASE WHEN lifecycle!='active' THEN lifecycle
              WHEN EXISTS(SELECT 1 FROM pending_interactions WHERE session_id=sessions.id AND is_blocking) THEN 'awaiting_interaction'
              WHEN active_turn!='' THEN 'working' ELSE 'idle' END AS phase,
-        read_seq < coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id AND
-            (kind IN ('interaction_opened','error','session_exited') OR
-             (kind='message' AND event_json->>'$.message.role' IN ('MESSAGE_ROLE_ASSISTANT','MESSAGE_ROLE_CHILD_REPORT')))),0) AS unread
+        read_seq < attention_seq AS unread
     FROM sessions
 ) AS state;
 
-COMMIT;
+PRAGMA user_version = 1;

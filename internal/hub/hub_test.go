@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/http"
@@ -254,7 +255,7 @@ func TestHubWorkerOverHTTP(t *testing.T) {
 				turns = append(turns, v.Started)
 			}
 		}
-		return err == nil && e == nil && s.Model == "next" && s.Effort == "high" && len(users) == 2 && users[0].Text == "first prompt" && len(users[0].Attachments) == 1 && users[0].Attachments[0].Sha256 == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" && users[1].Text == "second prompt" && slices.Equal(turns, []bool{true, false, true, false})
+		return err == nil && e == nil && s.Model == "next" && s.Effort == "high" && len(users) == 2 && users[0].Text == "first prompt" && len(users[0].Attachments) == 1 && users[0].Attachments[0].Filename == "abc.txt" && users[0].Attachments[0].SizeBytes == 3 && users[1].Text == "second prompt" && slices.Equal(turns, []bool{true, false, true, false})
 	})
 	for _, text := range []string{"wake one", "wake two"} {
 		if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id}); err != nil {
@@ -367,7 +368,7 @@ func TestSubscriberOverflow(t *testing.T) {
 	err := h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{}, func(u *update) error {
 		if u.GetHostUpdated() != nil {
 			// Fill the queue before the subscription can consume live events.
-			for i := int64(1); i <= 80; i++ {
+			for i := int64(1); i <= 130; i++ {
 				p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: i, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "x"}}})
 			}
 		}
@@ -380,7 +381,7 @@ func TestSubscriberOverflow(t *testing.T) {
 		resync = u.GetResyncRequired()
 		return nil
 	})
-	if err != nil || resync.GetLatestSeq() != 80 {
+	if err != nil || resync.GetLatestSeq() != 130 {
 		t.Fatal(resync, err)
 	}
 }
@@ -475,9 +476,9 @@ func TestReplayToLiveWatermark(t *testing.T) {
 		t.Fatal("lost or duplicated updates across watermark", seqs, err)
 	}
 	last := seqs[len(seqs)-1]
-	read, e := call(h.MarkRead, t.Context(), &pb.MarkReadRequest{SessionId: id, ThroughSeq: last + 999})
-	if e != nil || read.ReadSeq != last {
-		t.Fatal(read, e)
+	_, e := call(h.MarkRead, t.Context(), &pb.MarkReadRequest{SessionId: id, ThroughSeq: last + 999})
+	if s := p.session(id); e != nil || s.ReadSeq != last || s.Unread {
+		t.Fatal(s, e)
 	}
 }
 
@@ -549,6 +550,12 @@ func TestPartialWhileWriterBusy(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("partial was not broadcast while SQLite's write lock was held")
+	}
+	// The snapshot must acquire neither the Go writer mutex nor SQLite's write lock.
+	readCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if s, err := call(h.GetSnapshot, readCtx, &pb.GetSnapshotRequest{}); err != nil || len(s.Sessions) != 1 || s.Sessions[0].SessionId != id {
+		t.Fatal(s, err)
 	}
 }
 
@@ -798,13 +805,16 @@ func TestReconnectStopsBeforeDrain(t *testing.T) {
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED)
 }
 
-func (p testPeer) quota(cmd *pb.WorkerCommand, state pb.QuotaState, code pb.RefusalCode, label string) {
+func (p testPeer) quota(cmd *pb.WorkerCommand, ready bool, code pb.RefusalCode, label string) {
 	p.t.Helper()
 	key := cmd.GetReadQuota().GetProfileKey()
 	if key == "" {
 		p.t.Fatal("expected quota command", cmd)
 	}
-	q := &pb.ProfileQuota{ProfileKey: key, Provider: pb.Provider_PROVIDER_CODEX, State: state, Label: label}
+	q := &pb.ProfileQuota{ProfileKey: key, Provider: pb.Provider_PROVIDER_CODEX, Label: label}
+	if ready {
+		q.RemainingPercent = new(0.0)
+	}
 	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, ErrorCode: code, Result: &pb.ReportCommandResultRequest_Quota{Quota: q}})
 }
 
@@ -825,7 +835,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 			t.Helper()
 			a, b := next(t, commands), next(t, commands)
 			for _, c := range []*pb.WorkerCommand{a, b} {
-				p.quota(c, pb.QuotaState_QUOTA_STATE_READY, 0, c.GetReadQuota().GetProfileKey())
+				p.quota(c, true, 0, c.GetReadQuota().GetProfileKey())
 			}
 			synctest.Wait()
 		}
@@ -848,7 +858,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 		if cmd.GetReadQuota().GetProfileKey() != "test" {
 			t.Fatal(cmd)
 		}
-		p.quota(cmd, pb.QuotaState_QUOTA_STATE_READY, 0, "refreshed")
+		p.quota(cmd, true, 0, "refreshed")
 		synctest.Wait()
 		q, err := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
 		if err != nil || len(commands) != 0 || q.Quotas[1].Label != "refreshed" || snap.Quotas[1].Label != "test" {
@@ -883,7 +893,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 		time.Sleep(10 * time.Second)
 		cmd = next(t, commands)
 		p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, Result: &pb.ReportCommandResultRequest_Quota{
-			Quota: &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CLAUDE, State: pb.QuotaState_QUOTA_STATE_READY, Label: "claude"},
+			Quota: &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CLAUDE, RemainingPercent: new(0.0), Label: "claude"},
 		}})
 		synctest.Wait()
 		if after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(after.Quotas) != 1 || after.Quotas[0].Provider != pb.Provider_PROVIDER_CLAUDE {
@@ -894,7 +904,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 		bCmds, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "b", WorkerBootId: "1", Profiles: profiles[:1]})
 		time.Sleep(10 * time.Second)
 		bPeer := testPeer{h, t, bCmds, "b", "1"}
-		bPeer.quota(next(t, bCmds), pb.QuotaState_QUOTA_STATE_READY, 0, "b-codex")
+		bPeer.quota(next(t, bCmds), true, 0, "b-codex")
 		synctest.Wait()
 		if after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(after.Quotas) != 1 || after.Quotas[0].Provider != pb.Provider_PROVIDER_CODEX || after.Quotas[0].Label != "b-codex" {
 			t.Fatal("offline provider suppressed replacement wake", after)
@@ -919,11 +929,11 @@ func TestQuotaFailover(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const ready, unavailable = pb.QuotaState_QUOTA_STATE_READY, pb.QuotaState_QUOTA_STATE_UNAVAILABLE
+	const ready, unavailable = true, false
 	const auth, transient = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
 	for _, tc := range []struct {
 		first, second pb.RefusalCode
-		state, want   pb.QuotaState
+		ready, want   bool
 		label         string
 	}{
 		{auth, transient, unavailable, unavailable, "b"},
@@ -936,10 +946,10 @@ func TestQuotaFailover(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Go(func() { h.pollQuota(ctx, true) })
 		b.quota(next(t, b.commands), unavailable, tc.first, "b")
-		a.quota(next(t, a.commands), tc.state, tc.second, "a")
+		a.quota(next(t, a.commands), tc.ready, tc.second, "a")
 		wg.Wait()
 		q, err := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
-		if err != nil || len(q.Quotas) != 1 || q.Quotas[0].State != tc.want || q.Quotas[0].Label != tc.label || len(c.commands) != 0 {
+		if err != nil || len(q.Quotas) != 1 || (q.Quotas[0].RemainingPercent != nil) != tc.want || q.Quotas[0].Label != tc.label || len(c.commands) != 0 {
 			t.Fatalf("%+v: %v %v", tc, q, err)
 		}
 	}
@@ -954,10 +964,10 @@ func TestQuotaFailover(t *testing.T) {
 	// Mismatched receipt identity and error-bearing READY payloads are rejected.
 	wg.Go(func() { h.pollQuota(ctx, true) })
 	b.result(&pb.ReportCommandResultRequest{CommandId: next(t, b.commands).CommandId, Result: &pb.ReportCommandResultRequest_Quota{
-		Quota: &pb.ProfileQuota{ProfileKey: "other", Provider: pb.Provider_PROVIDER_CODEX, State: ready, Label: "wrong"},
+		Quota: &pb.ProfileQuota{ProfileKey: "other", Provider: pb.Provider_PROVIDER_CODEX, RemainingPercent: new(0.0), Label: "wrong"},
 	}})
 	a.result(&pb.ReportCommandResultRequest{CommandId: next(t, a.commands).CommandId, ErrorCode: transient, Result: &pb.ReportCommandResultRequest_Quota{
-		Quota: &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CODEX, State: ready, Label: "bogus"},
+		Quota: &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CODEX, RemainingPercent: new(0.0), Label: "bogus"},
 	}})
 	wg.Wait()
 	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 1 || q.Quotas[0].Label != "b-fast" {
@@ -989,7 +999,7 @@ func TestQuotaDisconnectAndRemoval(t *testing.T) {
 	wg.Go(func() { h.pollQuota(ctx, true) })
 	next(t, commands)
 	drop() // race the remaining enqueues, and interrupt any outstanding waits
-	b.quota(next(t, b.commands), pb.QuotaState_QUOTA_STATE_READY, 0, "b")
+	b.quota(next(t, b.commands), true, 0, "b")
 	wg.Wait()
 	q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
 	if len(q.Quotas) != 1 || q.Quotas[0].Label != "b" {
@@ -1005,7 +1015,7 @@ func TestQuotaDisconnectAndRemoval(t *testing.T) {
 	if _, err := call(h.UpdateProfiles, ctx, &pb.UpdateProfilesRequest{HostId: "b", WorkerBootId: "1", CatalogRevision: 1}); err != nil {
 		t.Fatal(err)
 	}
-	b.quota(late, pb.QuotaState_QUOTA_STATE_READY, 0, "late")
+	b.quota(late, true, 0, "late")
 	wg.Wait()
 	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 0 {
 		t.Fatal("late quota resurrected removed profile", q)
@@ -1081,20 +1091,33 @@ func TestLostAnswerReceiptReconcilesOnRetry(t *testing.T) {
 	}
 }
 
-func TestReconnectFailsAdvertisedStart(t *testing.T) {
+func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
+	active, _ := p.start(ctx, "active")
+	turn := &pb.SessionEvent{SessionId: active, WorkerSeq: 1, TurnId: "live", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}}
+	p.event(turn)
 	done := make(chan error, 1)
 	go func() {
 		_, err := call(h.StartSession, ctx, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/"})
 		done <- err
 	}()
 	id := next(t, p.commands).GetStartRun().GetSessionId()
-	err := h.write(ctx, func(c *change) error { return c.EnqueueReport(id, "child finished") })
+	err := h.write(ctx, func(c *change) error {
+		if err := c.EnqueueReport(id, "interrupted"); err != nil {
+			return err
+		}
+		return c.EnqueueReport(active, "child finished")
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _ = registerHost(t, h, "a", "2", id)
+	sub := make(chan *update, 8)
+	h.mu.Lock()
+	delete(h.owners, active)
+	h.subs[sub] = &pb.SubscribeEventsRequest{SessionId: active}
+	h.mu.Unlock()
+	p, _ = registerHost(t, h, "a", "1", active, id)
 	if stop := next(t, p.commands); stop.GetStopSession().GetSessionId() != id {
 		t.Fatal(stop)
 	}
@@ -1103,7 +1126,18 @@ func TestReconnectFailsAdvertisedStart(t *testing.T) {
 	if err != nil || s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason != "worker disconnected" {
 		t.Fatal(s, err)
 	}
-	// A subsequent receipt proves all commands from the reconnect were delivered first.
+	if cmd := next(t, p.commands).GetSendInput(); cmd.GetSessionId() != active || cmd.Text != "child finished" {
+		t.Fatal(cmd)
+	}
+	if s := p.session(active); s.Phase != pb.SessionPhase_SESSION_PHASE_WORKING || s.ActiveTurnId != turn.TurnId || s.ActiveTurnStartedAtUnixMs != turn.TsUnixMs {
+		t.Fatal(s)
+	}
+	delta := &pb.SessionEvent{SessionId: active, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Partial: true}}}
+	p.event(delta) // acceptance proves ownership was restored
+	if len(sub) != 2 || (<-sub).GetHostUpdated() == nil || (<-sub).GetEvent() != delta {
+		t.Fatal("expected only host update and partial for the surviving session")
+	}
+	// The interrupted start must not have drained its report.
 	p.start(ctx, "next")
 }
 
@@ -1132,4 +1166,109 @@ func TestReconnectRollbackKeepsPreviousStream(t *testing.T) {
 		t.Fatal(count, err)
 	}
 	p.start(ctx, "same stream")
+}
+
+func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
+	path, ctx := filepath.Join(t.TempDir(), "batch.db"), t.Context()
+	h := testHubAt(t, path)
+	p, _ := registerHost(t, h, "a", "1")
+	id, parent := p.start(ctx, "run")
+	other, _ := p.start(parent, "owner")
+	bind := &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "taken"}}
+	p.event(&pb.SessionEvent{SessionId: other, WorkerSeq: 1, Payload: bind})
+	sub := make(chan *update, 32)
+	if _, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{SessionId: id}, sub); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err = db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		t.Fatal(err)
+	}
+
+	partial := func() *pb.SessionEvent {
+		return &pb.SessionEvent{SessionId: id, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Partial: true}}}
+	}
+	i := &pb.Interaction{SessionId: id, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
+	events := []*pb.SessionEvent{
+		partial(),
+		{SessionId: id, WorkerSeq: 1, TurnId: "t", TsUnixMs: 42, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}},
+		{SessionId: id, WorkerSeq: 2, Payload: bind},
+		{SessionId: id, WorkerSeq: 3, Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}},
+		partial(), partial(),
+		{SessionId: id, WorkerSeq: 4, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}},
+		{SessionId: id, WorkerSeq: 5, Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: &pb.InteractionResolvedEvent{ProviderRequestId: "q", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED}}},
+	}
+	report := func(events ...*pb.SessionEvent) []string {
+		t.Helper()
+		res, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: "a", WorkerBootId: "1", Events: events})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.FencedSessionIds
+	}
+	if got := report(events...); !slices.Equal(got, []string{id}) {
+		t.Fatal(got)
+	}
+	// SQLite marks the last frame of each committed transaction with a nonzero database size.
+	wal, err := os.ReadFile(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commits := 0
+	for offset := 32; offset < len(wal); offset += 24 + int(binary.BigEndian.Uint32(wal[8:])) {
+		if binary.BigEndian.Uint32(wal[offset+4:]) != 0 {
+			commits++
+		}
+	}
+	if commits != 2 {
+		t.Fatalf("got %d commits for two durable runs", commits)
+	}
+	if len(sub) != 9 {
+		t.Fatalf("got %d frames", len(sub))
+	}
+	for _, index := range []int{0, 1, 3, -1, 4, 5, 6, 7, -1} {
+		u := <-sub
+		if index >= 0 {
+			if u.GetEvent() != events[index] {
+				t.Fatalf("event %d: %v", index, u)
+			}
+		} else if s := u.GetSessionUpsert(); s.GetActiveTurnId() != "t" || s.ActiveTurnStartedAtUnixMs != 42 || s.NativeId != "" || len(s.PendingInteractions) != 0 {
+			t.Fatal("bad snapshot after run", u)
+		}
+	}
+	if !p.session(id).Unread || p.latestSeq() != 5 {
+		t.Fatal("lost attention or committed rejected event")
+	}
+	// The exit and parent report are already queued when the last write fails.
+	if _, err := db.Exec(`CREATE TRIGGER reject_report BEFORE INSERT ON pending_reports
+		BEGIN SELECT raise(ABORT,'rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	exit := exitEvent(other, true, "done")
+	exit.WorkerSeq = 2
+	if got := report(exit); !slices.Equal(got, []string{other}) || len(sub) != 0 || p.latestSeq() != 5 || p.session(other).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal("failed exit leaked state or frames", got)
+	}
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 6, Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 7, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_THOUGHT}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 8, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{}}})
+	if len(sub) != 3 || (<-sub).GetEvent() == nil || (<-sub).GetEvent() == nil || (<-sub).GetEvent() == nil {
+		t.Fatal("tool, thought, or unchanged usage dirtied session")
+	}
+	if _, err := db.Exec(`CREATE TRIGGER unchanged BEFORE UPDATE OF model,effort ON sessions
+		WHEN NEW.model=OLD.model AND NEW.effort=OLD.effort BEGIN SELECT raise(ABORT,'redundant update'); END`); err != nil {
+		t.Fatal(err)
+	}
+	p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "change", Model: "m", Effort: "high"}))
+	if len(sub) != 2 || (<-sub).GetEvent() == nil || (<-sub).GetSessionUpsert().GetEffort() != "high" {
+		t.Fatal("missing override upsert")
+	}
+	p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "same", Model: "m"}))
+	if len(sub) != 1 || (<-sub).GetEvent() == nil {
+		t.Fatal("unchanged override dirtied session")
+	}
 }

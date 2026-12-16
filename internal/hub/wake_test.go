@@ -129,10 +129,15 @@ func TestWakePreflightAndSettings(t *testing.T) {
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "thread"}}})
 	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "set", Model: "good", Effort: "high"})
 	p.ack(cmd, done)
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 3, TurnId: "t", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 4, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: 24, ContextSize: 100}}})
 	exit := exitEvent(id, false, "crash")
-	exit.WorkerSeq = 3
+	exit.WorkerSeq = 5
 	p.event(exit)
 	before := p.session(id)
+	if before.ContextUsed != 24 || before.ContextSize != 100 || before.ActiveTurnId != "" || before.ActiveTurnStartedAtUnixMs != 0 {
+		t.Fatal("exit must preserve usage and clear turn", before)
+	}
 	q := &pb.SendMessageRequest{SessionId: id, Text: "  \n"}
 	reject := func(code pb.RefusalCode) {
 		t.Helper()
@@ -153,6 +158,9 @@ func TestWakePreflightAndSettings(t *testing.T) {
 	}
 	p, _ = registerHost(t, h, "a", "3")
 	cmd, done = p.send(q)
+	if s := p.session(id); s.ContextUsed != 0 || s.ContextSize != 0 {
+		t.Fatal("wake inherited usage", s)
+	}
 	if run := cmd.GetStartRun(); run.GetResumeNativeId() != "thread" || run.Incarnation != exit.Seq || run.Cwd != "/tree" || run.CreateWorktree || run.Model != "bad" || run.Effort != "low" {
 		t.Fatal(cmd)
 	}
@@ -166,12 +174,12 @@ func TestWakePreflightAndSettings(t *testing.T) {
 		t.Fatal(s)
 	}
 	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Attachments: []*pb.AttachmentUpload{{Filename: "a"}}})
-	if run := cmd.GetStartRun(); run.GetModel() != "good" || run.Effort != "high" || run.BaseWorkerSeq != 3 || run.Incarnation != s.Incarnation || len(run.Attachments) != 1 {
+	if run := cmd.GetStartRun(); run.GetModel() != "good" || run.Effort != "high" || run.BaseWorkerSeq != 5 || run.Incarnation != s.Incarnation || len(run.Attachments) != 1 {
 		t.Fatal(cmd)
 	}
 	p.ack(cmd, done)
 	exit = exitEvent(id, true, "done")
-	exit.Incarnation, exit.WorkerSeq = s.Incarnation, 4
+	exit.Incarnation, exit.WorkerSeq = s.Incarnation, 6
 	p.event(exit)
 	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Text: "switch", Model: "next"})
 	if run := cmd.GetStartRun(); run == nil || run.Model != "next" || run.Effort != "" || p.session(id).Model != "good" {

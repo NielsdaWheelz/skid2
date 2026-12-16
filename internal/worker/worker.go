@@ -389,7 +389,7 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 	}
 	if d := c.GetReadDiff(); d != nil {
 		w.wg.Go(func() {
-			diff, err := readDiff(ctx, d.Cwd, d.Path)
+			diff, err := readDiff(ctx, d.Cwd, d.Path, d.FilesOnly)
 			if diff != nil {
 				res.Result = &pb.ReportCommandResultRequest_Diff{Diff: diff}
 			}
@@ -617,7 +617,7 @@ func (b *diffPrefix) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func readDiff(ctx context.Context, cwd, filterPath string) (*pb.DiffPayload, error) {
+func readDiff(ctx context.Context, cwd, filterPath string, filesOnly bool) (*pb.DiffPayload, error) {
 	if fi, err := os.Stat(cwd); err != nil {
 		return nil, err
 	} else if !fi.IsDir() {
@@ -660,14 +660,6 @@ func readDiff(ctx context.Context, cwd, filterPath string) (*pb.DiffPayload, err
 	if err != nil {
 		return nil, err
 	}
-	base, err := git(root, "rev-parse", "--verify", "-q", "HEAD").Output()
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
-		base, err = git(root, "hash-object", "-t", "tree", "/dev/null").Output()
-	}
-	if err != nil {
-		return nil, err
-	}
-
 	status := diffPrefix{limit: 4 << 20}
 	cmd := git(root, "status", "--porcelain=v1", "-z")
 	cmd.Stdout = &status
@@ -703,6 +695,10 @@ func readDiff(ctx context.Context, cwd, filterPath string) (*pb.DiffPayload, err
 		}
 	}
 
+	diff.Truncated = rest != "" || len(status.data) > status.limit
+	if filesOnly {
+		return diff, nil
+	}
 	untrackedOnly := noIndex && !tracked
 	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/"}
 	if untrackedOnly {
@@ -712,6 +708,13 @@ func readDiff(ctx context.Context, cwd, filterPath string) (*pb.DiffPayload, err
 		}
 		args = append(args, "--no-index", "--", "/dev/null", target)
 	} else {
+		base, err := git(root, "rev-parse", "--verify", "-q", "HEAD").Output()
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
+			base, err = git(root, "hash-object", "-t", "tree", "/dev/null").Output()
+		}
+		if err != nil {
+			return nil, err
+		}
 		args = append(args, strings.TrimSuffix(string(base), "\n"))
 		if filterPath != "" {
 			args = append(args, "--", filterPath)
@@ -725,7 +728,7 @@ func readDiff(ctx context.Context, cwd, filterPath string) (*pb.DiffPayload, err
 	if err := cmd.Run(); err != nil && !(untrackedOnly && cmd.ProcessState.ExitCode() == 1 && len(out.data) > 0) {
 		return nil, fmt.Errorf("git diff: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	diff.Truncated = rest != "" || len(status.data) > status.limit || len(out.data) > diffLimit
+	diff.Truncated = diff.Truncated || len(out.data) > diffLimit
 	diff.UnifiedDiff = strings.ToValidUTF8(string(out.data[:min(len(out.data), diffLimit)]), "")
 	return diff, nil
 }

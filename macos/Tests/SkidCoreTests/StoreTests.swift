@@ -35,8 +35,7 @@ import Testing
         let id = try #require(store.selectedSessionID)
         let tail = try #require(store.selectedEvents.last?.seq)
         try #require(tail == seq)
-        let response = try await store.client.markRead(.with { $0.sessionID = id; $0.throughSeq = tail })
-        #expect(response.readSeq == seq)
+        _ = try await store.client.markRead(.with { $0.sessionID = id; $0.throughSeq = tail })
         try await waitUntil { store.sessions[id]?.readSeq == seq && store.sessions[id]?.unread == false }
     }
 
@@ -84,6 +83,7 @@ import Testing
     try await waitUntil { store.connection == .connected && store.sessions.count == 2 }
     #expect(store.hosts[RawUTF8("laptop")]?.online == true)
     try await waitUntil { store.quotas.map(\.profileKey) == ["local", "retired"] }
+    #expect(store.quotas.allSatisfy { $0.hasRemainingPercent && $0.remainingPercent == 0 })
     var profile = try #require(store.hosts[RawUTF8("laptop")]?.profiles.first)
     #expect(profile.models.isEmpty)
     profile.models = [.with {
@@ -234,8 +234,14 @@ import Testing
     var turn = event(5, .turnLifecycle(.with { $0.started = true }), id: "b")
     turn.incarnation = dormant.incarnation
     turn.turnID = "t1"
-    try await report(turn)
-    try await waitUntil { store.openTurn?.turnID == "t1" }
+    turn.tsUnixMs = 1234
+    var usage = event(6, .usageUpdated(.with { $0.contextUsed = 12; $0.contextSize = 80 }), id: "b")
+    usage.incarnation = dormant.incarnation
+    try await report(turn, usage)
+    try await waitUntil { store.openTurn?.turnID == "t1" && store.sessions["b"]?.phase == .working }
+    let current = try #require(store.sessions["b"])
+    #expect(current.activeTurnID == "t1" && current.activeTurnStartedAtUnixMs == 1234)
+    #expect(current.contextUsed == 12 && current.contextSize == 80)
     resumed.cancel()
     await resumed.value
 }
@@ -245,15 +251,15 @@ import Testing
         let store = offlineStore()
         store.receive(.sessionUpsert(.with { $0.sessionID = "a"; $0.phase = phase; $0.incarnation = incarnation }))
         store.selectSession("a")
-        store.mergeSelectedEvents([.with { $0.sessionID = "a"; $0.seq = 2; $0.usageUpdated.inputTokens = 42 }])
+        store.mergeSelectedEvents([.with { $0.sessionID = "a"; $0.seq = 2; $0.usageUpdated.contextUsed = 42 }])
         return store
     }
-    #expect(snapshot(.idle, incarnation: 0).latestUsage?.inputTokens == 42)
-    #expect(snapshot(.ended, incarnation: 3).latestUsage?.inputTokens == 42)
+    #expect(snapshot(.idle, incarnation: 0).latestUsage?.contextUsed == 42)
+    #expect(snapshot(.ended, incarnation: 3).latestUsage?.contextUsed == 42)
     let store = snapshot(.starting, incarnation: 3)
     #expect(store.latestUsage == nil)
-    store.mergeSelectedEvents([.with { $0.sessionID = "a"; $0.seq = 4; $0.incarnation = 3; $0.usageUpdated.inputTokens = 7 }])
-    #expect(store.latestUsage?.inputTokens == 7)
+    store.mergeSelectedEvents([.with { $0.sessionID = "a"; $0.seq = 4; $0.incarnation = 3; $0.usageUpdated.contextUsed = 7 }])
+    #expect(store.latestUsage?.contextUsed == 7)
 }
 
 @Test @MainActor func feedIgnoresReplayMetadataAndStaleTurnCompletion() {
@@ -319,7 +325,7 @@ import Testing
 
 @Test func turnStartClosesOrphanedWork() {
     let start = Skid_V1_SessionEvent.with { $0.seq = 2; $0.tsUnixMs = 4000; $0.turnLifecycle.started = true }
-    let feed = buildFeed(orderedEvents: [.with { $0.seq = 1; $0.toolCall.status = .pending }, start])
+    let feed = buildFeed(orderedEvents: [.with { $0.seq = 1; $0.toolCall.status = .unspecified }, start])
     guard case .work(let run) = feed.items.first?.content else { Issue.record(); return }
     #expect(run.isStopped && run.finishedAtMs == 4000 && feed.openTurn == start)
 }

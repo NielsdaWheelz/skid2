@@ -2,14 +2,15 @@ import Foundation
 
 public struct QuotaDisplayRow: Sendable {
     public let label: String
-    private let meter: Skid_V1_QuotaMeter?
+    public let percent: Double?
+    private let refillAt: Int64
 
     public init(_ quota: Skid_V1_ProfileQuota) {
         label = quota.displayLabel
-        meter = quota.tightest
+        percent = quota.hasRemainingPercent ? quota.remainingPercent : nil
+        refillAt = quota.refillAtUnixMs
     }
 
-    public var percent: Double? { meter?.percent }
     public var value: String {
         guard let percent else { return "usage unavailable" }
         let format = FloatingPointFormatStyle<Double>.number.locale(Locale(identifier: "en_US_POSIX"))
@@ -20,8 +21,8 @@ public struct QuotaDisplayRow: Sendable {
     public var isEmpty: Bool { (percent ?? .infinity) < 0.05 }
 
     public func refillDuration(nowMs: Int64) -> String? {
-        guard isLow, case .atUnixMs(let at) = meter?.refill.kind, at > nowMs else { return nil }
-        let minutes = max(1, (at - nowMs) / 60_000)
+        guard isLow, refillAt > nowMs else { return nil }
+        let minutes = max(1, (refillAt - nowMs) / 60_000)
         if minutes < 60 { return "\(minutes)m" }
         if minutes < 1440 { return "\(minutes / 60)h \(minutes % 60)m" }
         return "\(minutes / 1440)d \(minutes / 60 % 24)h"
@@ -106,21 +107,8 @@ public func httpURL(_ raw: String) -> URL? {
     return url
 }
 
-public extension Skid_V1_QuotaMeter {
-    var percent: Double? {
-        if hasUsablePercent { return Double(usablePercent) }
-        guard case .sharePercent(let share) = balance.kind, share.isFinite else { return nil }
-        return share
-    }
-}
-
 public extension Skid_V1_ProfileQuota {
     var displayLabel: String { label.isEmpty ? profileKey : label }
-    var tightest: Skid_V1_QuotaMeter? {
-        guard state != .unavailable else { return nil }
-        return meters.first { !tightestID.isEmpty && $0.id == tightestID }
-            ?? meters.min { ($0.percent ?? .infinity) < ($1.percent ?? .infinity) }
-    }
 }
 
 public func isLocalHost(_ hostID: String, hosts: [RawUTF8: Skid_V1_HostInfo], localMachineID: String, localHostName: String) -> Bool {

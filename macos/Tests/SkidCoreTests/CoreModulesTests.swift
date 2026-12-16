@@ -621,23 +621,23 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
 @Test func quotaAndHostFooter() {
     var quota = Skid_V1_ProfileQuota.with {
         $0.profileKey = "p"
-        $0.meters = [.with { $0.id = "a"; $0.balance.sharePercent = 0 },
-                     .with { $0.id = "b"; $0.balance.sharePercent = 80; $0.refill.atUnixMs = 41 * 60_000 }]
+        $0.remainingPercent = 0
     }
     let empty = QuotaDisplayRow(quota)
     #expect(empty.label == "p" && empty.isEmpty && empty.isLow && empty.value == "0%")
     #expect(empty.refillDuration(nowMs: 0) == nil)
-    quota.tightestID = "b"
+    quota.remainingPercent = 80
+    quota.refillAtUnixMs = 41 * 60_000
     let high = QuotaDisplayRow(quota)
     #expect(!high.isLow && !high.isEmpty && high.refillDuration(nowMs: 0) == nil)
-    quota.meters[1].usablePercent = 25
+    quota.remainingPercent = 25
     let low = QuotaDisplayRow(quota)
     #expect(low.percent == 25 && low.isLow && !low.isEmpty)
     #expect(low.refillDuration(nowMs: 0) == "41m")
     #expect(low.refillDuration(nowMs: 41 * 60_000) == nil)
-    quota.meters[1].refill.atUnixMs = 70 * 60_000
+    quota.refillAtUnixMs = 70 * 60_000
     #expect(QuotaDisplayRow(quota).refillDuration(nowMs: 0) == "1h 10m")
-    quota.state = .unavailable
+    quota.clearRemainingPercent()
     let unavailable = QuotaDisplayRow(quota)
     #expect(unavailable.percent == nil && !unavailable.isLow && !unavailable.isEmpty)
     #expect(unavailable.value == "usage unavailable")

@@ -375,7 +375,11 @@ struct SessionComposer {
         guard let store, let id = store.selectedSessionID, activeDiff.generation == generation else { return }
         let path = activeDiff.openFile?.path
         do {
-            let payload = try await store.client.getDiff(.with { $0.sessionID = id; $0.path = path?.raw ?? "" }).diff
+            let payload = try await store.client.getDiff(.with {
+                $0.sessionID = id
+                $0.path = path?.raw ?? ""
+                $0.filesOnly = path == nil
+            }).diff
             guard !Task.isCancelled, activeDiff.generation == generation else { return }
             activeDiff.listing = .loaded(DiffListingMetadata(payload))
             if path != nil { activeDiff.openFile?.load = .loaded(ParsedDiff(payload)) }

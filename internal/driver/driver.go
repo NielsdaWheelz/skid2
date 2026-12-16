@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -446,8 +445,8 @@ func (r *run) message(turn, item, text string, role pb.MessageRole, partial bool
 	r.emit(&pb.SessionEvent{TurnId: turn, ItemId: item, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: text, Role: role, Partial: partial}}})
 }
 
-func (r *run) tool(turn, item, name, summary string, detail any, status pb.ToolCallStatus) {
-	event := &pb.ToolCallEvent{ToolName: name, Summary: summary, DetailJson: truncate16K(jsonText(detail)), Status: status}
+func (r *run) tool(turn, item, name, summary string, status pb.ToolCallStatus) {
+	event := &pb.ToolCallEvent{ToolName: name, Summary: summary, Status: status}
 	r.emit(&pb.SessionEvent{TurnId: turn, ItemId: item, Payload: &pb.SessionEvent_ToolCall{ToolCall: event}})
 }
 
@@ -749,44 +748,17 @@ func ReadQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 		return nil, err
 	}
 	b := p.Provider
-	meters, err := implementation(b, withProbe(codexQuota), withProbe(claudeQuota), agyQuota)(ctx, p)
-	q := &pb.ProfileQuota{ProfileKey: p.Key, Label: p.Label, Provider: b, Meters: meters,
-		ManageUrl: implementation(b, "https://chatgpt.com/codex/settings/usage", "https://claude.ai/settings/usage", ""),
-		State:     pb.QuotaState_QUOTA_STATE_UNAVAILABLE}
-	slices.SortFunc(meters, func(x, y *pb.QuotaMeter) int { return cmp.Compare(x.Id, y.Id) })
-	tightest, capPercent := math.Inf(1), 100.0
-	for _, m := range meters {
-		q.State = pb.QuotaState_QUOTA_STATE_READY
-		if m.Balance == nil {
-			continue
-		}
-		v := m.Balance.GetSharePercent()
-		if b == pb.Provider_PROVIDER_CLAUDE && m.Id == "7d" {
-			capPercent = 2 * v
-		}
-		if b == pb.Provider_PROVIDER_CLAUDE && m.Id == "fable:7d" && capPercent+1e-9 < v {
-			v = capPercent
-			m.UsablePercent = new(uint32)
-			if v > 0 {
-				*m.UsablePercent = uint32(max(1, min(99, math.Round(v))))
-			}
-		}
-		if v < tightest {
-			q.TightestId, tightest = m.Id, v
-		}
+	q, err := implementation(b, withProbe(codexQuota), withProbe(claudeQuota), agyQuota)(ctx, p)
+	if q == nil {
+		q = new(pb.ProfileQuota)
 	}
+	q.ProfileKey, q.Label, q.Provider = p.Key, p.Label, b
 	return q, err
 }
 
-func meter(id, pool string, minutes uint32, remaining float64, reset int64) *pb.QuotaMeter {
-	m := &pb.QuotaMeter{Id: id, Pool: pool, DurationMinutes: minutes,
-		Balance: &pb.MeterBalance{Kind: &pb.MeterBalance_SharePercent{SharePercent: max(0, min(100, remaining))}},
-		Refill:  &pb.MeterRefill{Kind: &pb.MeterRefill_Unknown{Unknown: true}}}
-	if pool != "gemini" && pool != "codex" {
-		m.PoolTag = pool
+func limitQuota(q *pb.ProfileQuota, remaining float64, refill int64) {
+	remaining = max(0, min(100, remaining))
+	if q.RemainingPercent == nil || remaining < *q.RemainingPercent {
+		q.RemainingPercent, q.RefillAtUnixMs = &remaining, max(0, refill)
 	}
-	if reset > 0 {
-		m.Refill.Kind = &pb.MeterRefill_AtUnixMs{AtUnixMs: reset}
-	}
-	return m
 }

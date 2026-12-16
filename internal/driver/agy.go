@@ -194,7 +194,7 @@ func agyFrame(r *run, m object) {
 			}
 			status := cmp.Or(pb.ToolCallStatus(pb.ToolCallStatus_value["TOOL_CALL_STATUS_"+nameStatus]), pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			name := cmp.Or(str(u["name"]), str(u["kind"]))
-			r.tool(r.active, str(u["toolCallId"]), name, str(u["title"]), u, status)
+			r.tool(r.active, str(u["toolCallId"]), name, str(u["title"]), status)
 		case "usage_update":
 			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(u["used"])), ContextSize: int64(num(u["size"]))}}})
 		}
@@ -335,7 +335,7 @@ func agyModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
 	return models, nil
 }
 
-func agyQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
+func agyQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 	out, err := agyOutput(ctx, p, "usage", "--json")
 	if err != nil {
 		return nil, err
@@ -348,19 +348,17 @@ func agyQuota(ctx context.Context, p Profile) ([]*pb.QuotaMeter, error) {
 	if groups == nil {
 		return nil, errors.New("agy usage omitted quota groups")
 	}
-	var meters []*pb.QuotaMeter
+	q := new(pb.ProfileQuota)
 	for _, group := range groups {
 		for _, entry := range arr(obj(group)["buckets"]) {
 			b := obj(entry)
-			id, window := str(b["id"]), str(b["window"])
-			pool := strings.TrimSuffix(id, "-"+window)
-			duration := map[string]uint32{"5h": 300, "weekly": 10080}[window]
+			window := str(b["window"])
 			fraction, valid := b["remaining_fraction"].(float64)
-			if valid && duration > 0 && id != "" {
+			if valid && (window == "5h" || window == "weekly") {
 				reset, _ := time.Parse(time.RFC3339, str(b["reset_time"]))
-				meters = append(meters, meter(id, pool, duration, fraction*100, reset.UnixMilli()))
+				limitQuota(q, fraction*100, reset.UnixMilli())
 			}
 		}
 	}
-	return meters, nil
+	return q, nil
 }

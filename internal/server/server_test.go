@@ -405,8 +405,8 @@ func TestMCPTools(t *testing.T) {
 	}
 	call("get_quota", nil, new(pb.GetQuotaResponse))
 	diff := new(pb.GetDiffResponse)
-	call("get_diff", map[string]any{"session_id": sid}, diff)
-	if diff.GetDiff().GetBranch() != "main" || nextCmd().GetReadDiff().GetCwd() != "/work" {
+	call("get_diff", map[string]any{"session_id": sid, "files_only": true}, diff)
+	if cmd := nextCmd().GetReadDiff(); diff.GetDiff().GetBranch() != "main" || cmd.GetCwd() != "/work" || !cmd.FilesOnly {
 		t.Fatal(diff)
 	}
 

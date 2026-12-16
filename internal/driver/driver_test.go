@@ -239,9 +239,6 @@ sys.stdin.read()
 	if err := h.Cancel(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if u := next().GetUsageUpdated(); u.GetInputTokens() != 3 || u.GetOutputTokens() != 4 || u.GetCachedTokens() != 3 {
-		t.Fatal(u)
-	}
 	if e := next(); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() || e.TurnId != id {
 		t.Fatal(e)
 	}
@@ -353,7 +350,7 @@ assert req["type"] == "control_request" and req["request"] == {"subtype":"initia
 	signedOut := fake(t, pb.Provider_PROVIDER_CLAUDE, init+`
 control(req, {"account":{"tokenSource":"none","email":"stale@example.org"}})
 `)
-	if q, err := ReadQuota(testCtx(t), signedOut); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED || q.GetState() != pb.QuotaState_QUOTA_STATE_UNAVAILABLE {
+	if q, err := ReadQuota(testCtx(t), signedOut); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED || q == nil || q.RemainingPercent != nil {
 		t.Fatal(q, err)
 	}
 	read := func(reply string) (*pb.ProfileQuota, error) {
@@ -376,41 +373,27 @@ control(req, json.loads(`+strconv.Quote(reply)+`))
 		]
 	}}`
 	q, err := read(fmt.Sprintf(usage, "81.625", "2.25"))
-	if err != nil || q.State != pb.QuotaState_QUOTA_STATE_READY || q.ManageUrl != "https://claude.ai/settings/usage" || q.TightestId != "7d" || len(q.Meters) != 3 {
+	if err != nil || q.GetRemainingPercent() != 18.375 || q.RefillAtUnixMs != 0 {
 		t.Fatal(q, err)
 	}
-	short, weekly, fable := q.Meters[0], q.Meters[1], q.Meters[2]
-	if short.Id != "5h" || short.DurationMinutes != 300 || short.Balance != nil || short.Refill.GetAtUnixMs() != 1767225600000 {
-		t.Fatal(short)
+	q, err = read(fmt.Sprintf(usage, "1", "100"))
+	if err != nil || q == nil || q.RemainingPercent == nil || *q.RemainingPercent != 0 {
+		t.Fatal(q, err)
 	}
-	if weekly.Id != "7d" || weekly.DurationMinutes != 10080 || weekly.Refill != nil || weekly.Balance.GetSharePercent() != 18.375 {
-		t.Fatal(weekly)
-	}
-	if fable.Id != "fable:7d" || fable.Pool != "fable" || fable.PoolTag != "fable" || fable.DurationMinutes != 10080 || !fable.Refill.GetNone() || fable.Balance.GetSharePercent() != 97.75 || fable.GetUsablePercent() != 37 {
-		t.Fatal(fable)
-	}
-	for _, tc := range []struct {
-		weekly, fable string
-		wantCap       int
-	}{{"0", "0", -1}, {"99.9", "99.8", -1}, {"99.9", "0", 1}, {"50.1", "0", 99}, {"100", "0", 0}} {
-		q, err := read(fmt.Sprintf(usage, tc.weekly, tc.fable))
-		if err != nil || len(q.GetMeters()) != 3 {
-			t.Fatal(q, err)
-		}
-		cap := q.Meters[2].UsablePercent
-		if (tc.wantCap < 0 && cap != nil) || (tc.wantCap >= 0 && (cap == nil || int(*cap) != tc.wantCap)) {
-			t.Fatalf("used %+v: %v", tc, q.Meters[2])
-		}
+	q, err = read(`{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":30,"resets_at":"2026-01-01T00:00:00Z"}}}`)
+	if err != nil || q.GetRemainingPercent() != 70 || q.RefillAtUnixMs != 1767225600000 {
+		t.Fatal(q, err)
 	}
 	q, err = read(`{"rate_limits_available":true,"rate_limits":{
 		"five_hour":null,"seven_day":{"utilization":25},
-		"model_scoped":[{"display_name":"Fable 5","utilization":1},{"display_name":"Fable","utilization":2}]
+		"model_scoped":[{"display_name":"Fable 5","resets_at":"2026-01-01T00:00:00Z"},{"display_name":"Fable","utilization":100}]
 	}}`)
-	if err != nil || len(q.GetMeters()) != 1 || q.Meters[0].Id != "7d" || q.Meters[0].Balance.GetSharePercent() != 75 {
+	if err != nil || q.RemainingPercent == nil || *q.RemainingPercent != 0 {
 		t.Fatal(q, err)
 	}
 	for _, reply := range []string{
 		`{"rate_limits_available":false}`,
+		`{"rate_limits_available":true,"rate_limits":{"five_hour":{"resets_at":"2026-01-01T00:00:00Z"}}}`,
 		`{"rate_limits_available":true,"rate_limits":{"five_hour":null}}`,
 		`{"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":"2","resets_at":"2026-01-01T00:00:00+00:60"}}}`,
 		`{"rate_limits_available":true,"rate_limits":{"model_scoped":[{"display_name":"Opus","utilization":1}]}}`,
@@ -419,7 +402,7 @@ control(req, json.loads(`+strconv.Quote(reply)+`))
 			"model_scoped":[{"display_name":"Fable 5","utilization":101,"resets_at":"2026-01-01T00:00:00+24:00"}]
 		}}`,
 	} {
-		if q, err := read(reply); err != nil || q.State != pb.QuotaState_QUOTA_STATE_UNAVAILABLE || len(q.Meters) != 0 {
+		if q, err := read(reply); err != nil || q == nil || q.RemainingPercent != nil || q.RefillAtUnixMs != 0 {
 			t.Fatal(q, err)
 		}
 	}
@@ -811,15 +794,8 @@ send({"command":{"data":{"groups":groups}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q.State != pb.QuotaState_QUOTA_STATE_READY || q.TightestId != "gemini-weekly" || len(q.Meters) != 2 || q.ProfileKey != p.Key || q.Provider != pb.Provider_PROVIDER_AGY {
+	if q.GetRemainingPercent() != 62.5 || q.RefillAtUnixMs != 1767225600000 || q.ProfileKey != p.Key || q.Provider != pb.Provider_PROVIDER_AGY {
 		t.Fatal(q)
-	}
-	b, a := q.Meters[0], q.Meters[1]
-	if a.Pool != "gemini" || a.PoolTag != "" || a.DurationMinutes != 10080 || a.Balance.GetSharePercent() != 62.5 || a.Refill.GetAtUnixMs() != 1767225600000 {
-		t.Fatal(a)
-	}
-	if !b.Refill.GetUnknown() || b.PoolTag != "3p" || b.DurationMinutes != 300 || b.Balance.GetSharePercent() != 100 {
-		t.Fatal(b)
 	}
 }
 
@@ -913,13 +889,13 @@ sys.stdin.read()
 	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS || e.ItemId != "cmd" {
 		t.Fatal(e)
 	}
-	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED || len(e.GetToolCall().GetDetailJson()) != 16<<10 {
+	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED || e.GetToolCall().GetSummary() != "pwd" {
 		t.Fatal(e)
 	}
 	if e := next(); e.GetTitleUpdated().GetTitle() != "new title" {
 		t.Fatal(e)
 	}
-	if e := next(); e.GetUsageUpdated().GetContextUsed() != 9 || e.GetUsageUpdated().GetCachedTokens() != 3 {
+	if e := next(); e.GetUsageUpdated().GetContextUsed() != 9 || e.GetUsageUpdated().GetContextSize() != 100 {
 		t.Fatal(e)
 	}
 	for _, m := range []TurnInput{{Model: "invalid"}, {Effort: "low"}} {
@@ -1117,12 +1093,8 @@ sys.stdin.read()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if out.State != pb.QuotaState_QUOTA_STATE_READY || out.TightestId != "codex:primary" || out.ManageUrl != "https://chatgpt.com/codex/settings/usage" || len(out.Meters) != 1 {
+			if out == nil || out.RemainingPercent == nil || *out.RemainingPercent != 0 || out.RefillAtUnixMs != 15000 {
 				t.Fatal(out)
-			}
-			m := out.Meters[0]
-			if m.DurationMinutes != 300 || m.GetBalance().GetSharePercent() != 0 || m.GetRefill().GetAtUnixMs() != 15000 {
-				t.Fatal(m)
 			}
 		})
 	}
@@ -1243,7 +1215,7 @@ sys.exit(1)
 	if models, err := ListModels(testCtx(t), p); len(models) != 0 || ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 		t.Fatal(models, err)
 	}
-	if q, err := ReadQuota(testCtx(t), p); q.GetState() != pb.QuotaState_QUOTA_STATE_UNAVAILABLE || ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+	if q, err := ReadQuota(testCtx(t), p); q == nil || q.RemainingPercent != nil || ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 		t.Fatal(q, err)
 	}
 	if h, err := Open(testCtx(t), StartConfig{Profile: p}); h != nil || ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {

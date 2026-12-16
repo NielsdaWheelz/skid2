@@ -118,7 +118,7 @@ func TestSessionTree(t *testing.T) {
 func TestEventsAndReadCursor(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "a", "")
-		_, err := tx.Activate("a", false)
+		_, err := tx.Activate("a")
 		check(t, err)
 		bind := &pb.NativeIdBoundEvent{NativeId: "thread"}
 		e := &pb.SessionEvent{SessionId: "a", WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: bind}}
@@ -129,7 +129,7 @@ func TestEventsAndReadCursor(t *testing.T) {
 		_, err = tx.AppendEvent(e)
 		wantError(t, err, ErrInvalidState)
 
-		turn := &pb.SessionEvent{SessionId: "a", WorkerSeq: 2, TurnId: "current", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}}
+		turn := &pb.SessionEvent{SessionId: "a", WorkerSeq: 2, TurnId: "current", TsUnixMs: 35, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}}
 		_, err = tx.AppendEvent(turn)
 		check(t, err)
 		turn.WorkerSeq++
@@ -139,6 +139,8 @@ func TestEventsAndReadCursor(t *testing.T) {
 		session, err := tx.GetSession("a")
 		check(t, err)
 		equal(t, session.Phase, pb.SessionPhase_SESSION_PHASE_WORKING)
+		equal(t, session.ActiveTurnId, "current")
+		equal(t, session.ActiveTurnStartedAtUnixMs, int64(35))
 
 		msg := event("a", 4)
 		msg.GetMessage().Role = pb.MessageRole_MESSAGE_ROLE_ASSISTANT
@@ -216,41 +218,182 @@ func TestPublicationOrderAndRollback(t *testing.T) {
 	}
 }
 
-func TestIncompatibleStoreIsLeftIntact(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.sqlite")
-	db, err := sql.Open("sqlite", path)
+func TestUpgradeV0ToV1(t *testing.T) {
+	seed := func(t *testing.T, ddl string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "old.db")
+		db, err := sql.Open("sqlite", path)
+		check(t, err)
+		_, err = db.Exec(ddl)
+		check(t, err)
+		check(t, db.Close())
+		return path
+	}
+	for name, ddl := range map[string]string{
+		"prototype sessions": "CREATE TABLE sessions(id TEXT PRIMARY KEY, failure_message TEXT); INSERT INTO sessions VALUES ('s','previous failure')",
+		"legacy event kinds": `CREATE TABLE events(seq INTEGER PRIMARY KEY, kind TEXT CHECK(kind IN ('interaction_open','exit')), payload_json TEXT);
+			INSERT INTO events VALUES(1, 'exit', '{}')`,
+		"partial v0": "CREATE TABLE sessions(end_reason,lifecycle,active_turn); CREATE TABLE events(seq,event_json)",
+		"missing v0 column": `CREATE TABLE sessions(end_reason,lifecycle,active_turn); CREATE TABLE events(seq,item_id);
+			CREATE TABLE pending_interactions(x); CREATE TABLE pending_reports(x)`,
+		"foreign v1":     "CREATE TABLE foreign_data(x); PRAGMA user_version=1",
+		"missing column": schema + "ALTER TABLE pending_reports DROP COLUMN body_text;",
+		"missing view":   schema + "DROP VIEW session_snapshots;",
+		"future":         schema + "PRAGMA user_version=2;",
+		"negative":       schema + "PRAGMA user_version=-1;",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := seed(t, ddl)
+			before, err := os.ReadFile(path)
+			check(t, err)
+			target := path
+			if name == "future" {
+				target = "file:" + path + "?_journal_mode=WAL"
+			}
+			if st, err := Open(target); err == nil {
+				check(t, st.Close())
+				t.Fatal("accepted foreign database")
+			}
+			after, err := os.ReadFile(path)
+			check(t, err)
+			equal(t, string(after) == string(before), true)
+			_, err = os.Stat(path + "-wal")
+			wantError(t, err, os.ErrNotExist)
+		})
+	}
+
+	// Restore the four v0 tables on disk. The old trigger and view must be replaced.
+	v0 := schema + `
+	DROP TRIGGER apply_session_metrics;
+	DROP TRIGGER apply_worker_metadata;
+	DROP VIEW session_snapshots;
+	ALTER TABLE sessions DROP COLUMN attention_seq;
+	ALTER TABLE sessions DROP COLUMN active_turn_started_ms;
+	ALTER TABLE sessions DROP COLUMN context_used;
+	ALTER TABLE sessions DROP COLUMN context_size;
+	ALTER TABLE events ADD COLUMN item_id TEXT NOT NULL DEFAULT '';
+	CREATE VIEW session_snapshots AS SELECT id, '{"manualTitled":false}' AS snapshot FROM sessions;
+	CREATE TRIGGER apply_worker_metadata AFTER INSERT ON events WHEN NEW.worker_seq IS NOT NULL
+	BEGIN UPDATE sessions SET active_turn=NEW.turn_id WHERE id=NEW.session_id; END;
+	PRAGMA user_version=0;`
+	const history = `
+	INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,active_turn,native_id,read_seq,created_at_ms,updated_at_ms)
+	VALUES ('live','h','codex','p','/','active','turn','l',3,1,1),
+	       ('woken','h','codex','p','/','active','','w',0,1,1),
+	       ('failed','h','codex','p','/','failed','','f',0,1,1),
+	       ('ended','h','claude','p','/','ended','','e',0,1,1),
+	       ('kept','h','codex','p','/','ended','','k',0,1,1);
+	INSERT INTO events(session_id,turn_id,kind,event_json,ts_ms) VALUES
+	('live','','usage_updated','{"usageUpdated":{"contextUsed":"41","contextSize":"99"}}',1),
+	('live','turn','turn_lifecycle','{"turnLifecycle":{"started":true}}',2),
+	('live','','session_exited','{"sessionExited":{}}',3),
+	('live','turn','turn_lifecycle','{"turnLifecycle":{"started":true}}',44),
+	('live','','message','{"message":{"role":"MESSAGE_ROLE_CHILD_REPORT"}}',5),
+	('failed','','usage_updated','{"usageUpdated":{"contextUsed":"60","contextSize":"80"}}',6),
+	('failed','','session_exited','{"sessionExited":{}}',7),
+	('failed','','session_exited','{"sessionExited":{}}',8),
+	('ended','','tool_call','{"itemId":"tool","toolCall":{"detailJson":"{}","status":"TOOL_CALL_STATUS_PENDING"}}',9),
+	('ended','','usage_updated','{"usageUpdated":{"inputTokens":"12","outputTokens":"1","cachedTokens":"7"}}',10),
+	('ended','','message','{"message":{"attachments":[{"filename":"a","mimeType":"text/plain","sha256":"old","sizeBytes":"3"}]}}',11),
+	('ended','','session_exited','{"sessionExited":{}}',12),
+	('kept','','usage_updated','{"usageUpdated":{"contextUsed":"15","contextSize":"80"}}',13),
+	('kept','','session_exited','{"sessionExited":{}}',14),
+	('woken','','usage_updated','{"usageUpdated":{"contextUsed":"10","contextSize":"50"}}',15),
+	('woken','','session_exited','{"sessionExited":{}}',16),
+	('woken','','usage_updated','{"usageUpdated":{"contextUsed":"27","contextSize":"120"}}',17);`
+	path := seed(t, v0+history)
+	ledger := func(db *sql.DB) string {
+		t.Helper()
+		rows, err := value[string](db.QueryRow("SELECT json_group_array(event_json ORDER BY seq) FROM events"))
+		check(t, err)
+		return rows
+	}
+	old, err := sql.Open("sqlite", path)
 	check(t, err)
-	defer func() { check(t, db.Close()) }()
-	_, err = db.Exec("CREATE TABLE sessions(id TEXT PRIMARY KEY, failure_message TEXT); INSERT INTO sessions VALUES ('s','previous failure')")
+	before := ledger(old)
+	// Force an error after the table changes, then retry on the same file.
+	_, err = old.Exec(`CREATE TRIGGER fail_backfill BEFORE UPDATE ON sessions BEGIN SELECT raise(ABORT,'backfill'); END`)
 	check(t, err)
 	if st, err := Open(path); err == nil {
 		check(t, st.Close())
-		t.Fatal("accepted incompatible sessions table")
+		t.Fatal("committed interrupted migration")
 	}
-	var reason string
-	check(t, db.QueryRow("SELECT failure_message FROM sessions WHERE id='s'").Scan(&reason))
-	equal(t, reason, "previous failure")
-	var tables int
-	check(t, db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables))
-	equal(t, tables, 1)
+	_, err = old.Exec("DROP TRIGGER fail_backfill")
+	check(t, err)
+	check(t, old.Close())
+	db := database(t, path)
+	equal(t, ledger(db.db), before)
+	version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
+	check(t, err)
+	equal(t, version, 1)
+	r := db.Read(t.Context())
+	live, err := r.GetSession("live")
+	check(t, err)
+	equal(t, live.Incarnation, int64(3))
+	equal(t, live.ActiveTurnId, "turn")
+	equal(t, live.ActiveTurnStartedAtUnixMs, int64(44))
+	equal(t, live.Unread, true)
+	count, err := value[int](db.db.QueryRow("SELECT count(*) FROM pragma_table_info('events') WHERE name='item_id'"))
+	check(t, err)
+	equal(t, count, 0)
+	for _, id := range []string{"live", "woken", "failed", "ended", "kept"} {
+		s, err := r.GetSession(id)
+		check(t, err)
+		equal(t, s.ContextUsed, map[string]int64{"woken": 27, "kept": 15}[id])
+		equal(t, s.ContextSize, map[string]int64{"woken": 120, "kept": 80}[id])
+	}
+	events, more, err := r.ListEvents("", 0, 0, 20)
+	check(t, err)
+	equal(t, more, false)
+	equal(t, len(events), 17)
+	equal(t, events[4].GetMessage().Role, pb.MessageRole_MESSAGE_ROLE_CHILD_REPORT)
+	equal(t, events[8].ItemId, "tool")
+	equal(t, events[8].GetToolCall().Status, pb.ToolCallStatus_TOOL_CALL_STATUS_UNSPECIFIED)
+	equal(t, events[9].GetUsageUpdated().ContextUsed, int64(0))
+	equal(t, events[10].GetMessage().Attachments[0].Filename, "a")
+	write(t, db, func(tx *Tx) {
+		e := &pb.SessionEvent{SessionId: "live", WorkerSeq: 1, TurnId: "turn", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{}}}
+		_, err := tx.AppendEvent(e)
+		check(t, err)
+		// Empty turn_id on started=true must not leave nonzero active_turn_started_ms on an idle row.
+		blank := &pb.SessionEvent{SessionId: "live", WorkerSeq: 2, TsUnixMs: 99, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}}
+		_, err = tx.AppendEvent(blank)
+		check(t, err)
+		s, err := tx.GetSession("live")
+		check(t, err)
+		equal(t, s.ActiveTurnId, "")
+		equal(t, s.ActiveTurnStartedAtUnixMs, int64(0))
+	})
+	_, err = db.db.Exec(`DROP VIEW session_snapshots; CREATE VIEW session_snapshots AS
+		SELECT *, '{"unknown":1}' AS snapshot FROM sessions`)
+	check(t, err)
+	if _, err = r.GetSession("live"); err == nil {
+		t.Fatal("accepted unknown snapshot field")
+	}
+	if _, err = r.ListSessions(false, 0); err == nil {
+		t.Fatal("listed unknown snapshot field")
+	}
 }
 
-func TestLegacyEventKindsAreLeftIntact(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.sqlite")
-	db, err := sql.Open("sqlite", path)
+func TestReadTxSnapshot(t *testing.T) {
+	s := database(t, filepath.Join(t.TempDir(), "snapshot.db"))
+	write(t, s, func(tx *Tx) { create(t, tx, "a", "") })
+	check(t, s.ReadTx(t.Context(), func(r Reader) error {
+		seq, err := r.LatestSeq()
+		check(t, err)
+		equal(t, seq, int64(0))
+		write(t, s, func(tx *Tx) {
+			e := event("a", 1)
+			e.GetMessage().Role = pb.MessageRole_MESSAGE_ROLE_ASSISTANT
+			_, err := tx.AppendEvent(e)
+			check(t, err)
+		})
+		rows, err := r.ListSessions(false, 0)
+		check(t, err)
+		equal(t, rows[0].Unread, false)
+		return nil
+	}))
+	a, err := s.Read(t.Context()).GetSession("a")
 	check(t, err)
-	defer func() { check(t, db.Close()) }()
-	_, err = db.Exec(`CREATE TABLE events(seq INTEGER PRIMARY KEY, kind TEXT CHECK(kind IN ('interaction_open','exit')), payload_json TEXT);
-		INSERT INTO events VALUES(1, 'exit', '{}')`)
-	check(t, err)
-	if st, err := Open(path); err == nil {
-		check(t, st.Close())
-		t.Fatal("accepted incompatible event kinds")
-	}
-	var kind string
-	check(t, db.QueryRow("SELECT kind FROM events WHERE seq=1").Scan(&kind))
-	equal(t, kind, "exit")
-	var tables int
-	check(t, db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables))
-	equal(t, tables, 1)
+	equal(t, a.Unread, true)
 }

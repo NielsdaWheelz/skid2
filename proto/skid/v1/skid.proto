@@ -59,12 +59,6 @@ enum SessionPhase {
   SESSION_PHASE_FAILED = 7;
 }
 
-enum QuotaState {
-  QUOTA_STATE_UNSPECIFIED = 0;
-  QUOTA_STATE_READY = 1;
-  QUOTA_STATE_UNAVAILABLE = 2;
-}
-
 enum PermissionOptionKind {
   PERMISSION_OPTION_KIND_UNSPECIFIED = 0;
   PERMISSION_OPTION_KIND_ALLOW_ONCE = 1;
@@ -78,13 +72,15 @@ enum MessageRole {
   MESSAGE_ROLE_USER = 1;
   MESSAGE_ROLE_ASSISTANT = 2;
   MESSAGE_ROLE_THOUGHT = 3;
-  MESSAGE_ROLE_SYSTEM = 4;
+  reserved 4;
+  reserved "MESSAGE_ROLE_SYSTEM";
   MESSAGE_ROLE_CHILD_REPORT = 5;
 }
 
 enum ToolCallStatus {
   TOOL_CALL_STATUS_UNSPECIFIED = 0;
-  TOOL_CALL_STATUS_PENDING = 1;
+  reserved 1;
+  reserved "TOOL_CALL_STATUS_PENDING";
   TOOL_CALL_STATUS_IN_PROGRESS = 2;
   TOOL_CALL_STATUS_COMPLETED = 3;
   TOOL_CALL_STATUS_FAILED = 4;
@@ -92,7 +88,8 @@ enum ToolCallStatus {
 
 enum InteractionDisposition {
   INTERACTION_DISPOSITION_UNSPECIFIED = 0;
-  INTERACTION_DISPOSITION_PENDING = 1;
+  reserved 1;
+  reserved "INTERACTION_DISPOSITION_PENDING";
   INTERACTION_DISPOSITION_ACCEPTED = 2;
   INTERACTION_DISPOSITION_DECLINED = 3;
   INTERACTION_DISPOSITION_ANSWERED = 4;
@@ -135,9 +132,9 @@ message AttachmentUpload {
 // Persisted / history attachment metadata (zero raw bytes or host paths on wire).
 message AttachmentMeta {
   string filename = 1;
-  string mime_type = 2;
+  reserved 2, 4;
+  reserved "mime_type", "sha256";
   int64 size_bytes = 3;
-  string sha256 = 4;
 }
 
 // ============================================================================
@@ -155,7 +152,8 @@ message Session {
   string worktree_path = 8;
   SessionPhase phase = 9;
   string title = 11; // effective title (manual_title if non-empty else auto_title)
-  bool manual_titled = 12;
+  reserved 12;
+  reserved "manual_titled";
   string model = 13;
   string effort = 14;
   bool unread = 15;
@@ -165,12 +163,17 @@ message Session {
   repeated Interaction pending_interactions = 23;
   string end_reason = 24;
   int64 incarnation = 25; // seq of the latest session_exited, or 0 at birth
+  string active_turn_id = 26;
+  int64 active_turn_started_at_unix_ms = 27;
+  int64 context_used = 28;
+  int64 context_size = 29;
 }
 
 message HostInfo {
   string host_id = 1;
   bool online = 2;
-  int64 last_seen_unix_ms = 3;
+  reserved 3;
+  reserved "last_seen_unix_ms";
   repeated ProfileInfo profiles = 4;
   string machine_id = 5;
 }
@@ -292,7 +295,8 @@ message ToolCallEvent {
   string tool_name = 1;
   ToolCallStatus status = 2;
   string summary = 3;
-  string detail_json = 4; // truncated to 16 KiB at driver edge
+  reserved 4;
+  reserved "detail_json";
 }
 
 message InteractionResolvedEvent {
@@ -302,15 +306,15 @@ message InteractionResolvedEvent {
 
 message TitleUpdatedEvent {
   string title = 1;
-  bool manual_titled = 2;
+  reserved 2;
+  reserved "manual_titled";
 }
 
 message UsageUpdatedEvent {
   int64 context_used = 1;
   int64 context_size = 2;
-  int64 input_tokens = 3;
-  int64 output_tokens = 4;
-  int64 cached_tokens = 5;
+  reserved 3, 4, 5;
+  reserved "input_tokens", "output_tokens", "cached_tokens";
 }
 
 message SessionExitedEvent {
@@ -339,40 +343,14 @@ message TurnLifecycleEvent {
 // Quota
 // ============================================================================
 
-message MeterBalance {
-  oneof kind {
-    double share_percent = 1; // 0..100 remaining
-    bool disabled = 2;
-    bool unread = 3;
-  }
-}
-
-message MeterRefill {
-  oneof kind {
-    int64 at_unix_ms = 1;
-    bool none = 2;
-    bool unknown = 3;
-  }
-}
-
-message QuotaMeter {
-  string id = 1;
-  string pool = 2;
-  string pool_tag = 3;
-  uint32 duration_minutes = 4;
-  MeterBalance balance = 5;
-  MeterRefill refill = 7;
-  optional uint32 usable_percent = 9; // claude fable 2*7d cap
-}
-
 message ProfileQuota {
   string profile_key = 1;
   Provider provider = 2;
   string label = 3;
-  QuotaState state = 4;
-  repeated QuotaMeter meters = 6;
-  string tightest_id = 7;
-  string manage_url = 8;
+  reserved 4, 6, 7, 8;
+  reserved "state", "meters", "tightest_id", "manage_url";
+  optional double remaining_percent = 9; // absent when unavailable
+  int64 refill_at_unix_ms = 10; // zero if unknown or none
 }
 
 // ============================================================================
@@ -472,7 +450,8 @@ message RenameSessionRequest {
 
 message RenameSessionResponse {
   string title = 1;
-  bool manual_titled = 2;
+  reserved 2;
+  reserved "manual_titled";
 }
 
 message CancelTurnRequest {
@@ -506,6 +485,7 @@ message GetEventsResponse {
 message GetDiffRequest {
   string session_id = 1;
   string path = 2; // repo-root-relative, empty for the full diff
+  bool files_only = 3;
 }
 
 message DiffFile {
@@ -542,7 +522,8 @@ message MarkReadRequest {
 }
 
 message MarkReadResponse {
-  int64 read_seq = 1;
+  reserved 1;
+  reserved "read_seq";
 }
 
 // ============================================================================
@@ -635,6 +616,7 @@ message StopSessionCommand {
 message ReadDiffCommand {
   string cwd = 1;
   string path = 2;
+  bool files_only = 3;
 }
 
 message ReadQuotaCommand {

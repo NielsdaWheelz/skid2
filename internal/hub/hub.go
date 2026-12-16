@@ -4,7 +4,6 @@ package hub
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -160,14 +159,24 @@ func (h *Hub) node(id string) *host {
 	return h.hosts[id]
 }
 
-func (c *change) appendEvent(e *pb.SessionEvent) (bool, error) {
+func (c *change) appendEvent(s *pb.Session, e *pb.SessionEvent) (bool, error) {
 	fresh, err := c.AppendEvent(e)
-	if fresh {
-		c.dirty[e.SessionId] = true
-		c.emit(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
+	if !fresh {
+		return false, err
 	}
-	return fresh, err
+	c.emit(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
+	m, u := e.GetMessage(), e.GetUsageUpdated()
+	switch {
+	case e.GetToolCall() != nil,
+		m != nil && m.Role != pb.MessageRole_MESSAGE_ROLE_ASSISTANT && m.Role != pb.MessageRole_MESSAGE_ROLE_CHILD_REPORT,
+		u != nil && max(0, u.ContextUsed) == s.ContextUsed && max(0, u.ContextSize) == s.ContextSize:
+		// History alone changed.
+	default:
+		c.dirty[e.SessionId] = true
+	}
+	return true, nil
 }
+
 func (h *Hub) broadcast(u *update) {
 	id := cmp.Or(u.GetEvent().GetSessionId(), u.GetSessionUpsert().GetSessionId(), u.GetReadUpdated().GetSessionId())
 	seq := u.GetEvent().GetSeq()
@@ -232,12 +241,12 @@ func (h *Hub) publishHost(n *host, machineID string, revision int64, profiles []
 		}
 	}
 	n.catalogRevision = revision
-	n.info = &pb.HostInfo{HostId: n.id, MachineId: machineID, Online: n.online(), Profiles: profiles, LastSeenUnixMs: time.Now().UnixMilli()}
+	n.info = &pb.HostInfo{HostId: n.id, MachineId: machineID, Online: n.online(), Profiles: profiles}
 	h.hosts[n.id] = n
 	quotas := h.publishQuotas(nil)
 	if n.online() {
 		for _, p := range profiles {
-			if p.UnavailableReason == "" && (quotas[p.Key].GetState() != pb.QuotaState_QUOTA_STATE_READY || quotas[p.Key].GetProvider() != p.Provider) {
+			if q := quotas[p.Key]; p.UnavailableReason == "" && (q == nil || q.RemainingPercent == nil || q.Provider != p.Provider) {
 				h.wakeQuota(p.Key)
 			}
 		}
@@ -296,8 +305,8 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 				err = c.finish(s, exitEvent(sid, false, "worker disconnected"))
 			} else if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
 				delete(live, sid)
-				c.dirty[sid] = true
-				_, err = c.Activate(sid, true)
+				c.onCommit(func() { h.owners[sid] = owner{id, inc} })
+				err = c.drain(s, n)
 			}
 			if err != nil {
 				return err
@@ -334,33 +343,45 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 	}
 }
 
+func readSnapshot(r store.Reader, q *pb.GetSnapshotRequest, s *pb.GetSnapshotResponse) error {
+	var err error
+	s.LatestSeq, err = r.LatestSeq()
+	if err == nil && q != nil {
+		s.Sessions, err = r.ListSessions(q.IncludeEnded, int(q.EndedLimit))
+	}
+	return err
+}
+
+// Called under h.mu.
+func (h *Hub) inventory(s *pb.GetSnapshotResponse) {
+	s.Quotas = h.quotas
+	for _, n := range h.hosts {
+		s.Hosts = append(s.Hosts, n.info)
+	}
+}
+
 // Commit order covers both ledger reads and subscription registration.
 func (h *Hub) snapshot(ctx context.Context, q *pb.SubscribeEventsRequest, sub chan *update) (*pb.GetSnapshotResponse, error) {
 	s := new(pb.GetSnapshotResponse)
 	err := h.st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
-		var err error
-		s.LatestSeq, err = tx.LatestSeq()
-		if err == nil && q.Snapshot != nil {
-			s.Sessions, err = tx.ListSessions(q.Snapshot.IncludeEnded, int(q.Snapshot.EndedLimit))
-		}
+		err := readSnapshot(tx.Reader, q.Snapshot, s)
 		return func() {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			if sub != nil {
-				h.subs[sub] = q
-			}
-			s.Quotas = h.quotas
-			for _, n := range h.hosts {
-				s.Hosts = append(s.Hosts, n.info)
-			}
+			h.subs[sub] = q
+			h.inventory(s)
 		}, err
 	})
 	return s, mapped(err)
 }
 
 func (h *Hub) GetSnapshot(ctx context.Context, req *connect.Request[pb.GetSnapshotRequest]) (*connect.Response[pb.GetSnapshotResponse], error) {
-	s, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{Snapshot: req.Msg}, nil)
-	return connect.NewResponse(s), err
+	s := new(pb.GetSnapshotResponse)
+	err := h.st.ReadTx(ctx, func(r store.Reader) error { return readSnapshot(r, req.Msg, s) })
+	h.mu.Lock()
+	h.inventory(s)
+	h.mu.Unlock()
+	return connect.NewResponse(s), mapped(err)
 }
 
 func (h *Hub) SubscribeEvents(ctx context.Context, q *connect.Request[pb.SubscribeEventsRequest], stream *connect.ServerStream[pb.SubscribeEventsResponse]) error {
@@ -447,14 +468,12 @@ func (h *Hub) GetEvents(ctx context.Context, req *connect.Request[pb.GetEventsRe
 
 func (h *Hub) MarkRead(ctx context.Context, req *connect.Request[pb.MarkReadRequest]) (*connect.Response[pb.MarkReadResponse], error) {
 	q := req.Msg
-	out := new(pb.MarkReadResponse)
 	err := h.write(ctx, func(c *change) error {
 		seq, unread, err := c.Tx.MarkRead(q.SessionId, q.ThroughSeq)
-		out.ReadSeq = seq
 		c.emit(&update{Update: &pb.SubscribeEventsResponse_ReadUpdated{ReadUpdated: &pb.ReadCursorUpdate{SessionId: q.SessionId, ReadSeq: seq, Unread: unread}}})
 		return err
 	})
-	return connect.NewResponse(out), mapped(err)
+	return connect.NewResponse(&pb.MarkReadResponse{}), mapped(err)
 }
 
 func (c *change) publish(id string) error {
@@ -467,6 +486,11 @@ func (c *change) publish(id string) error {
 	if n == nil || n.id != s.HostId {
 		n = c.node(s.HostId)
 	}
+	return c.drain(s, n)
+}
+
+func (c *change) drain(s *pb.Session, n *host) error {
+	id := s.SessionId
 	if !n.online() || (s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE && s.Phase != pb.SessionPhase_SESSION_PHASE_WORKING) {
 		return nil
 	}
@@ -487,7 +511,7 @@ func exitEvent(id string, ok bool, reason string) *pb.SessionEvent {
 }
 func (c *change) finish(s *pb.Session, e *pb.SessionEvent) error {
 	e.Incarnation = s.Incarnation
-	if fresh, err := c.appendEvent(e); err != nil || !fresh {
+	if fresh, err := c.appendEvent(s, e); err != nil || !fresh {
 		return err
 	}
 	exit := e.GetSessionExited()
@@ -503,13 +527,17 @@ func (c *change) finish(s *pb.Session, e *pb.SessionEvent) error {
 		return err
 	}
 	body := fmt.Sprintf("session %s (%s) %s", s.SessionId, s.Title, strings.ToLower(strings.TrimPrefix(phase.String(), "SESSION_PHASE_")))
-	if _, err := c.appendEvent(message(target, "", &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_CHILD_REPORT, Text: body})); err != nil {
+	if _, err := c.appendEvent(target, message(target, "", &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_CHILD_REPORT, Text: body})); err != nil {
 		return err
 	}
 	return c.EnqueueReport(s.ParentId, body)
 }
 
-func (c *change) apply(s *pb.Session, hostID string, e *pb.SessionEvent) error {
+func (c *change) apply(hostID string, e *pb.SessionEvent) error {
+	s, err := c.GetSession(e.GetSessionId())
+	if err != nil {
+		return err
+	}
 	if s.HostId != hostID {
 		return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
 	}
@@ -535,7 +563,7 @@ func (c *change) apply(s *pb.Session, hostID string, e *pb.SessionEvent) error {
 	if v := e.GetTitleUpdated(); v != nil {
 		v.Title = sanitizeTitle(v.Title)
 	}
-	fresh, err := c.appendEvent(e)
+	fresh, err := c.appendEvent(s, e)
 	if turn := e.GetTurnLifecycle(); fresh && turn != nil && !turn.Started {
 		c.onCommit(func() { c.wakeQuota(s.ProfileKey) })
 	}
@@ -544,40 +572,66 @@ func (c *change) apply(s *pb.Session, hostID string, e *pb.SessionEvent) error {
 
 func (h *Hub) ReportEvents(ctx context.Context, req *connect.Request[pb.ReportEventsRequest]) (*connect.Response[pb.ReportEventsResponse], error) {
 	q, out := req.Msg, new(pb.ReportEventsResponse)
-	if err := h.node(q.HostId).authenticate(q.WorkerBootId); err != nil {
-		return nil, err
+	if len(q.Events) == 0 {
+		return connect.NewResponse(out), h.node(q.HostId).authenticate(q.WorkerBootId)
 	}
-	for _, e := range q.Events {
-		var err error
-		if e.GetMessage().GetPartial() {
-			h.mu.Lock()
-			if err = h.hosts[q.HostId].authenticate(q.WorkerBootId); err == nil {
-				switch o, ok := h.owners[e.SessionId]; {
-				case ok && o.host != q.HostId:
-					err = RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
-				case !ok || o.incarnation != e.Incarnation:
-					err = store.ErrInvalidState
-				default:
-					e.Seq = 0
-					h.broadcast(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
-				}
-			}
-			h.mu.Unlock()
-		} else {
-			err = h.writeSession(ctx, e.GetSessionId(), func(c *change, s *pb.Session) error {
-				if err := h.node(q.HostId).authenticate(q.WorkerBootId); err != nil {
-					return err
-				}
-				return c.apply(s, q.HostId, e)
-			})
+	for events := q.Events; len(events) > 0; {
+		partial := events[0].GetMessage().GetPartial()
+		i := 1
+		for i < len(events) && events[i].GetMessage().GetPartial() == partial {
+			i++
 		}
-		if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrInvalidState) || errors.Is(err, store.ErrConflict) {
-			out.FencedSessionIds = append(out.FencedSessionIds, e.GetSessionId())
-		} else if err != nil {
+		run := events[:i]
+		var err error
+		if partial {
+			err = h.partials(q, run, out)
+		} else {
+			err = h.write(ctx, func(c *change) error { return c.durable(q, run, out) })
+		}
+		if err != nil {
 			return nil, mapped(err)
 		}
+		events = events[i:]
 	}
 	return connect.NewResponse(out), nil
+}
+
+func (c *change) durable(q *pb.ReportEventsRequest, events []*pb.SessionEvent, out *pb.ReportEventsResponse) error {
+	if err := c.node(q.HostId).authenticate(q.WorkerBootId); err != nil {
+		return err
+	}
+	for _, e := range events {
+		after, dirty := len(c.after), maps.Clone(c.dirty)
+		fenced, err := c.Savepoint(func() error { return c.apply(q.HostId, e) })
+		if err != nil {
+			return err
+		}
+		if fenced {
+			c.after, c.dirty = c.after[:after], dirty
+			out.FencedSessionIds = append(out.FencedSessionIds, e.GetSessionId())
+		}
+	}
+	return nil
+}
+
+func (h *Hub) partials(q *pb.ReportEventsRequest, events []*pb.SessionEvent, out *pb.ReportEventsResponse) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.hosts[q.HostId].authenticate(q.WorkerBootId); err != nil {
+		return err
+	}
+	for _, e := range events {
+		switch o, ok := h.owners[e.SessionId]; {
+		case ok && o.host != q.HostId:
+			return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
+		case !ok || o.incarnation != e.Incarnation:
+			out.FencedSessionIds = append(out.FencedSessionIds, e.SessionId)
+		default:
+			e.Seq = 0
+			h.broadcast(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
+		}
+	}
+	return nil
 }
 
 func resultError(q *pb.ReportCommandResultRequest) error {
@@ -689,7 +743,7 @@ func prompt(text string, files []*pb.AttachmentUpload) (*pb.MessageEvent, error)
 			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid attachments")
 		}
 		total += len(f.Data)
-		m.Attachments = append(m.Attachments, &pb.AttachmentMeta{Filename: f.Filename, MimeType: f.MimeType, SizeBytes: int64(len(f.Data)), Sha256: fmt.Sprintf("%x", sha256.Sum256(f.Data))})
+		m.Attachments = append(m.Attachments, &pb.AttachmentMeta{Filename: f.Filename, SizeBytes: int64(len(f.Data))})
 	}
 	return m, nil
 }
@@ -710,6 +764,13 @@ func (h *Hub) SendMessage(ctx context.Context, req *connect.Request[pb.SendMessa
 	return connect.NewResponse(&pb.SendMessageResponse{TurnId: out.GetTurnId()}), err
 }
 
+func modelEffort(s *pb.Session, input *pb.SendInputCommand) (string, string) {
+	if input.Model != "" && input.Model != s.Model {
+		return input.Model, input.Effort
+	}
+	return s.Model, cmp.Or(input.Effort, s.Effort)
+}
+
 func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.StartRunCommand, error) {
 	c.mu.Lock()
 	profiles := n.info.Profiles
@@ -726,10 +787,8 @@ func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, cr
 	}
 	run := &pb.StartRunCommand{SessionId: s.SessionId, Incarnation: s.Incarnation, ProfileKey: s.ProfileKey, Cwd: cmp.Or(s.WorktreePath, s.Cwd),
 		CreateWorktree: create.GetCreateWorktree(), ResumeNativeId: s.NativeId, InitialPrompt: input.Text, Attachments: input.Attachments,
-		Model: cmp.Or(input.Model, s.Model), Effort: input.Effort}
-	if run.Model == s.Model && run.Effort == "" {
-		run.Effort = s.Effort
 	}
+	run.Model, run.Effort = modelEffort(s, input)
 	c.dirty[s.SessionId] = true
 	if create != nil {
 		title := sanitizeTitle(cmp.Or(strings.Join(strings.Fields(input.Text), " "), filepath.Base(s.Cwd)))
@@ -837,17 +896,20 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 				return nil
 			}
 			if !starting || m.Text != "" || len(m.Attachments) != 0 {
-				if _, err := c.appendEvent(message(s, out.TurnId, m)); err != nil {
+				if _, err := c.appendEvent(s, message(s, out.TurnId, m)); err != nil {
 					return err
 				}
 			}
-			var err error
-			if create == nil {
-				err = c.UpdateModelEffort(id, input.Model, input.Effort)
+			model, effort := modelEffort(s, input)
+			changed, err := c.UpdateModelEffort(s, model, effort)
+			if err != nil {
+				return err
 			}
-			if err == nil && starting {
+			if changed || starting {
 				c.dirty[id] = true
-				out.Session, err = c.Activate(id, false)
+			}
+			if starting {
+				out.Session, err = c.Activate(id)
 			}
 			return err
 		}))
@@ -915,7 +977,7 @@ func (c *change) settleAnswer(s *pb.Session, q *pb.AnswerInteractionCommand, res
 		return c.DeleteInteraction(q.SessionId, q.ProviderRequestId)
 	}
 	v := &pb.InteractionResolvedEvent{ProviderRequestId: q.ProviderRequestId, Disposition: disposition(s.Provider, i, q.Answer)}
-	_, err := c.appendEvent(&pb.SessionEvent{SessionId: q.SessionId, Incarnation: s.Incarnation, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: v}})
+	_, err := c.appendEvent(s, &pb.SessionEvent{SessionId: q.SessionId, Incarnation: s.Incarnation, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: v}})
 	return err
 }
 func (h *Hub) RenameSession(ctx context.Context, req *connect.Request[pb.RenameSessionRequest]) (*connect.Response[pb.RenameSessionResponse], error) {
@@ -929,8 +991,8 @@ func (h *Hub) RenameSession(ctx context.Context, req *connect.Request[pb.RenameS
 		if err != nil {
 			return err
 		}
-		out.Title, out.ManualTitled = s.Title, s.ManualTitled
-		_, err = c.appendEvent(&pb.SessionEvent{SessionId: q.SessionId, Incarnation: s.Incarnation, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: s.Title, ManualTitled: s.ManualTitled}}})
+		out.Title = s.Title
+		_, err = c.appendEvent(s, &pb.SessionEvent{SessionId: q.SessionId, Incarnation: s.Incarnation, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: s.Title}}})
 		return err
 	})
 	return connect.NewResponse(out), mapped(err)
@@ -964,7 +1026,7 @@ func (h *Hub) CloseSession(ctx context.Context, req *connect.Request[pb.CloseSes
 	return connect.NewResponse(out), mapped(err)
 }
 func (h *Hub) GetDiff(ctx context.Context, req *connect.Request[pb.GetDiffRequest]) (*connect.Response[pb.GetDiffResponse], error) {
-	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadDiff{ReadDiff: &pb.ReadDiffCommand{Path: req.Msg.Path}}}
+	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadDiff{ReadDiff: &pb.ReadDiffCommand{Path: req.Msg.Path, FilesOnly: req.Msg.FilesOnly}}}
 	res, err := h.sendAndWait(ctx, req.Msg.SessionId, cmd)
 	return connect.NewResponse(&pb.GetDiffResponse{Diff: res.GetDiff()}), err
 }
@@ -1093,14 +1155,13 @@ func (h *Hub) probeQuota(ctx context.Context, key string, poll *quotaPoll) (*pb.
 		if q != nil && (q.ProfileKey != key || q.Provider != poll.provider) {
 			q = nil
 		}
-		switch {
-		case err == nil && q.GetState() == pb.QuotaState_QUOTA_STATE_READY:
+		if err == nil && q != nil && q.RemainingPercent != nil {
 			return q, false
-		case err == nil && q.GetState() == pb.QuotaState_QUOTA_STATE_UNAVAILABLE || res.GetErrorCode() == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED:
-		default:
+		}
+		if (err != nil || q == nil) && res.GetErrorCode() != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 			transient = true
 		}
-		if q.GetState() == pb.QuotaState_QUOTA_STATE_UNAVAILABLE {
+		if q != nil && q.RemainingPercent == nil {
 			unavailable = cmp.Or(unavailable, q)
 		}
 	}
@@ -1128,7 +1189,7 @@ func (h *Hub) publishQuotas(polls map[string]*quotaPoll) map[string]*pb.ProfileQ
 	}
 	for key, poll := range polls {
 		old, q := next[key], poll.result
-		if q == nil || (poll.transient && old.GetState() == pb.QuotaState_QUOTA_STATE_READY) || !h.advertises(key, poll.provider) {
+		if q == nil || (poll.transient && old != nil && old.RemainingPercent != nil) || !h.advertises(key, poll.provider) {
 			continue
 		}
 		if !proto.Equal(old, q) {
