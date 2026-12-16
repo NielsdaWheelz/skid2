@@ -223,6 +223,9 @@ private func file(_ path: String, _ status: String, deleted: Bool = false, dir: 
     #expect(binary.isBinary && !binary.isEmptyPatch)
     let modeOnly = ParsedDiff(.with { $0.unifiedDiff = "diff --git a/x b/x\nnew file mode 100644\nindex 0000000..e69de29\n" })
     #expect(!modeOnly.isBinary && !modeOnly.isEmptyPatch && modeOnly.hunks.isEmpty && modeOnly.metadata.count == 3)
+    let metadataHits = modeOnly.findMatches(query: "MODE")
+    #expect(metadataHits.count == 1 && metadataHits.first?.hunk == nil)
+    #expect(metadataHits.first?.line == 1 && metadataHits.first?.range == NSRange(location: 9, length: 4))
     #expect(ParsedDiff(.init()).isEmptyPatch)
     let partial = ParsedDiff(.with { $0.truncated = true; $0.unifiedDiff = "@@ -0,0 +1 @@\n+prefix" })
     #expect(partial.isTruncated && partial.additions == 1)
@@ -389,8 +392,8 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
     let uncertain = "no receipt from h. the ask still stands."
     for code in Skid_V1_RefusalCode.allCases + [.UNRECOGNIZED(101)] {
         let error = SkidError.refusal(code, "reason")
-        let send: DeliveryState = common.contains(code) || code == .spawnFailed ? .refused("reason") : .uncertain
-        #expect(classifySendError(error) == send)
+        let send: DeliveryState = common.contains(code) || code == .spawnFailed ? .refused("reason") : .uncertain(hostID: "h")
+        #expect(classifySendError(error, hostID: "h") == send)
         let answer = common.contains(code) || code == .interactionNotPending ? "reason" : uncertain
         #expect(classifyAnswerError(error, hostID: "h") == answer)
     }
@@ -398,7 +401,7 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
                               SkidError.rpc(code: "500", message: ""), SkidError.rpc(code: "503", message: ""),
                               SkidError.http(status: 403, message: ""), SkidError.protocolError("eof"), URLError(.timedOut)]
     for error in failures {
-        #expect(classifySendError(error) == .uncertain)
+        #expect(classifySendError(error, hostID: "h") == .uncertain(hostID: "h"))
         #expect(classifyAnswerError(error, hostID: "h") == uncertain)
     }
 }
@@ -455,32 +458,46 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
 @Test func uncertainUntilSendableContentChanges() {
     var buffer = ComposerBuffer()
     buffer.edit(text: "go")
-    buffer.delivery = .uncertain
+    var draft = DraftManifest()
+    draft.hostID = "h"
+    buffer.delivery = classifySendError(URLError(.timedOut), hostID: draft.hostID)
+    draft.hostID = "other"
     buffer.edit(text: "go")
-    #expect(buffer.delivery == .uncertain && !buffer.isReady)
+    #expect(buffer.delivery == .uncertain(hostID: "h") && !buffer.isReady)
     let ids = [UUID(), UUID(), UUID()]
     for id in ids {
         let queued = buffer.enqueueAttachment(id: id, named: "file")
-        #expect(queued && buffer.delivery == .uncertain)
+        #expect(queued && buffer.delivery == .uncertain(hostID: "h"))
     }
-    buffer.removeAttachment(at: 0)
-    #expect(buffer.delivery == .uncertain)
+    buffer.removeAttachment(id: ids[0])
+    #expect(buffer.delivery == .uncertain(hostID: "h"))
     let rejected = buffer.finishAttachment(id: ids[1], upload: .with { $0.data = Data(count: 13 << 20) })
-    #expect(!rejected && buffer.delivery == .uncertain)
+    #expect(!rejected && buffer.delivery == .uncertain(hostID: "h"))
     let accepted = buffer.finishAttachment(id: ids[2], upload: .with { $0.data = Data([1]) })
     #expect(accepted && buffer.delivery == .idle && buffer.isReady)
     // Bytewise edit (NFC -> NFD) is a genuine edit and clears .uncertain.
     buffer.edit(text: nfc)
-    buffer.delivery = .uncertain
+    buffer.delivery = .uncertain(hostID: "h")
     buffer.edit(text: nfd)
     #expect(buffer.delivery == .idle && RawUTF8(buffer.text) == RawUTF8(nfd))
-    var draft = DraftManifest()
     draft.hostID = "h"; draft.profileKey = "p"; draft.cwd = "/tmp"; draft.parentID = "closed"
     let hosts: [RawUTF8: Skid_V1_HostInfo] = [RawUTF8("h"): .with { $0.hostID = "h"; $0.online = true; $0.profiles = [.with { $0.key = "p" }] }]
     let openSessions: [String: Skid_V1_Session] = ["open": session("open", .idle), "closed": session("closed", .ended)]
     #expect(draft.blockers(in: hosts, sessions: openSessions) == [.closedParent])
     draft.parentID = "open"
     #expect(draft.blockers(in: hosts, sessions: openSessions).isEmpty)
+}
+
+@Test func rejectedReadPreservesOtherChipIdentities() {
+    var buffer = ComposerBuffer()
+    let a = UUID(), b = UUID(), c = UUID()
+    for id in [a, b, c] { _ = buffer.enqueueAttachment(id: id, named: "file") }
+    let clicked = buffer.attachments[1].id
+    _ = buffer.finishAttachment(id: a, upload: nil)
+    _ = buffer.finishAttachment(id: b, upload: .init())
+    buffer.removeAttachment(id: clicked)
+    buffer.removeAttachment(id: clicked)
+    #expect(buffer.attachments == [.reading(id: c, filename: "file")])
 }
 
 @Test func attachmentFIFOAndDelivery() {
@@ -495,14 +512,14 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
     #expect(!locked)
     buffer.delivery = .refused("reason")
     #expect(buffer.isReady)
-    buffer.delivery = .uncertain
+    buffer.delivery = .uncertain(hostID: "h")
     #expect(!buffer.isReady)
     buffer.edit(text: " ")
     #expect(buffer.delivery == .idle && !buffer.isReady)
     let admitted = ids.map { buffer.enqueueAttachment(id: $0, named: "file") }
     #expect(admitted == Array(repeating: true, count: 8) + [false])
     let first = Skid_V1_AttachmentUpload.with { $0.filename = "file"; $0.data = Data(count: 12 << 20) }
-    buffer.removeAttachment(at: 0)
+    buffer.removeAttachment(id: ids[0])
     let stale = buffer.finishAttachment(id: ids[0], upload: first)
     let early = buffer.finishAttachment(id: ids[2], upload: first)
     #expect(!stale && !early)
@@ -514,10 +531,10 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
     #expect(buffer.attachments[1] == .reading(id: ids[3], filename: "file"))
     let failed = buffer.finishAttachment(id: ids[3], upload: nil)
     #expect(!failed)
-    while buffer.attachments.count > 1 { buffer.removeAttachment(at: buffer.attachments.count - 1) }
-    #expect(buffer.attachments == [.ready(first)] && buffer.isReady)
-    buffer.delivery = .uncertain
-    buffer.removeAttachment(at: 0)
+    for id in ids[4...] { buffer.removeAttachment(id: id) }
+    #expect(buffer.attachments == [.ready(id: ids[1], upload: first)] && buffer.isReady)
+    buffer.delivery = .uncertain(hostID: "h")
+    buffer.removeAttachment(id: ids[1])
     #expect(buffer.delivery == .idle && !buffer.isReady)
 }
 

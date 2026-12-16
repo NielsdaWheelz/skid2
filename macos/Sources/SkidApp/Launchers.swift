@@ -9,11 +9,41 @@ func platformUUID() -> String {
     return IORegistryEntryCreateCFProperty(service, "IOPlatformUUID" as CFString, nil, 0)?.takeRetainedValue() as? String ?? ""
 }
 
-@MainActor func appIcon(at url: URL?, fallback: String) -> Image {
-    guard let url, FileManager.default.fileExists(atPath: url.path),
-          let icon = NSWorkspace.shared.icon(forFile: url.path).copy() as? NSImage else { return Image(systemName: fallback) }
-    icon.size = NSSize(width: 16, height: 16)
-    return Image(nsImage: icon).renderingMode(.original)
+func terminalURL() -> URL {
+    let configured = UserDefaults.standard.string(forKey: "terminalAppPath") ?? ""
+    let path = [configured, "/Applications/Ghostty.app"].first(where: isDirectory)
+    return URL(fileURLWithPath: path ?? "/System/Applications/Utilities/Terminal.app")
+}
+
+struct EditorApp {
+    let bundleID, name, productCode: String
+    let appURL: URL
+
+    static func discover() -> [EditorApp] {
+        let fm = FileManager.default
+        let user = fm.homeDirectoryForCurrentUser.appending(path: "Applications")
+        let system = URL(filePath: "/Applications", directoryHint: .isDirectory)
+        var found: [String: (app: EditorApp, version: String)] = [:]
+        for folder in [system, user, user.appending(path: "JetBrains Toolbox")] {
+            let entries = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            for url in entries where url.pathExtension == "app" {
+                guard let info = Bundle(url: url)?.infoDictionary,
+                      let id = info["CFBundleIdentifier"] as? String, id.hasPrefix("com.jetbrains."),
+                      !["com.jetbrains.toolbox", "com.jetbrains.gateway", "com.jetbrains.jbr"].contains(id),
+                      let build = info["CFBundleVersion"] as? String, !build.hasPrefix("JBC-"),
+                      let match = build.prefixMatch(of: /([A-Z]{2,3})-/) else { continue }
+                let version = info["CFBundleShortVersionString"] as? String ?? ""
+                if let old = found[id] {
+                    if folder != system && old.app.appURL.deletingLastPathComponent() == system { continue }
+                    if version.compare(old.version, options: .numeric) != .orderedDescending { continue }
+                }
+                let rawName = info["CFBundleName"] as? String
+                let name = rawName.flatMap { $0.isEmpty ? nil : $0 } ?? url.deletingPathExtension().lastPathComponent
+                found[id] = (EditorApp(bundleID: id, name: name, productCode: String(match.1), appURL: url), version)
+            }
+        }
+        return found.values.map(\.app).sorted { ($0.name, $0.bundleID) < ($1.name, $1.bundleID) }
+    }
 }
 
 private func isDirectory(_ path: String) -> Bool {
@@ -34,15 +64,9 @@ private struct LaunchError: LocalizedError {
     }
 }
 
-extension Skid_V1_DiffFile {
-    func canOpenLocally(root: String, editor: EditorApp?) -> Bool {
-        !isDeleted && !isDir && editor != nil && root.hasPrefix("/")
-    }
-}
-
 extension AppModel {
-    func isLocal(_ session: Skid_V1_Session) -> Bool {
-        isLocalHost(session.hostID, hosts: store?.hosts ?? [:], localMachineID: localMachineID, localHostName: ProcessInfo.processInfo.hostName)
+    func isLocal(_ hostID: String) -> Bool {
+        isLocalHost(hostID, hosts: store?.hosts ?? [:], localMachineID: localMachineID, localHostName: ProcessInfo.processInfo.hostName)
     }
 
     private func open(_ target: URL, in app: URL, removeOnFailure: Bool = false) {
@@ -51,35 +75,36 @@ extension AppModel {
                 _ = try await NSWorkspace.shared.open([target], withApplicationAt: app, configuration: .init())
             } catch {
                 if removeOnFailure { try? FileManager.default.removeItem(at: target) }
-                sessionAlert = .error(error.localizedDescription)
+                statusNotice = error.localizedDescription
             }
         }
     }
 
     private func openDirectory(_ dir: String, in app: URL) {
         guard isDirectory(dir) else {
-            sessionAlert = .error("expected an existing absolute directory at \(dir).")
+            statusNotice = "expected an existing absolute directory at \(dir)."
             return
         }
         open(URL(fileURLWithPath: dir), in: app)
     }
 
-    func openTerminal(_ session: Skid_V1_Session, app: URL) {
+    func openTerminal(_ session: Skid_V1_Session) {
+        let app = terminalAppURL
         guard app.pathExtension == "app", isDirectory(app.path), let bundle = Bundle(url: app) else {
-            sessionAlert = .error("no terminal app at \(app.path). choose an application in settings.")
+            statusNotice = "no terminal app at \(app.path)."
             return
         }
-        if isLocal(session) { return openDirectory(session.effectiveDir, in: app) }
-        let host = session.hostID, command = remoteSSHCommand(dir: session.effectiveDir)
+        if isLocal(session.hostID) { return openDirectory(session.effectiveDir, in: app) }
+        let host = session.hostID, command = remoteSSHDirectory(dir: session.effectiveDir)
         guard validSSHHost(host), !command.isEmpty else {
-            sessionAlert = .error("invalid ssh host or remote directory.")
+            statusNotice = "invalid ssh host or remote directory."
             return
         }
         if bundle.bundleIdentifier == "com.mitchellh.ghostty" {
             Task {
                 do {
                     try await openGhostty(app, host: host, command: command)
-                } catch { sessionAlert = .error(error.localizedDescription) }
+                } catch { statusNotice = error.localizedDescription }
             }
             return
         }
@@ -91,68 +116,51 @@ extension AppModel {
 
             """
         guard FileManager.default.createFile(atPath: script.path, contents: Data(body.utf8), attributes: [.posixPermissions: 0o700]) else {
-            sessionAlert = .error("could not create \(script.path).")
+            statusNotice = "could not create \(script.path)."
             return
         }
         open(script, in: app, removeOnFailure: true)
     }
 
-    func openEditor(_ session: Skid_V1_Session, editor: EditorApp?, change: (root: String, file: Skid_V1_DiffFile)? = nil) {
-        if isLocal(session) {
+    func openEditor(_ session: Skid_V1_Session, change: (root: String, file: GroupedDiffFile)? = nil) {
+        let editor = editors.first { $0.bundleID == defaultEditorBundleID } ?? editors.first
+        if isLocal(session.hostID) {
             guard let editor else {
-                sessionAlert = .error("install a JetBrains IDE to open local projects.")
+                statusNotice = "install a JetBrains IDE to open local projects."
                 return
             }
             guard let (root, file) = change else { return openDirectory(session.effectiveDir, in: editor.appURL) }
-            let target = URL(fileURLWithPath: root + "/" + file.path)
-            guard file.canOpenLocally(root: root, editor: editor),
+            let target = URL(fileURLWithPath: root + "/" + file.path.raw)
+            guard file.canOpenInEditor, root.hasPrefix("/"),
                   (try? target.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-                sessionAlert = .error("no regular file at \(target.path).")
+                statusNotice = "no regular file at \(target.path)."
                 return
             }
             return open(target, in: editor.appURL)
         }
         let project = change.flatMap { $0.root.isEmpty ? nil : $0.root } ?? session.effectiveDir
-        guard let url = jetbrainsRemoteURL(host: session.hostID, projectDir: project, productCode: editor?.productCode) else {
-            sessionAlert = .error("invalid ssh host or project directory.")
+        guard let url = remoteJetBrainsProject(host: session.hostID, projectDir: project, productCode: editor?.productCode) else {
+            statusNotice = "invalid ssh host or project directory."
             return
         }
         guard NSWorkspace.shared.urlForApplication(toOpen: url) != nil else {
-            sessionAlert = .error("install JetBrains Toolbox to open remote Linux projects in JetBrains.")
+            statusNotice = "install JetBrains Toolbox to open remote Linux projects in JetBrains."
             return
         }
-        if !NSWorkspace.shared.open(url) { sessionAlert = .error("could not open \(project) in JetBrains.") }
+        if !NSWorkspace.shared.open(url) { statusNotice = "could not open \(project) in JetBrains." }
     }
-}
 
-struct LauncherButtons: View {
-    let model: AppModel
-    private var prefs = SkidPrefs()
-
-    var body: some View {
-        let session = model.selectedSession
-        let editor = prefs.activeEditor(in: model.editors)
-        let terminal = URL(fileURLWithPath: prefs.terminalAppPath.isEmpty ? "/System/Applications/Utilities/Terminal.app" : prefs.terminalAppPath)
-        Group {
-            Button {
-                if let session { model.openTerminal(session, app: terminal) }
-            } label: {
-                appIcon(at: terminal, fallback: "terminal")
-            }.help("open terminal")
-            Menu {
-                ForEach(model.editors, id: \.bundleID) { app in
-                    Toggle(isOn: Binding(get: { app.bundleID == editor?.bundleID }, set: { _ in
-                        prefs.defaultEditorBundleID = app.bundleID
-                        if let session { model.openEditor(session, editor: app) }
-                    })) {
-                        Label { Text(app.name) } icon: { appIcon(at: app.appURL, fallback: "chevron.left.forwardslash.chevron.right") }
-                    }
-                }
-            } label: {
-                appIcon(at: editor?.appURL, fallback: "chevron.left.forwardslash.chevron.right")
-            } primaryAction: {
-                if let session { model.openEditor(session, editor: editor) }
-            }.help("open in \(editor?.name ?? "JetBrains")")
-        }.disabled(session?.effectiveDir.isEmpty != false)
+    func editorMenu(at view: NSView) {
+        guard let session = selectedSession else { return }
+        let menu = NSMenu()
+        let chosen = editors.first { $0.bundleID == defaultEditorBundleID } ?? editors.first
+        for editor in editors {
+            menu.addItem(MenuItem(editor.name, checked: editor.bundleID == chosen?.bundleID) {
+                self.defaultEditorBundleID = editor.bundleID
+                self.openEditor(session)
+            })
+        }
+        if editors.isEmpty { openEditor(session) }
+        else { menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.isFlipped ? view.bounds.height : 0), in: view) }
     }
 }

@@ -1,28 +1,9 @@
 import Foundation
-import SwiftUI
 @testable import SkidCore
 import Testing
 
 private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: String = "") -> Skid_V1_SessionEvent {
-    .with { $0.seq = seq; $0.payload = payload; $0.itemID = item }
-}
-
-@Test func toolUpdatesFoldAcrossPromptsButStopAtExit() throws {
-    let rows = buildFeedItems(events: [
-        event(1, .turnLifecycle(.with { $0.started = true })),
-        event(2, .toolCall(.with { $0.status = .inProgress; $0.detailJson = "input" }), item: "x"),
-        event(3, .interactionOpened(.with { $0.providerRequestID = "q"; $0.question = .init() })),
-        event(4, .toolCall(.with { $0.status = .completed; $0.detailJson = "output" }), item: "x"),
-        event(5, .sessionExited(.init())),
-        event(6, .interactionResolved(.with { $0.providerRequestID = "q"; $0.disposition = .cancelled })),
-        event(7, .toolCall(.with { $0.status = .pending }), item: "x"),
-        event(8, .turnLifecycle(.init())),
-    ])
-    try #require(rows.map(\.id) == [2, 3, 5, 6, 7])
-    guard case .work(let run) = rows[0].content, case .receipt("question") = rows[1].content,
-          case .receipt("cancelled") = rows[3].content else { Issue.record("crossed the exit boundary"); return }
-    let step = try #require(run.steps.first)
-    #expect(step.inputJSON == "input" && step.outputJSON == "output" && step.status == .completed)
+    .with { $0.seq = seq; $0.tsUnixMs = seq * 1000; $0.payload = payload; $0.itemID = item }
 }
 
 @Test func reusableCwd() {
@@ -38,75 +19,8 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(session.hasReusableCwd)
 }
 
-@Test func finishedChildrenAndOrphans() {
-    func session(_ id: String, _ parent: String, _ phase: Skid_V1_SessionPhase) -> Skid_V1_Session {
-        .with { $0.sessionID = id; $0.parentID = parent; $0.phase = phase }
-    }
-    let sessions = [session("root", "", .working), session("done", "root", .ended), session("failed", "root", .failed),
-                    session("z", "done", .idle), session("lost", "missing", .idle), session("live", "root", .working)]
-    func rows(_ selected: String? = nil, expanded: Set<String> = []) -> [String] {
-        buildSessionTree(sessions: sessions, selectedID: selected, expandedFinishedParents: expanded).rows.map(\.id)
-    }
-    #expect(rows() == ["lost", "root", "live", "finished:root", "z"])
-    #expect(rows("failed") == ["lost", "root", "live", "finished:root", "failed", "z"])
-    #expect(rows(expanded: ["root"]) == ["lost", "root", "live", "finished:root", "done", "failed", "z"])
-}
-
-@Test func searchAddressesRenderedBlocksAndFoldedSteps() async {
-    let md = "# **hit** [hit](https://hidden)\n- silent\n~~~\nhit\n~~~"
-    #expect(parseMarkdownBlocks(md).map(\.kind) == [.heading(1), .listItem("•"), .code])
-    let rows = buildFeedItems(events: [
-        event(1, .interactionOpened(.with { $0.providerRequestID = "p"; $0.planExit.planMarkdown = md })),
-        event(2, .interactionResolved(.with { $0.providerRequestID = "p"; $0.disposition = .accepted })),
-        event(3, .message(.with { $0.role = .thought; $0.text = "hit" })),
-        event(4, .toolCall(.with { $0.status = .pending; $0.detailJson = "hit" }), item: "x"),
-        event(5, .toolCall(.with { $0.status = .completed; $0.detailJson = "hit" }), item: "x"),
-    ])
-    let hits = await findMatches(in: rows, query: "hit")
-    #expect(hits.matches.map(\.itemID) == [1, 1, 1, 3, 3, 3])
-    #expect(hits.matches.map(\.segment) == [.block(0), .block(0), .block(2), .thought(0), .step(4, .input), .step(4, .output)])
-    #expect(hits.matches.map(\.range) == [0, 4, 0, 0, 0, 0].map { NSRange(location: $0, length: 3) })
-    #expect(await findMatches(in: rows, query: "hidden").matches.isEmpty)
-}
-
-@Test func highlightRepeatedMatches() async throws {
-    let text = String(repeating: "Hit ", count: 65_536)
-    let rows = buildFeedItems(events: [event(1, .message(.with { $0.role = .assistant; $0.text = text }))])
-    let start = ContinuousClock.now
-    let hits = await findMatches(in: rows, query: "hit")
-    let styled = hits.highlights(for: 1, active: hits.matches.last)[.block(0)]
-    let elapsed = start.duration(to: .now)
-    #expect(elapsed < .milliseconds(400))
-    #expect(hits.matches.count == 65_536)
-    #expect(hits.matches.last?.range == NSRange(location: 262_140, length: 3))
-    let runs = try #require(styled).runs
-    #expect(runs.first?.swiftUI.backgroundColor == Color.accentColor.opacity(0.16))
-    #expect(runs.dropLast().last?.swiftUI.backgroundColor == Color.accentColor.opacity(0.35))
-}
-
-@Test func replaceOnlyRetiredEffort() {
-    let profile = Skid_V1_ProfileInfo.with { $0.models = [.with { $0.id = "m"; $0.efforts = ["low"] }] }
-    #expect(modelSelection(in: profile, current: "m", currentEffort: "high", model: "", effort: "").overrides.effort == "low")
-    #expect(modelSelection(in: profile, current: "m", currentEffort: "low", model: "", effort: "").overrides.effort.isEmpty)
-}
-
-@Test @MainActor func lateStartPreservesAttention() {
-    let store = SkidStore(client: SkidClient(baseURL: URL(fileURLWithPath: "/")))
-    store.acceptStarted(.with { $0.sessionID = "a"; $0.phase = .awaitingInteraction })
-    store.acceptStarted(.with { $0.sessionID = "a"; $0.phase = .starting })
-    #expect(store.nextAttentionSessionID() == "a")
-    store.selectSession("a")
-    #expect(store.nextAttentionSessionID() == nil)
-    store.acceptStarted(.with { $0.sessionID = "b"; $0.phase = .working; $0.unread = true })
-    #expect(store.nextAttentionSessionID() == "b")
-    store.acceptStarted(.with { $0.sessionID = "c"; $0.phase = .starting; $0.incarnation = 25 })
-    store.acceptStarted(.with { $0.sessionID = "c"; $0.phase = .idle; $0.incarnation = 0 })
-    #expect(store.sessions["c"]?.incarnation == 25 && store.sessions["c"]?.phase == .starting)
-    store.selectSession(nil)
-}
-
 @Test func localMachineIdentity() {
-    let hosts: [String: Skid_V1_HostInfo] = ["mac": .with { $0.machineID = "uuid" }, "old": .init()]
+    let hosts: [RawUTF8: Skid_V1_HostInfo] = [RawUTF8("mac"): .with { $0.machineID = "uuid" }, RawUTF8("old"): .init()]
     #expect(isLocalHost("mac", hosts: hosts, localMachineID: "uuid", localHostName: "different"))
     #expect(!isLocalHost("mac", hosts: hosts, localMachineID: "other", localHostName: "mac.local"))
     #expect(!isLocalHost("mac", hosts: hosts, localMachineID: "", localHostName: "mac"))
@@ -116,31 +30,186 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(!isLocalHost("", hosts: [:], localMachineID: "", localHostName: ""))
 }
 
-@Test func remoteSSHDirectory() {
+@Test func remoteSSHDirectoryQuoting() {
     #expect(shellQuote("a'\u{0301}b") == "'a'\\''\u{0301}b'")
     let dir = #"/-a b/'quoted'\"$HOME"/é"#
-    let command = remoteSSHCommand(dir: dir)
+    let command = remoteSSHDirectory(dir: dir)
     #expect(command == #"sh -c 'd=$(printf %s "$1" | base64 -d) && cd -- "$d"; exec "${SHELL:-sh}" -l' _ "# + Data(dir.utf8).base64EncodedString())
     for invalid in ["", "relative", "/a\0b", "/a\rb", "/a\nb"] {
-        #expect(remoteSSHCommand(dir: invalid).isEmpty)
+        #expect(remoteSSHDirectory(dir: invalid).isEmpty)
     }
     for invalid in ["", " host", "host ", "a\0b", "a\rb", "a\nb"] {
         #expect(!validSSHHost(invalid))
     }
 }
 
-@Test func remoteJetBrainsProject() throws {
+@Test func remoteJetBrainsProjectURL() throws {
     let host = "dev+alias", dir = "/src/c++/a & b"
-    let url = try #require(jetbrainsRemoteURL(host: host, projectDir: dir, productCode: "IU"))
+    let url = try #require(remoteJetBrainsProject(host: host, projectDir: dir, productCode: "IU"))
     #expect(url.absoluteString.hasPrefix("jetbrains://gateway/ssh/environment?"))
     #expect(url.absoluteString.contains("c%2B%2B"))
     let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
     #expect(items == [URLQueryItem(name: "h", value: host), URLQueryItem(name: "launchIde", value: "true"),
                       URLQueryItem(name: "ideHint", value: "IU"), URLQueryItem(name: "projectHint", value: dir)])
     for code in ["IC", "PC", "AI", "", nil] {
-        let remote = try #require(jetbrainsRemoteURL(host: host, projectDir: dir, productCode: code))
+        let remote = try #require(remoteJetBrainsProject(host: host, projectDir: dir, productCode: code))
         #expect(!remote.absoluteString.contains("ideHint"))
     }
-    #expect(jetbrainsRemoteURL(host: "bad\nhost", projectDir: dir, productCode: nil) == nil)
-    #expect(jetbrainsRemoteURL(host: host, projectDir: "relative", productCode: nil) == nil)
+    #expect(remoteJetBrainsProject(host: "bad\nhost", projectDir: dir, productCode: nil) == nil)
+    #expect(remoteJetBrainsProject(host: host, projectDir: "relative", productCode: nil) == nil)
+}
+
+@Test func workRunsKeepChronologyAndByteDistinctTools() throws {
+    let a = "é", b = "e\u{301}"
+    let feed = buildFeed(orderedEvents: [
+        event(1, .turnLifecycle(.with { $0.started = true })),
+        event(2, .message(.with { $0.role = .thought; $0.text = "first" })),
+        event(3, .toolCall(.with { $0.status = .pending; $0.toolName = "bash" }), item: a),
+        event(4, .message(.with { $0.role = .thought; $0.text = "next" })),
+        event(5, .toolCall(.with { $0.status = .inProgress; $0.toolName = "read" }), item: b),
+        event(6, .interactionOpened(.with { $0.providerRequestID = "q"; $0.question = .init() })),
+        event(7, .toolCall(.with { $0.status = .failed; $0.summary = "file" }), item: b),
+        event(8, .toolCall(.with { $0.status = .completed; $0.toolName = "bash" })),
+        event(9, .message(.with { $0.role = .assistant; $0.text = "done" })),
+        event(10, .toolCall(.with { $0.status = .completed; $0.summary = "go test" }), item: a),
+        event(11, .turnLifecycle(.init())),
+        event(12, .toolCall(.with { $0.status = .pending }), item: a),
+        event(13, .sessionExited(.init())),
+        event(14, .interactionResolved(.with { $0.providerRequestID = "q"; $0.disposition = .cancelled })),
+    ])
+    try #require(feed.items.map(\.id) == [2, 9, 12, 13, 14])
+    guard case .work(let run) = feed.items[0].content, case .work(let stopped) = feed.items[2].content,
+          case .receipt(let receipt) = feed.items[4].content else { Issue.record("unexpected projection"); return }
+    #expect(run.entries.map(\.id) == [2, 3, 4, 5, 8])
+    #expect(run.stepCount == 3 && run.failedCount == 1 && run.elapsedSeconds == 8)
+    #expect(run.toolCounts.map(\.name) == ["bash", "read"] && run.toolCounts.map(\.count) == [2, 1])
+    guard case .step(let bash) = run.entries[1], case .step(let read) = run.entries[3],
+          case .step(let later) = stopped.entries.first else { Issue.record("missing step"); return }
+    #expect(bash.summary == "go test" && bash.state == .completed && bash.elapsedSeconds == 7)
+    #expect(read.summary == "file" && read.state == .failed && read.elapsedSeconds == 2)
+    #expect(!run.isLive && !run.isStopped && feed.items[1].elapsedSeconds == 10)
+    #expect(later.state == .stopped && later.elapsedSeconds == 1 && stopped.isStopped && !stopped.isLive)
+    #expect(receipt.status == "cancelled" && receipt.summary.isEmpty)
+}
+
+@Test func pendingAndInProgressStopOnTurnEndOrExit() {
+    let events = [
+        event(1, .turnLifecycle(.with { $0.started = true })),
+        event(2, .toolCall(.with { $0.status = .pending }), item: "p"),
+        event(3, .toolCall(.with { $0.status = .inProgress })),
+    ]
+    guard case .work(let live) = buildFeed(orderedEvents: events).items.first?.content else { Issue.record(); return }
+    #expect(live.isLive && live.elapsedSeconds == nil)
+    for end in [event(4, .turnLifecycle(.init())), event(4, .sessionExited(.init()))] {
+        guard case .work(let done) = buildFeed(orderedEvents: events + [end]).items.first?.content else { Issue.record(); return }
+        #expect(done.isStopped && done.elapsedSeconds == 2 && done.failedCount == 0)
+        for entry in done.entries {
+            guard case .step(let step) = entry else { Issue.record(); return }
+            #expect(step.state == .stopped && step.finishedAtMs == 4000)
+        }
+    }
+    var skew = event(4, .turnLifecycle(.init()))
+    skew.tsUnixMs = 100
+    let items = buildFeed(orderedEvents: events + [skew]).items
+    guard case .work(let run) = items.first?.content, case .step(let step) = run.entries.first else { Issue.record(); return }
+    #expect(step.elapsedSeconds == 0 && run.elapsedSeconds == 0 && items.last?.elapsedSeconds == 0)
+}
+
+@Test func receiptsRequireResolutionAndKeepOpeningIdentity() throws {
+    let a = "é", b = "e\u{301}"
+    let permission = event(1, .interactionOpened(.with {
+        $0.providerRequestID = a; $0.permission.toolName = "bash"; $0.permission.summary = "go test"
+    }))
+    let question = event(2, .interactionOpened(.with {
+        $0.providerRequestID = b; $0.question.items = [.with { $0.prompt = "choose"; $0.secret = true }]
+    }))
+    let empty = event(3, .interactionOpened(.with { $0.providerRequestID = "empty"; $0.planExit = .init() }))
+    let opens = [permission, question, empty]
+    #expect(buildFeed(orderedEvents: opens).items.isEmpty)
+    let rows = buildFeed(orderedEvents: opens + [
+        event(4, .interactionResolved(.with { $0.providerRequestID = b; $0.disposition = .answered })),
+        event(5, .interactionResolved(.with { $0.providerRequestID = a; $0.disposition = .accepted })),
+        event(6, .interactionResolved(.with { $0.providerRequestID = "empty"; $0.disposition = .declined })),
+    ]).items
+    try #require(rows.map(\.id) == [4, 5, 6])
+    let receipts = rows.compactMap { if case .receipt(let r) = $0.content { r } else { nil as Receipt? } }
+    #expect(receipts.map(\.status) == ["answered", "allowed", "rejected"])
+    #expect(receipts.map(\.summary) == ["choose", "go test", ""])
+    #expect(receipts.map(\.toolName) == ["", "bash", ""])
+}
+
+@Test func planReopensAtItsOwnSequence() throws {
+    let md = "# **hit** [hit](https://hidden)\n- silent\n~~~go\nhit\n~~~"
+    let first = Skid_V1_Interaction.with { $0.providerRequestID = "p"; $0.planExit.planMarkdown = md }
+    var second = first
+    second.createdAtUnixMs = 99
+    let rows = buildFeed(orderedEvents: [
+        event(1, .interactionOpened(first)),
+        event(2, .interactionResolved(.with { $0.providerRequestID = "p"; $0.disposition = .accepted })),
+        event(3, .interactionOpened(second)),
+        event(4, .message(.with { $0.role = .assistant; $0.text = md })),
+    ]).items
+    try #require(rows.map(\.id) == [1, 3, 4])
+    guard case .plan(let old, "approved") = rows[0].content,
+          case .plan(let current, "plan") = rows[1].content else { Issue.record(); return }
+    #expect(!isSameInteraction(old, second) && isSameInteraction(current, second))
+    #expect(rows[1].blocks == [.heading("**hit** [hit](https://hidden)"), .listItem(depth: 0, marker: "–", text: "silent"),
+                               .code(language: "go", text: "hit", lineCount: 1)])
+    #expect(rows[2].blocks == rows[1].blocks)
+}
+
+@Test func visibleTailIgnoresBackfillAndHiddenLiveReplies() throws {
+    func advance(_ seen: Int64?, _ tail: Int64?, visible: Bool = true, near: Bool = false, complete: Bool = false) -> Int64? {
+        advanceTailWatermark(seen: seen, tailSeq: tail, isVisible: visible, isNearBottom: near, historyComplete: complete)
+    }
+    #expect(advance(nil, nil) == nil && advance(nil, nil, complete: true) == 0)
+    #expect(advance(nil, 10, visible: false) == nil)
+    let tail = [event(10, .turnLifecycle(.init()))]
+    #expect(buildFeed(orderedEvents: tail).items.isEmpty)
+    let seen = try #require(advance(nil, tail.last?.seq))
+    #expect(seen == 10)
+    let events = [event(1, .turnLifecycle(.with { $0.started = true }))] + tail + [
+        event(11, .message(.with { $0.role = .assistant; $0.text = "live" })),
+    ]
+    let feed = buildFeed(orderedEvents: events)
+    #expect(feed.items.map(\.id) == [10, 11] && feed.items.count { $0.id > seen } == 1)
+    #expect(advance(seen, 11, visible: false, near: true) == seen)
+    #expect(advance(seen, 11, complete: true) == seen)
+    #expect(advance(seen, 11, near: true) == 11)
+}
+
+@Test func recallOnlySentWords() {
+    let feed = buildFeed(orderedEvents: [
+        event(1, .message(.with { $0.role = .user; $0.text = "first" })),
+        event(2, .message(.with { $0.role = .assistant; $0.text = "response" })),
+        event(3, .message(.with { $0.role = .user })),
+        event(4, .message(.with { $0.role = .user; $0.text = "second" })),
+    ])
+    #expect(feed.prompts.map(\.seq) == [1, 4])
+    #expect(feed.prompts.map(\.text) == ["first", "second"])
+}
+
+@Test func waitingCycleAndClosingDescendants() {
+    var parent = Skid_V1_Session.with { $0.sessionID = "a"; $0.phase = .working; $0.pendingInteractions = [.init()] }
+    let child = Skid_V1_Session.with { $0.sessionID = "b"; $0.parentID = "a"; $0.phase = .ended }
+    let ask = Skid_V1_Session.with { $0.sessionID = "c"; $0.parentID = "b"; $0.phase = .idle; $0.pendingInteractions = [.init()] }
+    let sessions = ["a": parent, "b": child, "c": ask]
+    #expect(hasLiveDescendants(of: "a", in: sessions))
+    #expect(!hasLiveDescendants(of: "a", in: ["b": child]))
+    #expect(buildSessionList(sessions: sessions).waitingSessionOrder == ["a", "c"])
+    parent.phase = .closing
+    #expect(parent.pendingCard == nil)
+    #expect(buildSessionList(sessions: ["a": parent, "c": ask]).waitingSessionOrder == ["c"])
+    let draft = jumpToWaiting(selectedSessionID: nil, nextID: "a", returnOrigin: .session("a"))
+    #expect(draft == .draft(originID: "a"))
+    #expect(reconcileReturnOrigin(draft, selectedSessionID: "c", sessions: ["c": ask]) == .draft(originID: nil))
+    #expect(reconcileReturnOrigin(draft, selectedSessionID: nil, sessions: sessions) == nil)
+    #expect(jumpToWaiting(selectedSessionID: "c", nextID: "a", returnOrigin: .session("a")) == nil)
+}
+
+@Test func emptyStagingInheritsRetiredEffort() {
+    let profile = Skid_V1_ProfileInfo.with { $0.models = [.with { $0.id = "m"; $0.efforts = ["low"] }] }
+    let result = resolveStagedOverride(in: profile, currentModel: "m", currentEffort: "high",
+                                       stagedModel: "", stagedEffort: "", canChangeSettings: true)
+    #expect(result.effort == "high" && !result.hasChanges && result.overrides.model.isEmpty && result.overrides.effort.isEmpty)
 }

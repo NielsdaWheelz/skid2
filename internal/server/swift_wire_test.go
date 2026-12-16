@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -172,7 +171,7 @@ func (h *storeWireHub) GetEvents(ctx context.Context, req *connect.Request[pb.Ge
 	select {
 	case <-h.arm:
 		switch {
-		case q.SessionId == "a" && q.BeforeSeq > 0 && q.BeforeSeq < math.MaxInt64:
+		case q.SessionId == "a" && q.AfterSeq == 0 && q.BeforeSeq < 27:
 			close(h.olderA)
 			// Keep the completed page until B reads, even if Swift cancels A.
 			select {
@@ -263,7 +262,7 @@ func newStoreWireServer(t *testing.T) string {
 	mux.HandleFunc("POST /arm", func(w http.ResponseWriter, _ *http.Request) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		want := [][2]int64{{math.MaxInt64, 0}, {12, 0}, {8, 0}, {4, 0}, {0, 19}}
+		want := [][2]int64{{18, 0}, {12, 0}, {8, 0}, {4, 0}, {21, 19}}
 		if !slices.Equal(h.pages, want) {
 			t.Errorf("history cursors (before, after): got %v, want %v", h.pages, want)
 		}

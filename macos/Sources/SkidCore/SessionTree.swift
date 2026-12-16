@@ -1,5 +1,27 @@
 import Foundation
 
+public extension Skid_V1_Session {
+    var pendingCard: Skid_V1_Interaction? {
+        guard isOpen else { return nil }
+        return pendingInteractions.first(where: \.isBlocking) ?? pendingInteractions.first
+    }
+    var effectiveDir: String { worktreePath.isEmpty ? cwd : worktreePath }
+    var displayTitle: String { title.isEmpty ? sessionID : title }
+    var isTerminal: Bool { phase == .ended || phase == .failed }
+    var hasReusableCwd: Bool { !cwd.isEmpty && !(isTerminal && nativeID.isEmpty) }
+    var isOpen: Bool { !isTerminal && phase != .closing }
+    var hasActiveTurn: Bool { phase == .working || phase == .awaitingInteraction }
+    var canCompose: Bool { isOpen || (isTerminal && !nativeID.isEmpty) }
+    var canSendMessage: Bool { canCompose && phase != .starting }
+    var canChangeSettings: Bool { provider == .claude || !hasActiveTurn }
+}
+
+public func hasLiveDescendants(of sessionID: String, in sessions: [String: Skid_V1_Session]) -> Bool {
+    sessions.values.contains { child in
+        child.parentID == sessionID && (!child.isTerminal || hasLiveDescendants(of: child.sessionID, in: sessions))
+    }
+}
+
 public func computeLiveIDs(sessions: [String: Skid_V1_Session], selectedSessionID: String?,
                            pinnedInLiveList: Bool) -> Set<String> {
     var live = Set(sessions.values.lazy.filter { !$0.isTerminal || ($0.phase == .failed && $0.unread) }.map(\.sessionID))
@@ -45,7 +67,7 @@ public func buildSessionList(sessions: [String: Skid_V1_Session], selectedSessio
 
     func append(_ session: Skid_V1_Session, depth: Int) {
         let id = session.sessionID
-        if session.isOpen && !session.pendingInteractions.isEmpty { waiting.append(id) }
+        if session.pendingCard != nil { waiting.append(id) }
         let matches = matchRanges(in: session.displayTitle, query: query)
         if query.isEmpty || !matches.isEmpty {
             rows.append(.session(id: id, depth: depth, matches: matches))

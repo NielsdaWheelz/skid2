@@ -20,14 +20,13 @@ import UserNotifications
         guard let center, pending != pendingIDs else { return }
         let previous = pendingIDs
         pendingIDs = pending
-        guard pending != nil else { return }
         if let previous { return removeResolved(previous) }
         Task { removeResolved(await center.deliveredNotifications().map(\.request.identifier)) }
     }
 
     private func removeResolved(_ ids: some Sequence<String>) {
-        guard let pendingIDs, let center else { return }
-        let stale = ids.filter { $0.hasPrefix("interaction:") && !pendingIDs.contains($0) }
+        guard let center else { return }
+        let stale = ids.filter { $0.hasPrefix("interaction:") && pendingIDs?.contains($0) != true }
         guard !stale.isEmpty else { return }
         center.removePendingNotificationRequests(withIdentifiers: stale)
         center.removeDeliveredNotifications(withIdentifiers: stale)
@@ -46,7 +45,8 @@ import UserNotifications
         let identifier: String
         switch notice.kind {
         case .interactionOpened(let prompt):
-            identifier = prompt.key
+            guard store.sessions[id]?.isOpen == true else { return }
+            identifier = interactionKey(prompt)
             // The open event can arrive before the corresponding session upsert.
             pendingIDs?.insert(identifier)
             let question = prompt.question
@@ -62,7 +62,7 @@ import UserNotifications
             content.body = message
             content.sound = .default
         case .sessionExited(let ok, let reason):
-            if ok, store.sessions[id]?.parentID.isEmpty == false { return }
+            if store.sessions[id]?.phase == .closing || (ok && store.sessions[id]?.parentID.isEmpty == false) { return }
             identifier = "exit:\(id):\(notice.seq)"
             content.body = ok ? "session ended" : (reason.isEmpty ? "session failed" : "failed · \(reason)")
             if !ok { content.sound = .default }
@@ -70,7 +70,8 @@ import UserNotifications
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         Task {
             guard model?.store === store, shouldPresent(identifier, sessionID: id) else { return }
-            try? await center.add(request)
+            do { try await center.add(request) }
+            catch { if model?.store === store { model?.statusNotice = error.localizedDescription } }
             removeResolved([identifier])
         }
     }
@@ -86,7 +87,6 @@ import UserNotifications
         else { openMainWindow?() }
         NSApp.activate()
         model.mainWindow?.makeKeyAndOrderFront(nil)
-        model.isQuickSearchPresented = false
         model.selectSession(id)
     }
 

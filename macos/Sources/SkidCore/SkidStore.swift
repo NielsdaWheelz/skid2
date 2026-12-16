@@ -20,78 +20,88 @@ public struct SkidNotice: Sendable, Equatable {
     public let kind: Kind
 }
 
+public enum SkidStoreEvent: Sendable {
+    case notice(SkidNotice)
+    case sessionsChanged(oldSelected: Skid_V1_Session?, isSnapshot: Bool)
+    case hostUpdated(Skid_V1_HostInfo)
+}
+
+extension Skid_V1_SessionEvent {
+    var isAttention: Bool {
+        switch payload {
+        case .error, .sessionExited, .interactionOpened: true
+        case .message(let message): !message.partial && (message.role == .assistant || message.role == .childReport)
+        default: false
+        }
+    }
+
+    var isTranscriptAttention: Bool {
+        if case .interactionOpened(let card) = payload { return !card.planExit.planMarkdown.isEmpty }
+        return isAttention
+    }
+}
+
+public enum ReadBoundary: Equatable, Sendable {
+    case tracking(displayedThrough: Int64)
+    case fixed(Int64)
+}
+
+public enum History: Equatable, Sendable {
+    case incomplete(catchupFloor: Int64? = nil)
+    case loading(Task<Void, Never>, catchupFloor: Int64?)
+    case complete
+
+    var catchupFloor: Int64? {
+        switch self {
+        case .incomplete(let floor), .loading(_, let floor): floor
+        case .complete: nil
+        }
+    }
+}
+
 @MainActor @Observable public final class SkidStore {
     public let client: SkidClient
+    private let pageSize: UInt32
+    private let reconnectDelay: Duration
+    private let onEvent: @MainActor (SkidStoreEvent) -> Void
+
     public private(set) var connection: ConnectionState = .connecting
-    public private(set) var hosts: [String: Skid_V1_HostInfo] = [:]
+    public private(set) var hosts: [RawUTF8: Skid_V1_HostInfo] = [:]
     public private(set) var sessions: [String: Skid_V1_Session] = [:]
     public private(set) var quotas: [Skid_V1_ProfileQuota] = []
-    @ObservationIgnored private var latestSeq: Int64 = 0
     public private(set) var selectedSessionID: String?
-    public private(set) var selectedInitialReadSeq: Int64?
-    public private(set) var eventsVersion: UInt64 = 0
-    public private(set) var liveCompletionCount: UInt64 = 0
+    public private(set) var visitID = 0
+    @ObservationIgnored private(set) var streamSeq: Int64 = 0
+    public private(set) var readBoundary = ReadBoundary.tracking(displayedThrough: 0)
     public private(set) var selectedEvents: [Skid_V1_SessionEvent] = []
+    public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
+    public private(set) var history = History.incomplete()
+    public private(set) var feed = FeedProjection()
+
+    public init(client: SkidClient, pageSize: UInt32 = 500, reconnectDelay: Duration = .milliseconds(500),
+                onEvent: @escaping @MainActor (SkidStoreEvent) -> Void) {
+        self.client = client
+        self.pageSize = pageSize
+        self.reconnectDelay = reconnectDelay
+        self.onEvent = onEvent
+    }
+
+    public var selectedSession: Skid_V1_Session? { selectedSessionID.flatMap { sessions[$0] } }
+    public var selectedInitialReadSeq: Int64? { if case .fixed(let seq) = readBoundary { seq } else { nil } }
+    public var waitingCount: Int { sessions.values.count { $0.pendingCard != nil } }
+    public var sortedHosts: [Skid_V1_HostInfo] { hosts.values.sorted { $0.hostID.utf8.lexicographicallyPrecedes($1.hostID.utf8) } }
+
     public var latestUsage: Skid_V1_UsageUpdatedEvent? {
-        guard let id = selectedSessionID, let session = sessions[id] else { return nil }
+        guard let session = selectedSession else { return nil }
         for event in selectedEvents.reversed() where session.isTerminal || event.incarnation == session.incarnation {
             if case .usageUpdated(let usage) = event.payload { return usage }
         }
         return nil
     }
-    private var feed = buildFeed(orderedEvents: [])
-    public var selectedFeedItems: [FeedItem] { feed.items }
+
     public var openTurn: Skid_V1_SessionEvent? {
-        guard hasCompleteHistory, let turn = feed.openTurn, turn.incarnation == sessions[turn.sessionID]?.incarnation else { return nil }
+        guard history == .complete, let turn = feed.openTurn, turn.incarnation == selectedSession?.incarnation else { return nil }
         return turn
-    }
-    public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
-    private enum History { case incomplete, loading(Task<Void, Never>), complete }
-    private var history = History.incomplete
-    public var isLoadingHistory: Bool { if case .loading = history { true } else { false } }
-    private var hasCompleteHistory: Bool { if case .complete = history { true } else { false } }
-
-    @ObservationIgnored public var isForeground = false {
-        didSet {
-            guard isForeground != oldValue else { return }
-            if isForeground {
-                captureUnreadBoundary()
-                markReadIfNeeded()
-            } else { cancelMarkRead() }
-        }
-    }
-
-    @ObservationIgnored public var onNotice: (@MainActor (SkidNotice) -> Void)?
-    @ObservationIgnored public var onSessionsChanged: (@MainActor ([String: Skid_V1_Session]) -> Void)?
-    @ObservationIgnored private let pageSize: UInt32
-    @ObservationIgnored private let endedLimit: UInt32
-    @ObservationIgnored private let reconnectDelay: Duration
-    @ObservationIgnored private var markReadTask: Task<Void, Never>?
-    @ObservationIgnored private(set) var lastMarkReadSent: Int64 = 0
-
-    public init(client: SkidClient, pageSize: UInt32 = 500, endedLimit: UInt32 = 50, reconnectDelay: Duration = .milliseconds(500)) {
-        self.client = client
-        self.pageSize = pageSize
-        self.endedLimit = endedLimit
-        self.reconnectDelay = reconnectDelay
-    }
-
-    public var orderedPartials: [(role: Skid_V1_MessageRole, text: String)] {
-        [.thought, .assistant].compactMap { role in
-            selectedPartials[role].map { (role, $0) }
-        }
-    }
-
-    public var sortedHosts: [Skid_V1_HostInfo] { hosts.values.sorted { $0.hostID < $1.hostID } }
-
-    public var waitingCount: Int { sessions.values.count { $0.phase == .awaitingInteraction } }
-
-    public var activeSessions: [Skid_V1_Session] {
-        sessions.values.filter { !$0.isTerminal }.sorted {
-            if $0.updatedAtUnixMs != $1.updatedAtUnixMs { return $0.updatedAtUnixMs > $1.updatedAtUnixMs }
-            if $0.createdAtUnixMs != $1.createdAtUnixMs { return $0.createdAtUnixMs > $1.createdAtUnixMs }
-            return $0.sessionID < $1.sessionID
-        }
     }
 
     public func children(of id: String) -> [Skid_V1_Session] {
@@ -100,84 +110,99 @@ public struct SkidNotice: Sendable, Equatable {
         }
     }
 
-    public func nextAttentionSessionID() -> String? {
-        let active = activeSessions
-        let candidates = active.filter { $0.phase == .awaitingInteraction } + active.filter { $0.unread && $0.phase != .awaitingInteraction }
-        guard let index = candidates.firstIndex(where: { $0.sessionID == selectedSessionID }) else { return candidates.first?.sessionID }
-        guard candidates.count > 1 else { return nil }
-        return candidates[(index + 1) % candidates.count].sessionID
-    }
-
-    public func acceptStarted(_ session: Skid_V1_Session) {
-        if let current = sessions[session.sessionID],
-           current.phase != .starting || current.incarnation != session.incarnation { return }
-        sessions[session.sessionID] = session
-    }
-
     public func run() async {
         defer {
-            if case .loading(let task) = history { task.cancel(); history = .incomplete }
+            if case .loading(let task, let floor) = history {
+                task.cancel()
+                history = .incomplete(catchupFloor: floor)
+            }
             if connection == .connected { connection = .reconnecting("connection reset") }
         }
         var request = Skid_V1_SubscribeEventsRequest()
         request.snapshot.includeEnded = true
-        request.snapshot.endedLimit = endedLimit
+        request.snapshot.endedLimit = 200
         var backoff = reconnectDelay
         while !Task.isCancelled {
             var reason = "event stream ended"
             var immediateReconnect = false
             do {
-                updates: for try await frame in client.subscribeEvents(request) {
+                for try await frame in client.subscribeEvents(request) {
                     if Task.isCancelled { break }
-                    switch frame.update {
-                    case .snapshot(let snap):
-                        backoff = reconnectDelay
-                        connection = .connected
-                        hosts = Dictionary(snap.hosts.map { ($0.hostID, $0) }, uniquingKeysWith: { _, new in new })
-                        sessions = Dictionary(snap.sessions.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, new in new })
-                        quotas = snap.quotas.sorted { $0.profileKey < $1.profileKey }
-                        latestSeq = max(latestSeq, snap.latestSeq)
-                        if let id = selectedSessionID {
-                            if sessions[id] != nil {
-                                if selectedInitialReadSeq == nil { captureUnreadBoundary() }
-                                startHistoryLoad(id: id)
-                            } else {
-                                selectSession(nil)
-                            }
-                        }
-                        onSessionsChanged?(sessions)
-                    case .hostUpdated(let host):
-                        hosts[host.hostID] = host
-                        quotas.removeAll { q in !hosts.values.contains { $0.profiles.contains { $0.key == q.profileKey && $0.provider == q.provider && $0.unavailableReason.isEmpty } } }
-                    case .quotaUpdated(let quota):
-                        quotas.removeAll { $0.profileKey == quota.profileKey }
-                        quotas.append(quota)
-                        quotas.sort { $0.profileKey < $1.profileKey }
-                    case .sessionUpsert(let session):
-                        sessions[session.sessionID] = session
-                        if session.sessionID == selectedSessionID { markReadIfNeeded() }
-                        onSessionsChanged?(sessions)
-                    case .readUpdated(let read):
-                        if var session = sessions[read.sessionID] {
-                            session.readSeq = read.readSeq
-                            session.unread = read.unread
-                            sessions[read.sessionID] = session
-                        }
-                    case .event(let event): receive(event)
-                    case .resyncRequired(let resync):
-                        reason = resync.reason
+                    guard let update = frame.update else { continue }
+                    if case .snapshot = update { backoff = reconnectDelay }
+                    if let resync = receive(update) {
+                        reason = resync
                         immediateReconnect = true
-                        break updates
-                    case nil: break
+                        break
                     }
                 }
-            } catch { reason = error.localizedDescription }
+            } catch {
+                reason = error.localizedDescription
+                // A rejected initial hub belongs back in the URL field. A lost stream keeps its visit.
+                if connection == .connecting {
+                    switch error {
+                    case SkidError.refusal, SkidError.rpc("unauthenticated", _), SkidError.rpc("permission_denied", _),
+                         SkidError.http(401, _), SkidError.http(403, _), SkidError.http(404, _):
+                        connection = .reconnecting(reason)
+                        return
+                    default: break
+                    }
+                }
+            }
             selectedPartials.removeAll()
-            cancelMarkRead()
             if Task.isCancelled { break }
             connection = .reconnecting(reason)
             if !immediateReconnect { await waitForRetry(&backoff) }
         }
+    }
+
+    @discardableResult
+    func receive(_ update: Skid_V1_SubscribeEventsResponse.OneOf_Update) -> String? {
+        switch update {
+        case .snapshot(let snap):
+            let oldSelected = selectedSession
+            streamSeq = snap.latestSeq
+            hosts = Dictionary(uniqueKeysWithValues: snap.hosts.map { (RawUTF8($0.hostID), $0) })
+            sessions = Dictionary(uniqueKeysWithValues: snap.sessions.map { ($0.sessionID, $0) })
+            quotas = snap.quotas.sorted { $0.profileKey.utf8.lexicographicallyPrecedes($1.profileKey.utf8) }
+            connection = .connected
+            if selectedSession == nil { selectSession(nil) }
+            onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: true))
+            // The hook may have committed a just-started session and already begun its own load.
+            guard let id = oldSelected?.sessionID, id == selectedSessionID, let session = sessions[id] else { break }
+            let floor = Self.reconnectFloor(history.catchupFloor, boundary: readBoundary, session: session, streamSeq: streamSeq)
+            startHistoryLoad(id: id, catchupFloor: floor)
+        case .hostUpdated(let host):
+            hosts[RawUTF8(host.hostID)] = host
+            quotas.removeAll { quota in
+                !hosts.values.contains { host in
+                    host.profiles.contains {
+                        $0.key.utf8.elementsEqual(quota.profileKey.utf8) && $0.provider == quota.provider && $0.unavailableReason.isEmpty
+                    }
+                }
+            }
+            onEvent(.hostUpdated(host))
+        case .quotaUpdated(let quota):
+            quotas.removeAll { $0.profileKey.utf8.elementsEqual(quota.profileKey.utf8) }
+            quotas.append(quota)
+            quotas.sort { $0.profileKey.utf8.lexicographicallyPrecedes($1.profileKey.utf8) }
+        case .sessionUpsert(let session):
+            let oldSelected = selectedSession
+            sessions[session.sessionID] = session
+            onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: false))
+        case .readUpdated(let read):
+            if var session = sessions[read.sessionID] {
+                let oldSelected = selectedSession
+                let changed = session.unread != read.unread
+                session.readSeq = read.readSeq
+                session.unread = read.unread
+                sessions[read.sessionID] = session
+                if changed { onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: false)) }
+            }
+        case .event(let event): receive(event)
+        case .resyncRequired(let resync): return resync.reason
+        }
+        return nil
     }
 
     private func receive(_ event: Skid_V1_SessionEvent) {
@@ -186,50 +211,83 @@ public struct SkidNotice: Sendable, Equatable {
             if selected { selectedPartials[message.role, default: ""] += message.text }
             return
         }
-        latestSeq = max(latestSeq, event.seq)
+        streamSeq = event.seq
+        let session = sessions[event.sessionID]
+        if event.isAttention, let session, event.seq > session.readSeq { sessions[event.sessionID]?.unread = true }
+        let staleTurnEnd: Bool = {
+            guard selected, case .turnLifecycle(let turn) = event.payload, !turn.started,
+                  let start = feed.openTurn else { return false }
+            return start.turnID != event.turnID
+        }()
         if selected {
-            switch event.payload {
-            case .message(let message): selectedPartials.removeValue(forKey: message.role)
-            case .turnLifecycle where !event.turnLifecycle.started, .sessionExited:
-                liveCompletionCount &+= 1
-                fallthrough
-            case .toolCall, .turnLifecycle, .error: selectedPartials.removeAll()
-            default: break
+            if !staleTurnEnd {
+                switch event.payload {
+                case .message(let message): selectedPartials.removeValue(forKey: message.role)
+                case .toolCall, .turnLifecycle, .sessionExited, .error: selectedPartials.removeAll()
+                default: break
+                }
             }
             mergeSelectedEvents([event])
-            markReadIfNeeded()
         }
-        let session = sessions[event.sessionID]
         let kind: SkidNotice.Kind
         switch event.payload {
         case .interactionOpened(let interaction): kind = .interactionOpened(interaction)
-        case .turnLifecycle(let turn) where !turn.started: kind = .turnCompleted
+        case .turnLifecycle(let turn) where !turn.started && !staleTurnEnd: kind = .turnCompleted
         case .error(let error): kind = .error(error.message)
-        case .sessionExited(let exit) where session?.phase != .closing: kind = .sessionExited(ok: exit.ok, reason: exit.reason)
+        case .sessionExited(let exit): kind = .sessionExited(ok: exit.ok, reason: exit.reason)
         default: return
         }
-        onNotice?(SkidNotice(seq: event.seq, sessionID: event.sessionID, sessionTitle: session?.title ?? event.sessionID, kind: kind))
+        onEvent(.notice(SkidNotice(seq: event.seq, sessionID: event.sessionID, sessionTitle: session?.title ?? event.sessionID, kind: kind)))
+    }
+
+    public func recordDisplayedTail() {
+        if case .tracking = readBoundary, let tail = selectedEvents.last?.seq {
+            readBoundary = .tracking(displayedThrough: tail)
+        }
+    }
+
+    public func captureUnreadBoundary() {
+        guard case .tracking(let displayed) = readBoundary, let session = selectedSession else { return }
+        let boundary = max(session.readSeq, displayed)
+        if boundary > 0, selectedEvents.lazy.reversed().prefix(while: { $0.seq > boundary }).contains(where: \.isTranscriptAttention) {
+            readBoundary = .fixed(boundary)
+        }
+    }
+
+    private nonisolated static func reconnectFloor(_ existing: Int64?, boundary: ReadBoundary,
+                                                   session: Skid_V1_Session, streamSeq: Int64) -> Int64? {
+        guard session.unread else { return nil }
+        guard case .tracking(let displayed) = boundary else { return existing }
+        let base = max(displayed, session.readSeq)
+        return existing ?? (base > 0 && streamSeq > base ? base : nil)
+    }
+
+    private nonisolated static func lowered(_ boundary: ReadBoundary, readSeq: Int64, predecessor: Int64) -> ReadBoundary {
+        switch boundary {
+        case .tracking(let displayed): .fixed(max(readSeq, min(displayed, predecessor)))
+        case .fixed(let previous): .fixed(min(previous, max(readSeq, predecessor)))
+        }
     }
 
     public func selectSession(_ id: String?) {
         guard selectedSessionID != id else { return }
+        if case .loading(let task, _) = history { task.cancel() }
         selectedSessionID = id
-        liveCompletionCount = 0
-        captureUnreadBoundary()
-        if case .loading(let task) = history { task.cancel() }
-        history = .incomplete
-        cancelMarkRead()
+        visitID &+= 1
+        readBoundary = .tracking(displayedThrough: 0)
+        let floor = selectedSession.flatMap { $0.unread && $0.readSeq > 0 ? $0.readSeq : nil }
+        history = .incomplete(catchupFloor: floor)
         selectedEvents = []
-        feed = buildFeed(orderedEvents: [])
+        feed = FeedProjection()
         selectedPartials = [:]
-        if let id, connection == .connected { startHistoryLoad(id: id) }
+        if let id, connection == .connected { startHistoryLoad(id: id, catchupFloor: floor) }
     }
 
-    private func startHistoryLoad(id: String) {
-        // Only a complete previous load gives us a gap-free forward cursor.
-        let forwardOnly = hasCompleteHistory
-        if case .loading(let task) = history { task.cancel() }
-        var cursor = forwardOnly ? selectedEvents.last?.seq ?? 0 : Int64.max
+    private func startHistoryLoad(id: String, catchupFloor: Int64?) {
+        if case .loading(let task, _) = history { task.cancel() }
+        // Only complete history permits skipping the prefix. Both walks stop at the stream watermark.
+        let after = history == .complete ? selectedEvents.last?.seq ?? 0 : 0
+        var before = min(streamSeq, Int64.max - 1) + 1
         history = .loading(Task {
             var retryWait = reconnectDelay
             while !Task.isCancelled {
@@ -237,23 +295,23 @@ public struct SkidNotice: Sendable, Equatable {
                     let page = try await client.getEvents(.with {
                         $0.sessionID = id
                         $0.limit = pageSize
-                        if forwardOnly { $0.afterSeq = cursor } else { $0.beforeSeq = cursor }
+                        $0.afterSeq = after
+                        $0.beforeSeq = before
                     })
                     guard !Task.isCancelled else { return }
                     retryWait = reconnectDelay
-                    mergeSelectedEvents(page.events)
-                    guard page.hasMore_p, let next = (forwardOnly ? page.events.last?.seq : page.events.first?.seq) else {
+                    mergeSelectedEvents(page.events, catchupFloor: catchupFloor)
+                    guard page.hasMore_p, let next = page.events.first?.seq else {
                         history = .complete
-                        markReadIfNeeded()
                         return
                     }
-                    cursor = next
+                    before = next
                 } catch SkidError.refusal {
-                    if !Task.isCancelled { history = .incomplete }
+                    if !Task.isCancelled { history = .incomplete(catchupFloor: catchupFloor) }
                     return
                 } catch { await waitForRetry(&retryWait) }
             }
-        })
+        }, catchupFloor: catchupFloor)
     }
 
     private func waitForRetry(_ delay: inout Duration) async {
@@ -262,49 +320,22 @@ public struct SkidNotice: Sendable, Equatable {
         delay = min(delay * 2, .seconds(5))
     }
 
-    func mergeSelectedEvents(_ page: [Skid_V1_SessionEvent]) {
+    func mergeSelectedEvents(_ page: [Skid_V1_SessionEvent], catchupFloor: Int64? = nil) {
         guard let first = page.first, let last = page.last else { return }
-        // A hub page contains every durable event for this session between its two cursors.
+        // A page contains every durable event for this session between its two cursors.
         let lower = selectedEvents.lastIndex { $0.seq < first.seq }.map { $0 + 1 } ?? 0
         let upper = selectedEvents[lower...].firstIndex { $0.seq > last.seq } ?? selectedEvents.endIndex
         let old = selectedEvents[lower..<upper]
         guard !old.elementsEqual(page) else { return }
-        let changed = !old.lazy.filter(\.affectsFeed).elementsEqual(page.lazy.filter(\.affectsFeed))
-        selectedEvents.replaceSubrange(lower..<upper, with: page)
-        if changed {
-            feed = buildFeed(orderedEvents: selectedEvents)
-            eventsVersion &+= 1
-        }
-    }
-
-    private func captureUnreadBoundary() {
-        selectedInitialReadSeq = selectedSessionID.flatMap { sessions[$0] }.flatMap {
-            $0.unread && $0.readSeq > 0 ? $0.readSeq : nil
-        }
-    }
-
-    private func cancelMarkRead() {
-        markReadTask?.cancel()
-        lastMarkReadSent = 0
-    }
-
-    private func markReadIfNeeded() {
-        guard isForeground, connection == .connected, hasCompleteHistory,
-              let id = selectedSessionID, let s = sessions[id], s.unread else { return }
-        let target = max(latestSeq, selectedEvents.last?.seq ?? 0)
-        guard target > max(s.readSeq, lastMarkReadSent) else { return }
-        lastMarkReadSent = target
-        markReadTask?.cancel()
-        markReadTask = Task {
-            do {
-                try Task.checkCancellation()
-                _ = try await client.markRead(.with {
-                    $0.sessionID = id
-                    $0.throughSeq = target
-                })
-            } catch {
-                if !Task.isCancelled { lastMarkReadSent = 0 }
+        if let floor = catchupFloor, let session = selectedSession {
+            let existing = Set(old.map(\.seq))
+            if let event = page.first(where: { $0.seq > max(floor, session.readSeq) && $0.isTranscriptAttention && !existing.contains($0.seq) }) {
+                let predecessor = selectedEvents.last { $0.seq < event.seq }?.seq ?? 0
+                readBoundary = Self.lowered(readBoundary, readSeq: session.readSeq, predecessor: predecessor)
             }
         }
+        let changed = !old.lazy.filter(\.affectsFeed).elementsEqual(page.lazy.filter(\.affectsFeed))
+        selectedEvents.replaceSubrange(lower..<upper, with: page)
+        if changed { feed = buildFeed(orderedEvents: selectedEvents) }
     }
 }

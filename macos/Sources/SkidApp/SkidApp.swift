@@ -1,157 +1,113 @@
 import SkidCore
 import SwiftUI
 
-// The standalone 6.4 toolchain ships the State property wrapper but omits the SDK's same-named macro plugin.
+// The standalone CLT omits the SDK's same-named macro plugin.
 typealias ViewState<Value> = SwiftUI.State<Value>
 
+enum OverlayMode: Equatable {
+    case none
+    case finder(query: String, previewID: String?)
+    case find(query: String, activeIndex: Int)
+    case rename(text: String, original: String)
+    case armedClose(includeChildren: Bool)
+}
+
+enum NarrowPane { case auto, none, left, right }
+enum ManifestField { case terminal, editor, host, profile, dir, worktree, model, effort, parent }
+enum FocusTarget: Equatable {
+    case composer, question(itemIndex: Int, optionIndex: Int?), manifest(ManifestField), finder, title
+}
+
+enum PostAnswerNav: Equatable {
+    case none, armed(InteractionDraft), showMoreWaiting
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.none, .none), (.showMoreWaiting, .showMoreWaiting): true
+        case (.armed(let a), .armed(let b)): a === b
+        default: false
+        }
+    }
+}
+
+enum DiffLoad<Value: Equatable>: Equatable { case loading, loaded(Value), failed(String) }
+
+struct ActiveDiffState {
+    var listing = DiffLoad<DiffListingMetadata>.loading
+    var openFile: (path: RawUTF8, load: DiffLoad<ParsedDiff>)?
+    var generation = 0
+
+    mutating func reset() {
+        openFile = nil
+        invalidate()
+    }
+
+    mutating func invalidate() {
+        if case .loaded = openFile?.load { return }
+        if openFile == nil { listing = .loading }
+        generation &+= 1
+    }
+}
+
+struct NewSessionComposer {
+    var buffer = ComposerBuffer()
+    var manifest = DraftManifest()
+}
+
+struct SessionComposer {
+    var buffer = ComposerBuffer()
+    var stagedModel = "", stagedEffort = ""
+    var recallCursor: RecallCursor?
+}
+
 @MainActor @Observable final class AppModel: NSObject, NSApplicationDelegate {
-    private(set) var hubURL = (ProcessInfo.processInfo.environment["SKID_HUB_URL"] ?? UserDefaults.standard.string(forKey: "hubURL") ?? "")
+    var hubURL = (ProcessInfo.processInfo.environment["SKID_HUB_URL"] ?? UserDefaults.standard.string(forKey: "hubURL") ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
     private(set) var store: SkidStore?
+    @ObservationIgnored private var runTask: Task<Void, Never>?
+    @ObservationIgnored private var localEventMonitor: Any?
+    let notifications = NotificationController()
     let localMachineID = platformUUID()
     let editors = EditorApp.discover()
-    let notifications = NotificationController()
+    let terminalAppURL = terminalURL()
+    @ObservationIgnored @AppStorage("defaultEditorBundleID") var defaultEditorBundleID = ""
     private(set) var isMainWindowKey = false
     var mainWindow: NSWindow? { NSApp.windows.first { $0.identifier?.rawValue == "main" } }
-    @ObservationIgnored private var drafts: [String: SessionDraft] = [:]
-    var answers: [String: InteractionState] = [:]
-    var lastAnsweredSessionID: String?
-    var newSession: NewSessionForm?
-    var sessionAlert: SessionAlert?
-    var selectedSession: Skid_V1_Session? { store?.selectedSessionID.flatMap { store?.sessions[$0] } }
-    var activeDraft: SessionDraft? {
-        if let newSession { return newSession.draft }
-        guard let session = selectedSession, session.canCompose else { return nil }
-        return draft(for: session.sessionID)
+    var focus: FocusTarget?
+    var statusNotice: String?
+    @ObservationIgnored var transcriptIndex: TranscriptIndex?
+    private(set) var overlay = OverlayMode.none {
+        didSet {
+            if case .find = overlay { return }
+            transcriptIndex = nil
+        }
     }
-    func draft(for id: String) -> SessionDraft {
-        if let draft = drafts[id] { return draft }
-        let draft = SessionDraft()
-        drafts[id] = draft
-        return draft
-    }
-    @ObservationIgnored private var runTask: Task<Void, Never>?
-    var isQuickSearchPresented = false
-    private(set) var findCommand: (id: Int, delta: Int?) = (0, nil)
-    func requestFind(move delta: Int? = nil) { findCommand = (findCommand.id + 1, delta) }
-    var showInspector = false
-    var showSettled = false
+    private(set) var activeDiff = ActiveDiffState()
+    private(set) var returnOrigin: ReturnOrigin?
+    private var pendingStartedID: String?
+    private(set) var pinnedInLiveList = false
+    var leftWanted = true
+    var rightWanted = true
+    var narrowPane = NarrowPane.auto
+    var draftManifestForced = false
     var expandedFinishedParents: Set<String> = []
+    var showSettled = false
+    var newDraft = NewSessionComposer() { didSet { pendingStartedID = nil } }
+    var sessionDrafts: [String: SessionComposer] = [:]
+    private(set) var interactions: [String: InteractionDraft] = [:]
+    private(set) var postAnswerNav = PostAnswerNav.none
 
-    func connect(_ url: URL, save: Bool = true) {
-        guard store == nil || url.absoluteString != hubURL else { return }
-        disconnect()
-        hubURL = url.absoluteString
-        if save { UserDefaults.standard.set(hubURL, forKey: "hubURL") }
-        let store = SkidStore(client: SkidClient(baseURL: url))
-        store.isForeground = isMainWindowKey
-        self.store = store
-        store.onNotice = notifications.post
-        store.onSessionsChanged = { [weak self] sessions in self?.syncSessions(sessions) }
-        runTask = Task { await store.run() }
+    var selectedSession: Skid_V1_Session? { store?.selectedSession }
+    var previewID: String? { if case .finder(_, let id) = overlay { id } else { nil } }
+    var finderQuery: String? { if case .finder(let query, _) = overlay { query } else { nil } }
+    var showDiff: Bool { activeDiff.openFile != nil && previewID == nil }
+    var markReadEligible: Bool { isMainWindowKey && activeDiff.openFile == nil && previewID == nil }
+    var waitingCount: Int { store?.waitingCount ?? 0 }
+    var activeCard: InteractionDraft? { selectedSession?.pendingCard.flatMap { interactions[interactionKey($0)] } }
+    var draftTitle: String {
+        let words = sanitizeTitleInput(newDraft.buffer.text.replacingOccurrences(of: "\n", with: " "))
+        return words.isEmpty ? "new session" : words
     }
 
-    func disconnect() {
-        store?.onNotice = nil
-        store?.onSessionsChanged = nil
-        runTask?.cancel()
-        runTask = nil
-        store = nil
-        isQuickSearchPresented = false
-        newSession = nil
-        sessionAlert = nil
-        drafts.removeAll()
-        syncSessions([:])
-        showSettled = false
-    }
-
-    var tree: SessionTree {
-        buildSessionTree(sessions: store.map { Array($0.sessions.values) } ?? [],
-                         selectedID: store?.selectedSessionID, expandedFinishedParents: expandedFinishedParents)
-    }
-
-    func selectSession(_ id: String?) {
-        if let id {
-            guard store?.sessions[id] != nil else { return }
-            newSession = nil
-        }
-        guard id != store?.selectedSessionID else { return }
-        lastAnsweredSessionID = nil
-        sessionAlert = nil
-        store?.selectSession(id)
-    }
-
-    func jumpNextAttention() {
-        let waiting = lastAnsweredSessionID.flatMap { answered in store?.activeSessions.first { $0.sessionID != answered && $0.phase == .awaitingInteraction } }
-        if let id = waiting?.sessionID ?? store?.nextAttentionSessionID() { selectSession(id) }
-    }
-    func jumpSibling(delta: Int) {
-        guard let store, let id = store.selectedSessionID, let parent = store.sessions[id]?.parentID, !parent.isEmpty else { return }
-        step(store.children(of: parent).map(\.sessionID), delta: delta)
-    }
-    func stepSession(delta: Int) {
-        let tree = tree
-        let ids: [String] = tree.rows.compactMap { row in
-            if case .session(let node) = row { node.id } else { nil }
-        }
-        step(ids + (showSettled ? tree.settledRootSessions.map(\.sessionID) : []), delta: delta)
-    }
-    private func step(_ ids: [String], delta: Int) {
-        guard !ids.isEmpty else { return }
-        let index = store?.selectedSessionID.flatMap { ids.firstIndex(of: $0) } ?? (delta > 0 ? -1 : 0)
-        selectSession(ids[(index + ids.count + delta) % ids.count])
-    }
-
-    enum Control { case rename(String), close(children: Bool), cancel }
-
-    func cancelTurnID(for session: Skid_V1_Session) -> String? {
-        guard let store, store.connection == .connected, store.selectedSessionID == session.sessionID,
-              session.isLive(in: store.sessions), store.sessions[session.sessionID]?.hasActiveTurn == true else { return nil }
-        if let id = store.openTurn?.turnID, !id.isEmpty { return id }
-        return session.provider == .claude ? "" : nil
-    }
-
-    func control(_ action: Control, _ s: Skid_V1_Session) {
-        let id = s.sessionID
-        guard let store, store.connection == .connected, store.selectedSessionID == id, s.isLive(in: store.sessions) else { return }
-        let turnID: String
-        if case .cancel = action {
-            guard let active = cancelTurnID(for: s) else { return }
-            turnID = active
-        } else { turnID = "" }
-        let draft = draft(for: id)
-        draft.failure = nil
-        Task {
-            do {
-                switch action {
-                case .rename(let title): _ = try await store.client.renameSession(.with { $0.sessionID = id; $0.manualTitle = sanitizeTitleInput(title) })
-                case .close(let children): _ = try await store.client.closeSession(.with { $0.sessionID = id; $0.includeChildren = children })
-                case .cancel: _ = try await store.client.cancelTurn(.with { $0.sessionID = id; $0.turnID = turnID })
-                }
-            } catch {
-                guard self.store === store else { return }
-                if case .close = action, case SkidError.refusal(.hasChildren, _) = error, store.selectedSessionID == id {
-                    if s.isLive(in: store.sessions) { sessionAlert = .close(s, children: true) }
-                } else { draft.failure = s.failure(error, action: .control) }
-            }
-        }
-    }
-}
-
-extension Skid_V1_Session {
-    func isLive(in sessions: [String: Skid_V1_Session]) -> Bool {
-        guard let live = sessions[sessionID] else { return false }
-        return live.isOpen && live.incarnation == incarnation
-    }
-
-    func failure(_ error: Error, action: ActionKind) -> String {
-        describeError(error, action: action, hostID: hostID)
-    }
-}
-
-enum SessionAlert: Equatable { case rename(Skid_V1_Session), close(Skid_V1_Session, children: Bool), error(String) }
-
-extension AppModel {
     func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
     func applicationDidFinishLaunching(_ notification: Notification) {
         notifications.start(model: self)
@@ -160,10 +116,57 @@ extension AppModel {
                      NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(updateVisibility), name: name, object: nil)
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(disarmClose), name: NSMenu.didBeginTrackingNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            self?.handle(event) == true ? nil : event
+        }
         updateVisibility(notification)
         if let url = httpURL(hubURL) { connect(url, save: false) }
         NSApp.activate()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
+        disconnect()
+    }
+
+    func connect(_ url: URL, save: Bool = true) {
+        guard self.store == nil else { return }
+        hubURL = url.absoluteString
+        if save { UserDefaults.standard.set(hubURL, forKey: "hubURL") }
+        let store = SkidStore(client: SkidClient(baseURL: url)) { [weak self] in self?.onEvent($0) }
+        self.store = store
+        focus = .composer
+        runTask = Task { await listen(store) }
+    }
+
+    private func listen(_ store: SkidStore) async {
+        await store.run()
+        if !Task.isCancelled, self.store === store, case .reconnecting(let reason) = store.connection {
+            disconnect()
+            statusNotice = reason
+        }
+    }
+
+    func disconnect() {
+        runTask?.cancel()
+        runTask = nil
+        activeDiff.reset()
+        overlay = .none
+        store = nil
+        newDraft = NewSessionComposer()
+        sessionDrafts = [:]
+        interactions = [:]
+        returnOrigin = nil
+        pinnedInLiveList = false
+        postAnswerNav = .none
+        focus = nil
+        statusNotice = nil
+        draftManifestForced = false
+        expandedFinishedParents = []
+        showSettled = false
+        notifications.syncSessions(waiting: 0, pending: nil)
     }
 
     @objc private func didWake(_ notification: Notification) {
@@ -171,10 +174,10 @@ extension AppModel {
         let old = runTask
         old?.cancel()
         runTask = Task {
-            _ = await old?.value
+            await old?.value
             guard !Task.isCancelled else { return }
             await store.client.resetConnections()
-            await store.run()
+            await listen(store)
         }
     }
 
@@ -183,208 +186,421 @@ extension AppModel {
         let closing = notification.name == NSWindow.willCloseNotification && notification.object as? NSWindow === window
         let key = NSApp.isActive && window?.isKeyWindow == true && window?.isVisible == true && window?.isMiniaturized == false && !closing
         if key != isMainWindowKey {
-            isMainWindowKey = key
-            store?.isForeground = key
+            updateMarkReadVisibility { isMainWindowKey = key }
+            if !key { disarmClose() }
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) { disconnect() }
+    private func updateMarkReadVisibility(_ change: () -> Void) {
+        let visible = markReadEligible
+        change()
+        if visible && !markReadEligible { store?.recordDisplayedTail() }
+        if !visible && markReadEligible { store?.captureUnreadBoundary() }
+    }
+
+    func setOverlay(_ mode: OverlayMode) {
+        if mode != .none { pendingStartedID = nil }
+        updateMarkReadVisibility { overlay = mode }
+    }
+
+    @objc func disarmClose() {
+        if case .armedClose = overlay { setOverlay(.none) }
+    }
+
+    private func onEvent(_ event: SkidStoreEvent) {
+        guard let store else { return }
+        switch event {
+        case .notice(let notice):
+            notifications.post(notice)
+            guard notice.sessionID == store.selectedSessionID else { return }
+            switch notice.kind {
+            case .turnCompleted, .sessionExited: activeDiff.invalidate()
+            default: break
+            }
+        case .hostUpdated(let host):
+            if host.online, selectedSession?.hostID.utf8.elementsEqual(host.hostID.utf8) == true { activeDiff.invalidate() }
+            normalizeFocus()
+        case .sessionsChanged(let old, let snapshot):
+            if snapshot && markReadEligible { store.recordDisplayedTail() }
+            let session = selectedSession
+            if old.map({ RawUTF8($0.effectiveDir) }) != session.map({ RawUTF8($0.effectiveDir) }) {
+                updateMarkReadVisibility { activeDiff.reset() }
+                if case .find = overlay { setOverlay(.none) }
+            } else if snapshot { activeDiff.invalidate() }
+
+            let replaced = session?.isOpen != true || old?.incarnation != session?.incarnation
+            if replaced {
+                switch overlay {
+                case .rename, .armedClose: setOverlay(.none)
+                default: break
+                }
+            }
+            if replaced || (postAnswerNav == .showMoreWaiting && waitingCount == 0) { postAnswerNav = .none }
+            if case .question = focus, let previous = old?.pendingCard,
+               session?.pendingCard.map({ isSameInteraction(previous, $0) }) != true {
+                focusComposer()
+            }
+            var pending: Set<String> = []
+            for s in store.sessions.values where s.isOpen {
+                for card in s.pendingInteractions {
+                    let key = interactionKey(card)
+                    pending.insert(key)
+                    if interactions[key].map({ isSameInteraction($0.interaction, card) }) != true {
+                        interactions[key] = InteractionDraft(interaction: card)
+                        if s.sessionID == store.selectedSessionID { postAnswerNav = .none }
+                    }
+                }
+            }
+            for key in interactions.keys where !pending.contains(key) { interactions[key] = nil }
+            notifications.syncSessions(waiting: waitingCount, pending: pending)
+            returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)
+            expandedFinishedParents = expandedFinishedParents.filter { store.sessions[$0] != nil }
+            latchSelection(store)
+            if let pid = previewID, !listedIDs.contains(pid) { setOverlay(.finder(query: finderQuery ?? "", previewID: nil)) }
+            normalizeFocus()
+            if let pid = pendingStartedID, store.sessions[pid] != nil { selectSession(pid) }
+        }
+    }
+
+    private func latchSelection(_ store: SkidStore) {
+        guard let id = store.selectedSessionID else { pinnedInLiveList = false; return }
+        if !pinnedInLiveList {
+            pinnedInLiveList = computeLiveIDs(sessions: store.sessions, selectedSessionID: id, pinnedInLiveList: false).contains(id)
+        }
+    }
+
+    var tree: SessionListProjection {
+        buildSessionList(sessions: store?.sessions ?? [:], selectedSessionID: store?.selectedSessionID,
+                         pinnedInLiveList: pinnedInLiveList, expandedFinishedParents: expandedFinishedParents,
+                         showSettled: showSettled, filterQuery: finderQuery ?? "")
+    }
+
+    var listedIDs: [String] {
+        tree.rows.compactMap { if case .session(let id, _, _) = $0 { id } else { nil } }
+    }
+
+    func selectSession(_ id: String?, origin: ReturnOrigin? = nil) {
+        guard let store, id == nil || id.flatMap({ store.sessions[$0] }) != nil else { return }
+        commitRename()
+        let wasRightOpen = layout.rightOpen
+        pendingStartedID = nil
+        statusNotice = nil
+        returnOrigin = origin
+        if id != nil { draftManifestForced = false }
+        else if !wasRightOpen { draftManifestForced = true }
+        updateMarkReadVisibility {
+            overlay = .none
+            if id != store.selectedSessionID {
+                pinnedInLiveList = false
+                postAnswerNav = .none
+                activeDiff.reset()
+                store.selectSession(id)
+                latchSelection(store)
+            }
+        }
+        focusComposer()
+    }
+
+    func blankDraft(child: Bool = false) {
+        if child, let s = selectedSession, s.isOpen, newDraft.buffer.delivery != .sending {
+            newDraft.manifest.parentID = s.sessionID
+        }
+        selectSession(nil, origin: enterBlankDraft(selectedSessionID: store?.selectedSessionID, returnOrigin: returnOrigin))
+    }
+
+    var nextWaiting: Skid_V1_Session? {
+        let ids = tree.waitingSessionOrder
+        guard let first = ids.first else { return nil }
+        let next = selectedSession.flatMap { ids.firstIndex(of: $0.sessionID) }.map { ids[($0 + 1) % ids.count] }
+        return store?.sessions[next ?? first]
+    }
+
+    func jumpWaiting() {
+        guard let next = nextWaiting else { return }
+        let origin = jumpToWaiting(selectedSessionID: store?.selectedSessionID, nextID: next.sessionID, returnOrigin: returnOrigin)
+        selectSession(next.sessionID, origin: origin)
+        if case .question(let prompt) = next.pendingCard?.kind, let first = prompt.items.first, !hasCollidingItemIDs(prompt) {
+            focus = .question(itemIndex: 0, optionIndex: first.options.isEmpty ? nil : 0)
+        }
+    }
+
+    func goBack() {
+        let empty = newDraft.buffer.text.isEmpty && newDraft.buffer.attachments.isEmpty
+        if let back = escapeReturn(selectedSessionID: store?.selectedSessionID, returnOrigin: returnOrigin, draftIsEmpty: empty) {
+            selectSession(back.selectedSessionID, origin: back.returnOrigin)
+        } else { focusComposer() }
+    }
+
+    func openDiff(_ path: RawUTF8) {
+        guard activeDiff.openFile?.path != path else { return }
+        commitRename()
+        updateMarkReadVisibility {
+            overlay = .none
+            activeDiff.openFile = (path, .loading)
+            activeDiff.generation &+= 1
+        }
+        focusComposer()
+    }
+
+    func exitDiff() {
+        updateMarkReadVisibility { activeDiff.reset() }
+        focusComposer()
+    }
+
+    func unfoldManifest() { activeDiff.invalidate() }
+
+    func refreshDiff() {
+        activeDiff.openFile?.load = .loading
+        activeDiff.invalidate()
+    }
+
+    func loadDiff(_ generation: Int) async {
+        guard let store, let id = store.selectedSessionID, activeDiff.generation == generation else { return }
+        let path = activeDiff.openFile?.path
+        do {
+            let payload = try await store.client.getDiff(.with { $0.sessionID = id; $0.path = path?.raw ?? "" }).diff
+            guard !Task.isCancelled, activeDiff.generation == generation else { return }
+            activeDiff.listing = .loaded(DiffListingMetadata(payload))
+            if path != nil { activeDiff.openFile?.load = .loaded(ParsedDiff(payload)) }
+        } catch {
+            guard !Task.isCancelled, activeDiff.generation == generation else { return }
+            if path != nil { activeDiff.openFile?.load = .failed(error.localizedDescription) }
+            else { activeDiff.listing = .failed(error.localizedDescription) }
+        }
+    }
+}
+
+extension AppModel {
+    subscript(buffer id: String?) -> ComposerBuffer {
+        get { id.map { sessionDrafts[$0]?.buffer ?? ComposerBuffer() } ?? newDraft.buffer }
+        set {
+            if let id { sessionDrafts[id, default: .init()].buffer = newValue }
+            else { newDraft.buffer = newValue }
+        }
+    }
+
+    var activeBuffer: ComposerBuffer {
+        get { self[buffer: store?.selectedSessionID] }
+        set { self[buffer: store?.selectedSessionID] = newValue }
+    }
+
+    var activeHost: Skid_V1_HostInfo? { store?.hosts[RawUTF8(selectedSession?.hostID ?? newDraft.manifest.hostID)] }
+    var hostOnline: Bool { activeHost?.online == true }
+    var activeProfile: Skid_V1_ProfileInfo? {
+        let s = selectedSession
+        let key = s?.profileKey ?? newDraft.manifest.profileKey
+        return activeHost?.profiles.first { $0.key.utf8.elementsEqual(key.utf8) && (s == nil || s?.provider == $0.provider) }
+    }
+    var draftModel: Skid_V1_ModelInfo? { activeProfile?.model(newDraft.manifest.model) ?? activeProfile?.defaultModel }
+    var draftEffort: String { draftModel?.preferredEffort(keeping: newDraft.manifest.effort) ?? "" }
+    var blockers: Set<DraftValidation> { newDraft.manifest.blockers(in: store?.hosts ?? [:], sessions: store?.sessions ?? [:]) }
+    var staged: StagedOverride? {
+        guard let s = selectedSession else { return nil }
+        let draft = sessionDrafts[s.sessionID]
+        return resolveStagedOverride(in: activeProfile, currentModel: s.model, currentEffort: s.effort,
+                                     stagedModel: draft?.stagedModel ?? "", stagedEffort: draft?.stagedEffort ?? "",
+                                     canChangeSettings: s.canSendMessage && s.canChangeSettings)
+    }
+    var canEditSettings: Bool {
+        guard activeBuffer.delivery != .sending else { return false }
+        guard let s = selectedSession else { return true }
+        return s.canSendMessage && s.canChangeSettings && hostOnline &&
+            activeProfile?.unavailableReason.isEmpty == true && activeProfile?.models.isEmpty == false
+    }
+    var canSendNow: Bool {
+        guard previewID == nil, let store, store.connection == .connected, hostOnline, activeBuffer.isReady else { return false }
+        guard let s = selectedSession else { return blockers.isEmpty }
+        return s.isTerminal ? isWakeCandidate(s, hosts: store.hosts) : s.canSendMessage
+    }
+
+    func send() {
+        guard let store, canSendNow else { return }
+        NotificationCenter.default.post(name: .jumpToTail, object: nil)
+        let buffer = activeBuffer
+        let files = buffer.attachments.compactMap { if case .ready(_, let file) = $0 { file } else { nil } }
+        focusComposer()
+        if let s = selectedSession, let staged {
+            let id = s.sessionID
+            let request = Skid_V1_SendMessageRequest.with {
+                $0.sessionID = id
+                $0.text = buffer.text
+                $0.attachments = files
+                ($0.model, $0.effort) = staged.overrides
+            }
+            activeBuffer.delivery = .sending
+            Task {
+                do {
+                    _ = try await store.client.sendMessage(request)
+                    guard self.store === store else { return }
+                    if s.canChangeSettings { sessionDrafts[id] = nil }
+                    else {
+                        sessionDrafts[id]?.buffer = ComposerBuffer()
+                        sessionDrafts[id]?.recallCursor = nil
+                    }
+                } catch {
+                    guard self.store === store else { return }
+                    sessionDrafts[id]?.buffer.delivery = classifySendError(error, hostID: s.hostID)
+                }
+            }
+        } else {
+            let startVisitID = store.visitID
+            let manifest = newDraft.manifest
+            let request = Skid_V1_StartSessionRequest.with {
+                $0.hostID = manifest.hostID
+                $0.profileKey = manifest.profileKey
+                $0.parentID = manifest.parentID
+                $0.cwd = manifest.cwd
+                $0.createWorktree = manifest.createWorktree
+                $0.model = draftModel?.id ?? ""
+                $0.effort = draftEffort
+                $0.initialPrompt = buffer.text
+                $0.attachments = files
+            }
+            newDraft.buffer.delivery = .sending
+            Task {
+                do {
+                    let response = try await store.client.startSession(request)
+                    guard self.store === store else { return }
+                    newDraft = NewSessionComposer()
+                    if store.visitID == startVisitID && store.selectedSessionID == nil && overlay == .none {
+                        let id = response.session.sessionID
+                        if store.sessions[id] != nil { selectSession(id) }
+                        else { pendingStartedID = id }
+                    }
+                } catch {
+                    guard self.store === store else { return }
+                    newDraft.buffer.delivery = classifySendError(error, hostID: request.hostID)
+                }
+            }
+        }
+    }
+
+    func answerableCard(_ draft: InteractionDraft) -> Bool {
+        guard overlay == .none, store?.connection == .connected, hostOnline,
+              let current = selectedSession?.pendingCard else { return false }
+        return interactions[interactionKey(current)] === draft && !draft.delivery.isSending
+    }
+
+    func canSubmitAnswer(_ draft: InteractionDraft) -> Bool {
+        guard activeBuffer.text.isEmpty, answerableCard(draft) else { return false }
+        switch draft.interaction.kind {
+        case .planExit: return true
+        case .question: return draft.questionAnswers != nil
+        default: return false
+        }
+    }
+
+    func answer(_ draft: InteractionDraft, optionIndex: Int? = nil, cancel: Bool = false) {
+        guard let store, let session = selectedSession, answerableCard(draft) else { return }
+        let card = draft.interaction
+        var request = Skid_V1_AnswerInteractionRequest()
+        request.sessionID = card.sessionID
+        request.providerRequestID = card.providerRequestID
+        switch card.kind {
+        case .permission(let prompt):
+            guard let i = optionIndex, prompt.options.indices.contains(i) else { return }
+            request.answer.kind = .permissionOptionID(prompt.options[i].optionID)
+        case .question:
+            if cancel { request.answer.kind = .cancel(true) }
+            else {
+                guard activeBuffer.text.isEmpty, let answers = draft.questionAnswers else { return }
+                request.answer.kind = .questionAnswers(answers)
+            }
+            focusComposer()
+        case .planExit:
+            guard cancel || activeBuffer.text.isEmpty else { return }
+            request.answer.kind = .approvePlan(!cancel)
+            focusComposer()
+        case nil: return
+        }
+        draft.delivery = cancel ? .cancelling : .sending(optionIndex: optionIndex)
+        postAnswerNav = .armed(draft)
+        Task {
+            do {
+                _ = try await store.client.answerInteraction(request)
+                guard self.store === store, postAnswerNav == .armed(draft) else { return }
+                postAnswerNav = .none
+                guard selectedSession?.pendingInteractions.contains(where: { !isSameInteraction($0, card) }) != true else { return }
+                if store.sessions.values.contains(where: { $0.sessionID != card.sessionID && $0.pendingCard != nil }) {
+                    postAnswerNav = .showMoreWaiting
+                } else if returnOrigin != nil && overlay == .none { goBack() }
+            } catch {
+                guard self.store === store else { return }
+                draft.delivery = .failed(classifyAnswerError(error, hostID: session.hostID))
+                if postAnswerNav == .armed(draft) { postAnswerNav = .none }
+            }
+        }
+    }
+
+    func beginRename() {
+        guard overlay == .none, !showDiff else { return }
+        guard let s = selectedSession, s.isOpen else { statusNotice = "ended sessions cannot be renamed"; return }
+        setOverlay(.rename(text: s.title, original: s.title))
+        focus = .title
+    }
+
+    func commitRename() {
+        guard case .rename(let text, let original) = overlay else { return }
+        setOverlay(.none)
+        focusComposer()
+        if shouldCommitRename(text: text, original: original) { control(.rename(sanitizeTitleInput(text))) }
+    }
+
+    func closeSession() {
+        guard let store, let s = selectedSession else { return }
+        if case .armedClose(let children) = overlay {
+            disarmClose()
+            control(.close(children))
+        } else {
+            let children = hasLiveDescendants(of: s.sessionID, in: store.sessions)
+            if s.phase == .idle && !children { control(.close(false)) }
+            else { setOverlay(.armedClose(includeChildren: children)) }
+        }
+    }
+
+    var cancellableTurn: String? {
+        guard let s = selectedSession, s.hasActiveTurn, hostOnline, store?.connection == .connected else { return nil }
+        if let id = store?.openTurn?.turnID, !id.isEmpty { return id }
+        return s.provider == .claude ? "" : nil
+    }
+
+    func cancelTurn() { if let turn = cancellableTurn { control(.cancel(turn)) } }
+
+    private enum Control { case rename(String), close(Bool), cancel(String) }
+    private func control(_ action: Control) {
+        guard let store, let s = selectedSession, s.isOpen else { return }
+        let id = s.sessionID
+        Task {
+            do {
+                switch action {
+                case .rename(let title): _ = try await store.client.renameSession(.with { $0.sessionID = id; $0.manualTitle = title })
+                case .close(let children): _ = try await store.client.closeSession(.with { $0.sessionID = id; $0.includeChildren = children })
+                case .cancel(let turn): _ = try await store.client.cancelTurn(.with { $0.sessionID = id; $0.turnID = turn })
+                }
+            } catch {
+                guard self.store === store else { return }
+                if case .close(false) = action, case SkidError.refusal(.hasChildren, _) = error,
+                   store.selectedSessionID == id, store.sessions[id]?.isOpen == true,
+                   store.sessions[id]?.incarnation == s.incarnation, isMainWindowKey, overlay == .none {
+                    setOverlay(.armedClose(includeChildren: true))
+                } else { statusNotice = error.localizedDescription }
+            }
+        }
+    }
 }
 
 @main struct SkidApp: App {
     @Environment(\.openWindow) private var openWindow
-    @NSApplicationDelegateAdaptor(AppModel.self) private var appModel
+    @NSApplicationDelegateAdaptor(AppModel.self) private var model
+    @AppStorage("themeChoice") private var themeChoice = ThemeChoice.system
     var body: some Scene {
-        @Bindable var model = appModel
         Window("Skid", id: "main") {
-            NavigationSplitView {
-                SidebarView(model: model).navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
-            } detail: {
-                FeedView(model: model)
-            }
-            .toolbar {
-                Button { model.startNewSession() } label: { Label("New Session", systemImage: "plus") }
-                    .disabled(model.store?.connection != .connected || model.isQuickSearchPresented)
-                LauncherButtons(model: model)
-                Button { model.showInspector.toggle() } label: { Label("Toggle Inspector", systemImage: "sidebar.right") }
-            }
-            .modifier(SessionAlertModifier(model: model))
-            .onAppear { model.notifications.openMainWindow = { [openWindow] in openWindow(id: "main") } }
-            .inspector(isPresented: $model.showInspector) {
-                if model.showInspector { InspectorView(model: model) }
-            }
-            .sheet(isPresented: $model.isQuickSearchPresented) { QuickSearchView(model: model) }
+            WindowShell().environment(model)
+                .preferredColorScheme(themeChoice == .system ? nil : themeChoice == .dark ? .dark : .light)
+                .onAppear { model.notifications.openMainWindow = { [openWindow] in openWindow(id: "main") } }
         }
         .defaultSize(width: 1240, height: 780)
-        .commands {
-            SidebarCommands()
-            InspectorCommands()
-            SkidCommands(model: model)
-        }
-        Settings { SettingsView(model: model) }
-    }
-}
-
-private struct SessionAlertModifier: ViewModifier {
-    @Bindable var model: AppModel
-    @ViewState private var renameTitle = ""
-
-    func body(content: Content) -> some View {
-        let title = switch model.sessionAlert {
-        case .close(let session, _): "Close " + session.displayTitle + "?"
-        case .error: "Launch failed"
-        default: "Rename Session"
-        }
-        content
-            .onChange(of: model.sessionAlert) { _, alert in
-                if case .rename(let session) = alert { renameTitle = session.manualTitled ? session.title : "" }
-            }
-            .alert(title, item: $model.sessionAlert) { alert in
-                switch alert {
-                case .rename(let session):
-                    TextField("automatic title", text: $renameTitle)
-                    Button("Rename") { model.control(.rename(renameTitle), session) }
-                case .close(let session, let children):
-                    Button(children ? "Close with children" : "Close Session", role: .destructive) {
-                        model.control(.close(children: children), session)
-                    }
-                case .error: EmptyView()
-                }
-                if case .error = alert { Button("OK", role: .cancel) {} }
-                else { Button("Cancel", role: .cancel) {} }
-            } message: { alert in
-                if case .error(let message) = alert { Text(message) }
-                if case .close(let session, let children) = alert {
-                    if children { Text("closing this session will also close its live child sessions.") }
-                    else if session.hasActiveTurn { Text("closing this session will interrupt its active turn.") }
-                    else { Text("this will close the session on its host.") }
-                }
-            }
-    }
-}
-
-private struct EditingTranscript: FocusedValueKey { typealias Value = Bool }
-
-extension FocusedValues {
-    var editingTranscript: Bool? {
-        get { self[EditingTranscript.self] }
-        set { self[EditingTranscript.self] = newValue }
-    }
-}
-
-private struct SkidCommands: Commands {
-    let model: AppModel
-    @FocusedValue(\.editingTranscript) private var editingTranscript
-
-    private func answer(_ kind: AnswerKind?, to card: Skid_V1_Interaction?) {
-        // The embedded AppKit editor can take first responder independently of SwiftUI focus.
-        guard !(NSApp.keyWindow?.firstResponder is PasteDropTextView) else { return }
-        model.answer(kind, to: card)
-    }
-
-    private func shortcut(_ title: String, _ key: KeyEquivalent, _ modifiers: EventModifiers = .command,
-                          enabled: Bool = true, _ action: @escaping () -> Void) -> some View {
-        Button(title, action: action).keyboardShortcut(key, modifiers: modifiers)
-            .disabled(!enabled || !model.isMainWindowKey || model.isQuickSearchPresented || model.sessionAlert != nil)
-    }
-    var body: some Commands {
-        let session = model.selectedSession
-        let draft = model.activeDraft
-        let card = model.answerableCard
-        let primary = model.primaryAnswer
-        let connected = model.store?.connection == .connected
-        let canEdit = connected && session?.isOpen == true
-        let shifted: EventModifiers = [.command, .shift], option: EventModifiers = [.command, .option]
-        CommandGroup(replacing: .newItem) {
-            shortcut("New Session", "n", enabled: connected) { model.startNewSession() }
-            shortcut("New Child Session", "n", shifted, enabled: canEdit) { model.startNewSession(parentID: session?.sessionID) }
-        }
-        CommandMenu("Skid") {
-            shortcut("Attach Files…", "a", shifted, enabled: draft?.inFlight == false) { draft.map(pickAttachments) }
-            shortcut("Stop Turn", ".", enabled: session.flatMap(model.cancelTurnID) != nil) { if let session { model.control(.cancel, session) } }
-            shortcut("Rename Session…", "r", shifted, enabled: canEdit) {
-                guard let session else { return }
-                model.sessionAlert = .rename(session)
-            }
-            shortcut("Close Session", ".", shifted, enabled: canEdit) {
-                guard let session = model.selectedSession, let store = model.store else { return }
-                let children = hasLiveDescendants(of: session.sessionID, in: store.sessions)
-                if session.phase == .idle && !children { model.control(.close(children: false), session) }
-                else { model.sessionAlert = .close(session, children: children) }
-            }
-            shortcut("Copy Native ID", "c", shifted, enabled: session?.nativeID.isEmpty == false) {
-                guard let session else { return }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(session.nativeID, forType: .string)
-            }
-            ForEach(0..<4) { index in
-                let options = card?.permission.options ?? []
-                shortcut("Answer Option \(index + 1)", KeyEquivalent(Character(String(index + 1))),
-                         enabled: editingTranscript != true && options.indices.contains(index)) {
-                    answer(.permissionOptionID(options[index].optionID), to: card)
-                }
-            }
-            shortcut("Submit Answer / Approve Plan", .return, enabled: editingTranscript != true && primary != nil) {
-                answer(primary, to: card)
-            }
-            Divider()
-            shortcut("Next Attention", "j") { model.jumpNextAttention() }
-            shortcut("Find Session…", "k") { model.isQuickSearchPresented = true }
-            Group {
-                shortcut("Find in Session…", "f") { model.requestFind() }
-                shortcut("Find Next", "g") { model.requestFind(move: 1) }
-                shortcut("Find Previous", "g", shifted) { model.requestFind(move: -1) }
-            }.disabled(session == nil)
-            Divider()
-            shortcut("Next Session", "]", shifted) { model.stepSession(delta: 1) }
-            shortcut("Previous Session", "[", shifted) { model.stepSession(delta: -1) }
-            Divider()
-            shortcut("Parent Session", .upArrow, option) { if let id = session?.parentID { model.selectSession(id) } }
-            shortcut("First Child", .downArrow, option) { if let session, let child = model.store?.children(of: session.sessionID).first { model.selectSession(child.sessionID) } }
-            shortcut("Previous Sibling", .leftArrow, option) { model.jumpSibling(delta: -1) }
-            shortcut("Next Sibling", .rightArrow, option) { model.jumpSibling(delta: 1) }
-        }
-    }
-}
-
-struct SkidPrefs: DynamicProperty {
-    @AppStorage("terminalAppPath") var terminalAppPath = "/Applications/Ghostty.app"
-    @AppStorage("defaultEditorBundleID") var defaultEditorBundleID = ""
-
-    func activeEditor(in editors: [EditorApp]) -> EditorApp? {
-        editors.first { $0.bundleID == defaultEditorBundleID } ?? editors.first
-    }
-}
-
-private struct SettingsView: View {
-    let model: AppModel
-    private var prefs = SkidPrefs()
-
-    var body: some View {
-        Form {
-            Section("Hub") { HubConnection(model: model, draft: model.hubURL).id(model.hubURL) }
-            Section("Launchers") {
-                TextField("Terminal app path", text: prefs.$terminalAppPath)
-                Picker("Default editor", selection: prefs.$defaultEditorBundleID) {
-                    Text("Automatic").tag("")
-                    ForEach(model.editors, id: \.bundleID) { app in Text(app.name).tag(app.bundleID) }
-                }
-            }
-        }.formStyle(.grouped).frame(width: 480)
-    }
-}
-
-struct HubConnection: View {
-    let model: AppModel
-    @ViewState var draft: String
-
-    var body: some View {
-        let url = httpURL(draft)
-        TextField("Hub URL", text: $draft, prompt: Text("https://dev-server.your-tailnet.ts.net:7341"))
-            .onSubmit { if let url { model.connect(url) } }
-        if !draft.isEmpty && url == nil { Text("enter a full http or https hub url.").font(.caption) }
-        Button(model.store == nil ? "Connect" : "Save and reconnect") {
-            if let url { model.connect(url) }
-        }.disabled(url == nil || (model.store != nil && url?.absoluteString == model.hubURL))
+        .windowStyle(.hiddenTitleBar)
+        .commands { SkidCommands(model: model, themeChoice: $themeChoice) }
     }
 }

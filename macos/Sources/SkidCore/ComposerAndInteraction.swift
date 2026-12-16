@@ -3,12 +3,18 @@ import Observation
 import SwiftProtobuf
 
 public enum DeliveryState: Equatable, Sendable {
-    case idle, sending, refused(String), uncertain
+    case idle, sending, refused(String), uncertain(hostID: String)
+
+    public var isUncertain: Bool { if case .uncertain = self { true } else { false } }
 }
 
-public enum AttachmentEntry: Equatable, Sendable {
+public enum AttachmentEntry: Identifiable, Equatable, Sendable {
     case reading(id: UUID, filename: String)
-    case ready(Skid_V1_AttachmentUpload)
+    case ready(id: UUID, upload: Skid_V1_AttachmentUpload)
+
+    public var id: UUID {
+        switch self { case .reading(let id, _), .ready(let id, _): id }
+    }
 
     public var isReading: Bool { if case .reading = self { true } else { false } }
 }
@@ -19,7 +25,7 @@ public enum AttachmentLimits {
 
     public static func remainingBytes(in entries: [AttachmentEntry]) -> Int {
         entries.reduce(bytes) { remaining, entry in
-            if case .ready(let upload) = entry { remaining - upload.data.count } else { remaining }
+            if case .ready(_, let upload) = entry { remaining - upload.data.count } else { remaining }
         }
     }
 }
@@ -32,7 +38,7 @@ public struct ComposerBuffer: Sendable {
     public init() {}
 
     public var isReady: Bool {
-        delivery != .sending && delivery != .uncertain &&
+        delivery != .sending && !delivery.isUncertain &&
         (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty) &&
         !attachments.contains(where: \.isReading)
     }
@@ -57,23 +63,23 @@ public struct ComposerBuffer: Sendable {
             attachments.remove(at: index)
             return false
         }
-        attachments[index] = .ready(upload)
+        attachments[index] = .ready(id: id, upload: upload)
         delivery = .idle
         return true
     }
 
-    public mutating func removeAttachment(at index: Int) {
-        guard delivery != .sending else { return }
+    public mutating func removeAttachment(id: UUID) {
+        guard delivery != .sending, let index = attachments.firstIndex(where: { $0.id == id }) else { return }
         if case .ready = attachments.remove(at: index) { delivery = .idle }
     }
 }
 
-public func classifySendError(_ error: Error) -> DeliveryState {
-    guard case let SkidError.refusal(code, detail) = error else { return .uncertain }
+public func classifySendError(_ error: Error, hostID: String) -> DeliveryState {
+    guard case let SkidError.refusal(code, detail) = error else { return .uncertain(hostID: hostID) }
     switch code {
     case .invalidArgument, .notFound, .permissionDenied, .unauthenticated, .limitExceeded,
          .sessionClosing, .sessionEnded, .spawnFailed: return .refused(detail)
-    default: return .uncertain
+    default: return .uncertain(hostID: hostID)
     }
 }
 
@@ -89,8 +95,13 @@ public func classifyAnswerError(_ error: Error, hostID: String) -> String {
 }
 
 public enum AnswerDelivery: Equatable, Sendable {
-    case idle, sending(optionIndex: Int?), failed(String)
-    public var isSending: Bool { if case .sending = self { true } else { false } }
+    case idle, sending(optionIndex: Int?), cancelling, failed(String)
+    public var isSending: Bool {
+        switch self {
+        case .sending, .cancelling: true
+        case .idle, .failed: false
+        }
+    }
 }
 
 public struct DraftManifest: Sendable {
@@ -133,15 +144,13 @@ public func resolveStagedOverride(in profile: Skid_V1_ProfileInfo?, currentModel
     guard canChangeSettings else { return unchanged }
     let changingModel = !stagedModel.isEmpty && !stagedModel.utf8.elementsEqual(currentModel.utf8)
     let model = changingModel ? stagedModel : currentModel
-    guard let target = profile?.models.first(where: { $0.id.utf8.elementsEqual(model.utf8) }) else { return unchanged }
-    func supports(_ effort: String) -> Bool { target.efforts.contains { $0.utf8.elementsEqual(effort.utf8) } }
+    guard let target = profile?.model(model) else { return unchanged }
     if changingModel {
         let requested = stagedEffort.isEmpty ? currentEffort : stagedEffort
-        let defaults = target.defaultEffort.isEmpty ? ["high", "medium"] : [target.defaultEffort]
-        let level = supports(requested) ? requested : defaults.first(where: supports) ?? target.efforts.first ?? ""
+        let level = target.preferredEffort(keeping: requested)
         return StagedOverride(model: stagedModel, effort: level, overrides: (stagedModel, level))
     }
-    if !stagedEffort.isEmpty && !stagedEffort.utf8.elementsEqual(currentEffort.utf8) && supports(stagedEffort) {
+    if !stagedEffort.isEmpty && !stagedEffort.utf8.elementsEqual(currentEffort.utf8) && target.supportsEffort(stagedEffort) {
         return StagedOverride(model: currentModel, effort: stagedEffort, overrides: ("", stagedEffort))
     }
     return unchanged

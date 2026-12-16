@@ -134,8 +134,12 @@ public struct ParsedDiff: Equatable, Sendable {
         isTruncated = payload.truncated
     }
 
-    public func findMatches(query: String) -> [(hunk: Int, line: Int, range: NSRange)] {
-        var hits: [(Int, Int, NSRange)] = []
+    // A nil hunk indexes metadata in a header-only patch.
+    public func findMatches(query: String) -> [(hunk: Int?, line: Int, range: NSRange)] {
+        var hits: [(Int?, Int, NSRange)] = []
+        for (l, line) in metadata.enumerated() {
+            for range in matchRanges(in: line, query: query) { hits.append((nil, l, range)) }
+        }
         for (h, hunk) in hunks.enumerated() {
             for (l, line) in hunk.lines.enumerated() {
                 for range in matchRanges(in: line.text, query: query) { hits.append((h, l, range)) }
