@@ -66,7 +66,14 @@ struct SessionComposer {
     @ObservationIgnored private var runTask: Task<Void, Never>?
     @ObservationIgnored private var localEventMonitor: Any?
     let notifications = NotificationController()
+    #if DEBUG
+    let localMachineID: String = {
+        let id = platformUUID()
+        return DebugFixtures.current != nil && id.isEmpty ? "fixture-macbook" : id
+    }()
+    #else
     let localMachineID = platformUUID()
+    #endif
     let editors = EditorApp.discover()
     let terminalAppURL = terminalURL()
     @ObservationIgnored @AppStorage("defaultEditorBundleID") var defaultEditorBundleID = ""
@@ -108,8 +115,19 @@ struct SessionComposer {
         return words.isEmpty ? "new session" : words
     }
 
+    #if DEBUG
+    func loadFixture(_ fixture: DebugFixtures) {
+        hubURL = ""
+        (store, interactions) = fixture.makeStore(localMachineID)
+        activeDiff = fixture.populate(self)
+    }
+    #endif
+
     func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if let fixture = DebugFixtures.current { loadFixture(fixture) }
+        #endif
         notifications.start(model: self)
         for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
                      NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSWindow.willCloseNotification,
@@ -170,11 +188,10 @@ struct SessionComposer {
     }
 
     @objc private func didWake(_ notification: Notification) {
-        guard let store else { return }
-        let old = runTask
-        old?.cancel()
+        guard let store, let old = runTask else { return }
+        old.cancel()
         runTask = Task {
-            await old?.value
+            await old.value
             guard !Task.isCancelled else { return }
             await store.client.resetConnections()
             await listen(store)
@@ -589,7 +606,10 @@ extension AppModel {
     }
 }
 
-@main struct SkidApp: App {
+#if !DEBUG
+@main
+#endif
+struct SkidApp: App {
     @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(AppModel.self) private var model
     @AppStorage("themeChoice") private var themeChoice = ThemeChoice.system
@@ -597,6 +617,9 @@ extension AppModel {
         Window("Skid", id: "main") {
             WindowShell().environment(model)
                 .preferredColorScheme(themeChoice == .system ? nil : themeChoice == .dark ? .dark : .light)
+                #if DEBUG
+                .onAppear { if let window = model.mainWindow { DebugFixtures.current?.configure(window) } }
+                #endif
                 .onAppear { model.notifications.openMainWindow = { [openWindow] in openWindow(id: "main") } }
         }
         .defaultSize(width: 1240, height: 780)

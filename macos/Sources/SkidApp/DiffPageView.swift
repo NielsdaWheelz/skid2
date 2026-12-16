@@ -10,22 +10,21 @@ struct DiffPageView: View {
     var body: some View {
         Group {
             switch load {
-            case .loading: Text("reading…")
+            case .loading: Text("reading…").padding(.horizontal, 14).padding(.top, 16)
             case .failed(let reason):
                 HStack {
                     Text(verbatim: reason).foregroundStyle(t.bad).textSelection(.enabled)
                     MouseDownControl(action: { _ in model.refreshDiff() }) {
                         Glyph(.refresh).frame(width: 24, height: 24)
                     }.help("refresh diff")
-                }
+                }.padding(.horizontal, 14).padding(.top, 16)
             case .loaded(let patch):
                 PatchText(patch: patch, theme: t, availableWidth: layout.blockW - 28, find: model.overlay)
-                    .padding(.horizontal, -14)
             }
         }
         .font(TypeStyle(12, 16).swift).foregroundStyle(t.mid)
-        .frame(width: layout.blockW - 28, alignment: .leading)
-        .padding(.leading, layout.blockX - layout.L + 14)
+        .frame(width: layout.blockW, alignment: .leading)
+        .padding(.leading, layout.blockX - layout.L)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
@@ -51,7 +50,7 @@ private final class DiffLayout: NSLayoutManager {
         enumerateLineFragments(forGlyphRange: glyphs) { [self] _, used, container, range, _ in
             let index = characterIndexForGlyph(at: range.location)
             let sign = storage.attribute(gutter, at: index, effectiveRange: nil) as? String ?? ""
-            var rect = NSRect(x: origin.x - 14, y: origin.y + used.minY, width: container.size.width + 28, height: used.height)
+            var rect = NSRect(x: origin.x, y: origin.y + used.minY, width: container.size.width, height: used.height)
             if sign == "@@" {
                 NSColor(theme.faint).setFill()
                 rect.origin.y = rect.maxY - 1
@@ -99,8 +98,8 @@ private struct PatchText: NSViewRepresentable {
         view.drawsBackground = false
         view.isEditable = false
         view.autoresizingMask = [.width]
-        view.textContainerInset = NSSize(width: 14, height: 16)
-        view.textContainer!.lineFragmentPadding = 0
+        view.textContainerInset = NSSize(width: 0, height: 16)
+        view.textContainer!.lineFragmentPadding = 14
         scroll.documentView = view
         return scroll
     }
@@ -127,7 +126,6 @@ private struct PatchText: NSViewRepresentable {
                 p.defaultTabInterval = 8 * space
                 let columns = line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $1 == "\t" ? $0 + 8 - $0 % 8 : $0 + 1 }
                 p.headIndent = min(space * CGFloat(columns), max(0, availableWidth - 120))
-                p.lineBreakMode = .byCharWrapping
             }
             text.append(NSAttributedString(string: line + "\n", attributes: [
                 .font: style.font, .baselineOffset: style.extra / 2 + (header ? 4 : 0), .paragraphStyle: p,

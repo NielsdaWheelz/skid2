@@ -39,8 +39,11 @@ struct SessionListView: View {
                                 Text("no session matches").type(13, 20).foregroundStyle(t.mid)
                                     .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 30).frame(height: 28)
                             }
-                            ForEach(projection.rows, id: \.id) { entry in
-                                row(entry, live: projection.liveIDs)
+                            ForEach(Array(projection.rows.enumerated()), id: \.element.id) { index, entry in
+                                let chain = ancestors(of: entry)
+                                let prev = index > 0 ? ancestors(of: projection.rows[index - 1]) : []
+                                let next = index + 1 < projection.rows.count ? ancestors(of: projection.rows[index + 1]) : []
+                                row(entry, live: projection.liveIDs, ancestors: chain, prev: prev, next: next)
                             }
                         }
                         .overlay {
@@ -80,21 +83,45 @@ struct SessionListView: View {
         }.padding(.trailing, 16).frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    @ViewBuilder private func row(_ row: SessionListRow, live: Set<String>) -> some View {
+    private func ancestors(of row: SessionListRow) -> [String] {
+        var current: String
+        var depth: Int
+        switch row {
+        case .session(let id, let d, _):
+            guard d > 0 else { return [] }
+            current = store.sessions[id]?.parentID ?? ""
+            depth = d
+        case .finishedToggle(let parent, let d, _, _):
+            guard d > 0 else { return [] }
+            current = parent
+            depth = d
+        case .blankDraft, .settledToggle: return []
+        }
+        var chain: [String] = []
+        chain.reserveCapacity(depth)
+        for _ in 0..<depth {
+            chain.append(current)
+            current = store.sessions[current]?.parentID ?? ""
+        }
+        return chain.reversed()
+    }
+
+    @ViewBuilder private func row(_ row: SessionListRow, live: Set<String>, ancestors: [String], prev: [String], next: [String]) -> some View {
         switch row {
         case .blankDraft:
             let starting = model.newDraft.buffer.delivery == .sending
             let selected = store.selectedSessionID == nil
+            let typed = !sanitizeTitleInput(model.newDraft.buffer.text.replacingOccurrences(of: "\n", with: " ")).isEmpty
+            let active = starting || typed
             let title = model.draftTitle
-            let hasTitle = title != "new session"
             MouseDownControl(ground: selected ? t.paper : nil, hover: t.tint2Side, action: { _ in model.blankDraft() }) {
                 HStack(spacing: 0) {
                     Group {
                         if starting { UnderscoreMark().offset(y: 6) }
                         else { Glyph(.blank) }
                     }.frame(width: 16, height: 12, alignment: .leading)
-                    Text(verbatim: title).type(13, 20, selected && hasTitle ? 550 : 400)
-                        .foregroundStyle(hasTitle ? t.ink : t.mid)
+                    Text(verbatim: title).type(13, 20, selected && active ? 550 : 400)
+                        .foregroundStyle(active ? t.ink : t.mid)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if !starting { Text("⌘N").type(11, 14).foregroundStyle(t.mid).fixedSize().padding(.leading, 8) }
                 }.padding(.leading, 14).padding(.trailing, 16).frame(height: 28).lineLimit(1)
@@ -111,7 +138,7 @@ struct SessionListView: View {
                     HStack(spacing: 0) {
                         ZStack(alignment: .leading) {
                             if failed { Text("!").type(13, 12, 700).frame(width: 7).foregroundStyle(t.bad) }
-                            else if s.hasActiveTurn || s.phase == .starting { UnderscoreMark().offset(y: 6) }
+                            else if s.phase == .working || s.phase == .starting { UnderscoreMark().offset(y: 6) }
                             else if s.unread { Rectangle().fill(t.ink).frame(width: 6, height: 6) }
                         }.frame(width: 16, height: 12, alignment: .leading)
                         Text(title(s, matches)).type(13, 20, selected || s.unread ? 550 : 400)
@@ -126,19 +153,19 @@ struct SessionListView: View {
                         }.foregroundStyle(t.mid).padding(.leading, 8).layoutPriority(1)
                     }
                     .padding(.leading, 14 + 12 * CGFloat(depth)).padding(.trailing, 16)
-                    .frame(height: 28).lineLimit(1).guides(depth, t)
+                    .frame(height: 28).lineLimit(1).guides(selected ? [] : ancestors, prev: prev, next: next, t)
                 }
                 .tabRules(selected, t)
             }
         case .finishedToggle(let parent, let depth, let count, let expanded):
-            fold("\(count) finished", expanded, depth: depth) {
+            fold("\(count) finished", expanded, depth: depth, ancestors: ancestors, prev: prev, next: next) {
                 if expanded { model.expandedFinishedParents.remove(parent) }
                 else { model.expandedFinishedParents.insert(parent) }
             }
         case .settledToggle(let count, let expanded):
             Rectangle().fill(t.faint).frame(height: 1).padding(.leading, 14).padding(.trailing, 16)
                 .padding(.top, 8).padding(.bottom, 7)
-            fold("\(count) settled", expanded, depth: 0) { model.showSettled.toggle() }
+            fold("\(count) settled", expanded, depth: 0, ancestors: [], prev: [], next: []) { model.showSettled.toggle() }
         }
     }
 
@@ -151,7 +178,7 @@ struct SessionListView: View {
         return title
     }
 
-    private func fold(_ title: String, _ expanded: Bool, depth: Int, action: @escaping () -> Void) -> some View {
+    private func fold(_ title: String, _ expanded: Bool, depth: Int, ancestors: [String], prev: [String], next: [String], action: @escaping () -> Void) -> some View {
         MouseDownControl(hover: t.tint2Side, action: { _ in action() }) {
             HStack(spacing: 0) {
                 Text(verbatim: title)
@@ -159,7 +186,7 @@ struct SessionListView: View {
                 Text(expanded ? "hide" : "show")
             }
             .type(12, 16).foregroundStyle(t.mid).padding(.leading, 30 + CGFloat(depth * 12)).padding(.trailing, 16)
-            .frame(height: 28).guides(depth, t)
+            .frame(height: 28).guides(ancestors, prev: prev, next: next, t)
         }
     }
 
@@ -202,10 +229,16 @@ private extension View {
         rule(.top, selected ? t.ink : .clear, t.bw).rule(.bottom, selected ? t.ink : .clear, t.bw)
     }
 
-    func guides(_ depth: Int, _ t: PageTheme) -> some View {
+    func guides(_ ancestors: [String], prev: [String], next: [String], _ t: PageTheme) -> some View {
         overlay(alignment: .leading) {
-            ForEach(0..<depth, id: \.self) { level in
-                t.faint.frame(width: 1).offset(x: CGFloat(17 + 12 * level))
+            ForEach(ancestors.indices, id: \.self) { level in
+                let owner = ancestors[level]
+                let joinsAbove = prev.count > level && prev[level] == owner
+                let joinsBelow = next.count > level && next[level] == owner
+                t.faint.frame(width: 1)
+                    .padding(.top, joinsAbove ? 0 : 4)
+                    .padding(.bottom, joinsBelow ? 0 : 4)
+                    .offset(x: CGFloat(17 + 12 * level))
             }
         }
     }

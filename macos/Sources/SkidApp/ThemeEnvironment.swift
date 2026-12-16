@@ -8,7 +8,12 @@ private extension SRGBColor {
 
 struct PageTheme: Equatable {
     let tokens: ThemeTokens
-    init(_ scheme: ColorScheme) { tokens = ThemeTokens(scheme == .dark ? .dark : .light) }
+    init(_ scheme: ColorScheme) {
+        #if DEBUG
+        if let fixture = DebugFixtures.current { tokens = ThemeTokens(fixture.palette); return }
+        #endif
+        tokens = ThemeTokens(scheme == .dark ? .dark : .light)
+    }
     var paper: Color { tokens.palette.paper.color }
     var ink: Color { tokens.palette.ink.color }
     var good: Color { tokens.palette.good.color }
@@ -80,7 +85,7 @@ extension EnvironmentValues {
             }
         }
         for size: CGFloat in [11, 11.5, 12, 12.5] {
-            for (weight, w) in [(400, NSFont.Weight.regular), (550, .medium), (700, .bold)] {
+            for (weight, w) in [(400, NSFont.Weight.regular), (550, .semibold), (700, .bold)] {
                 fonts[Face(size: size, weight: weight, mono: true, italic: false, pnum: false)] =
                     NSFont.monospacedSystemFont(ofSize: size, weight: w)
             }

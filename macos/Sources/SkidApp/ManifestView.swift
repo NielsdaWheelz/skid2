@@ -25,11 +25,11 @@ extension AppModel {
     fileprivate var level: String { staged?.effort ?? draftEffort }
     var levels: [String] { activeProfile?.model(chosenModel)?.efforts ?? [] }
 
-    fileprivate func profileNote(_ profile: Skid_V1_ProfileInfo) -> String {
-        guard profile.unavailableReason.isEmpty else { return profile.unavailableReason }
+    fileprivate func profileNote(_ profile: Skid_V1_ProfileInfo) -> (text: String, isLow: Bool) {
+        guard profile.unavailableReason.isEmpty else { return (profile.unavailableReason, false) }
         let quota = store?.quotas.first { $0.provider == profile.provider && $0.profileKey.utf8.elementsEqual(profile.key.utf8) }
-        guard let row = quota.map(QuotaDisplayRow.init), row.percent != nil else { return "usage unavailable" }
-        return row.value + " left"
+        guard let row = quota.map(QuotaDisplayRow.init), row.percent != nil else { return ("usage unavailable", false) }
+        return (row.value + " left", row.isLow)
     }
 
     fileprivate func pickEffort(_ effort: String) {
@@ -106,7 +106,7 @@ extension AppModel {
             }
         case .profile:
             for profile in activeHost?.profiles ?? [] {
-                let title = profile.displayLabel + " · " + profileNote(profile)
+                let title = profile.displayLabel + " · " + profileNote(profile).text
                 let current = profile.key.utf8.elementsEqual(draft.profileKey.utf8)
                 let item = menuChoice(title, checked: current) { [self] in
                     if current { return }
@@ -198,6 +198,32 @@ private struct CopyID: View {
     }
 }
 
+private struct DirField: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.pageTheme) private var t
+    @ViewState private var hovered = false
+    let hostID: String
+
+    var body: some View {
+        @Bindable var model = model
+        HStack(spacing: 0) {
+            InlineField(text: $model.newDraft.manifest.cwd, prompt: hostID.isEmpty ? "a directory" : "a directory on \(hostID)",
+                        target: .manifest(.dir), style: TypeStyle(12, 18, mono: true), submit: model.focusComposer)
+            if hovered {
+                MouseDownControl(hover: .clear, action: { _ in
+                    hovered = false
+                    model.menu(.dir)
+                }) { Glyph(.down).frame(width: 16, height: 26) }.help("recent directories")
+            }
+        }
+        .padding(.horizontal, 6).frame(height: 26)
+        .background(hovered && model.focus != .manifest(.dir) ? t.tint2Side : .clear)
+        .padding(.horizontal, -6)
+        .onHover { hovered = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in hovered = false }
+    }
+}
+
 struct ManifestView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.pageTheme) private var t
@@ -219,10 +245,12 @@ struct ManifestView: View {
                         settings
                         details
                         if let session {
+                            let live = computeLiveIDs(sessions: store.sessions, selectedSessionID: store.selectedSessionID,
+                                                      pinnedInLiveList: model.pinnedInLiveList)
                             let parent = store.sessions[session.parentID]
-                            let children = store.children(of: session.sessionID)
+                            let children = store.children(of: session.sessionID).filter { live.contains($0.sessionID) }
                             let siblings = session.parentID.isEmpty ? [] : store.children(of: session.parentID)
-                                .filter { $0.sessionID != session.sessionID }
+                                .filter { $0.sessionID != session.sessionID && live.contains($0.sessionID) }
                             if parent != nil || !children.isEmpty || !siblings.isEmpty { separator }
                             if let parent { family("parent", [parent]) }
                             family("children", children)
@@ -238,7 +266,7 @@ struct ManifestView: View {
                                             model.focusComposer()
                                         }) { Glyph(.cross).foregroundStyle(t.mid).frame(width: 16, height: 18) }
                                     }
-                                }.padding(.trailing, 2).frame(height: 22)
+                                }.padding(.leading, 6).padding(.trailing, 2).frame(height: 22).background(t.tint).padding(.leading, -6)
                             }
                         }
                     }.padding(.leading, 16).padding(.trailing, 14).padding(.vertical, 8)
@@ -295,7 +323,7 @@ struct ManifestView: View {
                 if let profile = model.activeProfile {
                     Text(verbatim: profile.displayLabel).type(13, 18)
                     let note = model.profileNote(profile)
-                    Text(verbatim: note).type(13, 18).foregroundStyle(t.mid).help(note)
+                    Text(verbatim: note.text).type(13, 18, note.isLow ? 550 : 400).foregroundStyle(t.mid).help(note.text)
                 } else {
                     let key = session?.profileKey ?? draft.profileKey
                     Text(verbatim: key.isEmpty ? "choose profile" : key).type(13, 18).foregroundStyle(t.mid)
@@ -304,14 +332,8 @@ struct ManifestView: View {
         }
         ManifestRow(label: "dir", field: .dir, isEditable: editing,
                     isNeeded: issues.contains(.emptyCwd) || issues.contains(.invalidCwd)) {
-            if editing {
-                @Bindable var model = model
-                InlineField(text: $model.newDraft.manifest.cwd, prompt: hostID.isEmpty ? "a directory" : "a directory on \(hostID)",
-                            target: .manifest(.dir), style: TypeStyle(12, 18, mono: true), submit: model.focusComposer)
-                MouseDownControl(hover: model.focus == .manifest(.dir) ? .clear : t.tint2Side, action: { _ in model.menu(.dir) }) {
-                    Glyph(.down).frame(width: 16, height: 24)
-                }.help("recent directories")
-            } else {
+            if editing { DirField(hostID: hostID) }
+            else {
                 let cwd = session?.cwd ?? draft.cwd
                 Text(verbatim: shortPath(cwd)).type(12, 18, mono: true).truncationMode(.middle).help(cwd)
             }
@@ -345,9 +367,9 @@ struct ManifestView: View {
                 Text(verbatim: current.isEmpty ? "no models" : current).type(12, 18, mono: true)
                     .foregroundStyle(current.isEmpty ? t.mid : t.ink).help(current)
                 if let session, session.canSendMessage && !session.canChangeSettings {
-                    Text("fixed until idle").type(12, 16).foregroundStyle(t.mid).fixedSize()
+                    Text("fixed until idle").type(13, 18).foregroundStyle(t.mid).fixedSize()
                 } else if modelChanged {
-                    Text("on next send").type(12, 16).foregroundStyle(t.mid).fixedSize()
+                    Text("on next send").type(13, 18).foregroundStyle(t.mid).fixedSize()
                 }
             }
         }
@@ -355,7 +377,7 @@ struct ManifestView: View {
             MouseDownControl(hover: model.focus == .manifest(.effort) ? .clear : t.tint2Side, action: { _ in model.menu(.effort) }) {
                 HStack(spacing: 6) {
                     Text(verbatim: level.isEmpty ? "—" : level).type(13, 18)
-                    if effortChanged { Text("on next send").type(12, 16).foregroundStyle(t.mid) }
+                    if effortChanged { Text("on next send").type(13, 18).foregroundStyle(t.mid) }
                     Spacer(minLength: 0)
                 }.frame(height: 26)
             }.disabled(!scale)
@@ -370,7 +392,7 @@ struct ManifestView: View {
                             .frame(width: 10, height: 26)
                     }.disabled(!scale).help(levels[index])
                 }
-            }.fixedSize()
+            }.fixedSize().padding(.trailing, -1.5)
         }
     }
 
@@ -397,16 +419,17 @@ struct ManifestView: View {
     private func family(_ label: String, _ sessions: [Skid_V1_Session]) -> some View {
         ForEach(sessions, id: \.sessionID) { relative in
             ManifestRow(label: sessions.first?.sessionID == relative.sessionID ? label : "") {
-                MouseDownControl(hover: t.tint2Side, action: { _ in model.selectSession(relative.sessionID) }) {
-                    Text(verbatim: relative.displayTitle).type(13, 18).padding(.horizontal, 6)
-                        .frame(height: 22)
-                }.padding(.leading, -6)
-                Spacer(minLength: 0)
-                if let card = relative.pendingCard {
-                    InkTag(waitingWord(for: card))
-                } else if relative.phase == .failed { BadTag("failed") }
-                else if relative.hasActiveTurn { UnderscoreMark().offset(y: 6) }
-                else if relative.unread { Rectangle().fill(t.ink).frame(width: 6, height: 6) }
+                HStack(spacing: 0) {
+                    MouseDownControl(hover: t.tint2Side, action: { _ in model.selectSession(relative.sessionID) }) {
+                        Text(verbatim: relative.displayTitle).type(13, 18).padding(.horizontal, 6).frame(height: 22)
+                    }.background(t.tint).padding(.leading, -6)
+                    Spacer(minLength: 6)
+                    if let card = relative.pendingCard {
+                        InkTag(waitingWord(for: card))
+                    } else if relative.phase == .failed { BadTag("failed") }
+                    else if relative.phase == .working || relative.phase == .starting { UnderscoreMark().offset(y: 6) }
+                    else if relative.unread { Rectangle().fill(t.ink).frame(width: 6, height: 6) }
+                }
             }
         }
     }
@@ -468,14 +491,15 @@ struct ManifestView: View {
         let selected = file.path == model.activeDiff.openFile?.path
         let (dir, name) = splitDiffPath(file.path)
         let tone = file.badge.tone
-        let path = Text(verbatim: String(dir)).foregroundColor(selected ? t.ink : t.mid) + Text(verbatim: String(name))
+        let path = Text(verbatim: String(dir)).foregroundColor(selected ? t.ink : t.mid)
+            + Text(verbatim: String(name)).strikethrough(file.isDeleted)
         return HStack(spacing: 0) {
             MouseDownControl(hover: selected ? .clear : t.tint2Side, action: { _ in model.openDiff(file.path) }) {
                 HStack(spacing: 0) {
                     Text(verbatim: file.badge.rawValue).type(11.5, 16, 550, mono: true)
                         .foregroundStyle(tone == .good ? t.good : tone == .bad ? t.bad : t.ink)
                         .frame(width: 16, alignment: .leading)
-                    path.strikethrough(file.isDeleted).type(11.5, 16, mono: true).lineLimit(1)
+                    path.type(11.5, 16, mono: true).lineLimit(1)
                     Spacer(minLength: 0)
                 }.padding(.leading, 16).frame(height: 24)
             }.disabled(file.isUntrackedDir).help(file.isUntrackedDir ? "untracked directory" : file.path.raw)

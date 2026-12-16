@@ -274,6 +274,18 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
     }
 }
 
+private struct CappedHeight: Layout {
+    let limit: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let cap = max(0, limit)
+        let size = subviews[0].sizeThatFits(ProposedViewSize(width: proposal.width, height: cap))
+        return CGSize(width: size.width, height: min(size.height, cap))
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 struct ComposerAndDockView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.pageTheme) private var t
@@ -297,26 +309,27 @@ struct ComposerAndDockView: View {
                     .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .border(t.bad, width: 1)
             } else {
-                VStack(spacing: 0) {
-                    if let draft = model.activeCard {
-                        DockCard(store: store, draft: draft, proxy: proxy)
-                            .id(ObjectIdentifier(draft))
-                    } else if model.postAnswerNav == .showMoreWaiting, session?.pendingCard == nil, let next = model.nextWaiting {
-                        MouseDownControl(action: { _ in model.jumpWaiting() }) {
-                            HStack(spacing: 8) {
-                                Text("\(model.waitingCount) more waiting").type(13, 20, 550).fixedSize()
-                                Text(verbatim: next.displayTitle).type(13, 20).foregroundStyle(t.mid)
-                                InkTag(waitingWord(for: next.pendingCard))
-                                Spacer(minLength: 0)
-                                Text("⌘J").type(11, 14).foregroundStyle(t.mid).fixedSize()
-                            }.lineLimit(1).padding(.leading, t.p14).padding(.trailing, 14).frame(height: 32)
+                CappedHeight(limit: layout.H - 120) {
+                    VStack(spacing: 0) {
+                        if let draft = model.activeCard {
+                            DockCard(store: store, draft: draft, proxy: proxy)
+                                .id(ObjectIdentifier(draft))
+                        } else if model.postAnswerNav == .showMoreWaiting, session?.pendingCard == nil, let next = model.nextWaiting {
+                            MouseDownControl(action: { _ in model.jumpWaiting() }) {
+                                HStack(spacing: 8) {
+                                    Text("\(model.waitingCount) more waiting").type(13, 20, 550).fixedSize()
+                                    Text(verbatim: next.displayTitle).type(13, 20).foregroundStyle(t.mid)
+                                    InkTag(waitingWord(for: next.pendingCard))
+                                    Spacer(minLength: 0)
+                                    Text("⌘J").type(11, 14).foregroundStyle(t.mid).fixedSize()
+                                }.lineLimit(1).padding(.leading, t.p14).padding(.trailing, 14).frame(height: 32)
+                            }
                         }
+                        composer.fixedSize(horizontal: false, vertical: true)
                     }
-                    composer.fixedSize(horizontal: false, vertical: true)
+                    .padding([.leading, .trailing, .bottom], t.bw)
+                    .padding(.top, model.activeCard == nil && model.postAnswerNav != .showMoreWaiting ? 0 : t.bw)
                 }
-                .padding([.leading, .trailing, .bottom], t.bw)
-                .padding(.top, model.activeCard == nil && model.postAnswerNav != .showMoreWaiting ? 0 : t.bw)
-                .frame(maxHeight: layout.H - 120)
                 .background(dragging ? t.tint : t.paper)
                 .overlay {
                     if dragging {

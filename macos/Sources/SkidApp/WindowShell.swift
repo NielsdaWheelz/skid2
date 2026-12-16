@@ -114,7 +114,7 @@ struct MouseDownControl<Label: View>: View {
 
     var body: some View {
         label().environment(\.isHovered, isHovered)
-            .background(ground ?? (enabled && isHovered ? hover ?? t.tint : .clear))
+            .background(ground ?? (enabled && isHovered ? hover ?? t.tint : .clear), ignoresSafeAreaEdges: [])
             .overlay {
                 MouseTarget(hover: $isHovered, action: action)
                     .allowsHitTesting(enabled)
@@ -211,9 +211,16 @@ struct InlineField: View {
                 if field.target == .title, case .rename = field.model.overlay { field.model.commitRename() }
             }
             func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-                guard selector == #selector(NSResponder.insertNewline(_:)), !textView.hasMarkedText() else { return false }
-                field.submit()
-                return true
+                guard !textView.hasMarkedText() else { return false }
+                if selector == #selector(NSResponder.insertNewline(_:)) {
+                    field.submit()
+                    return true
+                }
+                if selector == #selector(NSResponder.moveDown(_:)), field.target == .manifest(.dir) {
+                    field.model.menu(.dir)
+                    return true
+                }
+                return false
             }
         }
         func makeCoordinator() -> Delegate { Delegate(parent) }
@@ -286,7 +293,7 @@ struct WindowShell: View {
                                 if layout.leftOpen { t.tint.frame(width: 272).rule(.trailing, t.ink, t.bw) }
                                 Spacer()
                                 if layout.rightOpen { t.tint.frame(width: 272).rule(.leading, t.ink, t.bw) }
-                            }.rule(.bottom, t.ink, t.bw)
+                            }.frame(maxHeight: .infinity).rule(.bottom, t.ink, t.bw)
                         }
                     }
                 if let store = model.store { StripView(store: store, layout: layout) }
@@ -740,7 +747,7 @@ private struct StripView: View {
             InlineField(text: Binding(get: { text }, set: { model.setOverlay(.rename(text: $0, original: original)) }),
                         prompt: "", target: .title, style: TypeStyle(14, 20, 700), submit: model.commitRename)
                 .padding(.leading, 6).padding(.trailing, 8).frame(width: min(300, width), height: 24)
-                .background(t.tint2).padding(.leading, -6)
+                .background(t.tint2, ignoresSafeAreaEdges: []).padding(.leading, -6)
         default:
             if model.showDiff, let file = model.activeDiff.openFile {
                 HStack(spacing: 10) {
@@ -760,7 +767,7 @@ private struct StripView: View {
                 }
             } else {
                 HStack(spacing: 0) {
-                    title
+                    HStack(spacing: 0) { title }.layoutPriority(1)
                     if !layout.rightOpen, let session = model.selectedSession, model.previewID == nil {
                         ViewThatFits(in: .horizontal) {
                             Text(verbatim: summary(session)).type(12, 16).foregroundStyle(t.mid)
