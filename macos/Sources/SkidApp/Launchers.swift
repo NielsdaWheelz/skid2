@@ -1,6 +1,6 @@
 import IOKit
 import SkidCore
-import SwiftUI
+import AppKit
 
 func platformUUID() -> String {
     let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
@@ -64,7 +64,12 @@ private struct LaunchError: LocalizedError {
     }
 }
 
-extension AppModel {
+extension AppController {
+    var defaultEditorBundleID: String? {
+        get { UserDefaults.standard.string(forKey: "defaultEditorBundleID") }
+        set { UserDefaults.standard.set(newValue, forKey: "defaultEditorBundleID") }
+    }
+
     func isLocal(_ hostID: String) -> Bool {
         isLocalHost(hostID, hosts: store?.hosts ?? [:], localMachineID: localMachineID, localHostName: ProcessInfo.processInfo.hostName)
     }

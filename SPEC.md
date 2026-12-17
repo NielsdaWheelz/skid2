@@ -50,6 +50,16 @@ for each key the first eligible host by id determines the provider. the hub trie
 
 the cli provides hub, worker, mcp, ls, start, send, events, answer, rename, cancel, close, diff, and quota. mcp exposes nine tools through the same hub operations. the protobuf file defines the wire contract. restart the hub, workers and clients together. the wire omits last-seen times, title provenance flags, tool detail json and token totals. `MarkRead` returns an empty acknowledgement. cursor updates and snapshots carry the read position. the sqlite schema defines the storage format.
 
+## macos
+
+the macos executable uses appkit throughout. one application controller retains one reopenable window and owns selection commands, drafts, navigation, menus, notifications and in-flight requests. the store owns the wire mirror, selected history, incremental feed and visit unread anchor. after each mutation it synchronously updates the controller. only live partials wait for a 30 hz paint. the transcript caches styled blocks and table cells for the visit, appearance and session links. the session list projects changes to its inputs, retaining a selected live row for that visit.
+
+option b makes reaching the bottom the read gesture. a visit with a prior unread boundary waits for complete, visible history before placing the divider. if only a dock request was unread, the store clears the anchor and placement goes to the tail. returning to a hidden transcript can establish a new boundary. reading leaves the divider in place for that visit.
+
+the flipped document is at the bottom within 24 points of the tail. only a visible transcript already there follows growth, and find suspends following. layout and scrolling remeasure the distance even while following is suspended. one mark-read task is keyed by visit, server read cursor and eligibility. it samples the latest sequence at dispatch, retries transient failures only while eligible and re-evaluates on cursor updates. eligibility requires a connected, complete, visible, unread visit at the bottom with placement finished and events past the cursor.
+
+one cancellable diff request follows the selection and working directory. refreshes during a file load request that patch again. a displayed patch stays fixed until explicit refresh or exit. attachment reads complete in enqueue order off the main thread. a refused send can be retried unchanged. an unknown outcome requires editing the message or its attachments before resending.
+
 ## verification
 
 `scripts/check` builds the binary, runs the race detector, checks formatting and lint, regenerates protobuf bindings, exercises sqlite constraints, and reports nonblank go and swift line counts for production and tests. `scripts/check-models` checks dispatch and reconnect invariants and their mutants. both darwin/arm64 and linux/amd64 build with cgo disabled.

@@ -4,12 +4,11 @@ import UserNotifications
 
 @MainActor final class NotificationController: NSObject, UNUserNotificationCenterDelegate {
     private let center: UNUserNotificationCenter? = Bundle.main.bundleURL.pathExtension == "app" ? .current() : nil
-    private weak var model: AppModel?
+    private weak var controller: AppController?
     private var pendingIDs: Set<String>?
-    var openMainWindow: (() -> Void)?
 
-    func start(model: AppModel) {
-        self.model = model
+    func start(controller: AppController) {
+        self.controller = controller
         center?.delegate = self
         center?.requestAuthorization(options: [.alert, .sound, .badge]) { @Sendable _, _ in }
     }
@@ -33,12 +32,12 @@ import UserNotifications
     }
 
     private func isViewingSession(_ id: String) -> Bool {
-        model?.isMainWindowKey == true && model?.store?.selectedSessionID == id
+        controller?.isMainWindowKey == true && controller?.store?.selectedSessionID == id
     }
 
     func post(_ notice: SkidNotice) {
         let id = notice.sessionID
-        guard let center, let store = model?.store, !isViewingSession(id) else { return }
+        guard let center, let store = controller?.store, !isViewingSession(id) else { return }
         let content = UNMutableNotificationContent()
         content.title = notice.sessionTitle
         content.userInfo = ["sessionID": id]
@@ -69,9 +68,9 @@ import UserNotifications
         }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         Task {
-            guard model?.store === store, shouldPresent(identifier, sessionID: id) else { return }
+            guard controller?.store === store, shouldPresent(identifier, sessionID: id) else { return }
             do { try await center.add(request) }
-            catch { if model?.store === store { model?.statusNotice = error.localizedDescription } }
+            catch { if controller?.store === store { controller?.statusNotice = error.localizedDescription } }
             removeResolved([identifier])
         }
     }
@@ -82,12 +81,9 @@ import UserNotifications
     }
 
     private func showSession(_ id: String) {
-        guard let model, model.store?.sessions[id] != nil else { return }
-        if let window = model.mainWindow, window.isMiniaturized { window.deminiaturize(nil) }
-        else { openMainWindow?() }
-        NSApp.activate()
-        model.mainWindow?.makeKeyAndOrderFront(nil)
-        model.selectSession(id)
+        guard let controller, controller.store?.sessions[id] != nil else { return }
+        controller.showMainWindow()
+        controller.selectSession(id)
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
