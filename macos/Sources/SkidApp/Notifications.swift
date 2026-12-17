@@ -71,7 +71,7 @@ import UserNotifications
         Task {
             guard controller?.store === store, shouldPresent(identifier, sessionID: id) else { return }
             do { try await center.add(request) }
-            catch { if controller?.store === store { controller?.statusNotice = error.localizedDescription } }
+            catch { if controller?.store === store { controller?.statusNotice = .error(error.localizedDescription) } }
             removeResolved([identifier])
         }
     }

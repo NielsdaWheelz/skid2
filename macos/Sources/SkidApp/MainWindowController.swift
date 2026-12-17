@@ -73,15 +73,10 @@ extension AppController {
         guard case .find(let query, let index) = overlay else { return }
         let n = findCount
         guard n > 0 else { return }
-        let active = showDiff || mainWindow.transcript.hasActiveFindMatch
-        let next = active ? (index + n + delta) % n : (delta > 0 ? 0 : n - 1)
-        if next == index && !showDiff {
-            mainWindow.transcript.revealActiveMatch()
-            if !active { mainWindow.strip.render(self, layout) }
-        } else {
-            setOverlay(.find(query: query, activeIndex: next))
-            render()
-        }
+        let current = showDiff ? (index ?? 0) : index
+        let next = current.map { ($0 + n + delta) % n } ?? (delta > 0 ? 0 : n - 1)
+        setOverlay(.find(query: query, activeIndex: next))
+        render(revealFind: !showDiff)
     }
 }
 
@@ -135,7 +130,7 @@ final class MainWindowController: NSWindow {
                 }
             } else if event.keys == [.command, .shift], key == "r", controller.overlay == .none,
                       controller.selectedSession?.isOpen == false {
-                controller.statusNotice = "ended sessions cannot be renamed"
+                controller.statusNotice = .error("ended sessions cannot be renamed")
                 return true
             }
         }
@@ -157,7 +152,9 @@ final class MainWindowController: NSWindow {
                           event.locationInWindow.y < contentLayoutRect.height - 40 {
                     controller.dismissOverlay()
                     return
-                }
+                } else if event.type == .leftMouseDown, !transcript.scroll.isHidden,
+                          root.hitTest(event.locationInWindow) === transcript.textView,
+                          transcript.quietClick(at: event.locationInWindow) { return }
             }
         }
         super.sendEvent(event)
@@ -169,7 +166,7 @@ final class MainWindowController: NSWindow {
         }
     }
 
-    func render(restoringRootY: CGFloat? = nil) {
+    func render(restoringRootY: CGFloat? = nil, revealFind: Bool = false) {
         let c = controller, l = c.layout, h = l.H - 40
         root.paint(root.t.paper)
         c.fields.removeAll()
@@ -184,7 +181,7 @@ final class MainWindowController: NSWindow {
             if l.leftOpen { root.put(sessions.view, 0, 40, 272, h); sessions.render(store) }
             if l.rightOpen { root.put(manifest.view, l.W - 272, 40, 272, h); manifest.render(store) }
             root.put(column, l.L, 40, l.freeW, h)
-            renderColumn(store, l, restoringRootY: restoringRootY)
+            renderColumn(store, l, restoringRootY: restoringRootY, revealFind: revealFind)
         } else {
             connect.frame = root.bounds
             connect.render(c, l)
@@ -199,15 +196,16 @@ final class MainWindowController: NSWindow {
         }
     }
 
-    func renderColumn(_ store: SkidStore, _ l: PageShellLayout, restoringRootY: CGFloat? = nil) {
+    func renderColumn(_ store: SkidStore, _ l: PageShellLayout, restoringRootY: CGFloat? = nil, revealFind: Bool = false) {
         let c = controller, h = column.bounds.height
         if c.inspectedScope != nil { column.unregisterDraggedTypes() }
         else if dock.view.isHidden { column.registerForDraggedTypes([.fileURL]) }
         dock.view.isHidden = c.inspectedScope != nil
         let dockH = dock.view.isHidden ? 0 : dock.render(store, l)
+        let shifted = dock.view.frame.minX != l.blockX - l.L
         column.put(dock.view, l.blockX - l.L, h - dockH, l.blockW, dockH)
         column.put(transcript.view, 0, 0, l.freeW, h - dockH)
-        transcript.render(store, l, restoringRootY: restoringRootY)
+        transcript.render(l, restoringRootY: restoringRootY, revealFind: revealFind, columnShifted: shifted)
         diff.view.isHidden = !c.showDiff
         if c.activeDiff.openFile != nil {
             column.put(diff.view, l.blockX - l.L, 0, l.blockW, h - dockH)
@@ -313,7 +311,7 @@ extension AppController: NSTextFieldDelegate {
         if case .question = focus, questionKey(event) { return true }
         if focus == .title && (event.keyCode == 36 || event.keyCode == 49), canRunCommand(.rename) { run(.rename); return true }
         guard focus == nil, overlay == .none, canCompose, activeBuffer.delivery != .sending,
-              let first = event.characters?.unicodeScalars.first, !CharacterSet.controlCharacters.contains(first),
+              let first = event.characters?.unicodeScalars.first, first != " ", !CharacterSet.controlCharacters.contains(first),
               !(0xf700...0xf8ff).contains(first.value) else { return false }
         focusComposer()
         return false
@@ -346,7 +344,7 @@ extension AppController: NSTextFieldDelegate {
         case .finder: setOverlay(.finder(query: value, highlightedID: highlightedID))
         case .title:
             if case .rename(_, let original) = overlay { setOverlay(.rename(text: value, original: original)) }
-            else { setOverlay(.find(query: value, activeIndex: 0)) }
+            else { setOverlay(.find(query: value, activeIndex: 0)); render(revealFind: true); return }
         case .manifest(.dir): newDraft.manifest.cwd = value
         case .question(let i, _): editAnswer(i, value)
         default: return
@@ -382,7 +380,7 @@ final class ConnectView: Panel {
         button("", x + 336, y + 129, 24, 24, glyph: .send, enabled: address != nil) { _ in if let address { c.connect(address) } }
         box(x, y + 158, 360, t.bw, t.ink)
         label("skid talks to one hub over tailscale.", x, y + 168, 360, 16, 12, 400, t.mid)
-        let reason = !c.hubURL.isEmpty && address == nil ? "enter a full http or https hub url." : c.statusNotice
+        let reason = !c.hubURL.isEmpty && address == nil ? "enter a full http or https hub url." : c.statusNotice?.text
         if let reason { label(reason, x, y + 184, 360, 16, 12, 400, t.bad).toolTip = reason }
     }
 }
@@ -398,12 +396,19 @@ final class TitleStripView: Panel {
         if l.rightOpen { box(l.W - 272, 0, 272, 40, t.tint); box(l.W - 272, 0, t.bw, 40, t.ink) }
         box(0, 40 - t.bw, l.W, t.bw, t.ink)
         button("", 78, 8, 24, 24, glyph: .left(l.leftOpen), help: "toggle sessions") { _ in c.toggleColumn(left: true) }
-        var edge: CGFloat = 102
+        // I5, I6: keep the field and scoped notice visible before allocating the waiting shortcut.
+        let end = l.W - (l.rightOpen ? 308 : 111), n = c.findCount
+        let countW = min(100, max(44, CGFloat(String(n).count * 14 + 28)))
+        var right = end - (c.isFindOpen ? 32 : 0)
+        let available = right - 60 - (c.isFindOpen ? countW + 8 : 0)
+        var x = max(l.blockX + 14, 114)
         if c.waitingCount > 0 {
             let text = "\(c.waitingCount) waiting   ⌘J"
             let width = ceil(text.size(withAttributes: [.font: TypeStyle(11, 14, 550).font]).width) + 16
-            button(text, 114, 8, width, 24, size: 11, weight: 550, color: t.paper, fill: t.ink) { _ in c.jumpWaiting() }
-            edge = 114 + width
+            if 126 + width <= available - (c.inspectedScope == nil ? 0 : 76) {
+                button(text, 114, 8, width, 24, size: 11, weight: 550, color: t.paper, fill: t.ink) { _ in c.jumpWaiting() }
+                x = max(x, 126 + width)
+            }
         }
         let s = c.selectedSession, enabled = s?.effectiveDir.isEmpty == false
         let hover = l.rightOpen ? t.tint2Side : t.tint
@@ -413,15 +418,19 @@ final class TitleStripView: Panel {
                enabled: enabled, help: "open editor") { _ in if let s { c.openEditor(s) } }
         button("", l.W - 47, 8, 10, 24, glyph: .down, enabled: enabled, help: "choose editor", action: c.editorMenu)
         button("", l.W - 33, 8, 24, 24, glyph: .right(l.rightOpen), help: "toggle manifest") { _ in c.toggleColumn(left: false) }
-        var x = max(l.blockX + 14, l.leftOpen ? 308 : edge + 12)
-        let end = l.W - (l.rightOpen ? 308 : 111), width = end - x
+        let width = end - x
+        if c.inspectedScope != nil, let notice = c.statusNotice {
+            let w = min(available - x, ceil(notice.text.size(withAttributes: TypeStyle(12, 16).attributes).width) + 6)
+            let color = if case .error = notice { t.bad } else { t.mid }
+            label(notice.text, right - w, 8, w, 24, 12, 400, color, align: .right).toolTip = notice.text
+            right -= w + 4
+        }
         switch c.overlay {
         case .find(let q, let index):
-            put(field, x, 10, width - 124, 20)
+            put(field, x, 10, right - x - countW - 4, 20)
             c.bind(field, .title, q, prompt: "find in session")
-            let n = c.findCount
-            let active = c.showDiff || c.mainWindow.transcript.hasActiveFindMatch
-            label("\(n > 0 && active ? index % n + 1 : 0) of \(n)", end - 115, 8, 80, 24, 12, 400, t.mid, align: .right)
+            let active = c.showDiff ? (index ?? 0) : index
+            label("\(n > 0 ? active.map { $0 % n + 1 } ?? 0 : 0) of \(n)", right - countW, 8, countW, 24, 12, 400, t.mid, align: .right)
             button("esc", end - 26, 8, 26, 24, size: 11, color: t.mid) { _ in c.dismissOverlay() }
         case .rename(let value, _):
             put(field, x - 6, 10, min(300, width), 20)
@@ -469,7 +478,7 @@ final class TitleStripView: Panel {
                 let label = [active?.label, card?.label].compactMap { $0 }.first { !$0.isEmpty } ?? scope.id
                 let model = [active?.model, card?.model].compactMap { $0 }.first { !$0.isEmpty } ?? ""
                 let title = "← \(s.displayTitle) · native \(providerName(s.provider)) · \(scopeTitle(label, model))"
-                button(title, x, 8, width, 24, size: 12, fill: t.tint, help: title) { _ in c.exitScope() }
+                button(title, x, 8, right - x, 24, size: 12, fill: t.tint, help: title) { _ in c.exitScope() }
                 return
             }
             if let origin = c.returnOrigin {

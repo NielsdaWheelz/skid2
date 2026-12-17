@@ -122,27 +122,17 @@ private func plain(_ text: String) -> RenderedText { RenderedText(text: text, ru
 }
 
 @Test func searchInReadingOrder() {
-    let inputs: [FindItem] = [
-        .init("heading", "𝄞Hit"), .init("user", "hit"),
-        .init("arg", "hit hit", ledgerID: 2), .init("verb", "hit", ledgerID: 3),
-        .init("intent", "HIT", ledgerID: 3), .init("object", "miss", ledgerID: 4),
-        .init("code", "hit"), .init("skip", "miss"),
-    ]
-    let result = findTaggedMatches(in: inputs, query: "hit")
-    #expect(result.matches.map(\.key) == ["heading", "user", "arg", "arg", "verb", "intent", "code"])
-    #expect(result.matches.map(\.range) == [2, 0, 0, 4, 0, 0, 0].map { NSRange(location: $0, length: 3) })
-    #expect(result.ledgerHits == [2: 2, 3: 2])
-    #expect(findTaggedMatches(in: inputs, query: "").matches.isEmpty)
-}
-
-@Test func pageSearchLatency() {
-    let inputs = [FindItem("code", String(repeating: "Hit ", count: 65_536))]
-    let start = ContinuousClock.now
-    let result = findTaggedMatches(in: inputs, query: "hit")
-    let elapsed = start.duration(to: .now)
-    #expect(elapsed < .milliseconds(400))
-    #expect(result.matches.count == 65_536)
-    #expect(result.matches.last?.range == NSRange(location: 262_140, length: 3))
+    var first = call(3), second = call(5)
+    first.toolCall.summary = "hit hit"
+    second.toolCall.summary = "hit HIT"
+    let doc = project(fold(events: [start(), say(2, .assistant, "# 𝄞Hit"), first, say(4, .assistant, "hit"),
+                                    second, say(6, .assistant, "~~~\nhit\n~~~")]), closed: true)
+    let result = findTranscriptMatches(in: doc, query: "hit")
+    #expect(result.matches.map(\.fragment) == [.text(2, 0), .ledgerRow(3), .ledgerRow(3), .text(4, 0),
+                                               .ledgerRow(5), .ledgerRow(5), .text(6, 0)])
+    #expect(result.matches.map(\.range) == [2, 5, 9, 0, 5, 9, 0].map { r($0, 3) })
+    #expect(result.ledgerHits == [3: 2, 5: 2])
+    #expect(findTranscriptMatches(in: doc, query: "").matches.isEmpty)
 }
 
 private let nfc = "é", nfd = "e\u{301}"
@@ -775,18 +765,9 @@ private func project(_ feed: TurnFeed, partials: [Skid_V1_MessageRole: String] =
 
 private func r(_ location: Int, _ length: Int = 0) -> NSRange { NSRange(location: location, length: length) }
 
-private func emitted(_ projected: [ProjectedFragment]) -> [EmittedFragment] {
-    var offset = 0
-    return projected.map { fragment in
-        let range = r(offset, fragment.text.utf16.count)
-        offset += range.length
-        return (fragment, range)
-    }
-}
-
 private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = nil) -> String {
     let text = projected.map(\.text).joined() as NSString
-    return serializeClipboard(storageText: text, ranges: ranges ?? [r(0, text.length)], fragments: emitted(projected))
+    return serializeClipboard(storageText: text, ranges: ranges ?? [r(0, text.length)], fragments: emittedFragments(projected))
 }
 
 @Test func transcriptInlineOffsetsAndListContinuations() throws {
@@ -1094,27 +1075,11 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
 }
 
 private func remap(_ selection: NSRange, from old: [ProjectedFragment], to new: [ProjectedFragment]) -> [NSRange] {
-    let before = emitted(old).map { (id: $0.fragment.id, range: $0.range) }
-    let after = emitted(new).map { (id: $0.fragment.id, range: $0.range) }
-    let diff = diffFragmentHunks(old: old.map(\.id), new: new.map(\.id))
-    var edits = diff.map { h in
-        ReplacedHunk(oldStart: old[..<h.oldIndices.lowerBound].reduce(0) { $0 + $1.text.utf16.count },
-                     oldText: old[h.oldIndices].map(\.text).joined(),
-                     newStart: new[..<h.newIndices.lowerBound].reduce(0) { $0 + $1.text.utf16.count },
-                     newText: new[h.newIndices].map(\.text).joined())
-    }
-    let keptOld = old.indices.filter { i in !diff.contains { $0.oldIndices.contains(i) } }
-    let keptNew = new.indices.filter { i in !diff.contains { $0.newIndices.contains(i) } }
-    for (i, j) in zip(keptOld, keptNew) {
-        let (ot, nt) = trimUTF16Diff(old: old[i].text, new: new[j].text)
-        if ot.length == 0 && nt.length == 0 { continue }
-        edits.append(ReplacedHunk(oldStart: before[i].range.location + ot.location,
-                                  oldText: (old[i].text as NSString).substring(with: ot),
-                                  newStart: after[j].range.location + nt.location,
-                                  newText: (new[j].text as NSString).substring(with: nt)))
-    }
-    return remapSelection(oldRanges: [selection], oldFragments: before, newFragments: after,
-                          hunks: edits, newLength: NSMaxRange(after.last!.range))
+    let before = emittedFragments(old), after = emittedFragments(new)
+    let edits = transcriptEdits(old: before, new: after)
+    return remapSelection(oldRanges: [selection], oldFragments: before.map { ($0.fragment.id, $0.range) },
+                          newFragments: after.map { ($0.fragment.id, $0.range) }, hunks: edits.hunks,
+                          newLength: NSMaxRange(after.last!.range))
 }
 
 @Test func transcriptMovedPromptSelection() {

@@ -65,7 +65,12 @@ struct AppTheme: Equatable {
         }
         for size: CGFloat in [11, 11.5, 12, 12.5] {
             for (weight, w) in [(400, NSFont.Weight.regular), (550, .semibold), (700, .bold)] {
-                fonts[Face(size: size, weight: weight, mono: true, italic: false, pnum: false)] = .monospacedSystemFont(ofSize: size, weight: w)
+                let base = NSFont.monospacedSystemFont(ofSize: size, weight: w)
+                fonts[Face(size: size, weight: weight, mono: true, italic: false, pnum: false)] = base
+                var slant = CGAffineTransform(a: 1, b: 0, c: 0.2, d: 1, tx: 0, ty: 0)
+                fonts[Face(size: size, weight: weight, mono: true, italic: true, pnum: false)] =
+                    CTFontCreateCopyWithSymbolicTraits(base, 0, nil, .traitItalic, .traitItalic) ??
+                    CTFontCreateCopyWithAttributes(base, 0, &slant, nil)
             }
         }
         return fonts

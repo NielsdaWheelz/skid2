@@ -120,7 +120,7 @@ extension AppController {
         default: return
         }
         if menu.items.isEmpty {
-            statusNotice = "no \(field == .dir ? "recent directories" : "\(field)s")"
+            statusNotice = .error("no \(field == .dir ? "recent directories" : "\(field)s")")
             return
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.maxY), in: view)
@@ -250,7 +250,7 @@ extension AppController {
             let id = s.sessionID
             let copy = idRow.button("", 0, 0, 182, 26, glyph: .copy, help: "copy \(id)", hover: t.tint2Side) { _ in
                 NSPasteboard.general.clearContents()
-                if !NSPasteboard.general.setString(id, forType: .string) { app.statusNotice = "could not copy session id" }
+                if !NSPasteboard.general.setString(id, forType: .string) { app.statusNotice = .error("could not copy session id") }
             }
             copy.label("\(id.prefix(8))…\(id.suffix(4))", 6, 0, 150, 26, 12, mono: true)
             let rollups = app.sessionList.rollups

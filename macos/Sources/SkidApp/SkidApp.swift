@@ -15,7 +15,7 @@ final class MenuItem: NSMenuItem {
 
 enum SkidCommand: Int {
     case blank, child, stop, close, jump, first, second, third, fourth, answer, finder, find, next, previous
-    case forward, backward, rename, attach, model, left, right, tail
+    case forward, backward, rename, attach, model, left, right, tail, copyTurn, quoteSelection
     var option: Int? { switch self { case .first: 0; case .second: 1; case .third: 2; case .fourth: 3; default: nil } }
 }
 
@@ -42,12 +42,14 @@ enum SkidCommand: Int {
         let view = submenu("View", in: self), session = submenu("Session", in: self)
         // AppKit compares the produced character, including shifted punctuation.
         func add(_ command: SkidCommand, _ title: String, _ key: String, _ modifier: NSEvent.ModifierFlags = []) {
-            let menu = modifier == .control ? view : session
+            let menu = command == .copyTurn || command == .quoteSelection ? edit : modifier == .control ? view : session
             let item = menu.addItem(withTitle: title, action: #selector(AppController.performCommand), keyEquivalent: key)
             item.target = controller
             item.tag = command.rawValue
             item.keyEquivalentModifierMask = modifier.union(.command)
         }
+        add(.copyTurn, "Copy Turn", "C", .shift)
+        add(.quoteSelection, "Quote Selection", "'")
         add(.left, "Toggle Sessions", "s", .control)
         add(.right, "Toggle Manifest", "i", .control)
         add(.blank, "New Session", "n")
@@ -107,6 +109,10 @@ extension AppController: NSMenuItemValidation {
             if case .rename = overlay { return true }
             return overlay == .none && selectedSession != nil
         case .model: return canEditSettings && (overlay == .none || finderQuery != nil)
+        case .copyTurn: return (overlay == .none || isFindOpen) && !showDiff && mainWindow.transcript.copyableTurn != nil
+        case .quoteSelection:
+            return (overlay == .none || isFindOpen) && !showDiff && canCompose && activeBuffer.delivery != .sending &&
+                !mainWindow.transcript.selectedPlainText().isEmpty
         case .next, .previous: return isFindOpen && findCount > 0
         case .close:
             if case .armedClose = overlay { return true }
@@ -160,6 +166,18 @@ extension AppController: NSMenuItemValidation {
         case .attach: chooseAttachments()
         case .model: openModelPicker()
         case .left, .right: toggleColumn(left: command == .left)
+        case .copyTurn:
+            if let turn = mainWindow.transcript.copyableTurn {
+                NSPasteboard.general.writePlain(turn.saidMarkdown)
+                statusNotice = .info("copied turn")
+            }
+        case .quoteSelection:
+            let text = formatQuoteInReply(mainWindow.transcript.selectedPlainText(), existingDraft: activeBuffer.text)
+            activeBuffer.edit(text: activeBuffer.text + text)
+            if let id = store?.selectedSessionID { sessionDrafts[id]?.recallCursor = nil }
+            if isFindOpen { setOverlay(.none) }
+            focusComposer()
+            render()
         case .tail: mainWindow.transcript.jumpToTail()
         }
     }

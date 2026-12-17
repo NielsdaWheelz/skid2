@@ -63,11 +63,38 @@ public struct ProjectedFragment: Equatable, Sendable {
     public let isWorking, isThought, hasDivider: Bool
     public let excludedSearchRange: NSRange?
     public let box: BoxKind?
-    public let margin: MarginKind?
+    public private(set) var margin: MarginKind?
     public internal(set) var band: BandDescriptor?
     public let topGap: CGFloat
 
+    // I7: ticking changes paint, never the identity or text of an emitted row.
+    public mutating func tick(beat: Beat, deed: Deed, width: CGFloat, pending: Set<RawUTF8>, now: Int64, streaming: Bool) {
+        if case .marks(_, _, let count, let manual, let opened, let ids) = band {
+            let strip = beat.strip(width, pending, now, streaming)
+            band = .marks(strip, beat.readout(pending: pending, now: now), foundCount: count,
+                          manuallyOpen: manual, opened: opened, disclosureIDs: ids)
+        } else if case .ledger(_, let failed, let dir, let object) = margin, deed.active(pendingIDs: pending) {
+            margin = .ledger(deed.ledgerMark(pending, now), failedPrefix: failed, dirLength: dir, objectLength: object)
+        }
+    }
+
     public var isCode: Bool { if case .code = box { true } else { false } }
+}
+
+private extension Beat {
+    func strip(_ width: CGFloat, _ pending: Set<RawUTF8>, _ now: Int64, _ streaming: Bool) -> StripLayout {
+        let pen = closedMs == nil && !streaming && !deeds.contains { $0.active(pendingIDs: pending) }
+        let white = Double(max(0, now - (deeds.last?.endMs ?? now))) / 1000
+        return layoutStrip(beat: self, maxWidth: max(1, width - 160), nowMs: now,
+                           pendingIDs: pending, penGapSeconds: pen ? white : nil)
+    }
+}
+
+private extension Deed {
+    func ledgerMark(_ pending: Set<RawUTF8>, _ now: Int64) -> StripMark {
+        layoutStrip(beat: Beat(id: id, deeds: [self]), maxWidth: 40, nowMs: now,
+                    pendingIDs: pending, trueDuration: true).marks[0]
+    }
 }
 
 extension PageBlock {
@@ -202,18 +229,14 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
     func marks(_ beat: Beat, start: Int64) {
         let key = beat.deeds[0].id, ids = beat.disclosureIDs
         let manual = ids.contains { openLedgers.contains($0) }
-        let pen = beat.closedMs == nil && !hasPartials && !beat.deeds.contains { $0.active(pendingIDs: pendingIDs) }
-        let white = Double(max(0, nowMs - (beat.deeds.last?.endMs ?? nowMs))) / 1000
-        let strip = layoutStrip(beat: beat, maxWidth: max(1, blockWidth - 160), nowMs: nowMs,
-                                pendingIDs: pendingIDs, penGapSeconds: pen ? white : nil)
+        let strip = beat.strip(blockWidth, pendingIDs, nowMs, hasPartials)
         emit(.band(.marks, key), working: true,
              band: .marks(strip, beat.readout(pending: pendingIDs, now: nowMs), foundCount: 0,
                           manuallyOpen: manual, opened: manual, disclosureIDs: ids))
         guard manual || includeClosedLedgers else { return }
         for (i, row) in coalesceLedgerRows(beat.deeds).enumerated() {
             gap = i == 0 ? 2 : 0
-            let mark = layoutStrip(beat: Beat(id: row.id, deeds: [row.deed]), maxWidth: 40, nowMs: nowMs,
-                                   pendingIDs: pendingIDs, trueDuration: true).marks[0]
+            let mark = row.deed.ledgerMark(pendingIDs, nowMs)
             let status = row.statusText(pending: pendingIDs, now: nowMs)
             let object = row.directory + row.object + (row.intent.isEmpty ? "" : " " + row.intent)
             let clock = row.endMs.map { formatElapsed(seconds: Int(($0 - start) / 1000)) } ?? ""
@@ -406,6 +429,43 @@ public struct ReplacedHunk: Sendable {
         let nearer = local.location <= oldEnd - NSMaxRange(range) ? newStart : newEnd
         return NSRange(location: nearer, length: 0)
     }
+}
+
+public func emittedFragments(_ doc: [ProjectedFragment]) -> [EmittedFragment] {
+    var offset = 0
+    return doc.map { f in
+        let range = NSRange(location: offset, length: f.text.utf16.count)
+        offset += range.length
+        return (f, range)
+    }
+}
+
+public func transcriptEdits(old: [EmittedFragment], new: [EmittedFragment]) -> (pairs: [Int?], hunks: [ReplacedHunk]) {
+    // I4: pair unchanged ids in order. Every edit still addresses the old storage.
+    var pairs = [Int?](repeating: nil, count: new.count), edits: [ReplacedHunk] = []
+    var i = 0, j = 0
+    func survivors(to end: Int) {
+        while j < end {
+            pairs[j] = i
+            let a = old[i].fragment.text, b = new[j].fragment.text
+            if !a.utf8.elementsEqual(b.utf8) {
+                let (x, y) = trimUTF16Diff(old: a, new: b)
+                edits.append(.init(oldStart: old[i].range.location + x.location, oldText: (a as NSString).substring(with: x),
+                                   newStart: new[j].range.location + y.location, newText: (b as NSString).substring(with: y)))
+            }
+            i += 1; j += 1
+        }
+    }
+    for h in diffFragmentHunks(old: old.map(\.fragment.id), new: new.map(\.fragment.id)) {
+        survivors(to: h.newIndices.lowerBound)
+        edits.append(.init(oldStart: i == 0 ? 0 : NSMaxRange(old[i - 1].range),
+                           oldText: old[h.oldIndices].map(\.fragment.text).joined(),
+                           newStart: j == 0 ? 0 : NSMaxRange(new[j - 1].range),
+                           newText: new[h.newIndices].map(\.fragment.text).joined()))
+        i = h.oldIndices.upperBound; j = h.newIndices.upperBound
+    }
+    survivors(to: new.count)
+    return (pairs, edits)
 }
 
 public func remapSelection(oldRanges: [NSRange], oldFragments: [EmittedRange], newFragments: [EmittedRange],

@@ -277,36 +277,3 @@ public func splitLeadingQuote(_ text: String) -> (quote: String?, body: String) 
     guard !lines.isEmpty else { return (nil, text) }
     return (lines.joined(separator: " "), String(rest.drop(while: \.isNewline)))
 }
-
-// A span key survives prepends. Ranges address the rendered string, never the markdown source.
-public struct FindItem: Sendable {
-    public let key, text: String
-    public let ledgerID: Seq?
-    public init(_ key: String, _ text: String, ledgerID: Seq? = nil) {
-        self.key = key
-        self.text = text
-        self.ledgerID = ledgerID
-    }
-}
-
-public struct FindHit: Equatable, Sendable {
-    public let key: String
-    public let range: NSRange
-    public let ledgerID: Seq?
-}
-
-public struct TurnFindResult: Sendable {
-    public let matches: [FindHit]
-    public let ledgerHits: [Seq: Int]
-}
-
-public func findTaggedMatches(in items: [FindItem], query: String) -> TurnFindResult {
-    var matches: [FindHit] = [], ledgers: [Seq: Int] = [:]
-    for item in items {
-        let ranges = matchRanges(in: item.text, query: query)
-        guard !ranges.isEmpty else { continue }
-        matches += ranges.map { FindHit(key: item.key, range: $0, ledgerID: item.ledgerID) }
-        if let id = item.ledgerID { ledgers[id, default: 0] += ranges.count }
-    }
-    return TurnFindResult(matches: matches, ledgerHits: ledgers)
-}

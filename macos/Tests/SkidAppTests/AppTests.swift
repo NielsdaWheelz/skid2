@@ -8,7 +8,67 @@ private let factory = ProcessInfo.processInfo.environment["SKID_TEST_FACTORY_URL
 private extension NSView {
     var visibleViews: [NSView] { isHidden ? [] : [self] + subviews.flatMap(\.visibleViews) }
     var labels: [String] { visibleViews.compactMap { ($0 as? NSTextField)?.stringValue ?? ($0 as? NSTextView)?.string } }
-    var lines: [DeedLineView] { visibleViews.compactMap { $0 as? DeedLineView } }
+}
+
+private extension TranscriptViewController {
+    func bandRect(_ f: EmittedFragment) -> NSRect { bandRect(f, at: origin) }
+    var penRect: NSRect? { penRect(at: origin) }
+    var brackets: [(top: CGFloat, bottom: CGFloat, settled: Bool)] { brackets(at: origin) }
+    var marks: [EmittedFragment] { fragments.filter { if case .marks = $0.fragment.band { true } else { false } } }
+    var opened: [Bool] { marks.compactMap { if case .marks(_, _, _, _, let open, _) = $0.fragment.band { open } else { nil } } }
+    var found: [Int] { marks.compactMap { if case .marks(_, _, let n, _, _, _) = $0.fragment.band { n } else { nil } } }
+    func text(_ id: FragmentID) -> String? {
+        item(id).map { (storage.string as NSString).substring(with: $0.range) }
+    }
+    func has(_ value: String) -> Bool { fragments.contains { (storage.string as NSString).substring(with: $0.range) == value + "\n" } }
+    func pixels(_ area: NSRect) -> Data {
+        let r = area.integral
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(r.width), pixelsHigh: Int(r.height),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0)!
+        let context = NSGraphicsContext(bitmapImageRep: bitmap)!.cgContext
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        context.translateBy(x: -r.minX, y: r.maxY)
+        context.scaleBy(x: 1, y: -1)
+        context.clear(r)
+        textView.draw(r)
+        return Data(bytes: bitmap.bitmapData!, count: bitmap.bytesPerPlane)
+    }
+    func mouse(_ point: NSPoint, _ type: NSEvent.EventType = .leftMouseDown) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(with: type, location: textView.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+            windowNumber: controller.mainWindow.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+    }
+    func click(_ f: EmittedFragment, through window: NSWindow? = nil) throws {
+        let rect = bandRect(f)
+        textView.scrollToVisible(rect)
+        let point = NSPoint(x: rect.midX, y: rect.midY)
+        let event = try mouse(point)
+        let target = try #require(controller.mainWindow.root.hitTest(event.locationInWindow))
+        try #require(target === textView)
+        if let window {
+            window.sendEvent(event)
+            window.sendEvent(try mouse(point, .leftMouseUp))
+        } else { target.mouseDown(with: event) }
+    }
+    func showFind(_ query: String) {
+        controller.setOverlay(.find(query: query, activeIndex: 0))
+        controller.render(revealFind: true)
+    }
+    func lineRect(_ id: FragmentID) throws -> NSRect { rect(try #require(item(id)).range) }
+}
+
+@MainActor private func measure(_ name: String, _ window: MainWindowController, _ action: () throws -> Void) rethrows {
+    let image = window.root.bitmapImageRepForCachingDisplay(in: window.root.bounds)!
+    let elapsed = try ContinuousClock().measure {
+        try action()
+        window.root.layoutSubtreeIfNeeded()
+        window.root.displayIfNeeded()
+        window.root.cacheDisplay(in: window.root.bounds, to: image)
+    }
+    print("I12 \(name): \(elapsed)")
+    #expect(elapsed <= .milliseconds(400))
 }
 
 private struct Stack: Decodable {
@@ -28,7 +88,7 @@ private struct Stack: Decodable {
 }
 
 @MainActor private func exercise(_ controller: AppController, _ stack: Stack) async throws {
-    let window = controller.mainWindow, page = window.transcript.view, manifest = window.manifest.view
+    let window = controller.mainWindow, page = window.transcript, manifest = window.manifest.view
     window.setContentSize(.init(width: 1280, height: 800))
     controller.connect(stack.hub_url, save: false)
     defer { controller.disconnect(); window.close() }
@@ -82,10 +142,12 @@ private struct Stack: Decodable {
     let permission = try #require(controller.activeCard?.interaction.permission)
     #expect(permission.toolName == "bash" && permission.toolCallID == "id-11")
     #expect(store.selectedEvents.contains { $0.itemID == permission.toolCallID && $0.toolCall.status == .inProgress })
-    #expect(page.lines.count == 1 && page.lines.first?.beat.deeds.count == 1 && page.labels.contains("allow?"))
+    #expect(page.marks.count == 1)
+    guard case .marks(let strip, .waiting(_, let word), _, _, _, _) = page.marks.first?.fragment.band else { Issue.record(); return }
+    #expect(strip.marks.count == 1 && word == "allow?")
     try command(.first)
     try await wait { controller.activeCard?.interaction.question.items.first?.id == "choose" }
-    #expect(!page.labels.contains("allow?"))
+    #expect(!page.marks.contains { if case .marks(_, .waiting(_, "allow?"), _, _, _, _) = $0.fragment.band { true } else { false } })
     #expect(store.selectedEvents.contains { $0.itemID == permission.toolCallID && $0.toolCall.status == .completed })
     #expect(!controller.canRunCommand(.answer))
     controller.focus = .question(itemIndex: 0, optionIndex: 0)
@@ -109,10 +171,10 @@ private struct Stack: Decodable {
 
     let claudeHistory = store.selectedEvents
     let agy = try await start("agy", parent: claude)
-    #expect(store.selectedPartials[.thought] == "hmm" && page.labels.contains("hmm"))
+    #expect(store.selectedPartials[.thought] == "hmm" && page.text(.partial(.thought)) == "hmm\n")
     try command(.first)
     try await wait { controller.activeCard?.interaction.question.items.first?.id == "color" }
-    #expect(store.selectedPartials[.assistant] == "ok" && page.labels.contains("ok"))
+    #expect(store.selectedPartials[.assistant] == "ok" && page.text(.partial(.assistant)) == "ok\n")
     #expect(store.selectedEvents.contains { $0.message.role == .thought && $0.message.text == "hmm" })
     #expect(store.selectedEvents.contains { $0.toolCall.toolName == "bash" && $0.toolCall.status == .completed })
 
@@ -120,15 +182,13 @@ private struct Stack: Decodable {
     let options = try #require(controller.activeCard?.interaction.permission.options)
     #expect(options.map(\.optionID) == ["turn", "strict", "session", "decline"])
     let partial = "i’ll run `echo hello`."
-    #expect(store.selectedPartials[.assistant] == partial && page.labels.contains(partial))
-    let pen = try #require(page.visibleViews.first { $0 is PenView })
-    #expect(pen.frame.size == NSSize(width: 8, height: 2))
-    #expect(page.visibleViews.compactMap { $0 as? BracketView }.first?.segments.last?.settled == false)
+    #expect(store.selectedPartials[.assistant] == partial && page.text(.partial(.assistant)) == partial + "\n")
+    #expect(page.penRect?.size == NSSize(width: 8, height: 2))
+    #expect(page.brackets.last?.settled == false)
     try command(.fourth)
     try await wait { controller.selectedSession?.phase == .idle && controller.activeCard == nil }
-    #expect(store.selectedPartials.isEmpty && page.labels.contains("i’ll run echo hello."))
-    #expect(!page.visibleViews.contains { $0 is PenView })
-    #expect(page.visibleViews.compactMap { $0 as? BracketView }.first?.segments.last?.settled == true)
+    #expect(store.selectedPartials.isEmpty && page.has("i’ll run echo hello."))
+    #expect(page.penRect == nil && page.brackets.last?.settled == true)
     #expect(store.selectedEvents.contains { $0.message.role == .assistant && $0.message.text == partial })
     #expect(store.selectedEvents.contains { $0.interactionResolved.disposition == .declined })
 
@@ -167,22 +227,18 @@ private struct Stack: Decodable {
     try key(125, "\u{f701}")
     #expect(table.visibleRect.contains(second))
     try #require(controller.highlightedID == claude && store.selectedSessionID == codex)
-    #expect(controller.isTranscriptVisible && page.labels.contains("i’ll run echo hello."))
+    #expect(controller.isTranscriptVisible && page.has("i’ll run echo hello."))
     // Supply the previous visit's events synchronously, before the history request can run.
-    let elapsed = ContinuousClock().measure {
+    measure("loaded switch", window) {
         controller.commitFinder()
         store.mergeSelectedEvents(claudeHistory)
         controller.render()
-        window.root.layoutSubtreeIfNeeded()
-        window.root.displayIfNeeded()
     }
-    try #require(store.selectedSessionID == claude && page.labels.contains("draft"))
-    #expect(elapsed <= .milliseconds(400))
-    print("offscreen loaded session switch through layout and draw took \(elapsed)")
+    try #require(store.selectedSessionID == claude && page.has("draft"))
     try await wait { store.selectedSessionID == claude && store.history == .complete }
     #expect(controller.overlay == .none && controller.isTranscriptVisible)
     try command(.find)
-    try edit(.title, "echo")
+    try measure("find", window) { try edit(.title, "echo") }
     let count = controller.findCount
     try #require(count >= 2)
     try command(.next)
@@ -200,6 +256,11 @@ private struct Stack: Decodable {
     controller.openDiff(RawUTF8("file"))
     try await wait { if case .loaded = controller.activeDiff.openFile?.load { true } else { false } }
     #expect(controller.showDiff && window.diff.view.visibleViews.contains { ($0 as? NSTextView)?.string.contains("base\nmodified\n") == true })
+    try command(.find)
+    try edit(.title, "e")
+    try command(.next)
+    #expect(controller.overlay == .find(query: "e", activeIndex: 1) && page.findCount == 0)
+    controller.dismissOverlay()
     controller.exitDiff()
     try command(.close)
     try #require(controller.overlay == .armedClose(includeChildren: true) && controller.selectedSession?.isOpen == true)
@@ -211,12 +272,13 @@ private struct Stack: Decodable {
     try await wait { store.history == .complete && store.selectedSession?.unread == false }
     try await viewportChanges(controller, store, codex)
     try gloss(controller, store, codex)
+    try liveLedger(controller, store, codex)
+    try documentCommands(controller, store, codex)
 }
 
 @MainActor private func viewportChanges(_ controller: AppController, _ store: SkidStore, _ id: String) async throws {
     let transcript = controller.mainWindow.transcript
-    let port = try #require(transcript.view.visibleViews.compactMap { $0 as? Scroll }.first)
-    let page = try #require(port.documentView)
+    let port = transcript.scroll, page = transcript.textView
     let base = try #require(store.selectedEvents.last?.seq) + 100
     func message(_ index: Int, _ text: String) -> Skid_V1_SessionEvent {
         .with { $0.sessionID = id; $0.seq = base + Int64(index); $0.message.role = .assistant; $0.message.text = text }
@@ -225,6 +287,20 @@ private struct Stack: Decodable {
     store.mergeSelectedEvents((0..<60).map { message($0, $0 == 30 ? code : "line \($0)") })
     controller.render()
     transcript.jumpToTail()
+    try #require(controller.mainWindow.makeFirstResponder(page))
+    func space(_ flags: NSEvent.ModifierFlags) throws {
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: 0, windowNumber: controller.mainWindow.windowNumber, context: nil,
+            characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        #expect(!controller.key(event))
+        page.keyDown(with: event)
+    }
+    try space(.shift)
+    #expect(!transcript.isNearBottom && controller.mainWindow.firstResponder === page)
+    try space([])
+    #expect(transcript.isNearBottom)
+    let stable = try #require(transcript.item(.text(base + 40, 0)))
+    page.setSelectedRange(stable.range)
 
     var delta = message(0, "answer\ncontinued")
     delta.seq = 0
@@ -234,28 +310,31 @@ private struct Stack: Decodable {
     let probe = TranscriptViewController(controller)
     probe.view.frame = transcript.view.bounds
     probe.partialsChanged()
-    probe.render(store, controller.layout)
-    try #require(probe.view.labels.contains("answer\ncontinued"))
+    probe.render(controller.layout)
+    try await Task.sleep(for: .milliseconds(90))
+    #expect(transcript.text(.partial(.assistant)) == "answer\ncontinued\n" && transcript.selectedPlainText() == "line 40")
+    try #require(probe.text(.partial(.assistant)) == "answer\ncontinued\n")
     controller.render()
     let height = page.bounds.height
     page.scroll(NSPoint(x: 0, y: height - port.contentSize.height - 24))
-    try #require(transcript.isNearBottom && page.labels.contains("answer\ncontinued"))
+    try #require(transcript.isNearBottom && transcript.text(.partial(.assistant)) == "answer\ncontinued\n")
     store.receive(.event(message(60, "answer")))
     #expect(page.bounds.height < height && page.bounds.maxY == port.documentVisibleRect.maxY)
-    #expect(transcript.isNearBottom && page.labels.contains("answer"))
+    #expect(transcript.isNearBottom && transcript.has("answer"))
+    #expect(transcript.selectedPlainText() == "line 40")
     try await Task.sleep(for: .milliseconds(80))
-    #expect(probe.view.labels.contains("answer\ncontinued"))
+    #expect(probe.text(.partial(.assistant)) == "answer\ncontinued\n")
 
-    func offset(_ view: NSView) -> CGFloat { page.convert(view.bounds, from: view).minY - port.documentVisibleRect.minY }
-    func line() throws -> NSTextField {
-        try #require(page.visibleViews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "line 40" })
+    func offset() throws -> CGFloat {
+        try transcript.lineRect(.text(base + 40, 0)).minY - port.documentVisibleRect.minY
     }
     page.scroll(NSPoint(x: 0, y: page.bounds.height - 980))
     try #require(!transcript.isNearBottom && !transcript.pendingPlacement)
-    let y = try offset(line())
+    let y = try offset()
     store.mergeSelectedEvents([message(-1, "older page")])
     controller.render()
-    #expect(try offset(line()) == y)
+    #expect(try offset() == y)
+    #expect(transcript.selectedPlainText() == "line 40")
 
     var showsNew: Bool {
         transcript.view.visibleViews.contains { ($0 as? NSButton)?.attributedTitle.string.hasPrefix("↓ 1 new") == true }
@@ -263,18 +342,14 @@ private struct Stack: Decodable {
     store.mergeSelectedEvents([.with { $0.sessionID = id; $0.seq = base + 61; $0.error.message = "failed" }])
     store.receive(.readUpdated(.with { $0.sessionID = id; $0.readSeq = base; $0.unread = true }))
     try #require(showsNew && store.visitUnreadAnchor == nil && !transcript.pendingPlacement)
-    controller.setOverlay(.find(query: "needle", activeIndex: 0))
-    controller.render()
+    transcript.showFind("needle")
     #expect(!showsNew && !transcript.isNearBottom && store.unreadBelowCount == 1)
     transcript.becameVisible(store)
     #expect(store.visitUnreadAnchor == base && !transcript.pendingPlacement)
     func hit() throws -> NSRect {
-        let view = try #require(page.visibleViews.compactMap { $0 as? NSTextView }.first { $0.string.contains("needle") })
-        let manager = try #require(view.layoutManager)
-        let glyphs = manager.glyphRange(forCharacterRange: (view.string as NSString).range(of: "needle"), actualCharacterRange: nil)
-        let rect = manager.boundingRect(forGlyphRange: glyphs, in: try #require(view.textContainer))
-        #expect(view.enclosingScrollView === port && rect.minY > 0 && view.visibleRect.contains(rect))
-        return page.convert(rect, from: view)
+        let rect = transcript.rect(try #require(transcript.activeRange))
+        #expect(page.enclosingScrollView === port && rect.minY > 0 && rect.width <= controller.layout.blockW)
+        return rect
     }
     let hitY = try hit().minY - port.documentVisibleRect.minY
     store.mergeSelectedEvents([message(-2, "earlier needle")])
@@ -289,12 +364,63 @@ private struct Stack: Decodable {
     controller.mainWindow.setContentSize(small)
     #expect(try port.documentVisibleRect.contains(hit()))
     controller.mainWindow.setContentSize(original)
+    #expect(transcript.selectedPlainText() == "line 40")
 
     page.scroll(NSPoint(x: 0, y: page.bounds.height - 980))
-    let manual = try offset(line())
+    let manual = try offset()
     store.mergeSelectedEvents([message(-3, "oldest page")])
     controller.render()
-    #expect(try offset(line()) == manual)
+    #expect(try offset() == manual)
+    controller.dismissOverlay()
+    try #require(!transcript.pill.isHidden)
+    transcript.pill.performClick(nil)
+    #expect(transcript.isNearBottom && transcript.pill.isHidden)
+
+    // The first unread answer starts with a table. The divider belongs above its first cell.
+    let table = message(63, "a | b\n--- | ---\n1 | 2")
+    let first = Skid_V1_SessionEvent.with { $0.seq = base + 62; $0.turnID = "new"; $0.turnLifecycle.started = true }
+    let end = Skid_V1_SessionEvent.with { $0.seq = base + 64; $0.turnID = "new"; $0.turnLifecycle = .init() }
+    store.mergeSelectedEvents([.with { $0.seq = 1 }, first, table, end])
+    controller.render()
+    let unread = try #require(transcript.fragments.first)
+    #expect(unread.range.location == 0 && unread.fragment.hasDivider && unread.fragment.tableCells.count == 4)
+    #expect(transcript.dividerY(unread, at: transcript.origin) >= 0 && transcript.origin.y + transcript.contentHeight == page.bounds.height - 12)
+    func rule(_ fragment: EmittedFragment) -> NSRect {
+        NSRect(x: transcript.origin.x + 180, y: transcript.dividerY(fragment, at: transcript.origin) + 8, width: 10, height: 1)
+    }
+    let atZero = rule(unread)
+    let ink = transcript.pixels(atZero)
+    try #require(ink.contains { $0 != 0 })
+    // I10 pins the visit boundary even after a read receipt. Repainting just the rule must keep it.
+    store.receive(.readUpdated(.with { $0.sessionID = id; $0.readSeq = end.seq }))
+    #expect(transcript.pixels(atZero) == ink)
+    store.mergeSelectedEvents([.with { $0.seq = base - 1; $0.message.role = .user; $0.message.text = "question" }])
+    controller.render()
+    let shifted = try #require(transcript.item(.text(table.seq, 0)))
+    #expect(shifted.fragment.hasDivider && shifted.range.location > 0)
+    #expect(try transcript.dividerY(shifted, at: transcript.origin) >= transcript.lineRect(.text(base - 1, 0)).maxY + 10)
+
+    #expect(transcript.pixels(rule(shifted)).contains { $0 != 0 })
+
+    // Neither the divider nor the language label contains a glyph in storage.
+    let codeRow = message(65, "~~~swift\n" + String(repeating: "long\n", count: 48) + "~~~")
+    var closed = end
+    closed.seq = base + 66
+    store.mergeSelectedEvents([first, codeRow, closed])
+    page.needsDisplay = false
+    controller.render()
+    let block = try #require(transcript.item(.text(codeRow.seq, 0)))
+    try #require(block.fragment.hasDivider && page.needsDisplay)
+    let line = rule(block)
+    let label = NSRect(x: transcript.origin.x + transcript.width - 90, y: line.minY + 30, width: 76, height: 14)
+    #expect(transcript.pixels(line).contains { $0 != 0 })
+    #expect(transcript.pixels(label) != transcript.pixels(label.offsetBy(dx: -100, dy: 0)))
+    // A readUpdated render after the target leaves history must erase the old rule.
+    page.needsDisplay = false
+    store.mergeSelectedEvents([.with { $0.seq = first.seq }, .with { $0.seq = closed.seq }])
+    store.receive(.readUpdated(.with { $0.sessionID = id; $0.readSeq = closed.seq }))
+    #expect(!transcript.fragments.contains { $0.fragment.hasDivider } && page.needsDisplay)
+    #expect(!transcript.pixels(line).contains { $0 != 0 })
 
     // Stay on the main actor so each new visit's history load remains pending.
     func pendingVisit() {
@@ -307,6 +433,17 @@ private struct Stack: Decodable {
     try #require(transcript.pendingPlacement && page.bounds.height > port.contentSize.height)
     page.scroll(NSPoint(x: 0, y: 100))
     #expect(!transcript.pendingPlacement)
+
+    // Backfill adds paragraph spacing above the original first line.
+    page.scroll(.zero)
+    let top = try #require(transcript.fragments.first)
+    let topRect = transcript.rect(top.range), topY = topRect.minY - port.documentVisibleRect.minY
+    try #require(transcript.scrollY == 0 && top.fragment.topGap == 0 && port.documentVisibleRect.contains(topRect))
+    store.mergeSelectedEvents([message(-2, "older page"), .with { $0.seq = base - 1; $0.turnID = "older"; $0.turnLifecycle = .init() }])
+    controller.render()
+    let backfilled = try #require(transcript.item(top.fragment.id))
+    try #require(backfilled.fragment.topGap >= 28)
+    #expect(transcript.rect(backfilled.range).minY - port.documentVisibleRect.minY == topY)
 
     let plan = Skid_V1_SessionEvent.with {
         $0.sessionID = id; $0.seq = base; $0.interactionOpened.planExit.planMarkdown = "plan"
@@ -336,17 +473,16 @@ private struct Stack: Decodable {
     store.receive(.event(scoped(60)))
     #expect(port.documentVisibleRect.maxY == page.bounds.maxY)
     page.scroll(NSPoint(x: 0, y: page.bounds.height - 980))
-    let scopedY = try offset(line())
+    let scopedY = try offset()
     store.mergeSelectedEvents([scoped(-1)])
     controller.render()
-    #expect(try offset(line()) == scopedY)
+    #expect(try offset() == scopedY)
     controller.exitScope()
     try #require(transcript.pendingPlacement)
 
     // Find was opened before the first root page supplied its sole match.
-    controller.setOverlay(.find(query: "needle", activeIndex: 0))
-    controller.render()
-    store.mergeSelectedEvents((100..<160).map { message($0, $0 == 130 ? code : "line \($0)") })
+    transcript.showFind("needle")
+    store.mergeSelectedEvents((100..<160).map { message($0, $0 == 130 ? code : "line \($0 == 140 ? 40 : $0)") })
     controller.render()
     try #require(controller.findCount == 1 && transcript.pendingPlacement)
     controller.moveMatch(1)
@@ -355,6 +491,18 @@ private struct Stack: Decodable {
     page.scroll(.zero)
     controller.moveMatch(-1)
     #expect(try port.documentVisibleRect.contains(hit()))
+    controller.dismissOverlay()
+    page.scroll(NSPoint(x: 0, y: 170))
+    let saved = transcript.scrollY
+    try #require(!transcript.pendingPlacement && saved > 0)
+    // A unique literal match would otherwise preserve the selection across the surface change.
+    try #require(page.string.components(separatedBy: "line 40").count == 2)
+    controller.inspectScope("s")
+    try #require(page.string.components(separatedBy: "line 40").count == 2)
+    page.setSelectedRange((page.string as NSString).range(of: "line 40"))
+    try #require(transcript.selectedPlainText() == "line 40")
+    controller.exitScope()
+    #expect(page.selectedRange().length == 0 && transcript.scrollY == saved)
 
     pendingVisit()
     let name = String(repeating: "x", count: 150)
@@ -364,20 +512,94 @@ private struct Stack: Decodable {
     let body = (1...17).map(String.init).joined(separator: "\n")
     store.mergeSelectedEvents([prompt, message(1, "~~~\n\(body)\n~~~")])
     controller.render()
-    let fields = page.visibleViews.compactMap { $0 as? NSTextField }
-    let promptHeight = try #require(fields.first { $0.stringValue == prompt.message.text }?.frame.height)
-    let codeHeight = try #require(fields.first { $0.stringValue == body }?.frame.height)
+    let promptHeight = try transcript.lineRect(.text(base, 0)).height
+    let codeHeight = try transcript.lineRect(.text(base + 1, 0)).height
     #expect(promptHeight >= 154 && codeHeight >= 340)
-    let first = try #require(fields.first { $0.stringValue == "a.txt" }?.superview)
-    let second = try #require(fields.first { $0.stringValue == "b.txt" }?.superview)
-    let wide = try #require(fields.first { $0.stringValue == name }?.superview)
-    #expect(first.frame.minY == second.frame.minY && first.frame.maxX < second.frame.minX)
-    #expect(wide.frame.minY > first.frame.maxY && wide.frame.height > 22 && wide.enclosingScrollView === port)
+    let files = try #require(transcript.item(.text(base, 1)))
+    let chips = files.fragment.runs.map { run in
+        transcript.rect(NSRange(location: files.range.location + run.range.location, length: run.range.length))
+    }
+    try #require(chips.count == 3)
+    #expect(chips[0].minY == chips[1].minY && chips[0].maxX < chips[1].minX)
+    #expect(chips[2].minY >= chips[0].maxY && chips[2].height > 22 && page.enclosingScrollView === port)
+    pendingVisit()
+    store.mergeSelectedEvents([prompt])
+    controller.render()
+    #expect(transcript.origin.y > 12 && transcript.origin.y + transcript.contentHeight + 22 == page.bounds.height)
+    let filesBottom = try transcript.lineRect(.text(base, 1)).maxY
+    #expect(filesBottom <= page.bounds.height - 22)
+    let border = NSRect(x: transcript.origin.x + 140, y: filesBottom + 9, width: 12, height: 1)
+    #expect(transcript.pixels(border).contains { $0 != 0 })
+    #expect(transcript.pixels(border) != transcript.pixels(border.offsetBy(dx: 0, dy: -3)))
+
+    pendingVisit()
+    try #require(transcript.storage.length == 0)
+    let empty = try #require(page.menu(for: transcript.mouse(.zero, .rightMouseDown)))
+    #expect(empty.items.map(\.title) == ["Copy"])
+    store.mergeSelectedEvents([.with { $0.seq = base - 1; $0.turnID = "only"; $0.turnLifecycle.started = true },
+                               message(0, "~~~swift\nlet value = 1\n~~~")])
+    controller.render()
+    let only = try #require(transcript.fragments.first)
+    try #require(transcript.fragments.count == 1 && only.fragment.isCode)
+    let blank = NSPoint(x: transcript.origin.x + 48, y: transcript.rect(only.range).maxY + 14)
+    let below = try #require(page.menu(for: transcript.mouse(blank, .rightMouseDown)))
+    #expect(below.item(withTitle: "Copy Code Block") == nil)
+
+    controller.mainWindow.setContentSize(NSSize(width: 1000, height: original.height))
+    controller.narrowPane = .left
+    controller.render()
+    let prefix = NSRange(location: 0, length: 3), size = page.frame.size
+    let left = transcript.rect(prefix), glyphs = transcript.pixels(left)
+    try #require(page.textContainerOrigin.x == 22 && size.width == 728 && glyphs.contains { $0 != 0 })
+    page.needsDisplay = false
+    controller.toggleColumn(left: false)
+    let right = transcript.rect(prefix)
+    #expect(page.frame.size == size && page.textContainerOrigin.x == 54 && page.needsDisplay)
+    #expect(right == left.offsetBy(dx: 32, dy: 0) && transcript.pixels(right) == glyphs)
+    #expect(page.characterIndexForInsertion(at: NSPoint(x: right.minX + 1, y: right.midY)) == 0)
+    // The new block origin plus the code offset is outside the old viewport horizontally.
+    pendingVisit()
+    let wanted = controller.leftWanted
+    controller.leftWanted = false
+    controller.mainWindow.setContentSize(NSSize(width: 640, height: original.height))
+    controller.narrowPane = .right
+    let wrapped = String(repeating: String(repeating: "x", count: 64) + "\n", count: 40)
+    let token = String(repeating: "z", count: 64)
+    let target = String(repeating: " ", count: 20) + "needle"
+    let tall = String(repeating: "tall ", count: 100), cell = String(repeating: "a", count: 32)
+    let columns = "left | right\n--- | ---\n\(tall) | \(cell)"
+    store.mergeSelectedEvents([message(0, "\(columns)\n\n~~~\n\(wrapped)\(token)\n\(target)\n\(wrapped)~~~")])
+    transcript.showFind("needle")
+    let narrowHit = try hit(), relativeY = narrowHit.minY - transcript.scrollY
+    try #require(controller.layout.rightOpen && port.documentVisibleRect.width == 368 && transcript.origin.x == 22)
+    try #require(narrowHit.minX - transcript.origin.x >= 140 && abs(narrowHit.midY - port.documentVisibleRect.midY) <= 1)
+    controller.mainWindow.setContentSize(NSSize(width: 1240, height: original.height))
+    let wideHit = try hit()
+    #expect(controller.layout.rightOpen && transcript.origin.x == 294 && wideHit.minY < narrowHit.minY)
+    #expect(wideHit.minY - transcript.scrollY == relativeY)
+
+    // Only the second line of the match is visible before it unwraps.
+    // Visible glyphs in the tall left cell make the range include the hidden first line on the right.
+    for query in [token, cell] {
+        controller.mainWindow.setContentSize(NSSize(width: 640, height: original.height))
+        controller.narrowPane = .right
+        transcript.showFind(query)
+        let multiline = try hit()
+        page.scroll(NSPoint(x: 0, y: multiline.minY + 26))
+        try #require(multiline.height == 40 && multiline.minY - transcript.scrollY == -26)
+        controller.mainWindow.setContentSize(NSSize(width: 1240, height: original.height))
+        let unwrapped = try hit()
+        #expect(unwrapped.height == 20 && port.documentVisibleRect.intersects(unwrapped))
+        #expect(unwrapped.minY - transcript.scrollY == -6)
+    }
+    controller.dismissOverlay()
+    controller.leftWanted = wanted
+    controller.mainWindow.setContentSize(original)
     controller.selectSession(nil)
 }
 
 @MainActor private func gloss(_ c: AppController, _ store: SkidStore, _ id: String) throws {
-    let transcript = c.mainWindow.transcript, page = transcript.view
+    let page = c.mainWindow.transcript
     c.selectSession(id)
     defer { c.selectSession(nil) }
     let base: Seq = 100000
@@ -390,75 +612,69 @@ private struct Stack: Decodable {
     func read(_ n: Seq, _ text: String) -> Skid_V1_SessionEvent {
         event(n, .toolCall(.with { $0.toolName = "read"; $0.summary = text; $0.status = .completed }))
     }
-    func click(_ line: DeedLineView) throws {
-        let down = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
-            windowNumber: c.mainWindow.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-        line.mouseDown(with: down)
-    }
     var early = words(0, "early thought")
     early.message.partial = true
     store.receive(.event(early))
     c.render()
-    let pen = try #require(page.visibleViews.first { $0 is PenView })
-    let bracket = try #require(page.visibleViews.compactMap { $0 as? BracketView }.first)
-    #expect(page.labels.contains("early thought") && bracket.segments.last?.settled == false)
+    #expect(page.has("early thought") && page.brackets.last?.settled == false && page.penRect != nil)
     store.receive(.event(event(1, .turnLifecycle(.with { $0.started = true }))))
-    #expect(bracket.segments.last?.settled == false && pen.hitTest(.zero) == nil && bracket.hitTest(.zero) == nil)
+    #expect(page.brackets.last?.settled == false && page.textView.subviews.isEmpty && page.penRect != nil)
     store.mergeSelectedEvents([words(2, "one **two**"), read(3, "d/needle"), read(4, "d/b"),
                                words(5, "thinking"), read(6, "e/needle")])
     store.receive(.event(event(7, .turnLifecycle(.init()))))
-    let first = try #require(page.lines.first)
-    #expect(page.lines.count == 2 && !first.opened && bracket.segments.last?.settled == true)
-    #expect(page.labels.contains("one two") && pen.superview == nil)
-    try click(first)
-    #expect(page.lines.first?.opened == true && page.labels.contains("d/needle, b"))
-    try click(try #require(page.lines.first))
-    #expect(!page.labels.contains("d/needle, b"))
-    c.setOverlay(.find(query: "needle", activeIndex: 0))
-    let elapsed = ContinuousClock().measure {
-        c.render()
-        c.mainWindow.root.layoutSubtreeIfNeeded()
-        c.mainWindow.root.displayIfNeeded()
-    }
-    #expect(elapsed < .milliseconds(400))
-    #expect(c.findCount == 2 && page.lines.map(\.opened) == [true, false] && page.labels.contains("1 found"))
-    try click(try #require(page.lines.first))
+    let first = try #require(page.marks.first)
+    #expect(page.opened == [false, false] && page.brackets.last?.settled == true)
+    #expect(page.has("one two") && page.penRect == nil)
+    // AppKit drops mouse-downs on an unordered window. Keep it invisible behind the other windows.
+    let window = c.mainWindow
+    window.alphaValue = 0
+    window.orderBack(nil)
+    window.becomeKey()
+    try measure("ledger toggle", window) { try page.click(first, through: window) }
+    #expect(page.opened.first == true && page.text(.ledgerRow(base + 3))?.contains("d/needle, b") == true)
+    try page.click(try #require(page.marks.first))
+    #expect(page.item(.ledgerRow(base + 3)) == nil)
+    c.run(.find)
+    measure("ledger find", c.mainWindow) { page.showFind("needle") }
+    #expect(c.findCount == 2 && page.opened == [true, false] && page.found == [0, 1])
+    let findEditor = try #require(c.fields[.title]?.currentEditor())
+    try #require(c.focus == .title && window.firstResponder === findEditor)
+    try page.click(try #require(page.marks.first), through: window)
+    #expect(page.opened == [true, false])
+    #expect(c.focus == .title && window.firstResponder === findEditor)
+    window.orderOut(nil)
+    window.alphaValue = 1
+    c.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
     c.moveMatch(1)
-    #expect(page.lines.map(\.opened) == [false, true])
+    #expect(page.opened == [false, true])
     var earlier = words(-1, "earlier needle")
     earlier.turnID = "earlier"
     store.mergeSelectedEvents([earlier])
     c.render()
-    #expect(c.overlay == .find(query: "needle", activeIndex: 2) && page.lines.map(\.opened) == [false, true])
+    #expect(c.overlay == .find(query: "needle", activeIndex: 2) && page.opened == [false, true])
     store.mergeSelectedEvents([words(5, "thinking"), event(7, .turnLifecycle(.init()))])
     c.render()
-    #expect(c.findCount == 2 && page.lines.map(\.opened) == [false] && page.labels.contains("1 found"))
-    #expect(!transcript.hasActiveFindMatch && c.mainWindow.strip.labels.contains("0 of 2"))
+    #expect(c.findCount == 2 && page.opened == [false] && page.found == [1])
+    #expect(page.activeHit == nil && c.mainWindow.strip.labels.contains("0 of 2"))
     c.moveMatch(1)
     #expect(c.overlay == .find(query: "needle", activeIndex: 0) && c.mainWindow.strip.labels.contains("1 of 2"))
     c.dismissOverlay()
-    c.setOverlay(.find(query: "two", activeIndex: 0))
-    c.render()
+    page.showFind("two")
     #expect(c.findCount == 1)
     c.dismissOverlay()
 
     // A sole hit arrives passively. Revealing it cannot rely on scrolling to reattach the other rows.
-    c.setOverlay(.find(query: "quoted", activeIndex: 0))
-    c.render()
+    page.showFind("quoted")
     let quote = "> " + String(repeating: "long message ", count: 18) + "quoted\n\nbody"
     store.mergeSelectedEvents([event(0, .message(.with { $0.role = .user; $0.text = quote }))])
     c.render()
-    let port = try #require(page.visibleViews.compactMap { $0 as? Scroll }.first)
+    let port = page.scroll
     try #require(port.documentView?.bounds.height == port.contentSize.height && c.mainWindow.strip.labels.contains("0 of 1"))
     port.onScroll = nil
     c.moveMatch(1)
-    let hit = try #require(page.visibleViews.compactMap { $0 as? NSTextView }.first { $0.string.hasSuffix("quoted") })
-    let manager = try #require(hit.layoutManager)
-    let glyphs = manager.glyphRange(forCharacterRange: (hit.string as NSString).range(of: "quoted"), actualCharacterRange: nil)
-    let rect = manager.boundingRect(forGlyphRange: glyphs, in: try #require(hit.textContainer))
-    #expect(rect.minY >= 16)
-    #expect(hit.visibleRect.contains(rect), "quote \(hit.bounds), visible \(hit.visibleRect), match \(rect)")
-    #expect(c.mainWindow.strip.labels.contains("1 of 1") && page.labels.contains("one two") && page.lines.count == 1)
+    let rect = page.rect(try #require(page.activeRange))
+    #expect(rect.minY >= page.origin.y + 16 && page.textView.visibleRect.contains(rect))
+    #expect(c.mainWindow.strip.labels.contains("1 of 1") && page.has("one two") && page.marks.count == 1)
     c.dismissOverlay()
 
     var scope = event(8, .scopeLifecycle(.with { $0.status = .running; $0.label = "probe" }))
@@ -467,36 +683,54 @@ private struct Stack: Decodable {
     output.scopeID = "s"
     store.mergeSelectedEvents([scope, output])
     c.render()
-    let card = try #require(page.visibleViews.compactMap { $0 as? Press }.first { $0.labels.contains("probe") })
-    card.run(card)
-    #expect(c.inspectedScope?.id == "s" && c.mainWindow.dock.view.isHidden && page.labels.contains("private scope"))
+    let card = try #require(page.item(.band(.scope, scope.seq)))
+    guard case .scope("s", "probe", .running) = card.fragment.band else { Issue.record(); return }
+    try page.click(card)
+    #expect(c.inspectedScope?.id == "s" && c.mainWindow.dock.view.isHidden && page.has("private scope"))
     c.exitScope()
-    #expect(!c.mainWindow.dock.view.isHidden && !page.labels.contains("private scope"))
+    #expect(!c.mainWindow.dock.view.isHidden && !page.has("private scope"))
+    var failed = scope
+    failed.seq = base + 10
+    failed.scopeLifecycle.status = .failed
+    store.mergeSelectedEvents([failed])
+    page.textView.needsDisplay = false
+    c.render()
+    #expect(page.textView.needsDisplay)
+    guard case .scope("s", _, .failed) = page.item(card.fragment.id)?.fragment.band else { Issue.record(); return }
 
     let now = Int64(Date().timeIntervalSince1970 * 1000)
-    var next = event(10, .turnLifecycle(.with { $0.started = true }))
+    var next = event(11, .turnLifecycle(.with { $0.started = true }))
     next.turnID = "live"
-    var done = read(11, "file")
+    var done = read(12, "file")
     done.turnID = "live"
     done.tsUnixMs = now
-    var running = event(12, .toolCall(.with { $0.toolName = "bash"; $0.summary = "slow"; $0.status = .inProgress }))
+    var running = event(13, .toolCall(.with { $0.toolName = "bash"; $0.summary = "slow"; $0.status = .inProgress }))
     running.turnID = "live"
     running.itemID = "run"
     running.tsUnixMs = now
     store.mergeSelectedEvents([next, done, running])
-    c.setOverlay(.find(query: "1s", activeIndex: 0))
-    c.render()
+    page.showFind("1s")
     #expect(c.findCount == 0)
     c.dismissOverlay()
-    try click(try #require(page.lines.last))
-    let line = try #require(page.lines.last)
-    let status = try #require(page.visibleViews.first { $0.identifier?.rawValue == "status\(running.seq)" } as? NSTextField)
-    let before = status.frame.minY
-    #expect(line.opened && line.frame.height == 22 && pen.superview == nil)
-    transcript.tick(now: now + 3000)
-    #expect(status.stringValue == "3s" && line.labels.contains("slow"))
-    transcript.tick(now: now + 70000000)
-    #expect(page.lines.last === line && line.frame.height == 38 && status.frame.minY == before + 16)
+    page.textView.needsDisplay = false
+    page.tick(now: now + 3000)
+    #expect(page.textView.needsDisplay)
+    guard case .marks(_, .running("slow", "3s"), _, _, false, _) = page.marks.last?.fragment.band else { Issue.record(); return }
+    try page.click(try #require(page.marks.last))
+    func statusY() throws -> CGFloat {
+        let line = try #require(page.marks.last), row = try #require(page.item(.ledgerRow(running.seq)))
+        return page.rect(row.range).minY - page.bandRect(line).minY
+    }
+    let before = try statusY()
+    let line = try #require(page.marks.last)
+    #expect(page.opened.last == true && page.bandRect(line).height == 22 && page.penRect == nil)
+    page.tick(now: now + 3000)
+    #expect(page.text(.ledgerRow(running.seq))?.hasSuffix("3s\n\n") == true)
+    guard case .marks(_, .running("slow", "3s"), _, _, true, _) = page.marks.last?.fragment.band else { Issue.record(); return }
+    page.tick(now: now + 70000000)
+    let wrapped = try #require(page.marks.last)
+    #expect(wrapped.fragment.id == line.fragment.id && page.bandRect(wrapped).height == 38)
+    #expect(try statusY() == before + 16)
     for role: Skid_V1_MessageRole in [.thought, .assistant] {
         store.receive(.event(.with {
             $0.sessionID = id; $0.message.role = role; $0.message.partial = true
@@ -504,35 +738,113 @@ private struct Stack: Decodable {
         }))
     }
     c.render()
-    let live = try #require(page.visibleViews.compactMap { $0 as? NSTextView }.first { $0.string == "streamed answer" })
-    let top = live.convert(live.bounds, to: pen.superview).minY
-    #expect(page.labels.contains("streamed thought") && pen.frame.minY >= top && pen.frame.minY < top + 22)
-    let bottom = try #require(bracket.segments.last?.bottom)
-    #expect(bracket.frame.minY + bottom == top - 14)
+    let top = try page.lineRect(.partial(.assistant)).minY
+    let pen = try #require(page.penRect)
+    #expect(page.has("streamed thought") && pen.minY >= top && pen.minY < top + 22)
+    #expect(page.brackets.last?.bottom == top - 14)
 
-    var provisional = event(13, .message(.with { $0.role = .assistant; $0.text = "provisional" }))
+    var provisional = event(14, .message(.with { $0.role = .assistant; $0.text = "provisional" }))
     provisional.turnID = "live"
     provisional.tsUnixMs = now + 4000
     store.receive(.event(provisional))
     provisional.seq += 1
     provisional.message.text = "continued"
     store.receive(.event(provisional))
-    let answer = try #require(page.visibleViews.first { ($0 as? NSTextField)?.stringValue == "provisional" })
-    let last = try #require(page.visibleViews.first { ($0 as? NSTextView)?.string == "continued" })
-    #expect(answer.convert(answer.bounds, to: page).maxY < last.convert(last.bounds, to: page).minY)
-    let foot = try #require(bracket.segments.last?.bottom)
-    #expect(bracket.frame.minY + foot == answer.convert(answer.bounds, to: pen.superview).minY - 14)
-    #expect(page.labels.contains("streamed thought") && !page.labels.contains("streamed answer"))
+    let answer = try page.lineRect(.text(provisional.seq - 1, 0))
+    let last = try page.lineRect(.text(provisional.seq, 0))
+    #expect(page.has("provisional") && page.has("continued") && answer.maxY < last.minY)
+    #expect(page.brackets.last?.bottom == answer.minY - 14)
+    #expect(page.has("streamed thought") && !page.has("streamed answer"))
 
-    var ask = event(15, .interactionOpened(.with { $0.providerRequestID = "old"; $0.permission.summary = "check" }))
+    var ask = event(16, .interactionOpened(.with { $0.providerRequestID = "old"; $0.permission.summary = "check" }))
     ask.turnID = "live"
     store.mergeSelectedEvents([ask])
     c.render()
-    c.setOverlay(.find(query: "expired", activeIndex: 0))
-    c.render()
-    #expect(c.findCount == 1 && page.lines.last?.opened == true && page.labels.contains("expired"))
+    page.showFind("expired")
+    #expect(c.findCount == 1 && page.opened.last == true && page.text(.ledgerRow(ask.seq))?.contains("expired") == true)
     c.dismissOverlay()
-    #expect(page.lines.last?.opened == false && !page.labels.contains("expired"))
+    #expect(page.opened.last == false && page.item(.ledgerRow(ask.seq)) == nil)
+
+    // Settle a tall thought without moving the origin. The pen and bracket belong to
+    // the pre-settlement document, and the surviving queued prompt changes standing.
+    c.selectSession(nil)
+    c.selectSession(id)
+    let thought = words(2, "~~~swift\n" + String(repeating: "let x = 1\n", count: 46) + "~~~")
+    var queued = event(3, .message(.with { $0.role = .user; $0.text = "queued prompt" }))
+    queued.turnID = "next"
+    store.mergeSelectedEvents([event(1, .turnLifecycle(.with { $0.started = true })), thought, queued])
+    c.render()
+    let text = page.textView, oldOrigin = page.origin
+    let pending = try #require(page.item(.text(queued.seq, 0)))
+    let code = try #require(page.item(.text(thought.seq, 0)))
+    let font = try #require(page.storage.attribute(.font, at: code.range.location, effectiveRange: nil) as? NSFont)
+    #expect(font.isFixedPitch && (font.fontDescriptor.symbolicTraits.contains(.italic) || CTFontGetMatrix(font).c != 0))
+    try #require(pending.fragment.box == .user(.waiting) && page.penRect != nil)
+    #expect(page.storage.attribute(.foregroundColor, at: pending.range.location, effectiveRange: nil) as? NSColor == text.t.mid)
+    let bracket = try #require(page.brackets.last)
+    try #require(!bracket.settled)
+    let tick = NSRect(x: oldOrigin.x + 2, y: bracket.bottom - 5, width: 3, height: 1)
+    let liveTick = page.pixels(tick)
+    func header(_ f: EmittedFragment) -> Data {
+        let r = NSRect(x: page.origin.x + 120, y: page.rect(f.range).minY - 20, width: 160, height: 16)
+        return page.pixels(r)
+    }
+    let waiting = header(pending)
+    text.needsDisplay = false
+    store.mergeSelectedEvents([event(4, .turnLifecycle(.with { $0.took = ["next"] }))])
+    c.render()
+    let taken = try #require(page.item(pending.fragment.id))
+    #expect(page.origin == oldOrigin && text.needsDisplay && page.penRect == nil)
+    #expect(page.brackets.last?.settled == true && page.pixels(tick) != liveTick)
+    #expect(taken.fragment.box == .user(.taken) && header(taken) != waiting)
+    #expect(page.storage.attribute(.foregroundColor, at: taken.range.location, effectiveRange: nil) as? NSColor == text.t.ink)
+
+    // The clock offset becomes a wrapped filename when two reads coalesce.
+    c.selectSession(nil)
+    c.selectSession(id)
+    let longName = String(repeating: "x", count: 120)
+    var file = read(3, "d/" + longName)
+    file.tsUnixMs = 2000
+    store.mergeSelectedEvents([event(1, .turnLifecycle(.with { $0.started = true })),
+                               words(2, String(repeating: "before\n\n", count: 36)), file,
+                               words(5, String(repeating: "after\n\n", count: 36))])
+    c.render()
+    try page.click(try #require(page.marks.first))
+    page.showFind("0:01")
+    let clock = try #require(page.activeRange), oldY = page.scrollY
+    let clockY = page.rect(clock).minY
+    try #require(oldY > 0 && page.scroll.documentVisibleRect.contains(page.rect(clock)))
+    store.mergeSelectedEvents([read(4, "d/" + String(repeating: "z", count: 120))])
+    c.render()
+    #expect(page.activeHit == nil && page.text(.ledgerRow(file.seq))?.hasSuffix("0:03\n") == true)
+    #expect(page.rect(clock).minY > clockY && page.scrollY == oldY)
+    c.dismissOverlay()
+
+    // Backfilling A's permission changes the disclosure key, but B's match stays visible.
+    c.selectSession(nil)
+    c.selectSession(id)
+    var a = read(4, "a/file"), b = read(5, "b/needle")
+    a.itemID = "A"
+    b.itemID = "B"
+    store.mergeSelectedEvents([event(1, .turnLifecycle(.with { $0.started = true })),
+                               words(2, String(repeating: "before\n\n", count: 36)), a, b,
+                               words(6, String(repeating: "after\n\n", count: 36))])
+    c.render()
+    page.showFind("needle")
+    let hit = try #require(page.activeHit), priorRect = page.rect(try #require(page.activeRange))
+    try #require(hit.fragment == .ledgerRow(b.seq) && hit.tempLedgerID == a.seq && page.scroll.documentVisibleRect.contains(priorRect))
+    let offset = priorRect.minY - page.scrollY
+    let permission = event(3, .interactionOpened(.with {
+        $0.providerRequestID = "p"
+        $0.permission.toolCallID = "A"
+        $0.permission.summary = String(repeating: "wrap ", count: 64)
+    }))
+    store.mergeSelectedEvents([permission])
+    c.render()
+    let kept = try #require(page.activeHit), after = page.rect(try #require(page.activeRange))
+    #expect(kept.fragment == hit.fragment && kept.range == hit.range && kept.tempLedgerID == permission.seq)
+    #expect(after.minY > priorRect.minY && after.minY - page.scrollY == offset)
+    c.dismissOverlay()
 
     // A call still running in the first beat must leave the second beat's strip pen alone.
     c.selectSession(nil)
@@ -544,9 +856,344 @@ private struct Stack: Decodable {
     readY.tsUnixMs = now
     store.mergeSelectedEvents([event(1, .turnLifecycle(.with { $0.started = true })), bash, words(3, "thinking"), readY])
     c.render()
-    try #require(page.lines.count == 2 && store.selectedPartials.isEmpty)
-    let second = page.lines[1]
-    let origin = try #require(second.strip.penOrigin)
-    let parent = try #require(pen.superview)
-    #expect(pen.frame.origin == second.convert(CGPoint(x: origin.x, y: origin.y + 3), to: parent))
+    try #require(page.marks.count == 2 && store.selectedPartials.isEmpty)
+    let second = page.marks[1]
+    guard case .marks(let strip, _, _, _, _, _) = second.fragment.band else { Issue.record(); return }
+    let origin = try #require(strip.penOrigin), band = page.bandRect(second)
+    #expect(page.penRect?.origin == CGPoint(x: band.minX + origin.x, y: band.minY + origin.y + 3))
+}
+
+@MainActor private func documentCommands(_ c: AppController, _ store: SkidStore, _ id: String) throws {
+    let window = c.mainWindow, page = window.transcript, view = page.textView, board = NSPasteboard.general
+    let menu = MainMenu(c), edit = try #require(menu.item(withTitle: "Edit")?.submenu)
+    func invoke(_ name: String) throws {
+        let command = try #require(edit.item(withTitle: name))
+        try #require(c.validateMenuItem(command))
+        edit.performActionForItem(at: edit.index(of: command))
+    }
+    func event(_ n: Seq, _ payload: Skid_V1_SessionEvent.OneOf_Payload) -> Skid_V1_SessionEvent {
+        .with { $0.seq = n; $0.sessionID = id; $0.turnID = String(n / 10); $0.tsUnixMs = n * 1000; $0.payload = payload }
+    }
+    func say(_ n: Seq, _ text: String) -> Skid_V1_SessionEvent {
+        event(n, .message(.with { $0.role = .assistant; $0.text = text }))
+    }
+    let start = Skid_V1_SessionEvent.OneOf_Payload.turnLifecycle(.with { $0.started = true })
+    let end = Skid_V1_SessionEvent.OneOf_Payload.turnLifecycle(.init())
+    let code = "    x\u{FFFC} " + String(repeating: "wrapped ", count: 24)
+    let prose = "# heading\n\n- [link](https://example.org/path) [x](https://example.org/x) plain\n\n~~~swift\n\(code)\n~~~\n\n| **a** | b |\n| --- | --- |\n| *1* | 2 |"
+    let answer = "**answer**\n\n~~~\nend\n~~~"
+    let events = [event(10, start), say(11, prose), event(12, .toolCall(.with {
+        $0.status = .completed; $0.toolName = "read"; $0.summary = "d/file"
+    })), say(13, answer), event(14, end)]
+    c.selectSession(id)
+    defer { c.selectSession(nil) }
+    store.mergeSelectedEvents(Array(events.prefix(3)))
+    var delta = say(0, "answer")
+    delta.message.partial = true
+    store.receive(.event(delta))
+    c.render()
+    let partial = try #require(page.item(.partial(.assistant)))
+    view.setSelectedRange(NSRange(location: partial.range.location, length: 6))
+    let oldSize = view.frame.size, oldOrigin = view.textContainerOrigin
+    let title = NSRange(location: try #require(page.item(.text(11, 0))).range.location, length: 7)
+    let titleInk = page.pixels(page.rect(title))
+    try #require(titleInk.contains { $0 != 0 })
+    view.needsDisplay = false
+    store.receive(.event(events[3]))
+    let shifted = page.rect(title)
+    #expect(view.needsDisplay && view.frame.size == oldSize && view.textContainerOrigin.y < oldOrigin.y)
+    #expect(view.characterIndexForInsertion(at: NSPoint(x: shifted.minX + 1, y: shifted.midY)) == title.location)
+    #expect(page.pixels(shifted) == titleInk)
+    #expect(page.selectedPlainText() == "answer")
+    let live = try page.lineRect(.text(13, 0))
+    store.mergeSelectedEvents([events[4]])
+    c.render()
+    #expect(try page.lineRect(.text(13, 0)).size == live.size)
+    #expect(page.selectedPlainText() == "answer")
+    try #require(window.makeFirstResponder(view))
+    try #require(view.subviews.isEmpty && view.isSelectable && !view.isEditable && !view.isRichText)
+    let heading = try #require(page.item(.text(11, 0)))
+    view.setSelectedRange(heading.range)
+    try page.click(try #require(page.marks.first))
+    #expect(page.selectedPlainText() == "heading")
+    let observer = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification, object: page.storage, queue: nil) { _ in
+        Issue.record("highlighting edited storage")
+    }
+    page.showFind("heading")
+    let hit = try #require(page.activeRange)
+    #expect(page.layoutManager.temporaryAttribute(.backgroundColor, atCharacterIndex: hit.location, effectiveRange: nil) != nil)
+    #expect(page.selectedPlainText() == "heading")
+    c.dismissOverlay()
+    NotificationCenter.default.removeObserver(observer)
+    let original = NSApp.appearance, oldInk = view.t.ink
+    NSApp.appearance = NSAppearance(named: NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .aqua : .darkAqua)
+    c.render()
+    #expect(view.t.ink != oldInk && page.selectedPlainText() == "heading")
+    #expect(page.storage.attribute(.foregroundColor, at: heading.range.location, effectiveRange: nil) as? NSColor == view.t.ink)
+    NSApp.appearance = original
+    c.render()
+    let cells = try #require(page.fragments.first { !$0.fragment.tableCells.isEmpty })
+    for (i, size) in [(0, 12), (2, 13)] {
+        let offset = cells.range.location + cells.fragment.tableCells[i].range.location
+        #expect((page.storage.attribute(.font, at: offset, effectiveRange: nil) as? NSFont)?.pointSize == CGFloat(size))
+    }
+    let block = try #require(page.fragments.first { $0.fragment.isCode })
+    #expect(page.rect(block.range).height > 20)
+    func context(_ word: String) throws -> NSMenu {
+        let r = page.rect((view.string as NSString).range(of: word))
+        return try #require(view.menu(for: page.mouse(NSPoint(x: r.midX, y: r.midY), .rightMouseDown)))
+    }
+    let codeMenu = try context("wrapped")
+    #expect(codeMenu.items.map(\.title) == ["Copy", "Quote in Reply", "Copy Code Block"])
+    codeMenu.performActionForItem(at: try #require(codeMenu.items.indices.last))
+    #expect(board.string(forType: .string) == code)
+    let links = try context("link")
+    try #require(links.items.map(\.title).contains("Copy Link"))
+    links.performActionForItem(at: links.indexOfItem(withTitle: "Copy Link"))
+    #expect(board.string(forType: .string) == "https://example.org/path")
+    let x = page.rect(NSRange(location: (view.string as NSString).range(of: "x plain").location, length: 1))
+    let trailing = try page.mouse(NSPoint(x: x.maxX - x.width / 4, y: x.midY), .rightMouseDown)
+    let glyphMenu = try #require(view.menu(for: trailing))
+    try #require(glyphMenu.item(withTitle: "Copy Link") != nil)
+    glyphMenu.performActionForItem(at: glyphMenu.indexOfItem(withTitle: "Copy Link"))
+    #expect(board.string(forType: .string) == "https://example.org/x")
+    let outside = try page.mouse(NSPoint(x: x.maxX + 2, y: x.midY), .rightMouseDown)
+    #expect(view.menu(for: outside)?.item(withTitle: "Copy Link") == nil)
+    try #require(window.makeFirstResponder(view))
+    view.selectAll(nil)
+    #expect(view.selectedRange() == NSRange(location: 0, length: page.storage.length))
+    let expected = "heading\n– link x plain\n\(code)\na\tb\n1\t2\nread\td/file\t\t0:02\nanswer\nend"
+    func copy() { _ = NSApp.sendAction(#selector(NSText.copy(_:)), to: window.firstResponder, from: edit.item(withTitle: "Copy")) }
+    measure("copy", window, copy)
+    #expect(board.string(forType: .string) == expected && view.writablePasteboardTypes == [.string])
+    #expect(board.data(forType: .rtf) == nil && board.data(forType: .html) == nil)
+    view.setSelectedRange(try #require(page.marks.first).range)
+    let change = board.changeCount
+    copy()
+    #expect(view.writablePasteboardTypes.isEmpty && board.changeCount == change)
+    #expect(!view.writeSelection(to: board, type: .string) && !view.writeSelection(to: board, types: [.string]))
+    #expect(board.changeCount == change)
+
+    func footer(_ turn: Seq) throws -> NSEvent {
+        let f = try #require(page.item(.band(.footer, turn)))
+        let p = page.storage.attribute(.paragraphStyle, at: f.range.location, effectiveRange: nil) as? NSParagraphStyle
+        #expect((p?.paragraphSpacingBefore ?? 0) > 0)
+        let r = page.bandRect(f)
+        view.scrollToVisible(r)
+        return try page.mouse(NSPoint(x: r.maxX - 18, y: r.maxY - 2))
+    }
+    view.setSelectedRange(heading.range)
+    c.focusComposer()
+    let click = try footer(10)
+    try #require(window.root.hitTest(click.locationInWindow) === view)
+    window.sendEvent(click)
+    #expect(board.string(forType: .string) == answer && c.statusNotice == .info("copied"))
+    #expect(window.firstResponder === window.dock.editor && page.selectedPlainText() == "heading")
+    #expect(window.dock.view.labels.contains("copied"))
+    store.mergeSelectedEvents([event(20, start), say(21, "last **turn**"), event(22, end)])
+    c.render()
+    try #require(window.makeFirstResponder(view))
+    view.setSelectedRange(heading.range)
+    try invoke("Copy Turn")
+    #expect(board.string(forType: .string) == prose + "\n\n" + answer && c.statusNotice == .info("copied turn"))
+    c.run(.find)
+    try invoke("Copy Turn")
+    #expect(board.string(forType: .string) == "last **turn**")
+    try #require(window.makeFirstResponder(view))
+    view.setSelectedRange(heading.range)
+    try invoke("Copy Turn")
+    #expect(board.string(forType: .string) == prose + "\n\n" + answer)
+    c.activeBuffer.edit(text: "draft")
+    try invoke("Quote Selection")
+    #expect(c.overlay == .none && c.activeBuffer.text == "draft\n> heading\n\n")
+    #expect(window.firstResponder === window.dock.editor && window.dock.editor.caretAtEnd)
+    c.activeBuffer.edit(text: "")
+
+    let composer = window.dock.editor
+    store.mergeSelectedEvents([event(23, .message(.with { $0.role = .user; $0.text = "recalled" }))])
+    c.render()
+    composer.doCommand(by: #selector(NSResponder.moveUp(_:)))
+    try #require(c.activeBuffer.text == "recalled" && c.sessionDrafts[id]?.recallCursor != nil)
+    view.setSelectedRange(heading.range)
+    try invoke("Quote Selection")
+    let quoted = "recalled\n> heading\n\n"
+    try #require(c.activeBuffer.text == quoted && composer.caretAtEnd)
+    composer.doCommand(by: #selector(NSResponder.moveDown(_:)))
+    #expect(c.activeBuffer.text == quoted && composer.string == quoted && c.sessionDrafts[id]?.recallCursor == nil)
+    c.activeBuffer.edit(text: "")
+
+    // Put an actual live pill over a settled footer by scrolling that turn to the bottom edge.
+    store.mergeSelectedEvents([say(1, String(repeating: "earlier\n\n", count: 28))])
+    store.mergeSelectedEvents([event(30, start), say(31, String(repeating: "later\n\n", count: 28))])
+    c.render()
+    let covered = try #require(page.item(.band(.footer, 10)))
+    let r = page.bandRect(covered)
+    view.scroll(NSPoint(x: 0, y: r.maxY - page.scroll.contentSize.height))
+    try #require(!page.pill.isHidden && page.pill.attributedTitle.string.contains("later"))
+    let clickOverPill = try page.mouse(NSPoint(x: r.maxX - 18, y: r.midY))
+    try #require(window.root.hitTest(clickOverPill.locationInWindow) === page.pill)
+    let oldChange = board.changeCount
+    window.sendEvent(clickOverPill)
+    #expect(board.changeCount == oldChange)
+
+    var scoped = events
+    for i in scoped.indices { scoped[i].scopeID = "scope"; scoped[i].seq += 100 }
+    store.mergeSelectedEvents(scoped)
+    c.inspectScope("scope")
+    #expect(view.selectedRange().length == 0)
+    window.sendEvent(try footer(110))
+    #expect(c.statusNotice == .info("copied") && window.strip.labels.contains("copied"))
+    let size = window.root.bounds.size
+    window.setContentSize(.init(width: 640, height: 720))
+    c.narrowPane = .right
+    var session = try #require(store.selectedSession)
+    var permission = event(121, .interactionOpened(.with { $0.providerRequestID = "q"; $0.permission.summary = "waiting" }))
+    permission.scopeID = "scope"
+    permission.tsUnixMs = Int64(Date().timeIntervalSince1970 * 1000) - 25_000
+    session.pendingInteractions = [permission.interactionOpened]
+    store.mergeSelectedEvents([permission])
+    store.receive(.sessionUpsert(session))
+    try page.click(try #require(page.marks.last))
+    try #require(page.text(.ledgerRow(121))?.contains("allow?") == true)
+    c.run(.find)
+    try #require(c.waitingCount > 0 && c.layout.R == 272)
+    let field = try #require(c.fields[.title]), editor = try #require(field.currentEditor())
+    window.sendEvent(try footer(110))
+    #expect(window.strip.labels.contains("copied") && window.firstResponder === editor && field.frame.width >= 60)
+    try invoke("Copy Turn")
+    #expect(window.strip.labels.contains("copied turn") && window.firstResponder === editor)
+    #expect(window.strip.visibleViews.allSatisfy { $0.frame.width >= 0 && $0.frame.maxX <= 640 })
+    #expect(!c.canRunCommand(.quoteSelection))
+    func permissionMark() throws -> CGFloat {
+        guard case .ledger(let mark, _, _, _) = page.item(.ledgerRow(121))?.fragment.margin else { Issue.record(); return 0 }
+        return mark.rect.width
+    }
+    page.tick(now: permission.tsUnixMs)
+    let narrow = try permissionMark(), row = try #require(page.item(.ledgerRow(121)))
+    let margin = NSRect(x: page.origin.x + 14, y: page.rect(row.range).minY, width: 40, height: 16)
+    let startInk = page.pixels(margin)
+    let edits = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification, object: page.storage, queue: nil) { _ in
+        Issue.record("growing permission mark edited storage during find")
+    }
+    view.needsDisplay = false
+    page.showFind("heading")
+    NotificationCenter.default.removeObserver(edits)
+    #expect(try permissionMark() > narrow && view.needsDisplay)
+    #expect(page.pixels(margin) != startInk)
+    session.pendingInteractions = []
+    store.receive(.sessionUpsert(session))
+    c.dismissOverlay()
+    c.exitScope()
+    #expect(c.statusNotice == nil && view.selectedRange().length == 0)
+    window.setContentSize(size)
+    session.pendingInteractions = [.with {
+        $0.providerRequestID = "question"
+        $0.question.items = [.with { $0.id = "item"; $0.prompt = "choose"; $0.options = [.with { $0.label = "one" }] }]
+    }]
+    store.receive(.sessionUpsert(session))
+    try #require(window.makeFirstResponder(page.textView))
+    c.focus = .question(itemIndex: 0, optionIndex: 0)
+    c.render()
+    try #require(window.firstResponder === page.textView)
+    let paragraph = try #require(page.fragments.first { $0.fragment.band == nil })
+    let spot = page.rect(NSRange(location: paragraph.range.location, length: 1))
+    let point = NSPoint(x: spot.midX, y: spot.midY)
+    NSApp.postEvent(try page.mouse(point, .leftMouseUp), atStart: true)
+    page.textView.mouseDown(with: try page.mouse(point))
+    #expect(c.focus == nil && window.firstResponder === page.textView)
+    session.pendingInteractions = []
+    store.receive(.sessionUpsert(session))
+}
+
+@MainActor private func liveLedger(_ c: AppController, _ store: SkidStore, _ id: String) throws {
+    let window = c.mainWindow, page = window.transcript, view = page.textView, original = window.root.bounds.size
+    let now = Int64(Date().timeIntervalSince1970 * 1000)
+    c.selectSession(id)
+    let initial = try #require(store.selectedSession)
+    defer {
+        store.receive(.sessionUpsert(initial))
+        c.selectSession(nil)
+        window.setContentSize(original)
+    }
+    func event(_ n: Seq, _ payload: Skid_V1_SessionEvent.OneOf_Payload) -> Skid_V1_SessionEvent {
+        .with { $0.seq = n; $0.turnID = "live"; $0.sessionID = id; $0.tsUnixMs = now; $0.payload = payload }
+    }
+    let start = event(1, .turnLifecycle(.with { $0.started = true }))
+    let narration = event(2, .message(.with {
+        $0.role = .assistant; $0.text = String(repeating: "paragraph\n\n", count: 36) + "anchor"
+    }))
+    var short = event(3, .toolCall(.with { $0.toolName = "read"; $0.summary = "file"; $0.status = .completed }))
+    short.itemID = "file"
+    var run = event(4, .toolCall(.with {
+        $0.toolName = "bash"; $0.summary = String(repeating: "long ", count: 15); $0.status = .inProgress
+    }))
+    run.itemID = "run"
+    store.mergeSelectedEvents([start, narration, short, run])
+    c.render()
+    page.showFind("anchor")
+    page.jumpToTail()
+    try #require(page.isNearBottom)
+    let hit = try #require(page.activeRange)
+    let y = page.rect(hit).minY - page.scrollY, height = view.bounds.height
+    page.tick(now: now + 70_000_000)
+    #expect(view.bounds.height > height && page.rect(hit).minY - page.scrollY == y)
+    c.dismissOverlay()
+    window.setContentSize(.init(width: 640, height: 600))
+    c.narrowPane = .right
+    c.render()
+    page.jumpToTail()
+    try page.click(try #require(page.marks.first))
+    page.tick(now: now + 5000)
+    let row = try #require(page.item(.ledgerRow(4)))
+    func cell(_ i: Int) -> NSRange {
+        let span = row.fragment.tableCells[i].range
+        return NSRange(location: row.range.location + span.location, length: span.length)
+    }
+    let object = page.rect(cell(1)), clock = page.rect(cell(3))
+    #expect(page.width == 324 && object.height > clock.height)
+    #expect(object.maxY + 3 <= view.bounds.maxY - 12 && object.maxY <= page.scroll.documentVisibleRect.maxY)
+    #expect(clock.maxX <= page.origin.x + page.width && page.rect(cell(0)).minX >= page.origin.x + 54)
+    #expect(page.text(.ledgerRow(4))?.hasSuffix("5s\n\n") == true)
+    view.setSelectedRange(NSRange(location: cell(2).location, length: 2))
+    func table(_ offset: Int) throws -> NSTextTable {
+        let p = try #require(page.storage.attribute(.paragraphStyle, at: offset, effectiveRange: nil) as? NSParagraphStyle)
+        return try #require(p.textBlocks.first as? NSTextTableBlock).table
+    }
+    let shared = try table(cell(0).location)
+    #expect(try table(page.item(.ledgerRow(3))!.range.location) === shared)
+    var finished = run
+    finished.seq = 5
+    finished.tsUnixMs += 5000
+    finished.toolCall.status = .completed
+    store.receive(.event(finished))
+    #expect(page.text(.ledgerRow(4))?.hasSuffix("5s\n0:05\n") == true && page.selectedPlainText() == "5s")
+    #expect(try table(cell(3).location) === shared)
+    let clockStyle = page.storage.attribute(.paragraphStyle, at: cell(3).location, effectiveRange: nil) as? NSParagraphStyle
+    #expect((clockStyle?.textBlocks.first as? NSTextTableBlock)?.startingColumn == 3)
+
+    var session = initial
+    let ask = event(6, .interactionOpened(.with { $0.providerRequestID = "p"; $0.permission.summary = "permit" }))
+    session.pendingInteractions = [ask.interactionOpened]
+    store.receive(.sessionUpsert(session))
+    var ticking = run
+    ticking.seq = 7
+    ticking.itemID = "ticking"
+    ticking.toolCall.summary = "live"
+    let note = event(8, .message(.with { $0.role = .assistant; $0.text = "next" }))
+    var sibling = ticking
+    sibling.seq = 9
+    sibling.itemID = "sibling"
+    sibling.toolCall.summary = "sibling"
+    let close = event(10, .message(.with { $0.role = .assistant; $0.text = "closing beat" }))
+    store.mergeSelectedEvents([ask, ticking, note, sibling, close])
+    c.render()
+    func pendingWidth() throws -> CGFloat {
+        guard case .ledger(let mark, _, _, _) = page.item(.ledgerRow(6))?.fragment.margin else { Issue.record(); return 0 }
+        return mark.rect.width
+    }
+    let before = try pendingWidth()
+    page.tick(now: now + 25_000)
+    #expect(try pendingWidth() > before)
+    #expect(page.text(.ledgerRow(7))?.hasSuffix("25s\n\n") == true)
+    guard case .marks(_, .running("sibling", "25s"), _, _, false, _) = page.marks.last?.fragment.band else { Issue.record(); return }
 }

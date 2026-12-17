@@ -36,7 +36,7 @@ extension AppController {
         guard let store, activeBuffer.delivery != .sending, selectedSession?.canCompose != false else { return }
         let id = store.selectedSessionID, token = UUID()
         guard activeBuffer.enqueueAttachment(id: token, named: name) else {
-            statusNotice = "at most \(AttachmentLimits.files) attachments per message."
+            statusNotice = .error("at most \(AttachmentLimits.files) attachments per message.")
             return
         }
         // Each read takes its budget after the preceding chip has settled.
@@ -46,7 +46,7 @@ extension AppController {
             let result = await readAttachment(read, budget: budget)
             guard self[buffer: id].attachments.contains(where: { $0.id == token }) else { return }
             _ = self[buffer: id].finishAttachment(id: token, upload: try? result.get())
-            if store.selectedSessionID == id, case .failure(let error) = result { statusNotice = error.localizedDescription }
+            if store.selectedSessionID == id, case .failure(let error) = result { statusNotice = .error(error.localizedDescription) }
             render()
         }
         render()
@@ -418,7 +418,8 @@ private extension Panel {
             bar.label("close?  " + warning, 14, 0, w - 198, 16, 12, 550, t.paper).toolTip = warning
             bar.label("· ⌘⇧. again closes · esc keeps", w - 184, 0, 170, 16, 12, 400, t.paperMid, align: .right)
         } else if frame.dragging { line.label("drop to attach", 14, 0, w - 28, 16, 12, 400, t.mid) }
-        else if let notice = model.statusNotice { line.failure(notice, y: 0, width: w) }
+        else if case .error(let msg) = model.statusNotice { line.failure(msg, y: 0, width: w) }
+        else if case .info(let msg) = model.statusNotice { line.label(msg, 14, 0, w - 28, 16, 12, 400, t.mid) }
         else if let store = model.store {
             switch model.activeBuffer.delivery {
             case .sending: break

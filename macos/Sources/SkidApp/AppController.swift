@@ -4,9 +4,14 @@ import SkidCore
 enum OverlayMode: Equatable {
     case none
     case finder(query: String, highlightedID: String?)
-    case find(query: String, activeIndex: Int)
+    case find(query: String, activeIndex: Int?)
     case rename(text: String, original: String)
     case armedClose(includeChildren: Bool)
+}
+
+enum StatusNotice: Equatable {
+    case error(String), info(String)
+    var text: String { switch self { case .error(let s), .info(let s): s } }
 }
 
 enum NarrowPane { case auto, none, left, right }
@@ -55,16 +60,18 @@ struct SessionComposer {
     let terminalAppURL = terminalURL()
     private(set) var isMainWindowKey = false
     var focus: FocusTarget?
-    var statusNotice: String? {
+    var statusNotice: StatusNotice? {
         didSet {
             guard statusNotice != oldValue else { return }
-            if store != nil { mainWindow.dock.status() } else { mainWindow.connect.render(self, layout) }
+            if store == nil { mainWindow.connect.render(self, layout) }
+            else if inspectedScope != nil { mainWindow.strip.render(self, layout) }
+            else { mainWindow.dock.status() }
         }
     }
     private(set) var overlay = OverlayMode.none
     private(set) var sessionList = buildSessionList(sessions: [:]) { didSet { mainWindow.sessions.reload() } }
     private(set) var activeDiff = ActiveDiffState()
-    private(set) var inspectedScope: (id: String, rootScrollY: CGFloat)?
+    private(set) var inspectedScope: (id: String, rootScrollY: CGFloat, revision: Int, active: RawUTF8, feed: TurnFeed)?
     private(set) var returnOrigin: ReturnOrigin?
     private var pendingStartedID: String?
     var leftWanted = true, rightWanted = true, narrowPane = NarrowPane.auto, draftManifestForced = false
@@ -136,7 +143,7 @@ struct SessionComposer {
         await store.run()
         if !Task.isCancelled, case .reconnecting(let reason) = store.connection {
             disconnect()
-            statusNotice = reason
+            statusNotice = .error(reason)
         }
     }
 
@@ -157,7 +164,6 @@ struct SessionComposer {
         interactions = [:]
         returnOrigin = nil
         sessionList = buildSessionList(sessions: [:])
-        mainWindow.transcript.reset()
         mainWindow.dock.stopClock()
         mainWindow.sessions.stopTimer()
         statusNotice = nil
@@ -179,7 +185,14 @@ struct SessionComposer {
         }
     }
 
-    func render(restoringRootY: CGFloat? = nil) {
+    func render(restoringRootY: CGFloat? = nil, revealFind: Bool = false) {
+        if let scope = inspectedScope, let store {
+            let active = RawUTF8(selectedSession?.activeTurnID ?? "")
+            if scope.revision != store.selectedEventsRevision || scope.active != active {
+                inspectedScope = (scope.id, scope.rootScrollY, store.selectedEventsRevision, active,
+                                  fold(events: store.selectedEvents, activeTurnID: active.raw, scopeID: scope.id, reusing: scope.feed))
+            }
+        }
         let wasVisible = isTranscriptVisible
         isTranscriptVisible = isMainWindowKey && !showDiff
         guard !rendering else { return }
@@ -189,7 +202,7 @@ struct SessionComposer {
             mainWindow.transcript.becameVisible(store)
         }
         normalizeFocus()
-        mainWindow.render(restoringRootY: restoringRootY)
+        mainWindow.render(restoringRootY: restoringRootY, revealFind: revealFind)
     }
 
     private var eligibility: MarkReadKey? {
@@ -301,7 +314,10 @@ struct SessionComposer {
     func inspectScope(_ id: String) {
         commitRename()
         setOverlay(.none)
-        inspectedScope = (id, inspectedScope?.rootScrollY ?? mainWindow.transcript.scrollY)
+        let active = RawUTF8(selectedSession?.activeTurnID ?? ""), store = store!
+        mainWindow.transcript.clearSelection()
+        inspectedScope = (id, inspectedScope?.rootScrollY ?? mainWindow.transcript.scrollY, store.selectedEventsRevision, active,
+                          fold(events: store.selectedEvents, activeTurnID: active.raw, scopeID: id))
         if showDiff { exitDiff() }
         else { focusComposer(); render() }
         mainWindow.transcript.jumpToTail()
@@ -310,11 +326,14 @@ struct SessionComposer {
     func exitScope() {
         guard let scope = inspectedScope else { return }
         inspectedScope = nil
-        render(restoringRootY: scope.rootScrollY)
+        mainWindow.transcript.clearSelection()
+        statusNotice = nil
+        render(restoringRootY: mainWindow.transcript.pendingPlacement ? nil : scope.rootScrollY)
         focusComposer()
     }
 
     private func endVisit() {
+        mainWindow.transcript.reset()
         inspectedScope = nil
         discardMarkedText()
         mainWindow.dock.editor.undoManager?.removeAllActions()
@@ -555,7 +574,7 @@ extension AppController {
 
     func beginRename() {
         guard overlay == .none, !showDiff else { return }
-        guard let s = selectedSession, s.isOpen else { statusNotice = "ended sessions cannot be renamed"; return }
+        guard let s = selectedSession, s.isOpen else { statusNotice = .error("ended sessions cannot be renamed"); return }
         setOverlay(.rename(text: s.title, original: s.title))
         focus = .title
         render()
@@ -606,7 +625,7 @@ extension AppController {
                    store.sessions[id]?.incarnation == s.incarnation, isMainWindowKey, overlay == .none, inspectedScope == nil {
                     setOverlay(.armedClose(includeChildren: true))
                     render()
-                } else { statusNotice = error.localizedDescription }
+                } else { statusNotice = .error(error.localizedDescription) }
             }
         }
     }

@@ -80,14 +80,14 @@ extension AppController {
                 _ = try await NSWorkspace.shared.open([target], withApplicationAt: app, configuration: .init())
             } catch {
                 if removeOnFailure { try? FileManager.default.removeItem(at: target) }
-                statusNotice = error.localizedDescription
+                statusNotice = .error(error.localizedDescription)
             }
         }
     }
 
     private func openDirectory(_ dir: String, in app: URL) {
         guard isDirectory(dir) else {
-            statusNotice = "expected an existing absolute directory at \(dir)."
+            statusNotice = .error("expected an existing absolute directory at \(dir).")
             return
         }
         open(URL(fileURLWithPath: dir), in: app)
@@ -96,20 +96,20 @@ extension AppController {
     func openTerminal(_ session: Skid_V1_Session) {
         let app = terminalAppURL
         guard app.pathExtension == "app", isDirectory(app.path), let bundle = Bundle(url: app) else {
-            statusNotice = "no terminal app at \(app.path)."
+            statusNotice = .error("no terminal app at \(app.path).")
             return
         }
         if isLocal(session.hostID) { return openDirectory(session.effectiveDir, in: app) }
         let host = session.hostID, command = remoteSSHDirectory(dir: session.effectiveDir)
         guard validSSHHost(host), !command.isEmpty else {
-            statusNotice = "invalid ssh host or remote directory."
+            statusNotice = .error("invalid ssh host or remote directory.")
             return
         }
         if bundle.bundleIdentifier == "com.mitchellh.ghostty" {
             Task {
                 do {
                     try await openGhostty(app, host: host, command: command)
-                } catch { statusNotice = error.localizedDescription }
+                } catch { statusNotice = .error(error.localizedDescription) }
             }
             return
         }
@@ -121,7 +121,7 @@ extension AppController {
 
             """
         guard FileManager.default.createFile(atPath: script.path, contents: Data(body.utf8), attributes: [.posixPermissions: 0o700]) else {
-            statusNotice = "could not create \(script.path)."
+            statusNotice = .error("could not create \(script.path).")
             return
         }
         open(script, in: app, removeOnFailure: true)
@@ -131,28 +131,28 @@ extension AppController {
         let editor = editors.first { $0.bundleID == defaultEditorBundleID } ?? editors.first
         if isLocal(session.hostID) {
             guard let editor else {
-                statusNotice = "install a JetBrains IDE to open local projects."
+                statusNotice = .error("install a JetBrains IDE to open local projects.")
                 return
             }
             guard let (root, file) = change else { return openDirectory(session.effectiveDir, in: editor.appURL) }
             let target = URL(fileURLWithPath: root + "/" + file.path.raw)
             guard file.canOpenInEditor, root.hasPrefix("/"),
                   (try? target.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
-                statusNotice = "no regular file at \(target.path)."
+                statusNotice = .error("no regular file at \(target.path).")
                 return
             }
             return open(target, in: editor.appURL)
         }
         let project = change.flatMap { $0.root.isEmpty ? nil : $0.root } ?? session.effectiveDir
         guard let url = remoteJetBrainsProject(host: session.hostID, projectDir: project, productCode: editor?.productCode) else {
-            statusNotice = "invalid ssh host or project directory."
+            statusNotice = .error("invalid ssh host or project directory.")
             return
         }
         guard NSWorkspace.shared.urlForApplication(toOpen: url) != nil else {
-            statusNotice = "install JetBrains Toolbox to open remote Linux projects in JetBrains."
+            statusNotice = .error("install JetBrains Toolbox to open remote Linux projects in JetBrains.")
             return
         }
-        if !NSWorkspace.shared.open(url) { statusNotice = "could not open \(project) in JetBrains." }
+        if !NSWorkspace.shared.open(url) { statusNotice = .error("could not open \(project) in JetBrains.") }
     }
 
     func editorMenu(at view: NSView) {

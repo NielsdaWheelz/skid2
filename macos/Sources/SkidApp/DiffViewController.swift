@@ -96,7 +96,7 @@ private final class DiffLayout: NSLayoutManager {
         let hits = patch.findMatches(query: query)
         findCount = hits.count
         guard !hits.isEmpty else { return }
-        let active = index % hits.count
+        let active = (index ?? 0) % hits.count
         var offset = 0, next = 0
         func highlight(_ text: String, hunk: Int?, line: Int) {
             while next < hits.count && hits[next].hunk == hunk && hits[next].line == line {
