@@ -340,10 +340,8 @@ func (r *stdioProc) Done() <-chan struct{}          { return r.done }
 func (r *stdioProc) NextEvents() []*pb.SessionEvent { return <-r.events }
 
 func (r *stdioProc) emit(e *pb.SessionEvent) {
-	if !e.GetMessage().GetPartial() {
-		r.seq++
-		e.WorkerSeq = r.seq
-	}
+	r.seq++
+	e.WorkerSeq = r.seq
 	e.SessionId, e.Incarnation, e.TsUnixMs = r.sessionID, r.incarnation, time.Now().UnixMilli()
 	// The slot holds every event since the last read. Producers own mu, so
 	// taking its contents guarantees space to put the extended batch back.

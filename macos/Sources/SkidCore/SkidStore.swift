@@ -32,7 +32,6 @@ extension Skid_V1_SessionEvent {
         switch payload {
         case .error, .interactionOpened: true
         case .sessionExited(let exit): !isChild || !exit.ok
-        case .message(let message): !isChild && message.role == .assistant
         default: false
         }
     }
@@ -81,19 +80,25 @@ public struct MarkReadKey: Equatable, Sendable {
 
     public var unreadBelowCount: Int {
         guard let session = selectedSession, session.unread else { return 0 }
-        return feed.items.count { $0.id > session.readSeq && $0.isAttention(isChild: !session.parentID.isEmpty) }
+        return feed.items.count { $0.attentionSeq > session.readSeq && $0.isAttention(isChild: !session.parentID.isEmpty) }
     }
 
     public var unreadDividerIndex: Int? {
         guard history == .complete, let session = selectedSession, let anchor = visitUnreadAnchor else { return nil }
-        return feed.items.firstIndex { $0.id > anchor && $0.isAttention(isChild: !session.parentID.isEmpty) }
+        let child = !session.parentID.isEmpty
+        return feed.items.firstIndex {
+            $0.attentionSeq > anchor && ($0.isAttention(isChild: child) || (!child && $0.isAssistantMessage))
+        }
     }
 
     public func markReadKey(isTranscriptVisible: Bool, isNearBottom: Bool, pendingScrollToDivider: Bool) -> MarkReadKey {
         let session = selectedSession
         let readSeq = session?.readSeq ?? 0
+        // A migrated root can still be unread from pre-v4 commentary.
         let eligible = connection == .connected && history == .complete && session?.unread == true &&
-            isTranscriptVisible && isNearBottom && !pendingScrollToDivider && feed.attentionSeq > readSeq
+            isTranscriptVisible && isNearBottom && !pendingScrollToDivider &&
+            (feed.attentionSeq > readSeq || (session?.parentID.isEmpty == true &&
+                (selectedEvents.last(where: { $0.scopeID.isEmpty })?.seq ?? 0) > readSeq))
         return MarkReadKey(visitID: visitID, readSeq: readSeq, eligible: eligible)
     }
 
@@ -220,24 +225,24 @@ public struct MarkReadKey: Equatable, Sendable {
         }
         streamSeq = event.seq
         let session = sessions[event.sessionID]
-        if let session, event.seq > session.readSeq, event.isAttention(isChild: !session.parentID.isEmpty) {
-            sessions[event.sessionID]?.unread = true
-        }
-        let staleTurnEnd: Bool
-        if case .turnLifecycle(let turn) = event.payload {
+        var staleTurnEnd = false, completedTurn = false
+        if case .turnLifecycle(let turn) = event.payload, !event.turnID.isEmpty {
             staleTurnEnd = !turn.started && session.map { !$0.activeTurnID.utf8.elementsEqual(event.turnID.utf8) } == true
+            completedTurn = !turn.started && !staleTurnEnd
             if !staleTurnEnd {
                 sessions[event.sessionID]?.activeTurnID = turn.started ? event.turnID : ""
-                sessions[event.sessionID]?.activeTurnStartedAtUnixMs = turn.started && !event.turnID.isEmpty ? max(0, event.tsUnixMs) : 0
+                sessions[event.sessionID]?.activeTurnStartedAtUnixMs = turn.started ? max(0, event.tsUnixMs) : 0
             }
-        } else { staleTurnEnd = false }
+        }
+        if let session, event.seq > session.readSeq,
+           (completedTurn && session.parentID.isEmpty) || event.isAttention(isChild: !session.parentID.isEmpty) {
+            sessions[event.sessionID]?.unread = true
+        }
         if selected {
-            if !staleTurnEnd {
-                switch event.payload {
-                case .message(let message): selectedPartials.removeValue(forKey: message.role)
-                case .toolCall, .turnLifecycle, .sessionExited: selectedPartials.removeAll()
-                default: break
-                }
+            switch event.payload {
+            case .message(let message): selectedPartials.removeValue(forKey: message.role)
+            case .turnLifecycle where !event.turnID.isEmpty && !staleTurnEnd, .sessionExited: selectedPartials.removeAll()
+            default: break
             }
             _ = mergeSelectedEvents([event])
         }
@@ -245,7 +250,7 @@ public struct MarkReadKey: Equatable, Sendable {
         let kind: SkidNotice.Kind
         switch event.payload {
         case .interactionOpened(let interaction): kind = .interactionOpened(interaction)
-        case .turnLifecycle(let turn) where !turn.started && !staleTurnEnd: kind = .turnCompleted
+        case .turnLifecycle where completedTurn: kind = .turnCompleted
         case .error(let error): kind = .error(error.message)
         case .sessionExited(let exit): kind = .sessionExited(ok: exit.ok, reason: exit.reason)
         default: return
@@ -259,7 +264,7 @@ public struct MarkReadKey: Equatable, Sendable {
 
     private func validatedUnreadAnchor(_ anchor: Int64?) -> Int64? {
         if let anchor, history == .complete, let session = selectedSession,
-           !feed.items.contains(where: { $0.id > anchor && $0.isAttention(isChild: !session.parentID.isEmpty) }) { return nil }
+           !feed.items.contains(where: { $0.attentionSeq > anchor && $0.isAttention(isChild: !session.parentID.isEmpty) }) { return nil }
         return anchor
     }
 

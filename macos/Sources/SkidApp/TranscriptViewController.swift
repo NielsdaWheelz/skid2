@@ -43,7 +43,7 @@ import SkidCore
     func becameVisible(_ store: SkidStore) {
         // Arm before the synchronous callback. No new anchor means no new placement.
         let pending = pendingPlacement
-        if store.visitUnreadAnchor == nil { pendingPlacement = true }
+        if !controller.isFindOpen, store.visitUnreadAnchor == nil { pendingPlacement = true }
         store.onTranscriptBecameVisible()
         if store.visitUnreadAnchor == nil { pendingPlacement = pending }
     }
@@ -51,13 +51,15 @@ import SkidCore
     func partialsChanged() {
         guard controller.inspectedScope == nil, partialTask == nil else { return }
         partialTask = Task {
-            do { try await Task.sleep(for: .seconds(1.0 / 30)) } catch { return }
-            partialTask = nil
+            try? await Task.sleep(for: .seconds(1.0 / 30))
+            guard !Task.isCancelled else { return }
             if let store = controller.store { render(store, controller.layout) }
         }
     }
 
     func render(_ store: SkidStore, _ layout: PageShellLayout, restoringRootY: CGFloat? = nil) {
+        partialTask?.cancel()
+        partialTask = nil
         // A frame change can reflect an intermediate clip before the new rows exist.
         scroll.onScroll = nil
         if visitID != store.visitID {
@@ -67,14 +69,19 @@ import SkidCore
             pendingPlacement = true
             isNearBottom = false
         }
+        let scope = controller.inspectedScope
+        let rootPending = scope == nil && pendingPlacement
         let oldHeight = page.bounds.height, oldViewport = scroll.contentSize.height
+        let follow = controller.isTranscriptVisible && !controller.isFindOpen
+        let autoFollow = isNearBottom && follow
+        let anchors = !autoFollow && !rootPending && restoringRootY == nil && oldHeight > 0
+            ? page.anchors(in: scroll.documentVisibleRect) : []
         scroll.frame = view.bounds
         scroll.isHidden = controller.showDiff || controller.previewID != nil
-        let scope = controller.inspectedScope
         let divider = scope == nil ? store.unreadDividerIndex : nil
+        let feed: FeedProjection
         if let scope {
             let id = RawUTF8(scope.id), revision = store.selectedEventsRevision
-            let feed: FeedProjection
             if let cached = scopedFeed, cached.id == id, cached.revision == revision {
                 feed = cached.feed
             } else {
@@ -82,28 +89,30 @@ import SkidCore
                                  reusing: scopedFeed?.id == id ? scopedFeed?.feed : nil)
                 scopedFeed = (id, revision, feed)
             }
-            page.update(feed, nil, layout, nil, [:])
         } else {
             scopedFeed = nil
-            page.update(store.feed, store.selectedSession, layout, divider, store.selectedPartials)
+            feed = store.feed
         }
-        let follow = controller.isTranscriptVisible && !controller.isFindOpen
-        if let restoringRootY, !pendingPlacement {
+        let revealed = page.update(feed, scope == nil ? store.selectedSession : nil, layout, divider,
+                                   scope == nil ? store.selectedPartials : [:], anchors: anchors)
+        if revealed && rootPending {
+            pendingPlacement = false
+        } else if let restoringRootY, !rootPending {
             page.scroll(NSPoint(x: 0, y: restoringRootY))
-        } else if scope == nil && pendingPlacement && follow {
+        } else if rootPending && follow {
             if store.history == .complete {
                 if let divider {
                     page.scroll(NSPoint(x: 0, y: page.rowY(divider) - scroll.contentSize.height / 3))
-                } else { jumpToTail() }
+                } else { page.scroll(NSPoint(x: 0, y: page.bounds.maxY)) }
                 pendingPlacement = false
-            } else if store.visitUnreadAnchor == nil { jumpToTail() }
-        } else if isNearBottom && follow && (page.bounds.height > oldHeight || scroll.contentSize.height < oldViewport) {
-            jumpToTail()
+            } else if store.visitUnreadAnchor == nil { page.scroll(NSPoint(x: 0, y: page.bounds.maxY)) }
+        } else if autoFollow && (page.bounds.height != oldHeight || scroll.contentSize.height < oldViewport) {
+            page.scroll(NSPoint(x: 0, y: page.bounds.maxY))
         }
         more?.removeFromSuperview()
         more = nil
         let count = scope == nil ? store.unreadBelowCount : 0
-        if !scroll.isHidden, count > 0 {
+        if !scroll.isHidden, !controller.isFindOpen, count > 0 {
             more = view.button("↓ \(count) new   ⌘↓", layout.blockX - layout.L + layout.blockW - 112,
                                view.bounds.height - 24, 112, 24, size: 12,
                                fill: view.t.paper.blended(withFraction: view.t.tokens.tint, of: view.t.ink)) {
@@ -146,9 +155,18 @@ import SkidCore
         more?.isHidden = isNearBottom
     }
 
-    func jumpToTail() { page.scroll(NSPoint(x: 0, y: page.bounds.maxY)) }
+    func revealActiveMatch() {
+        if controller.inspectedScope == nil { pendingPlacement = false }
+        page.revealActiveMatch()
+    }
+
+    func jumpToTail() {
+        if controller.inspectedScope == nil { pendingPlacement = false }
+        page.scroll(NSPoint(x: 0, y: page.bounds.maxY))
+    }
     func jumpToPlan(_ id: Int64) {
         if let i = page.feed?.items.firstIndex(where: { $0.id == id }) {
+            if controller.inspectedScope == nil { pendingPlacement = false }
             page.scroll(NSPoint(x: 0, y: page.rowY(i) - scroll.contentSize.height / 2))
         }
     }
@@ -261,8 +279,24 @@ private extension PageBlock {
 private final class Page: Panel, NSTextViewDelegate {
     private struct Inputs: Equatable {
         let theme: AppTheme, links: Set<String>, width: CGFloat, divider: Int?
-        let pendingTools: Set<RawUTF8>, failed: Bool, wakeable: Bool, query: String, index: Int
+        let pendingTools: Set<RawUTF8>, failed: Bool, wakeable: Bool, query: String
+        var index: Int
     }
+    enum Anchor {
+        case match(String, NSRange, CGFloat, CGFloat?)
+        case row(NSUserInterfaceItemIdentifier, CGFloat)
+    }
+
+    @MainActor private struct Match {
+        let key: String, view: NSTextView, range: NSRange
+        var rect: NSRect {
+            let manager = view.layoutManager!
+            let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            return manager.boundingRect(forGlyphRange: glyphs, in: view.textContainer!)
+        }
+    }
+
+    private var activeMatch: Match?
     private let history = Panel(), tail = Panel()
     private var blocks: [Panel] = []
     private var lastWorkExpanded = false
@@ -284,7 +318,56 @@ private final class Page: Panel, NSTextViewDelegate {
     required init?(coder: NSCoder) { nil }
     func rowY(_ index: Int) -> CGFloat { history.frame.minY + blocks[index].frame.minY }
 
+    // Offscreen blocks are detached from history until displayRows runs after scrolling.
+    private var anchorRows: [(NSView, [NSView])] { [(history, blocks), (tail, tail.subviews)] }
+
+    func anchors(in viewport: NSRect) -> [Anchor] {
+        var result: [Anchor] = []
+        if controller.isFindOpen, let hit = activeMatch, hit.view.isDescendant(of: self),
+           let port = hit.view.enclosingScrollView {
+            let rect = hit.rect, inPage = convert(rect, from: hit.view)
+            if inPage.intersects(viewport) && (port === enclosingScrollView || port.documentView.map {
+                $0.convert(rect, from: hit.view).intersects(port.documentVisibleRect)
+            } == true) {
+                let x = port === enclosingScrollView ? nil : port.documentVisibleRect.minX
+                result.append(.match(hit.key, hit.range, inPage.minY - viewport.minY, x))
+            }
+        }
+        for (parent, views) in anchorRows {
+            let clip = convert(viewport, to: parent)
+            for view in views where view.frame.intersects(clip) {
+                if let id = view.identifier { result.append(.row(id, view.frame.minY - clip.minY)) }
+            }
+        }
+        return result
+    }
+
+    private func restore(_ anchors: [Anchor], in port: NSScrollView) {
+        for anchor in anchors {
+            switch anchor {
+            case let .match(key, range, offset, x):
+                guard let hit = activeMatch, hit.key == key, hit.range == range else { continue }
+                let rect = hit.rect
+                if let x, let strip = hit.view.enclosingScrollView, let body = strip.documentView {
+                    let r = body.convert(rect, from: hit.view)
+                    body.scroll(NSPoint(x: min(r.minX, max(x, r.maxX - strip.contentSize.width)), y: 0))
+                }
+                let r = convert(rect, from: hit.view)
+                scroll(NSPoint(x: 0, y: min(r.minY, max(r.minY - offset, r.maxY - port.contentSize.height))))
+                return
+            case let .row(id, offset):
+                for (parent, views) in anchorRows {
+                    if let row = views.first(where: { $0.identifier == id }) {
+                        scroll(NSPoint(x: 0, y: parent.frame.minY + row.frame.minY - offset))
+                        return
+                    }
+                }
+            }
+        }
+    }
+
     func clear() {
+        activeMatch = nil
         feed = nil
         rows.removeAll()
         inputs = nil
@@ -303,9 +386,10 @@ private final class Page: Panel, NSTextViewDelegate {
         return true
     }
 
+    @discardableResult
     func update(_ feed: FeedProjection, _ session: Skid_V1_Session?, _ l: PageShellLayout,
-                _ divider: Int? = nil, _ partials: [Skid_V1_MessageRole: String]? = nil) {
-        guard let port = enclosingScrollView, let store = controller.store else { return }
+                _ divider: Int? = nil, _ partials: [Skid_V1_MessageRole: String]? = nil, anchors: [Anchor] = []) -> Bool {
+        guard let port = enclosingScrollView, let store = controller.store else { return false }
         let query: String, index: Int
         if partials != nil, !controller.showDiff, case .find(let q, let i) = controller.overlay { (query, index) = (q, i) }
         else { (query, index) = ("", 0) }
@@ -317,13 +401,10 @@ private final class Page: Panel, NSTextViewDelegate {
                           pendingTools: pendingTools, failed: session?.phase == .failed,
                           wakeable: session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true,
                           query: query, index: index)
-        var target: (view: NSTextView, range: NSRange)?
+        let reveal = inputs?.query != query || inputs?.index != index
         if self.feed !== feed || inputs != next {
             if inputs?.theme != t || inputs?.links != next.links { rows.removeAll() }
-            let reveal = inputs?.query != query || inputs?.index != index
-            let hit = rebuild(next, feed)
-            if reveal { target = hit }
-            inputs = next
+            activeMatch = rebuild(next, feed, preserving: reveal ? nil : anchors.first)
             self.feed = feed
         }
         tail.subviews = []
@@ -343,7 +424,7 @@ private final class Page: Panel, NSTextViewDelegate {
             if visible {
                 tail.box(0, y, w, 24, t.tint)
                 tail.label("thought", 14, y, 56, 24, 13, 400, t.mid)
-                tail.label(thought, 70, y, w - 106, 24, 13, 400, t.mid)
+                tail.label(thought, 70, y, w - 106, 24, 13, 400, t.mid).identifier = .init("thought")
                 tail.box(w - 22, y + 17, 8, 2, t.good)
                 y += 24
             }
@@ -353,7 +434,9 @@ private final class Page: Panel, NSTextViewDelegate {
             live.addAttribute(.foregroundColor, value: t.ink, range: NSRange(location: 0, length: live.length))
             live.append(NSAttributedString(string: "_", attributes: [.font: TypeStyle(14, 22, 700).font, .foregroundColor: t.good]))
             y += gap
-            y += drawText(live, in: tail, x: 14, y: y, width: w - 28).frame.height
+            let text = drawText(live, in: tail, x: 14, y: y, width: w - 28)
+            text.identifier = .init("assistant")
+            y += text.frame.height
         }
         let height = max(port.contentSize.height, history.frame.height + y + 12)
         frame.size = NSSize(width: port.contentSize.width, height: height)
@@ -361,12 +444,22 @@ private final class Page: Panel, NSTextViewDelegate {
         put(history, x, bottom - history.frame.height, w, history.frame.height)
         put(tail, x, bottom, w, y)
         if partials == nil { scroll(NSPoint(x: 0, y: height)); displayRows() }
-        if let (view, range) = target, let manager = view.layoutManager, let container = view.textContainer {
-            let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            let rect = manager.boundingRect(forGlyphRange: glyphs, in: container)
-            view.scrollToVisible(rect)
-            scroll(NSPoint(x: 0, y: convert(rect, from: view).midY - port.contentSize.height / 2))
+        if reveal, revealActiveMatch() { return true }
+        restore(anchors, in: port)
+        return false
+    }
+
+    @discardableResult
+    func revealActiveMatch() -> Bool {
+        guard let hit = activeMatch, let port = enclosingScrollView else { return false }
+        // A repeated jump can target a row detached by displayRows.
+        if !hit.view.isDescendant(of: self), let block = blocks.first(where: { hit.view.isDescendant(of: $0) }) {
+            history.addSubview(block)
         }
+        let rect = hit.rect
+        hit.view.scrollToVisible(rect)
+        scroll(NSPoint(x: 0, y: convert(rect, from: hit.view).midY - port.contentSize.height / 2))
+        return true
     }
 
     private func band(in row: Panel, y: CGFloat, width: CGFloat, id: Int64, title: String, status: String, visible: Bool) {
@@ -406,7 +499,8 @@ private final class Page: Panel, NSTextViewDelegate {
         return row.put(field, x - 2, y, width + 4, height)
     }
 
-    private func rebuild(_ input: Inputs, _ feed: FeedProjection) -> (NSTextView, NSRange)? {
+    private func rebuild(_ input: Inputs, _ feed: FeedProjection, preserving anchor: Anchor?) -> Match? {
+        var input = input
         let w = input.width, t = input.theme
         blocks = []
         lastWorkExpanded = false
@@ -423,8 +517,14 @@ private final class Page: Panel, NSTextViewDelegate {
         }
         let hits = findPageMatches(in: spans.map { .prose($0.value.string) }, query: input.query).matches
         findCount = hits.count
+        if case let .match(key, range, _, _) = anchor,
+           let i = hits.firstIndex(where: { spans[$0.inputIndex].key == key && $0.range == range }), i != input.index {
+            input.index = i
+            controller.setOverlay(.find(query: input.query, activeIndex: i))
+        }
+        inputs = input
         let active = hits.isEmpty ? nil : hits[input.index % hits.count]
-        var values = Dictionary(uniqueKeysWithValues: spans), target: (NSTextView, NSRange)?
+        var values = Dictionary(uniqueKeysWithValues: spans), target: Match?
         var marked: Set<String> = []
         for hit in hits {
             let key = spans[hit.inputIndex].key
@@ -436,6 +536,7 @@ private final class Page: Panel, NSTextViewDelegate {
         var top: CGFloat = 0
         for (index, item) in feed.items.enumerated() {
             let id = String(item.id), block = Panel(frame: NSRect(x: 0, y: top, width: w, height: 0))
+            block.identifier = .init(id)
             blocks.append(block)
             func text(_ key: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, limit: CGFloat = .greatestFiniteMagnitude,
                       in parent: NSView? = nil) -> CGFloat {
@@ -443,7 +544,10 @@ private final class Page: Panel, NSTextViewDelegate {
                 let range = active.flatMap { spans[$0.inputIndex].key == key ? $0.range : nil }
                 let drawn = drawText(value, in: parent ?? block, x: x, y: y, width: width,
                                      limit: marked.contains(key) ? .greatestFiniteMagnitude : limit, active: range)
-                if let range, let v = drawn as? NSTextView { history.addSubview(block); target = (v, range) }
+                if let range, let v = drawn as? NSTextView {
+                    history.addSubview(block)
+                    target = Match(key: key, view: v, range: range)
+                }
                 return drawn.frame.height
             }
             func more(_ key: String, _ label: String, at y: CGFloat) {

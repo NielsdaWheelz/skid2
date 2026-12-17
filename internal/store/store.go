@@ -103,7 +103,7 @@ func initialize(db *sql.DB) error {
 		return err
 	}
 	fresh := version == 0 && objects == 0
-	if version < 0 || version > 3 || (!fresh && !valid) {
+	if version < 0 || version > 4 || (!fresh && !valid) {
 		return errors.New("incompatible skid database")
 	}
 	if !fresh {
@@ -123,14 +123,14 @@ func initialize(db *sql.DB) error {
 		} else {
 			probe += "SELECT id,to_session_id,body_text FROM pending_reports LIMIT 0;"
 		}
-		if version == 3 {
+		if version >= 3 {
 			probe += "SELECT parent_id,client_launch_key FROM session_snapshots LIMIT 0;"
 		}
 		if _, err := db.Exec(probe); err != nil {
 			return err
 		}
 	}
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 3 {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 4 {
 		return err
 	}
 	tx, err := db.Begin() // _txlock=immediate
@@ -140,7 +140,7 @@ func initialize(db *sql.DB) error {
 	defer func() { _ = tx.Rollback() }()
 	ddl := schema
 	if !fresh {
-		ddl = "DROP VIEW IF EXISTS session_snapshots;"
+		ddl = ""
 		if version == 0 {
 			ddl += upgradeV0
 		}
@@ -152,12 +152,18 @@ func initialize(db *sql.DB) error {
 			ALTER TABLE events RENAME TO old_events;` + tables + `
 			INSERT INTO events SELECT seq,session_id,worker_seq,turn_id,kind,event_json,ts_ms FROM old_events;
 			DROP TABLE old_events;` + projections + `
-			UPDATE sessions SET attention_seq = coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id AND (
-				(kind IN ('interaction_opened','error') AND coalesce(event_json->>'$.scopeId','')='')
+			UPDATE sessions SET attention_seq = coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id
+				AND coalesce(event_json->>'$.scopeId','')='' AND (kind IN ('interaction_opened','error')
 				OR (kind='session_exited' AND NOT coalesce(event_json->>'$.sessionExited.ok',0)))),0)
 			WHERE parent_id IS NOT NULL;`
+		} else {
+			ddl += `DROP TRIGGER IF EXISTS apply_worker_metadata;
+			DROP TRIGGER IF EXISTS apply_session_metrics;` + projections
 		}
-		ddl += "ALTER TABLE sessions ADD COLUMN client_launch_key TEXT;" + snapshots
+		if version < 3 {
+			ddl = "DROP VIEW IF EXISTS session_snapshots;" + ddl + "ALTER TABLE sessions ADD COLUMN client_launch_key TEXT;"
+		}
+		ddl += snapshots
 	}
 	if _, err := tx.Exec(ddl); err != nil {
 		return err
@@ -184,9 +190,18 @@ ALTER TABLE sessions ADD COLUMN attention_seq INTEGER NOT NULL DEFAULT 0 CHECK(a
 ALTER TABLE sessions ADD COLUMN context_used INTEGER NOT NULL DEFAULT 0 CHECK(context_used >= 0);
 ALTER TABLE sessions ADD COLUMN context_size INTEGER NOT NULL DEFAULT 0 CHECK(context_size >= 0);
 UPDATE sessions SET
-	attention_seq = coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id AND
-		(kind IN ('interaction_opened','error','session_exited') OR
-		(kind='message' AND event_json->>'$.message.role' IN ('MESSAGE_ROLE_ASSISTANT','MESSAGE_ROLE_CHILD_REPORT')))),0),
+	attention_seq = coalesce((SELECT max(e.seq) FROM events e WHERE e.session_id=sessions.id
+		AND coalesce(e.event_json->>'$.scopeId','')='' AND (
+		e.kind IN ('interaction_opened','error','session_exited') OR
+		(e.worker_seq IS NOT NULL AND e.kind='turn_lifecycle' AND e.turn_id!=''
+		 AND NOT coalesce(e.event_json->>'$.turnLifecycle.started',0)
+		 AND (SELECT s.kind='turn_lifecycle' AND s.turn_id=e.turn_id AND coalesce(s.event_json->>'$.turnLifecycle.started',0)
+		      FROM events s WHERE s.session_id=e.session_id AND s.seq<e.seq AND (
+		          s.kind='session_exited' OR
+		          (s.worker_seq IS NOT NULL AND s.kind='turn_lifecycle' AND s.turn_id!=''
+		           AND coalesce(s.event_json->>'$.scopeId','')=''
+		           AND (coalesce(s.event_json->>'$.turnLifecycle.started',0) OR s.turn_id=e.turn_id)))
+		      ORDER BY s.seq DESC LIMIT 1)))),0),
 	context_used = max(0,coalesce((SELECT CAST(event_json->>'$.usageUpdated.contextUsed' AS INTEGER)` + usageWindow + `),0)),
 	context_size = max(0,coalesce((SELECT CAST(event_json->>'$.usageUpdated.contextSize' AS INTEGER)` + usageWindow + `),0));
 UPDATE sessions SET active_turn_started_ms = max(0,coalesce((SELECT ts_ms FROM events
@@ -397,6 +412,12 @@ func (t *Tx) CreateSession(id string, q *pb.StartSessionRequest, provider pb.Pro
 		autoTitle, q.ManualTitle, q.Model, q.Effort, q.ClientLaunchKey)
 }
 
+const maxWorkerSeq = "SELECT coalesce(max(worker_seq),0) FROM events WHERE session_id=?1"
+
+func (t *Tx) MaxWorkerSeq(id string) (int64, error) {
+	return value[int64](t.q.QueryRowContext(t.ctx, maxWorkerSeq, id))
+}
+
 // ReopenSession consumes a snapshot from this transaction and returns the worker's sequence base.
 func (t *Tx) ReopenSession(s *pb.Session) (int64, error) {
 	if s.ParentId != "" {
@@ -406,7 +427,7 @@ func (t *Tx) ReopenSession(s *pb.Session) (int64, error) {
 	}
 	base, err := value[int64](t.q.QueryRowContext(t.ctx, `UPDATE sessions SET lifecycle='starting',end_reason='',context_used=0,context_size=0,updated_at_ms=`+now+`
 		WHERE id=?1 AND lifecycle IN ('ended','failed') AND native_id!='' AND `+incarnation+`=?2
-		RETURNING (SELECT coalesce(max(worker_seq),0) FROM events WHERE session_id=?1)`, s.SessionId, s.Incarnation))
+		RETURNING (`+maxWorkerSeq+`)`, s.SessionId, s.Incarnation))
 	if err == ErrNotFound {
 		return 0, ErrInvalidState
 	}

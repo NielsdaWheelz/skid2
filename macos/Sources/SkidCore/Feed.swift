@@ -112,12 +112,18 @@ public struct FeedItem: Identifiable, Sendable {
     public fileprivate(set) var content: Content
     public fileprivate(set) var blocks: [PageBlock] = []
     public fileprivate(set) var elapsedSeconds: Int?
+    public fileprivate(set) var endSeq: Int64?
+    public var attentionSeq: Int64 { endSeq ?? id }
+    var isAssistantMessage: Bool {
+        if case .message(let message) = content { message.role == .assistant } else { false }
+    }
 
     public func isAttention(isChild: Bool) -> Bool {
         switch content {
         case .plan, .error: true
         case .exit(let exit, _): !isChild || !exit.ok
-        case .message(let message): !isChild && message.role == .assistant
+        case .turnFooter: !isChild
+        case .message: !isChild && endSeq != nil
         default: false
         }
     }
@@ -257,15 +263,16 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent], scopeID: Str
                 let receipt = Receipt(status: status, toolName: card?.permission.toolName ?? "", summary: prompt ?? card?.permission.summary ?? "")
                 items.append(.init(id: seq, content: .receipt(receipt)))
             }
-        case .turnLifecycle(let turn):
+        case .turnLifecycle(let turn) where !event.turnID.isEmpty:
             if !turn.started, let start = turnStart, !start.id.utf8.elementsEqual(event.turnID.utf8) { continue }
             finishWork(at: time)
             if turn.started { turnStart = (event.turnID, seq, time) }
             else if let start = turnStart {
+                if scopeID.isEmpty && !isChild { attentionSeq = seq }
                 let seconds = Int(max(0, time - start.time) / 1000)
-                if let last = items.indices.last, items[last].id > start.seq,
-                   case .message(let message) = items[last].content, message.role == .assistant {
+                if let last = items.indices.last, items[last].id > start.seq, items[last].isAssistantMessage {
                     items[last].elapsedSeconds = seconds
+                    items[last].endSeq = seq
                 } else { items.append(.init(id: seq, content: .turnFooter, elapsedSeconds: seconds)) }
                 turnStart = nil
             }

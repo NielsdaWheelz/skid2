@@ -79,8 +79,9 @@ type host struct {
 	cancel            context.CancelFunc
 }
 type owner struct {
-	host        string
-	incarnation int64
+	host         string
+	incarnation  int64
+	maxWorkerSeq int64
 }
 type receipt struct {
 	key    string
@@ -177,11 +178,9 @@ func (c *change) appendEvent(s *pb.Session, e *pb.SessionEvent) (bool, error) {
 		return false, err
 	}
 	c.emit(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
-	m, u := e.GetMessage(), e.GetUsageUpdated()
+	u := e.GetUsageUpdated()
 	switch {
-	case e.ScopeId != "" && (m != nil || e.GetError() != nil),
-		e.GetToolCall() != nil,
-		m != nil && (m.Role != pb.MessageRole_MESSAGE_ROLE_ASSISTANT || s.ParentId != ""),
+	case e.GetMessage() != nil, e.GetToolCall() != nil, e.ScopeId != "" && e.GetError() != nil,
 		u != nil && max(0, u.ContextUsed) == s.ContextUsed && max(0, u.ContextSize) == s.ContextSize:
 		// History alone changed.
 	default:
@@ -190,12 +189,20 @@ func (c *change) appendEvent(s *pb.Session, e *pb.SessionEvent) (bool, error) {
 	return true, nil
 }
 
+// Caller holds h.mu. A reconnect can see fewer durable events than live partials.
+func (h *Hub) setOwner(id, host string, inc, minSeq int64) {
+	if prev := h.owners[id]; prev.host == host && prev.incarnation == inc {
+		minSeq = max(minSeq, prev.maxWorkerSeq)
+	}
+	h.owners[id] = owner{host, inc, minSeq}
+}
+
 func (h *Hub) broadcast(u *update) {
 	id := cmp.Or(u.GetEvent().GetSessionId(), u.GetSessionUpsert().GetSessionId(), u.GetReadUpdated().GetSessionId())
 	seq := u.GetEvent().GetSeq()
 	if s := u.GetSessionUpsert(); s != nil {
 		if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
-			h.owners[id] = owner{s.HostId, s.Incarnation}
+			h.setOwner(id, s.HostId, s.Incarnation, 0)
 		} else {
 			delete(h.owners, id)
 		}
@@ -317,7 +324,11 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 				err = c.finish(s, exitEvent(sid, false, "worker disconnected"))
 			} else if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
 				delete(live, sid)
-				c.onCommit(func() { h.owners[sid] = owner{id, inc} })
+				maxSeq, err := c.MaxWorkerSeq(sid)
+				if err != nil {
+					return err
+				}
+				c.onCommit(func() { h.setOwner(sid, id, inc, maxSeq) })
 			}
 			if err != nil {
 				return err
@@ -536,6 +547,13 @@ func (c *change) apply(hostID string, e *pb.SessionEvent) error {
 	if s.Phase >= pb.SessionPhase_SESSION_PHASE_CLOSING && (s.Phase != pb.SessionPhase_SESSION_PHASE_CLOSING || (e.GetNativeIdBound() == nil && e.GetWorktreeBound() == nil)) {
 		return store.ErrInvalidState
 	}
+	// An accepted resolution can already have been recorded by the answer receipt.
+	c.onCommit(func() {
+		if o, ok := c.owners[e.SessionId]; ok && o.incarnation == e.Incarnation {
+			o.maxWorkerSeq = max(o.maxWorkerSeq, e.WorkerSeq)
+			c.owners[e.SessionId] = o
+		}
+	})
 	if v := e.GetInteractionResolved(); v != nil && (pending(s, v.ProviderRequestId) == nil ||
 		(v.Disposition != pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED && v.Disposition != pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)) {
 		return nil
@@ -619,7 +637,14 @@ func (h *Hub) partials(q *pb.ReportEventsRequest, events []*pb.SessionEvent, out
 		case !ok || o.incarnation != e.Incarnation:
 			out.FencedSessionIds = append(out.FencedSessionIds, e.SessionId)
 		default:
-			e.Seq = 0
+			if e.WorkerSeq > 0 {
+				if e.WorkerSeq <= o.maxWorkerSeq {
+					continue
+				}
+				o.maxWorkerSeq = e.WorkerSeq
+				h.owners[e.SessionId] = o
+			}
+			e.Seq, e.WorkerSeq = 0, 0
 			h.broadcast(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
 		}
 	}
@@ -676,13 +701,13 @@ func (h *Hub) sendAndWait(ctx context.Context, id string, cmd *pb.WorkerCommand,
 	}
 	answer, diff := cmd.GetAnswerInteraction(), cmd.GetReadDiff()
 	h.mu.Lock()
-	n := h.hosts[s.HostId]
+	n, o := h.hosts[s.HostId], h.owners[id]
 	switch {
 	case !n.online():
 		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
 	case diff != nil:
 		diff.Cwd = cmp.Or(s.WorktreePath, s.Cwd)
-	case h.owners[id] != (owner{s.HostId, s.Incarnation}):
+	case o.host != s.HostId || o.incarnation != s.Incarnation:
 		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, id)
 	case answer != nil && pending(s, answer.ProviderRequestId) == nil:
 		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING, "interaction resolved")

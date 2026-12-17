@@ -3,7 +3,7 @@ import Foundation
 import Testing
 
 private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: String = "", scope: String = "") -> Skid_V1_SessionEvent {
-    .with { $0.seq = seq; $0.tsUnixMs = seq * 1000; $0.payload = payload; $0.itemID = item; $0.scopeID = scope }
+    .with { $0.seq = seq; $0.turnID = "t"; $0.tsUnixMs = seq * 1000; $0.payload = payload; $0.itemID = item; $0.scopeID = scope }
 }
 
 @Test func reusableCwd() {
@@ -316,7 +316,7 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     ]
     for child in [true, false] {
         let items = buildFeed(orderedEvents: events, isChild: child).items
-        let expected: [Int64] = child ? [3, 4, 6] : [1, 3, 4, 5, 6]
+        let expected: [Int64] = child ? [3, 4, 6] : [3, 4, 5, 6]
         #expect(items.filter { $0.isAttention(isChild: child) }.map(\.id) == expected)
         #expect(events.filter { $0.isAttention(isChild: child) }.map(\.seq) == expected)
     }
@@ -345,7 +345,7 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
 }
 
 @Test func turnStartClosesOrphanedWork() {
-    let start = Skid_V1_SessionEvent.with { $0.seq = 2; $0.tsUnixMs = 4000; $0.turnLifecycle.started = true }
+    let start = Skid_V1_SessionEvent.with { $0.seq = 2; $0.tsUnixMs = 4000; $0.turnID = "t"; $0.turnLifecycle.started = true }
     let feed = buildFeed(orderedEvents: [.with { $0.seq = 1; $0.toolCall.status = .unspecified }, start])
     guard case .work(let run) = feed.items.first?.content else { Issue.record(); return }
     #expect(run.isStopped && run.finishedAtMs == 4000)

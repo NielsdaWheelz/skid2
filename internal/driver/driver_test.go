@@ -486,12 +486,12 @@ func TestAgyChunkWireSize(t *testing.T) {
 	}
 	for i, want := range []struct {
 		text, item string
-		seq        int64
-	}{{a, "1", 0}, {b, "1", 0}, {a + b, "1", 1}, {"界", "2", 0}, {"界", "2", 2}} {
+		partial    bool
+	}{{a, "1", true}, {b, "1", true}, {a + b, "1", false}, {"界", "2", true}, {"界", "2", false}} {
 		e := events[i]
 		m := e.GetMessage()
 		q := &pb.ReportEventsRequest{HostId: "host", WorkerBootId: "boot", Events: []*pb.SessionEvent{e}}
-		if e.ItemId != want.item || e.WorkerSeq != want.seq || m.GetPartial() != (want.seq == 0) ||
+		if e.ItemId != want.item || e.WorkerSeq != int64(i+1) || m.GetPartial() != want.partial ||
 			m.GetRole() != pb.MessageRole_MESSAGE_ROLE_ASSISTANT || m.Text != want.text || proto.Size(q) >= 36<<20 {
 			t.Fatalf("invalid assistant event %d", i)
 		}

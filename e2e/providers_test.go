@@ -614,10 +614,10 @@ func TestRecordedProviders(t *testing.T) {
 					t.Fatal(e)
 				}
 				if e.WorkerSeq > 0 {
-					seq++
-					if e.WorkerSeq != seq {
+					if e.WorkerSeq <= seq {
 						t.Fatal(e)
 					}
+					seq = e.WorkerSeq
 				}
 			}
 			if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool { return e.Seq == exit && e.GetSessionExited() != nil }) {

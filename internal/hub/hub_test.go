@@ -944,6 +944,8 @@ func TestConcurrentAnswer(t *testing.T) {
 	root := p.start("", "root")
 	i := &pb.Interaction{SessionId: root, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_Permission{Permission: &pb.PermissionPrompt{Options: []*pb.PermissionOption{{OptionId: "remember", OptionKind: pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS}}}}}
 	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
+	delayed := &pb.SessionEvent{SessionId: root, WorkerSeq: 2, Payload: &pb.SessionEvent_Message{
+		Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Partial: true, Text: "late"}}}
 	done := make(chan error, 2)
 	q := &pb.AnswerInteractionRequest{SessionId: root, ProviderRequestId: "q", Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_PermissionOptionId{PermissionOptionId: "remember"}}}
 	for range 2 {
@@ -963,6 +965,17 @@ func TestConcurrentAnswer(t *testing.T) {
 	}
 	_, err := call(h.AnswerInteraction, t.Context(), q)
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING)
+
+	// The answer already removed q. Its late expiry must still fence the older partial.
+	sub := make(chan *update, 2)
+	_, err = h.snapshot(t.Context(), &pb.SubscribeEventsRequest{SessionId: root}, sub)
+	check(t, err)
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 3, Payload: &pb.SessionEvent_InteractionResolved{
+		InteractionResolved: &pb.InteractionResolvedEvent{ProviderRequestId: "q", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED}}})
+	p.event(delayed)
+	if len(sub) != 0 {
+		t.Fatal("published redundant expiry or delayed partial")
+	}
 }
 
 func TestLostAnswerReceiptReconcilesOnRetry(t *testing.T) {
@@ -994,6 +1007,61 @@ func TestLostAnswerReceiptReconcilesOnRetry(t *testing.T) {
 	}
 }
 
+func TestPartialSequenceFence(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, _ := registerHost(t, h, "a", "1")
+	id := p.start("", "run")
+	sub := make(chan *update, 16)
+	_, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{SessionId: id}, sub)
+	check(t, err)
+	delta := func(seq int64) *pb.SessionEvent {
+		return &pb.SessionEvent{SessionId: id, Seq: 99, WorkerSeq: seq, Payload: &pb.SessionEvent_Message{
+			Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Partial: true, Text: fmt.Sprint(seq)}}}
+	}
+	p.event(delta(3))
+	p.event(delta(2))
+	p.event(delta(3))
+	if len(sub) != 1 {
+		t.Fatal("out-of-order or duplicate partial published")
+	}
+	if e := (<-sub).GetEvent(); e.Seq != 0 || e.WorkerSeq != 0 || e.GetMessage().Text != "3" {
+		t.Fatal(e)
+	}
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 5, Payload: &pb.SessionEvent_Message{
+		Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Text: "working"}}})
+	p.event(delta(4))
+	if len(sub) != 1 || (<-sub).GetEvent().GetWorkerSeq() != 5 || p.session(id).Unread {
+		t.Fatal("commentary dirtied the root or a delayed partial survived")
+	}
+
+	p.event(delta(8))
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 6, TurnId: "t", Payload: &pb.SessionEvent_TurnLifecycle{
+		TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
+	p.event(delta(7))
+	if len(sub) != 3 || (<-sub).GetEvent().GetMessage().GetText() != "8" || (<-sub).GetEvent().GetWorkerSeq() != 6 || (<-sub).GetSessionUpsert() == nil {
+		t.Fatal("earlier durable event or upsert reset the partial fence")
+	}
+	p, _ = registerHost(t, h, "a", "1", id)
+	p.event(delta(8))
+	p.event(delta(9))
+	if len(sub) != 2 || (<-sub).GetHostUpdated() == nil || (<-sub).GetEvent().GetMessage().GetText() != "9" {
+		t.Fatal("reconnect lost the live partial fence")
+	}
+	_, err = call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id})
+	check(t, err)
+	// Inspect the event publication before the closing upsert deletes the owner again.
+	check(t, h.write(ctx, func(c *change) error {
+		err := c.apply(p.id, &pb.SessionEvent{SessionId: id, WorkerSeq: 10,
+			Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: "/work"}}})
+		c.onCommit(func() {
+			if _, owns := h.owners[id]; owns {
+				t.Error("closing session regained ownership")
+			}
+		})
+		return err
+	}))
+}
+
 func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
@@ -1019,7 +1087,8 @@ func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 		t.Fatal(s)
 	}
 	delta := &pb.SessionEvent{SessionId: active, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Partial: true}}}
-	p.event(delta) // acceptance proves ownership was restored
+	p.event(&pb.SessionEvent{SessionId: active, WorkerSeq: 1, Payload: delta.Payload}) // already durable before reconnect
+	p.event(delta)                                                                     // unnumbered partial still passes
 	if len(sub) != 2 || (<-sub).GetHostUpdated() == nil || (<-sub).GetEvent() != delta {
 		t.Fatal("expected only host update and partial for the surviving session")
 	}

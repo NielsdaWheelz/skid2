@@ -61,17 +61,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_events_worker_seq
 
 -- Worker metadata and its ledger entry commit together. Hub title events describe a manual rename.
 CREATE TRIGGER IF NOT EXISTS apply_worker_metadata AFTER INSERT ON events
-WHEN NEW.worker_seq IS NOT NULL AND NEW.kind IN ('native_id_bound', 'worktree_bound', 'title_updated', 'turn_lifecycle')
+WHEN NEW.worker_seq IS NOT NULL AND (NEW.kind IN ('native_id_bound', 'worktree_bound', 'title_updated')
+    OR (NEW.kind = 'turn_lifecycle' AND NEW.turn_id != '' AND coalesce(NEW.event_json->>'$.scopeId','') = ''))
 BEGIN
     UPDATE sessions SET
         native_id = iif(NEW.kind = 'native_id_bound', nullif(NEW.event_json->>'$.nativeIdBound.nativeId',''), native_id),
         worktree_path = iif(NEW.kind = 'worktree_bound', coalesce(NEW.event_json->>'$.worktreeBound.worktreePath',''), worktree_path),
         auto_title = iif(NEW.kind = 'title_updated', coalesce(NEW.event_json->>'$.titleUpdated.title',''), auto_title),
+        attention_seq = iif(NEW.kind = 'turn_lifecycle' AND NOT coalesce(NEW.event_json->>'$.turnLifecycle.started',0)
+                            AND active_turn = NEW.turn_id AND parent_id IS NULL, NEW.seq, attention_seq),
         active_turn = CASE WHEN NEW.kind != 'turn_lifecycle' THEN active_turn
                            WHEN NEW.event_json->>'$.turnLifecycle.started' THEN NEW.turn_id
                            WHEN active_turn = NEW.turn_id THEN '' ELSE active_turn END,
         active_turn_started_ms = CASE WHEN NEW.kind != 'turn_lifecycle' THEN active_turn_started_ms
-                           WHEN NEW.event_json->>'$.turnLifecycle.started' THEN iif(NEW.turn_id != '', max(0, NEW.ts_ms), 0)
+                           WHEN NEW.event_json->>'$.turnLifecycle.started' THEN max(0, NEW.ts_ms)
                            WHEN active_turn = NEW.turn_id THEN 0 ELSE active_turn_started_ms END,
         updated_at_ms = CAST(round(unixepoch('subsec')*1000) AS INTEGER)
     WHERE id = NEW.session_id AND (NEW.kind != 'native_id_bound' OR native_id IN ('', NEW.event_json->>'$.nativeIdBound.nativeId'));
@@ -79,17 +82,14 @@ BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS apply_session_metrics AFTER INSERT ON events
-WHEN NEW.kind IN ('usage_updated','session_exited')
-  OR ((NEW.kind IN ('interaction_opened','error')
-       OR (NEW.kind='message' AND NEW.event_json->>'$.message.role' = 'MESSAGE_ROLE_ASSISTANT'))
-      AND coalesce(NEW.event_json->>'$.scopeId','') = '')
+WHEN NEW.kind = 'usage_updated'
+  OR (NEW.kind IN ('interaction_opened','error','session_exited') AND coalesce(NEW.event_json->>'$.scopeId','') = '')
 BEGIN
     UPDATE sessions SET
         attention_seq = iif(NEW.kind != 'usage_updated', NEW.seq, attention_seq),
         context_used = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextUsed' AS INTEGER),0)), context_used),
         context_size = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextSize' AS INTEGER),0)), context_size)
     WHERE id = NEW.session_id
-      AND (NEW.kind != 'message' OR parent_id IS NULL)
       AND (NEW.kind != 'session_exited' OR parent_id IS NULL OR NOT coalesce(NEW.event_json->>'$.sessionExited.ok',0));
 END;
 
@@ -171,4 +171,4 @@ FROM (
     FROM sessions
 ) AS state;
 
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;

@@ -199,6 +199,36 @@ func TestEventsAndReadCursor(t *testing.T) {
 	})
 }
 
+func TestTurnAttention(t *testing.T) {
+	write(t, database(t, ":memory:"), func(tx *Tx) {
+		create(t, tx, "root", "")
+		create(t, tx, "child", "root")
+		turn := func(id, turn, scope string, started bool, worker int64, active string, unread bool) {
+			t.Helper()
+			e := &pb.SessionEvent{SessionId: id, WorkerSeq: worker, TurnId: turn, ScopeId: scope, TsUnixMs: 123,
+				Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: started}}}
+			_, err := tx.AppendEvent(e)
+			check(t, err)
+			s, err := tx.GetSession(id)
+			check(t, err)
+			equal(t, s.Unread, unread)
+			equal(t, s.ActiveTurnId, active)
+			equal(t, s.ActiveTurnStartedAtUnixMs != 0, active != "")
+		}
+		turn("root", "", "", false, 1, "", false)
+		turn("root", "x", "", true, 2, "x", false)
+		turn("root", "old", "", false, 3, "x", false)
+		turn("root", "x", "scope", false, 4, "x", false)
+		turn("root", "", "", true, 5, "x", false)
+		turn("root", "x", "", false, 6, "", true)
+		_, _, err := tx.MarkRead("root", 6)
+		check(t, err)
+		turn("root", "x", "", false, 7, "", false)
+		turn("child", "x", "", true, 1, "x", false)
+		turn("child", "x", "", false, 2, "", false)
+	})
+}
+
 func TestPublicationOrderAndRollback(t *testing.T) {
 	s := database(t, ":memory:")
 	ctx := t.Context()
@@ -255,7 +285,7 @@ func TestPublicationOrderAndRollback(t *testing.T) {
 	}
 }
 
-func TestUpgradeToV3(t *testing.T) {
+func TestUpgradeToV4(t *testing.T) {
 	seed := func(t *testing.T, ddl string) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "old.db")
@@ -310,7 +340,8 @@ func TestUpgradeToV3(t *testing.T) {
 		"v2 as v3":          v2 + "PRAGMA user_version=3;",
 		"missing view":      schema + "DROP VIEW session_snapshots;",
 		"extra table":       schema + "CREATE TABLE foreign_data(x);",
-		"future":            schema + "PRAGMA user_version=4;",
+		"v2 as v4":          v2 + "PRAGMA user_version=4;",
+		"future":            schema + "PRAGMA user_version=5;",
 		"negative":          schema + "PRAGMA user_version=-1;",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -330,6 +361,41 @@ func TestUpgradeToV3(t *testing.T) {
 			equal(t, string(after) == string(before), true)
 			_, err = os.Stat(path + "-wal")
 			wantError(t, err, os.ErrNotExist)
+		})
+	}
+
+	// Exercise both trigger replacements, even when the launch key already exists.
+	for name, ddl := range map[string]string{"v2": v2, "v3": schema + "PRAGMA user_version=3;"} {
+		t.Run(name, func(t *testing.T) {
+			path := seed(t, ddl+`
+			DROP TRIGGER apply_worker_metadata;
+			DROP TRIGGER apply_session_metrics;
+			CREATE TRIGGER apply_worker_metadata AFTER INSERT ON events BEGIN SELECT 1; END;
+			CREATE TRIGGER apply_session_metrics AFTER INSERT ON events WHEN NEW.kind='message'
+			BEGIN UPDATE sessions SET attention_seq=NEW.seq WHERE id=NEW.session_id; END;
+			INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,created_at_ms,updated_at_ms)
+			VALUES ('old','h','codex','p','/','active',1,1);
+			INSERT INTO events(session_id,kind,event_json,ts_ms) VALUES ('old','message','{"message":{"role":"MESSAGE_ROLE_ASSISTANT"}}',1);`)
+			db := database(t, path)
+			version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
+			check(t, err)
+			equal(t, version, 4)
+			attention := func(want int) {
+				t.Helper()
+				got, err := value[int](db.db.QueryRow("SELECT attention_seq FROM sessions WHERE id='old'"))
+				check(t, err)
+				equal(t, got, want)
+			}
+			attention(1)
+			_, err = db.db.Exec(`INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms) VALUES
+				('old',1,'t','turn_lifecycle','{"turnLifecycle":{"started":true}}',2),
+				('old',2,'t','message','{"message":{"role":"MESSAGE_ROLE_ASSISTANT"}}',3);`)
+			check(t, err)
+			attention(1)
+			_, err = db.db.Exec(`INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms)
+				VALUES ('old',3,'t','turn_lifecycle','{"turnLifecycle":{}}',4);`)
+			check(t, err)
+			attention(4)
 		})
 	}
 
@@ -374,7 +440,7 @@ func TestUpgradeToV3(t *testing.T) {
 	db := database(t, path)
 	version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
 	check(t, err)
-	equal(t, version, 3)
+	equal(t, version, 4)
 	write(t, db, func(tx *Tx) {
 		create(t, tx, "human", "")
 		q := &pb.StartSessionRequest{ClientLaunchKey: "action", HostId: "h", ProfileKey: "p", Cwd: "/"}
@@ -400,6 +466,7 @@ func TestUpgradeToV3(t *testing.T) {
 	(3,'root','message','{ "message": {"role":"MESSAGE_ROLE_CHILD_REPORT"} }',1),
 	(7,'child','session_exited','{"sessionExited":{"reason":"signal SIGTERM"}}',2),
 	(9,'child','message','{"message":{"role":"MESSAGE_ROLE_ASSISTANT"}}',3),
+	(14,'child','session_exited','{"scopeId":"s","sessionExited":{}}',4),
 	(15,'child','session_exited','{"sessionExited": {"ok":true}}',4);
 	UPDATE sessions SET native_id='thread' WHERE id='child';`)
 	old, err := sql.Open("sqlite", path)
@@ -412,7 +479,7 @@ func TestUpgradeToV3(t *testing.T) {
 	check(t, db.db.QueryRow(`SELECT user_version,(SELECT count(*) FROM pragma_foreign_key_check),
 		(SELECT count(*) FROM sqlite_schema WHERE name IN ('pending_reports','idx_pending_reports_target')),
 		(SELECT attention_seq FROM sessions WHERE id='child') FROM pragma_user_version`).Scan(&version, &violations, &retired, &attention))
-	equal(t, version, 3)
+	equal(t, version, 4)
 	equal(t, violations+retired, 0)
 	equal(t, attention, 7)
 	r := db.Read(t.Context())
@@ -460,6 +527,35 @@ func TestUpgradeToV3(t *testing.T) {
 	CREATE TRIGGER apply_worker_metadata AFTER INSERT ON events WHEN NEW.worker_seq IS NOT NULL
 	BEGIN UPDATE sessions SET active_turn=NEW.turn_id WHERE id=NEW.session_id; END;
 	PRAGMA user_version=0;`
+	t.Run("v0 first matching end", func(t *testing.T) {
+		db := database(t, seed(t, v0+`
+		INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,created_at_ms,updated_at_ms)
+		VALUES ('a','h','codex','p','/','active',1,1), ('b','h','codex','p','/','active',1,1);
+		INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms) VALUES
+		('a',1,'t','turn_lifecycle','{"turnLifecycle":{"started":true}}',1),
+		('a',2,'t','turn_lifecycle','{"turnLifecycle":{}}',2),
+		('a',3,'t','turn_lifecycle','{"turnLifecycle":{}}',3),
+		('a',4,'t','message','{"message":{"role":"MESSAGE_ROLE_ASSISTANT"}}',4),
+		('b',1,'t','turn_lifecycle','{"turnLifecycle":{"started":true}}',5),
+		('b',2,'','session_exited','{}',6),
+		('b',3,'t','turn_lifecycle','{}',7),
+		('b',4,'old','turn_lifecycle','{"turnLifecycle":{"started":true}}',8),
+		('b',5,'new','turn_lifecycle','{"turnLifecycle":{"started":true}}',9),
+		('b',6,'old','turn_lifecycle','{}',10),
+		('b',7,'new','turn_lifecycle','{"scopeId":"s"}',11),
+		('b',NULL,'new','turn_lifecycle','{}',12),
+		('b',NULL,'','message','{"message":{"role":"MESSAGE_ROLE_CHILD_REPORT"}}',13),
+		('a',5,'t','turn_lifecycle','{"turnLifecycle":{"started":true}}',14),
+		('a',6,'','turn_lifecycle','{"turnLifecycle":{"started":true}}',15),
+		('a',7,'other','turn_lifecycle','{}',16),
+		('a',8,'t','turn_lifecycle','{}',17),
+		('a',9,'t','turn_lifecycle','{}',18);`))
+		for id, want := range map[string]int{"a": 17, "b": 6} {
+			got, err := value[int](db.db.QueryRow("SELECT attention_seq FROM sessions WHERE id=?", id))
+			check(t, err)
+			equal(t, got, want)
+		}
+	})
 	const history = `
 	INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,active_turn,native_id,read_seq,created_at_ms,updated_at_ms)
 	VALUES ('live','h','codex','p','/','active','turn','l',3,1,1),
@@ -513,7 +609,7 @@ func TestUpgradeToV3(t *testing.T) {
 	equal(t, ledger(db.db), before)
 	version, err = value[int](db.db.QueryRow("PRAGMA user_version"))
 	check(t, err)
-	equal(t, version, 3)
+	equal(t, version, 4)
 	r = db.Read(t.Context())
 	live, err := r.GetSession("live")
 	check(t, err)
@@ -582,8 +678,7 @@ func TestReadTxSnapshot(t *testing.T) {
 		check(t, err)
 		equal(t, seq, int64(0))
 		write(t, s, func(tx *Tx) {
-			e := event("a", 1)
-			e.GetMessage().Role = pb.MessageRole_MESSAGE_ROLE_ASSISTANT
+			e := &pb.SessionEvent{SessionId: "a", WorkerSeq: 1, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{}}}
 			_, err := tx.AppendEvent(e)
 			check(t, err)
 		})

@@ -77,7 +77,14 @@ extension AppController {
     func moveMatch(_ delta: Int) {
         guard case .find(let query, let index) = overlay else { return }
         let n = findCount
-        if n > 0 { setOverlay(.find(query: query, activeIndex: (index + n + delta) % n)); render() }
+        guard n > 0 else { return }
+        let next = (index + n + delta) % n
+        if next == index && !showDiff {
+            mainWindow.transcript.revealActiveMatch()
+        } else {
+            setOverlay(.find(query: query, activeIndex: next))
+            render()
+        }
     }
 }
 
