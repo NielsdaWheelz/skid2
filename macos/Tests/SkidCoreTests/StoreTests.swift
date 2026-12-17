@@ -28,6 +28,58 @@ private let partialReply = Skid_V1_SessionEvent.with {
     $0.sessionID = "a"; $0.message.partial = true; $0.message.role = .assistant; $0.message.text = "partial"
 }
 
+@Test @MainActor func liveNarrationFollowsRootTurnsAcrossSessions() {
+    let store = offlineStore()
+    var b = row("b")
+    b.phase = .working
+    store.receive(.sessionUpsert(row()))
+    store.receive(.sessionUpsert(b))
+    store.selectSession("a")
+    func say(_ seq: Int64, _ id: String, _ role: Skid_V1_MessageRole, _ text: String, scope: String = "") {
+        store.receive(.event(.with {
+            $0.seq = seq; $0.sessionID = id; $0.scopeID = scope; $0.message.role = role; $0.message.text = text
+        }))
+    }
+    say(1, "a", .thought, "first")
+    say(2, "b", .assistant, "elsewhere")
+    #expect(store.liveNarration["a"] == LiveNarration(text: "first", isThought: true))
+    #expect(store.liveNarration["b"] == LiveNarration(text: "elsewhere", isThought: false))
+    say(3, "a", .assistant, "answer")
+    say(4, "b", .thought, " new\nidea ")
+    store.receive(.event(partialReply))
+    say(5, "b", .user, "interrupt")
+    say(6, "a", .thought, " \n\t")
+    say(7, "a", .assistant, "child", scope: "native")
+    say(8, "b", .thought, "child", scope: "native")
+    b.phase = .awaitingInteraction
+    store.receive(.sessionUpsert(b))
+    b.phase = .working
+    store.receive(.sessionUpsert(b))
+    #expect(store.liveNarration == ["a": LiveNarration(text: "answer", isThought: false),
+                                    "b": LiveNarration(text: " new\nidea ", isThought: true)])
+
+    store.receive(.event(.with { $0.seq = 9; $0.sessionID = "b"; $0.turnID = "t"; $0.turnLifecycle.started = true }))
+    #expect(store.liveNarration["b"] == nil && store.liveNarration["a"] != nil)
+    say(10, "b", .thought, "current")
+    store.receive(.event(.with { $0.seq = 11; $0.sessionID = "b"; $0.turnID = "old"; $0.turnLifecycle.started = false }))
+    store.receive(.event(.with { $0.seq = 12; $0.sessionID = "b"; $0.scopeID = "s"; $0.turnLifecycle.started = true }))
+    store.receive(.event(.with { $0.seq = 13; $0.sessionID = "b"; $0.turnID = "t"; $0.scopeID = "s"; $0.turnLifecycle.started = false }))
+    #expect(store.liveNarration["b"]?.text == "current")
+    store.receive(.event(.with { $0.seq = 14; $0.sessionID = "b"; $0.turnID = "t"; $0.turnLifecycle.started = false }))
+    #expect(store.liveNarration["b"] == nil && store.liveNarration["a"] != nil)
+    store.receive(.event(.with { $0.seq = 15; $0.sessionID = "a"; $0.sessionExited.ok = true }))
+    #expect(store.liveNarration.isEmpty)
+    store.selectSession(nil)
+    say(16, "b", .assistant, "landed")
+    store.receive(.event(.with { $0.seq = 17; $0.sessionID = "b"; $0.turnLifecycle.started = false }))
+    #expect(store.liveNarration["b"]?.text == "landed")
+    store.receive(.event(.with { $0.seq = 18; $0.sessionID = "b"; $0.turnLifecycle.started = true }))
+    #expect(store.liveNarration.isEmpty)
+    say(19, "b", .thought, "before reconnect")
+    store.receive(.snapshot(.with { $0.sessions = [b]; $0.latestSeq = 19 }))
+    #expect(store.liveNarration.isEmpty)
+}
+
 @Test @MainActor func liveUnreadRespectsScopeAndParent() {
     let store = offlineStore()
     var child = row("b", read: 1)

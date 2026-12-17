@@ -31,7 +31,11 @@ private struct Stack: Decodable {
     let window = controller.mainWindow, page = window.transcript.view, manifest = window.manifest.view
     window.setContentSize(.init(width: 1280, height: 800))
     controller.connect(stack.hub_url, save: false)
-    defer { controller.disconnect(); window.close() }
+    defer {
+        controller.disconnect()
+        #expect(!window.sessions.table.pointerInside && window.sessions.table.stillLine("c") == nil)
+        window.close()
+    }
     controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
     let store = try #require(controller.store)
     try #require(controller.isMainWindowKey && !window.isVisible && window.root.bounds.size == CGSize(width: 1280, height: 800))
@@ -229,6 +233,7 @@ private struct Stack: Decodable {
     try pageControls(controller, store, codex)
     try pageChrome(controller, store, codex)
     try foldedNavigation(controller, store, codex)
+    try stillLines(controller, store)
 }
 
 @MainActor private func viewportChanges(_ controller: AppController, _ store: SkidStore, _ id: String) async throws {
@@ -677,8 +682,8 @@ private struct Stack: Decodable {
         return key(event)
     }
 
-    func mouse(_ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
-        try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: flags, timestamp: 0,
+    func mouse(_ flags: NSEvent.ModifierFlags = [], at point: NSPoint = .zero) throws -> NSEvent {
+        try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: flags, timestamp: 0,
             windowNumber: mainWindow.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
     }
 }
@@ -1164,4 +1169,155 @@ private struct Stack: Decodable {
     store.mergeSelectedEvents([event(1000, .error(.init())), event(2000, start)])
     try c.press(36)
     #expect(c.inContents && !view.visibleViews.contains { ($0 as? Press)?.state == .on })
+}
+
+@MainActor private func stillLines(_ c: AppController, _ store: SkidStore) throws {
+    let list = c.mainWindow.sessions, table = list.table, mouse = try c.mouse()
+    func say(_ id: String, _ role: Skid_V1_MessageRole, _ text: String) {
+        store.receive(.event(.with {
+            $0.seq = store.streamSeq + 1; $0.sessionID = id; $0.message.role = role; $0.message.text = text
+        }))
+    }
+    func click(_ row: Int, _ y: CGFloat) throws {
+        let point = NSPoint(x: 64, y: table.rect(ofRow: row).minY + y)
+        table.mouseDown(with: try c.mouse(at: table.convert(point, to: nil)))
+    }
+    // Draw the actual row into a transparent crop, in table coordinates at one pixel per point.
+    func ink(_ row: Int, _ x: Int, _ y: Int, _ w: Int, _ h: Int) throws -> Data {
+        let rect = table.rect(ofRow: row)
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 4 * w, bitsPerPixel: 32))
+        let context = try #require(NSGraphicsContext(bitmapImageRep: bitmap)).cgContext
+        context.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        context.translateBy(x: -CGFloat(x), y: rect.minY + CGFloat(y + h))
+        context.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        table.drawRow(row, clipRect: rect)
+        return Data(bytes: try #require(bitmap.bitmapData), count: w * h * 4)
+    }
+
+    let root = Skid_V1_Session.with { $0.sessionID = "a"; $0.phase = .working }
+    var child = Skid_V1_Session.with {
+        $0.sessionID = "b"; $0.parentID = "a"; $0.title = "child"; $0.phase = .working
+        $0.activeScopes = ["one", "two"].map { id in .with { $0.scopeID = id } }
+    }
+    var ask = Skid_V1_Session.with {
+        $0.sessionID = "c"; $0.phase = .awaitingInteraction
+        $0.pendingInteractions = [.with {
+            $0.sessionID = "c"; $0.providerRequestID = "q"
+            $0.question.items = [.with { $0.prompt = " which\n  branch? " }]
+        }]
+    }
+    var idle = Skid_V1_Session.with { $0.sessionID = "d"; $0.phase = .idle }
+    store.receive(.snapshot(.with { $0.sessions = [root, child, ask, idle] }))
+    c.selectSession("a")
+    say("a", .assistant, "selected")
+    say("d", .assistant, "idle")
+    func heights() -> [CGFloat] { (0..<4).map { table.rect(ofRow: $0).height } }
+    #expect(heights() == [28, 76, 46, 28])
+    #expect(table.stillLine("c") == .ask("which branch?"))
+    say("b", .thought, "line one\n\n\t" + String(repeating: "more words ", count: 10))
+    #expect(heights() == [28, 112, 46, 28])
+    #expect(try ink(1, 42, 0, 50, 28).contains { $0 != 0 })
+    let guide = try ink(1, 17, 4, 1, 104)
+    #expect(stride(from: 3, to: guide.count, by: 4).allSatisfy { guide[$0] != 0 })
+    let thought = try ink(1, 42, 28, 214, 32), question = try ink(2, 30, 28, 226, 14)
+    #expect(thought.suffix(214 * 16 * 4).contains { $0 != 0 } && question.contains { $0 != 0 })
+
+    #expect(table.trackingAreas.contains { $0.options.contains([.mouseEnteredAndExited, .enabledDuringMouseDrag]) })
+    table.mouseEntered(with: mouse)
+    say("b", .assistant, "replacement")
+    ask.pendingInteractions[0].question.message = "what\n next?"
+    store.receive(.sessionUpsert(ask))
+    idle.phase = .working
+    store.receive(.sessionUpsert(idle))
+    #expect(table.pointerInside && heights() == [28, 112, 46, 28])
+    #expect(try ink(1, 42, 28, 214, 32) == thought)
+    #expect(try ink(2, 30, 28, 226, 14) == question)
+
+    c.jumpWaiting()
+    #expect(store.selectedSessionID == "c" && table.stillLine("c") == nil && heights() == [28, 112, 28, 28])
+    #expect(try ink(1, 42, 28, 214, 32) == thought)
+    c.selectSession("b")
+    #expect(table.pointerInside && table.stillLine("b") == nil && heights() == [28, 76, 46, 28])
+    #expect(table.stillLine("c") == .ask("which branch?"))
+    c.selectSession("a")
+    #expect(try ink(1, 42, 28, 214, 32) == thought)
+
+    child.pendingInteractions = [.with { $0.sessionID = "b"; $0.providerRequestID = "p"; $0.permission.summary = "run\t tests" }]
+    store.receive(.sessionUpsert(child))
+    #expect(heights()[1] == 112 && table.stillLine("d") == nil)
+    try click(1, 64 + 24 + 10)
+    #expect(store.selectedSessionID == "b" && c.inspectedScope?.id == "two")
+    #expect(table.pointerInside && heights() == [64, 76, 46, 64] && table.stillLine("c") == .ask("what next?"))
+    say("a", .thought, "after click")
+    #expect(table.stillLine("a") == .narration(LiveNarration(text: "selected", isThought: false)))
+    try click(0, 12)
+    #expect(heights() == [28, 94, 46, 64] && table.stillLine("b") == .ask("run tests"))
+    try click(1, 36)
+    #expect(store.selectedSessionID == "b" && c.inspectedScope == nil && heights()[1] == 76)
+    try click(4, 12)
+    #expect(store.selectedSessionID == nil && heights()[1] == 94)
+
+    ask.pendingInteractions[0].planExit.planMarkdown = "# plan\n\n- **ship** it"
+    store.receive(.sessionUpsert(ask))
+    store.receive(.sessionUpsert(.with { $0.sessionID = "finished"; $0.parentID = "a"; $0.phase = .ended }))
+    store.receive(.sessionUpsert(.with { $0.sessionID = "settled"; $0.phase = .ended }))
+    try click(2, 12)
+    #expect(c.expandedFinishedParents.contains("a") && table.stillLine("c") == .ask("what next?"))
+    try click(table.numberOfRows - 1, 28)
+    #expect(c.showSettled && table.pointerInside && table.stillLine("c") == .ask("what next?"))
+
+    #expect(heights()[0] == 64)
+    store.receive(.snapshot(.with { $0.sessions = [root, child, ask, idle] }))
+    #expect(table.pointerInside && table.stillLine("a") == nil && heights() == [28, 94, 46, 28])
+    #expect(table.stillLine("c") == .ask("ready to approve"))
+    say("a", .assistant, "reconnected")
+    #expect(table.stillLine("a") == nil)
+    list.view.isHidden = true
+    #expect(!table.pointerInside && table.stillLine("a") == .narration(LiveNarration(text: "reconnected", isThought: false)))
+    c.render()
+    #expect(!list.view.isHidden && heights()[0] == 64)
+    ask.pendingInteractions[0].question = .with { $0.message = " \n"; $0.items = [.with { $0.prompt = "unused" }] }
+    store.receive(.sessionUpsert(ask))
+    #expect(table.stillLine("c") == .ask("question"))
+    child.pendingInteractions[0].permission.summary = " \n"
+    store.receive(.sessionUpsert(child))
+    #expect(table.stillLine("b") == .ask("allow?"))
+    try stillLinePins(c, store, ask)
+}
+
+@MainActor private func stillLinePins(_ c: AppController, _ store: SkidStore, _ ask: Skid_V1_Session) throws {
+    let list = c.mainWindow.sessions, table = list.table, mouse = try c.mouse()
+    let port = try #require(table.enclosingScrollView)
+    // Grow a row below the scroll anchor until the waiting row falls outside the viewport.
+    let edge = Int((port.contentSize.height - 1) / 28)
+    var rows = (0..<100).map { i in
+        Skid_V1_Session.with { $0.sessionID = "s\(i)"; $0.createdAtUnixMs = Int64(i); $0.phase = .working }
+    }
+    rows[edge] = ask
+    rows[edge].createdAtUnixMs = Int64(edge)
+    store.receive(.snapshot(.with { $0.sessions = rows }))
+    table.scrollRowToVisible(0)
+    try #require(port.documentVisibleRect.intersects(table.rect(ofRow: edge)))
+    var pinned: Bool { list.view.visibleViews.contains { ($0 as? Press)?.attributedTitle.string == "↓ 1 waiting" } }
+    table.mouseEntered(with: mouse)
+    store.receive(.event(.with { $0.sessionID = "s1"; $0.seq = 1; $0.message.role = .assistant; $0.message.text = "landed" }))
+    #expect(!pinned && table.rect(ofRow: 1).height == 28)
+    func draw() { list.view.layoutSubtreeIfNeeded(); list.view.displayIfNeeded() }
+    let thaw = ContinuousClock().measure { table.mouseExited(with: mouse); draw() }
+    #expect(table.rect(ofRow: edge).minY >= port.documentVisibleRect.maxY)
+    #expect(!table.pointerInside && table.rect(ofRow: 1).height == 64 && pinned)
+    let render = ContinuousClock().measure {
+        store.receive(.event(.with { $0.sessionID = "s1"; $0.seq = 2; $0.turnID = "t"; $0.turnLifecycle.started = true }))
+        draw()
+    }
+    #expect(!pinned && table.rect(ofRow: 1).height == 28)
+    #expect(thaw < .milliseconds(400) && render < .milliseconds(400))
+    print("offscreen session list render \(render), thaw \(thaw) through layout and draw")
+    table.mouseEntered(with: mouse)
+    #expect(table.pointerInside && table.stillLine("c") != nil)
 }

@@ -173,7 +173,7 @@ struct SessionComposer {
         sessionList = buildSessionList(sessions: [:])
         mainWindow.transcript.reset()
         mainWindow.dock.stopClock()
-        mainWindow.sessions.stopTimer()
+        mainWindow.sessions.reset()
         statusNotice = nil
         draftManifestForced = false
         expandedFinishedParents = []
@@ -288,6 +288,7 @@ struct SessionComposer {
             interactions = pending
             expandedFinishedParents = expandedFinishedParents.filter { store.sessions[$0] != nil }
             rebuildList()
+            if snapshot { mainWindow.sessions.table.refreshFrozenLines() }
             if replaced || (postAnswerNav == .showMoreWaiting && waitingCount == 0) { postAnswerNav = .none }
             notifications.syncSessions(waiting: waitingCount, pending: Set(pending.keys))
             returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)

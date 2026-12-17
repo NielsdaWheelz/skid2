@@ -22,14 +22,19 @@ public func formatDuration(seconds: Double) -> String {
     return s < 60 ? "\(s)s" : String(format: "%dm%02ds", s / 60, s % 60)
 }
 
-public extension Ask {
+public extension Skid_V1_Interaction {
     var label: String {
-        switch card.kind {
+        switch kind {
         case .permission(let p): p.summary
         case .question(let q): q.message.isEmpty ? q.items.first?.prompt ?? "" : q.message
-        default: ""
+        case .planExit: "ready to approve"
+        case nil: ""
         }
     }
+}
+
+public extension Ask {
+    var label: String { card.label }
 }
 
 public extension Tool {
