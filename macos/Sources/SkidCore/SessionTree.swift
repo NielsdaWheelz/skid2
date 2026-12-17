@@ -13,6 +13,7 @@ public extension Skid_V1_Session {
     var hasActiveTurn: Bool { phase == .working || phase == .awaitingInteraction }
     var canCompose: Bool { isOpen || (isTerminal && !nativeID.isEmpty) }
     var canSendMessage: Bool { canCompose && phase != .starting }
+    var steersActiveTurn: Bool { provider == .codex }
     var canChangeSettings: Bool { provider == .claude || !hasActiveTurn }
 }
 

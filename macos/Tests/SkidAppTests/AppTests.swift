@@ -7,7 +7,8 @@ private let factory = ProcessInfo.processInfo.environment["SKID_TEST_FACTORY_URL
 
 private extension NSView {
     var visibleViews: [NSView] { isHidden ? [] : [self] + subviews.flatMap(\.visibleViews) }
-    var labels: [String] { visibleViews.compactMap { ($0 as? NSTextField)?.stringValue } }
+    var labels: [String] { visibleViews.compactMap { ($0 as? NSTextField)?.stringValue ?? ($0 as? NSTextView)?.string } }
+    var lines: [DeedLineView] { visibleViews.compactMap { $0 as? DeedLineView } }
 }
 
 private struct Stack: Decodable {
@@ -81,7 +82,7 @@ private struct Stack: Decodable {
     let permission = try #require(controller.activeCard?.interaction.permission)
     #expect(permission.toolName == "bash" && permission.toolCallID == "id-11")
     #expect(store.selectedEvents.contains { $0.itemID == permission.toolCallID && $0.toolCall.status == .inProgress })
-    #expect(page.labels.contains("bash") && page.labels.contains("allow?"))
+    #expect(page.lines.count == 1 && page.lines.first?.beat.deeds.count == 1 && page.labels.contains("allow?"))
     try command(.first)
     try await wait { controller.activeCard?.interaction.question.items.first?.id == "choose" }
     #expect(!page.labels.contains("allow?"))
@@ -110,7 +111,7 @@ private struct Stack: Decodable {
     #expect(store.selectedPartials[.thought] == "hmm" && page.labels.contains("hmm"))
     try command(.first)
     try await wait { controller.activeCard?.interaction.question.items.first?.id == "color" }
-    #expect(store.selectedPartials[.assistant] == "ok" && page.labels.contains("ok_"))
+    #expect(store.selectedPartials[.assistant] == "ok" && page.labels.contains("ok"))
     #expect(store.selectedEvents.contains { $0.message.role == .thought && $0.message.text == "hmm" })
     #expect(store.selectedEvents.contains { $0.toolCall.toolName == "bash" && $0.toolCall.status == .completed })
 
@@ -118,10 +119,15 @@ private struct Stack: Decodable {
     let options = try #require(controller.activeCard?.interaction.permission.options)
     #expect(options.map(\.optionID) == ["turn", "strict", "session", "decline"])
     let partial = "i’ll run `echo hello`."
-    #expect(store.selectedPartials[.assistant] == partial && page.labels.contains(partial + "_"))
+    #expect(store.selectedPartials[.assistant] == partial && page.labels.contains(partial))
+    let pen = try #require(page.visibleViews.first { $0 is PenView })
+    #expect(pen.frame.size == NSSize(width: 8, height: 2))
+    #expect(page.visibleViews.compactMap { $0 as? BracketView }.first?.segments.last?.settled == false)
     try command(.fourth)
     try await wait { controller.selectedSession?.phase == .idle && controller.activeCard == nil }
     #expect(store.selectedPartials.isEmpty && page.labels.contains("i’ll run echo hello."))
+    #expect(!page.visibleViews.contains { $0 is PenView })
+    #expect(page.visibleViews.compactMap { $0 as? BracketView }.first?.segments.last?.settled == true)
     #expect(store.selectedEvents.contains { $0.message.role == .assistant && $0.message.text == partial })
     #expect(store.selectedEvents.contains { $0.interactionResolved.disposition == .declined })
 
@@ -152,7 +158,7 @@ private struct Stack: Decodable {
         window.root.layoutSubtreeIfNeeded()
         window.root.displayIfNeeded()
     }
-    try #require(controller.isTranscriptVisible && !store.feed.items.isEmpty && page.labels.contains("i’ll run echo hello."))
+    try #require(controller.isTranscriptVisible && !store.feed.rows.isEmpty && page.labels.contains("i’ll run echo hello."))
     #expect(elapsed < .milliseconds(400))
     print("offscreen session switch through layout and draw took \(elapsed)")
     try command(.finder)
@@ -190,6 +196,7 @@ private struct Stack: Decodable {
     controller.selectSession(codex)
     try await wait { store.history == .complete && store.selectedSession?.unread == false }
     try await viewportChanges(controller, store, codex)
+    try gloss(controller, store, codex)
 }
 
 @MainActor private func viewportChanges(_ controller: AppController, _ store: SkidStore, _ id: String) async throws {
@@ -214,16 +221,16 @@ private struct Stack: Decodable {
     probe.view.frame = transcript.view.bounds
     probe.partialsChanged()
     probe.render(store, controller.layout)
-    try #require(probe.view.labels.contains("answer\ncontinued_"))
+    try #require(probe.view.labels.contains("answer\ncontinued"))
     controller.render()
     let height = page.bounds.height
     page.scroll(NSPoint(x: 0, y: height - port.contentSize.height - 24))
-    try #require(transcript.isNearBottom && page.labels.contains("answer\ncontinued_"))
+    try #require(transcript.isNearBottom && page.labels.contains("answer\ncontinued"))
     store.receive(.event(message(60, "answer")))
     #expect(page.bounds.height < height && page.bounds.maxY == port.documentVisibleRect.maxY)
     #expect(transcript.isNearBottom && page.labels.contains("answer"))
     try await Task.sleep(for: .milliseconds(80))
-    #expect(probe.view.labels.contains("answer\ncontinued_"))
+    #expect(probe.view.labels.contains("answer\ncontinued"))
 
     func offset(_ view: NSView) -> CGFloat { page.convert(view.bounds, from: view).minY - port.documentVisibleRect.minY }
     func line() throws -> NSTextField {
@@ -349,4 +356,179 @@ private struct Stack: Decodable {
     controller.moveMatch(-1)
     #expect(try hit().visibleRect.contains(rect))
     controller.selectSession(nil)
+}
+
+@MainActor private func gloss(_ c: AppController, _ store: SkidStore, _ id: String) throws {
+    let transcript = c.mainWindow.transcript, page = transcript.view
+    c.selectSession(id)
+    defer { c.selectSession(nil) }
+    let base: Seq = 100000
+    func event(_ n: Seq, _ payload: Skid_V1_SessionEvent.OneOf_Payload) -> Skid_V1_SessionEvent {
+        .with { $0.seq = base + n; $0.sessionID = id; $0.turnID = "t"; $0.tsUnixMs = n * 1000; $0.payload = payload }
+    }
+    func words(_ n: Seq, _ text: String) -> Skid_V1_SessionEvent {
+        event(n, .message(.with { $0.role = .thought; $0.text = text }))
+    }
+    func read(_ n: Seq, _ text: String) -> Skid_V1_SessionEvent {
+        event(n, .toolCall(.with { $0.toolName = "read"; $0.summary = text; $0.status = .completed }))
+    }
+    func click(_ line: DeedLineView) throws {
+        let down = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: c.mainWindow.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        line.mouseDown(with: down)
+    }
+    var early = words(0, "early thought")
+    early.message.partial = true
+    store.receive(.event(early))
+    c.render()
+    let pen = try #require(page.visibleViews.first { $0 is PenView })
+    let bracket = try #require(page.visibleViews.compactMap { $0 as? BracketView }.first)
+    #expect(page.labels.contains("early thought") && bracket.segments.last?.settled == false)
+    store.receive(.event(event(1, .turnLifecycle(.with { $0.started = true }))))
+    #expect(bracket.segments.last?.settled == false && pen.hitTest(.zero) == nil && bracket.hitTest(.zero) == nil)
+    store.mergeSelectedEvents([words(2, "one **two**"), read(3, "d/needle"), read(4, "d/b"),
+                               words(5, "thinking"), read(6, "e/needle")])
+    store.receive(.event(event(7, .turnLifecycle(.init()))))
+    let first = try #require(page.lines.first)
+    #expect(page.lines.count == 2 && !first.opened && bracket.segments.last?.settled == true)
+    #expect(page.labels.contains("one two") && pen.superview == nil)
+    first.peek(at: CGPoint(x: 1, y: 12))
+    #expect(page.lines.first === first && first.labels.contains { $0.contains("1 of 2 · read d/needle") })
+    first.peek(at: nil)
+    try click(first)
+    #expect(page.lines.first?.opened == true && page.labels.contains("d/needle, b"))
+    try click(try #require(page.lines.first))
+    #expect(!page.labels.contains("d/needle, b"))
+    c.setOverlay(.find(query: "needle", activeIndex: 0))
+    let elapsed = ContinuousClock().measure {
+        c.render()
+        c.mainWindow.root.layoutSubtreeIfNeeded()
+        c.mainWindow.root.displayIfNeeded()
+    }
+    #expect(elapsed < .milliseconds(400))
+    #expect(c.findCount == 2 && page.lines.map(\.opened) == [true, false] && page.labels.contains("1 found"))
+    try click(try #require(page.lines.first))
+    c.moveMatch(1)
+    #expect(page.lines.map(\.opened) == [false, true])
+    var earlier = words(-1, "earlier needle")
+    earlier.turnID = "earlier"
+    store.mergeSelectedEvents([earlier])
+    c.render()
+    #expect(c.overlay == .find(query: "needle", activeIndex: 2) && page.lines.map(\.opened) == [false, true])
+    store.mergeSelectedEvents([words(5, "thinking"), event(7, .turnLifecycle(.init()))])
+    c.render()
+    #expect(c.findCount == 2 && page.lines.map(\.opened) == [false] && page.labels.contains("1 found"))
+    #expect(!transcript.hasActiveFindMatch && c.mainWindow.strip.labels.contains("0 of 2"))
+    c.moveMatch(1)
+    #expect(c.overlay == .find(query: "needle", activeIndex: 0) && c.mainWindow.strip.labels.contains("1 of 2"))
+    c.dismissOverlay()
+    c.setOverlay(.find(query: "two", activeIndex: 0))
+    c.render()
+    #expect(c.findCount == 1)
+    c.dismissOverlay()
+
+    // A sole hit arrives passively. Revealing it cannot rely on scrolling to reattach the other rows.
+    c.setOverlay(.find(query: "quoted", activeIndex: 0))
+    c.render()
+    let quote = "> " + String(repeating: "long message ", count: 18) + "quoted\n\nbody"
+    store.mergeSelectedEvents([event(0, .message(.with { $0.role = .user; $0.text = quote }))])
+    c.render()
+    let port = try #require(page.visibleViews.compactMap { $0 as? Scroll }.first)
+    try #require(port.documentView?.bounds.height == port.contentSize.height && c.mainWindow.strip.labels.contains("0 of 1"))
+    port.onScroll = nil
+    c.moveMatch(1)
+    let hit = try #require(page.visibleViews.compactMap { $0 as? NSTextView }.first { $0.string.hasSuffix("quoted") })
+    let manager = try #require(hit.layoutManager)
+    let glyphs = manager.glyphRange(forCharacterRange: (hit.string as NSString).range(of: "quoted"), actualCharacterRange: nil)
+    let rect = manager.boundingRect(forGlyphRange: glyphs, in: try #require(hit.textContainer))
+    #expect(rect.minY >= 16)
+    #expect(hit.visibleRect.contains(rect), "quote \(hit.bounds), visible \(hit.visibleRect), match \(rect)")
+    #expect(c.mainWindow.strip.labels.contains("1 of 1") && page.labels.contains("one two") && page.lines.count == 1)
+    c.dismissOverlay()
+
+    var scope = event(8, .scopeLifecycle(.with { $0.status = .running; $0.label = "probe" }))
+    scope.scopeID = "s"
+    var output = words(9, "private scope")
+    output.scopeID = "s"
+    store.mergeSelectedEvents([scope, output])
+    c.render()
+    let card = try #require(page.visibleViews.compactMap { $0 as? Press }.first { $0.labels.contains("probe") })
+    card.run(card)
+    #expect(c.inspectedScope?.id == "s" && c.mainWindow.dock.view.isHidden && page.labels.contains("private scope"))
+    c.exitScope()
+    #expect(!c.mainWindow.dock.view.isHidden && !page.labels.contains("private scope"))
+
+    let now = Int64(Date().timeIntervalSince1970 * 1000)
+    var next = event(10, .turnLifecycle(.with { $0.started = true }))
+    next.turnID = "live"
+    var done = read(11, "file")
+    done.turnID = "live"
+    done.tsUnixMs = now
+    var running = event(12, .toolCall(.with { $0.toolName = "bash"; $0.summary = "slow"; $0.status = .inProgress }))
+    running.turnID = "live"
+    running.itemID = "run"
+    running.tsUnixMs = now
+    store.mergeSelectedEvents([next, done, running])
+    c.setOverlay(.find(query: "1s", activeIndex: 0))
+    c.render()
+    #expect(c.findCount == 0)
+    c.dismissOverlay()
+    try click(try #require(page.lines.last))
+    let line = try #require(page.lines.last)
+    let status = try #require(page.visibleViews.first { $0.identifier?.rawValue == "status\(running.seq)" } as? NSTextField)
+    let before = status.frame.minY
+    #expect(line.opened && line.frame.height == 22 && pen.superview == nil)
+    transcript.tick(now: now + 3000)
+    #expect(status.stringValue == "3s" && line.labels.contains("slow"))
+    transcript.tick(now: now + 70000000)
+    #expect(page.lines.last === line && line.frame.height == 38 && status.frame.minY == before + 16)
+    for role: Skid_V1_MessageRole in [.thought, .assistant] {
+        store.receive(.event(.with {
+            $0.sessionID = id; $0.message.role = role; $0.message.partial = true
+            $0.message.text = role == .thought ? "streamed thought" : "streamed answer"
+        }))
+    }
+    c.render()
+    let live = try #require(page.visibleViews.compactMap { $0 as? NSTextView }.first { $0.string == "streamed answer" })
+    let top = live.convert(live.bounds, to: pen.superview).minY
+    #expect(page.labels.contains("streamed thought") && pen.frame.minY >= top && pen.frame.minY < top + 22)
+    let bottom = try #require(bracket.segments.last?.bottom)
+    #expect(bracket.frame.minY + bottom == top - 14)
+
+    var provisional = event(13, .message(.with { $0.role = .assistant; $0.text = "provisional" }))
+    provisional.turnID = "live"
+    provisional.tsUnixMs = now + 4000
+    store.receive(.event(provisional))
+    let answer = try #require(page.visibleViews.compactMap { $0 as? NSTextView }.first { $0.string == "provisional" })
+    let foot = try #require(bracket.segments.last?.bottom)
+    #expect(bracket.frame.minY + foot == answer.convert(answer.bounds, to: pen.superview).minY - 14)
+    #expect(page.labels.contains("streamed thought") && !page.labels.contains("streamed answer"))
+
+    var ask = event(14, .interactionOpened(.with { $0.providerRequestID = "old"; $0.permission.summary = "check" }))
+    ask.turnID = "live"
+    store.mergeSelectedEvents([ask])
+    c.render()
+    let expired = try #require(page.lines.last)
+    expired.peek(at: CGPoint(x: 1, y: 12))
+    #expect(expired.labels.contains(" · expired"))
+    c.setOverlay(.find(query: "expired", activeIndex: 0))
+    c.render()
+    #expect(c.findCount == 1 && page.lines.last?.opened == true)
+    c.dismissOverlay()
+
+    // A call still running in the first beat must leave the second beat's strip pen alone.
+    c.selectSession(nil)
+    c.selectSession(id)
+    var bash = event(2, .toolCall(.with { $0.toolName = "bash"; $0.status = .inProgress }))
+    bash.itemID = "x"
+    var readY = read(4, "file")
+    readY.itemID = "y"
+    readY.tsUnixMs = now
+    store.mergeSelectedEvents([event(1, .turnLifecycle(.with { $0.started = true })), bash, words(3, "thinking"), readY])
+    c.render()
+    try #require(page.lines.count == 2 && store.selectedPartials.isEmpty)
+    let second = page.lines[1]
+    let origin = try #require(second.strip.penOrigin)
+    let parent = try #require(pen.superview)
+    #expect(pen.frame.origin == second.convert(CGPoint(x: origin.x, y: origin.y + 3), to: parent))
 }

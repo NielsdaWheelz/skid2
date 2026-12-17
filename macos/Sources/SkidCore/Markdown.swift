@@ -227,23 +227,6 @@ public func parsePageBlocks(_ text: String) -> [PageBlock] {
     return blocks
 }
 
-// One input per rendered text span. Hits index that same array in reading order.
-public enum PageSearchInput: Sendable {
-    case prose(String, clampID: String? = nil)
-    case work(String, runID: Int64)
-}
-
-public struct PageSearchHit: Equatable, Sendable {
-    public let inputIndex: Int
-    public let range: NSRange
-}
-
-public struct PageSearchResult: Sendable {
-    public let matches: [PageSearchHit]
-    public let matchedRunIDs: Set<Int64>
-    public let matchedClampIDs: Set<String>
-}
-
 func matchRanges(in text: String, query: String) -> [NSRange] {
     guard !query.isEmpty else { return [] }
     let source = text as NSString
@@ -259,20 +242,49 @@ func matchRanges(in text: String, query: String) -> [NSRange] {
     return ranges
 }
 
-public func findPageMatches(in inputs: [PageSearchInput], query: String) -> PageSearchResult {
-    var matches: [PageSearchHit] = []
-    var runs: Set<Int64> = [], clamps: Set<String> = []
-    for (index, input) in inputs.enumerated() {
-        let text = switch input {
-        case .prose(let s, _), .work(let s, _): s
-        }
-        let hits = matchRanges(in: text, query: query)
-        guard !hits.isEmpty else { continue }
-        matches += hits.map { PageSearchHit(inputIndex: index, range: $0) }
-        switch input {
-        case .prose(_, let id): if let id { clamps.insert(id) }
-        case .work(_, let id): runs.insert(id)
-        }
+public func splitLeadingQuote(_ text: String) -> (quote: String?, body: String) {
+    var rest = text[...], lines: [Substring] = []
+    while !rest.isEmpty {
+        let line = rest.prefix { !$0.isNewline }
+        guard let quote = matchQuote(line) else { break }
+        lines.append(quote)
+        rest = rest[line.endIndex...].dropFirst()
     }
-    return PageSearchResult(matches: matches, matchedRunIDs: runs, matchedClampIDs: clamps)
+    guard !lines.isEmpty else { return (nil, text) }
+    return (lines.joined(separator: " "), String(rest.drop(while: \.isNewline)))
+}
+
+// A span key survives prepends. Ranges address the rendered string, never the markdown source.
+public struct FindItem: Sendable {
+    public let key, text: String
+    public let turnID, ledgerID: Seq?
+    public init(_ key: String, _ text: String, turnID: Seq? = nil, ledgerID: Seq? = nil) {
+        self.key = key
+        self.text = text
+        self.turnID = turnID
+        self.ledgerID = ledgerID
+    }
+}
+
+public struct FindHit: Equatable, Sendable {
+    public let key: String
+    public let range: NSRange
+    public let ledgerID: Seq?
+}
+
+public struct TurnFindResult: Sendable {
+    public let matches: [FindHit]
+    public let ledgerHits, turnHits: [Seq: Int]
+}
+
+public func findTaggedMatches(in items: [FindItem], query: String) -> TurnFindResult {
+    var matches: [FindHit] = [], ledgers: [Seq: Int] = [:], turns: [Seq: Int] = [:]
+    for item in items {
+        let ranges = matchRanges(in: item.text, query: query)
+        guard !ranges.isEmpty else { continue }
+        matches += ranges.map { FindHit(key: item.key, range: $0, ledgerID: item.ledgerID) }
+        if let id = item.ledgerID { ledgers[id, default: 0] += ranges.count }
+        if let id = item.turnID { turns[id, default: 0] += ranges.count }
+    }
+    return TurnFindResult(matches: matches, ledgerHits: ledgers, turnHits: turns)
 }

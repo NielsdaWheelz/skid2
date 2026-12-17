@@ -7,7 +7,7 @@ concise engineering laws. anything a linter, compiler, schema, or test can check
 - **closed axioms:** state the required invariants and explicit non-requirements. minimize state-space dimensionality. for every mutable field, goroutine, channel, wire field or branch, give a concrete counterexample that breaks a named invariant without it. delete the rest.
 - **delete before optimizing:** question every requirement; eliminate a failure mode at a higher layer rather than writing a protocol to survive it.
 - **highest possible layer:** use vendor structured protocols over screen-scraping, os/network identity over custom auth, and one authoritative store over distributed consensus whenever one authority suffices.
-- **normalize at the boundaries:** vendor quirks, dialects, and dirty formats die inside their adapter and never leak into domain, wire, or ui.
+- **normalize at the boundaries:** vendor quirks, dialects, and dirty formats die inside their adapter and never leak into domain, wire, or ui. closed-enum provider ui hints (`canChangeSettings`, `steersActiveTurn`) are permitted.
 - **cohesive deep modules:** prefer a few deep modules over many shallow wrapper packages; assign complete operations to the owner of their state, lifecycle, or protocol behind narrow explicit contracts and hidden internals.
 - **acyclic construction:** dependencies flow strictly one way from edges/adapters through application services to storage/core; capture fixed dependencies at construction, pass execution choices per call, zero mutable package globals.
 - **functional core, imperative shell:** keep state transitions, reducers, and projections pure and deterministic; push all i/o to thin edges.

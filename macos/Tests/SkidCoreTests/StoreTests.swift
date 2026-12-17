@@ -101,14 +101,14 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(store.visitID == 3 && store.visitUnreadAnchor == 2)
     store.receive(.event(.with { $0.sessionID = "b"; $0.seq = 11; $0.error.message = "failed" }))
     #expect(store.sessions["b"]?.unread == true && store.selectedEvents.isEmpty)
-    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 12; $0.message.role = .assistant }))
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 12; $0.message.role = .assistant; $0.message.text = "reply" }))
     store.receive(.event(partialReply))
-    #expect(store.streamSeq == 12 && !store.feed.items.isEmpty && !store.selectedPartials.isEmpty)
+    #expect(store.streamSeq == 12 && !store.feed.rows.isEmpty && !store.selectedPartials.isEmpty)
     store.receive(.event(.with { $0.sessionID = "unknown"; $0.seq = 13; $0.message.role = .assistant }))
     #expect(store.streamSeq == 13 && store.sessions["unknown"] == nil)
     store.receive(.snapshot(.with { $0.sessions = [row("b")]; $0.latestSeq = 20 }))
     #expect(store.selectedSessionID == nil && store.visitID == 4 && store.streamSeq == 20)
-    #expect(store.feed.items.isEmpty && store.selectedEvents.isEmpty && store.selectedPartials.isEmpty)
+    #expect(store.feed.rows.isEmpty && store.selectedEvents.isEmpty && store.selectedPartials.isEmpty)
     #expect(store.history == .incomplete && store.visitUnreadAnchor == nil)
 }
 
@@ -128,13 +128,12 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 3; $0.itemID = "X"; $0.toolCall.status = .inProgress }))
     store.receive(.event(partialReply))
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 4; $0.turnID = "e\u{301}"; $0.turnLifecycle.started = false }))
-    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 5; $0.turnLifecycle.started = true }))
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 6; $0.turnLifecycle.started = false }))
     store.receive(.event(.with { $0.sessionID = "orphan"; $0.seq = 7; $0.turnLifecycle.started = false }))
     #expect(store.selectedSession?.activeTurnID.utf8.elementsEqual(start.turnID.utf8) == true && notices.isEmpty)
     #expect(store.selectedSession?.activeTurnStartedAtUnixMs == 1234 && store.selectedPartials[.assistant] == "partial")
-    guard case .work(let live) = store.feed.items.first?.content else { Issue.record(); return }
-    #expect(live.isLive && !live.isStopped)
+    guard case .turn(let live) = store.feed.rows.first else { Issue.record(); return }
+    #expect(live.end.isLive && live.openBeat?.deeds.count == 1)
     #expect(store.selectedSession?.unread == false && store.feed.attentionSeq == 0)
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 8; $0.turnID = start.turnID; $0.turnLifecycle.started = false }))
     #expect(store.selectedSession?.activeTurnID == "" && store.selectedSession?.activeTurnStartedAtUnixMs == 0)
@@ -157,7 +156,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.receive(.event(reply(6)))
     #expect(store.selectedPartials.isEmpty && store.selectedSession?.unread == false && store.feed.attentionSeq == 0)
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 7; $0.turnID = "t"; $0.turnLifecycle.started = false }))
-    #expect(store.unreadBelowCount == 1 && store.feed.attentionSeq == 7 && store.feed.items.last?.endSeq == 7)
+    #expect(store.unreadBelowCount == 1 && store.feed.attentionSeq == 7 && store.feed.turns.last?.end.seq == 7)
 }
 
 @Test @MainActor func usageComesFromSessionAcrossWake() {
@@ -194,7 +193,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     let store = offlineStore { event in
         guard case .sessionsChanged(_, true) = event, let store = observed else { return }
         store.onTranscriptBecameVisible()
-        #expect(store.visitUnreadAnchor == 9 && store.unreadDividerIndex == nil)
+        #expect(store.visitUnreadAnchor == 9 && store.unreadDividerTarget == nil)
         store.selectSession("b")
     }
     observed = store
@@ -236,7 +235,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
             let q = try Skid_V1_GetEventsRequest(serializedBytes: body)
             #expect(q.sessionID == id && q.limit == 2 && q.beforeSeq == before && q.afterSeq == after)
             if after == 0 {
-                #expect(store.visitUnreadAnchor == cursor && store.unreadDividerIndex == nil)
+                #expect(store.visitUnreadAnchor == cursor && store.unreadDividerTarget == nil)
                 if end == events.count {
                     try await rename("during backfill")
                     try await waitUntil { store.selectedEvents.last?.titleUpdated.title == "during backfill" }
@@ -258,9 +257,10 @@ private let partialReply = Skid_V1_SessionEvent.with {
     try await tracePages(original)
     try await waitUntil { store.history == .complete }
     #expect(store.selectedEvents.dropLast().elementsEqual(original))
-    let divider = try #require(store.unreadDividerIndex)
+    let divider = try #require(store.unreadDividerTarget)
     // The answer was read before its turn ended.
-    #expect(store.feed.items[divider].id == cursor && store.feed.items[divider].endSeq == last)
+    let turn = try #require(store.feed.turns.last)
+    #expect(divider == .answer(turnID: turn.id) && turn.answer?.id == cursor && turn.end.seq == last)
     #expect(store.unreadBelowCount == 1)
     #expect(notices.isEmpty)
 
@@ -280,7 +280,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     try await tracePages(history.filter { $0.seq > last + 1 }, after: last + 1)
     try await waitUntil { store.history == .complete && store.connection == .connected }
     #expect(store.selectedEvents == history && store.selectedSession?.phase == .ended)
-    #expect(store.visitUnreadAnchor == cursor && store.unreadDividerIndex == divider && notices.isEmpty)
+    #expect(store.visitUnreadAnchor == cursor && store.unreadDividerTarget == divider && notices.isEmpty)
 }
 
 @Test(.enabled(if: factoryURL != nil), .timeLimit(.minutes(1)))
@@ -343,7 +343,8 @@ private let partialReply = Skid_V1_SessionEvent.with {
     try await waitUntil { store.history == .complete }
     #expect(store.selectedEvents.allSatisfy { $0.sessionID == id })
     store.onTranscriptBecameVisible()
-    #expect(store.visitUnreadAnchor == nil && store.unreadDividerIndex == nil && store.unreadBelowCount == 0)
+    #expect(store.unreadBelowCount == 1 && store.visitUnreadAnchor == store.selectedSession?.readSeq)
+    #expect(store.unreadDividerTarget != nil)
     #expect(eligible() && !eligible(near: false) && !eligible(visible: false) && !eligible(pending: true))
     let through = try #require(store.selectedEvents.last?.seq)
     try await read(through)
@@ -351,35 +352,40 @@ private let partialReply = Skid_V1_SessionEvent.with {
         $0.sessionID = id; $0.providerRequestID = ask.providerRequestID; $0.answer.kind = .permissionOptionID("decline")
     })
     try await waitUntil { store.selectedSession?.phase == .idle && store.selectedSession?.pendingCard == nil }
-    #expect(store.selectedPartials.isEmpty && store.unreadBelowCount == 2 && store.visitUnreadAnchor == nil)
+    #expect(store.selectedPartials.isEmpty && store.unreadBelowCount == 1)
     store.onTranscriptBecameVisible()
-    let index = try #require(store.unreadDividerIndex)
+    let index = try #require(store.unreadDividerTarget)
     let message = try #require(store.selectedEvents.first { $0.message.role == .assistant })
-    #expect(message.message.text == text && store.feed.items[index].id == message.seq && eligible())
+    let turnRow = try #require(store.feed.turns.last)
+    #expect(message.message.text == text && eligible())
+    #expect(index == .work(turnID: turnRow.id, workID: turnRow.work.first?.id ?? 0))
     // Finishing the seed's history reenters selectSession from stateChanged.
     store.selectSession(stack.session_id)
     try await waitUntil { store.selectedSessionID == id && store.history == .complete }
     #expect(selected == id && store.selectedEvents.allSatisfy { $0.sessionID == id })
-    #expect(store.visitUnreadAnchor == through && store.unreadDividerIndex == index && eligible())
+    let afterRead = try #require(store.unreadDividerTarget)
+    #expect(store.visitUnreadAnchor == through && eligible())
+    #expect(afterRead == .work(turnID: turnRow.id, workID: message.seq))
     try await read(try #require(store.selectedEvents.last?.seq))
-    #expect(store.visitUnreadAnchor == through && store.unreadDividerIndex == index && !eligible())
+    #expect(store.visitUnreadAnchor == through && store.unreadDividerTarget == afterRead && !eligible())
     _ = try await client.closeSession(.with { $0.sessionID = id })
     try await waitUntil { store.selectedSession?.phase == .ended }
     #expect(notices == [.interactionOpened(ask), .error("permission declined"), .turnCompleted, .sessionExited(ok: true, reason: "exit 0")])
 }
 
-@MainActor private func bottomReadUsesHubCursorAndAttention(_ store: SkidStore, _ id: String, _ tail: Int64) {
+@MainActor private func bottomReadUsesHubCursorAndAttention(_ store: SkidStore, _ id: String, _ last: Skid_V1_SessionEvent) {
+    let tail = last.seq
     func key() -> MarkReadKey {
         store.markReadKey(isTranscriptVisible: true, isNearBottom: true, pendingScrollToDivider: false)
     }
     store.receive(.readUpdated(.with { $0.sessionID = id; $0.readSeq = tail }))
     #expect(!key().eligible)
-    store.receive(.event(.with { $0.sessionID = id; $0.seq = tail + 1; $0.error.message = "one" }))
-    store.receive(.event(.with { $0.sessionID = id; $0.seq = tail + 2; $0.error.message = "two" }))
+    store.receive(.event(.with { $0.sessionID = id; $0.incarnation = last.incarnation; $0.seq = tail + 1; $0.error.message = "one" }))
+    store.receive(.event(.with { $0.sessionID = id; $0.incarnation = last.incarnation; $0.seq = tail + 2; $0.error.message = "two" }))
     let atBottom = key()
     #expect(atBottom.eligible && store.unreadBelowCount == 2)
     for seq in (tail + 3)...(tail + 17) {
-        store.receive(.event(.with { $0.sessionID = id; $0.seq = seq; $0.toolCall.status = .completed }))
+        store.receive(.event(.with { $0.sessionID = id; $0.incarnation = last.incarnation; $0.seq = seq; $0.toolCall.status = .completed }))
         #expect(key() == atBottom)
     }
     store.receive(.readUpdated(.with { $0.sessionID = id; $0.readSeq = tail + 1; $0.unread = true }))
@@ -405,11 +411,10 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.selectSession(id)
     try await waitUntil { store.history == .complete }
     let card = try #require(store.selectedSession?.pendingCard)
-    let step = try #require(store.feed.items.compactMap { item -> ToolStep? in
-        guard case .work(let work) = item.content, case .step(let tool) = work.entries.first else { return nil }
-        return tool
-    }.first)
-    #expect(step.toolName == "bash" && step.itemID == RawUTF8(card.permission.toolCallID) && step.isWaiting(in: [card]))
+    let beat = try #require(store.feed.turns.last?.beats.last)
+    guard case .ask(let ask) = beat.deeds.first else { Issue.record(); return }
+    #expect(beat.deeds.count == 1 && ask.card == card && ask.status == .open)
+    #expect(ask.card.permission.toolName == "bash" && ask.isPending([RawUTF8(card.providerRequestID)]))
     func answer(_ kind: Skid_V1_InteractionAnswer.OneOf_Kind) async throws {
         let pending = try #require(store.selectedSession?.pendingCard)
         _ = try await client.answerInteraction(.with {
@@ -435,7 +440,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     } }
     #expect(store.selectedSession?.nativeID == first.nativeID && store.selectedSession?.incarnation == exit)
     #expect(store.selectedSession?.contextUsed == 20259 && store.selectedSession?.contextSize == 1_000_000)
-    bottomReadUsesHubCursorAndAttention(store, id, try #require(store.selectedEvents.last?.seq))
+    bottomReadUsesHubCursorAndAttention(store, id, try #require(store.selectedEvents.last))
 }
 
 @Test @MainActor func scopedEventsAdvanceHistoryWithoutRootReduction() {
@@ -476,7 +481,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(store.selectedEventsRevision == revision + 6)
     let opening = Skid_V1_SessionEvent.with { $0.seq = 7; $0.sessionID = "a"; $0.scopeID = "s"; $0.scopeLifecycle.status = .running }
     store.receive(.event(opening))
-    #expect(store.feed.items.map(\.id) == [7] && store.selectedEvents.last?.seq == 7)
+    #expect(store.feed.scopeCard(id: "s")?.status == .running && store.selectedEvents.last?.seq == 7)
     #expect(store.selectedEventsRevision == revision + 7 && changes.count == 7)
     store.receive(.event(opening))
     #expect(store.selectedEventsRevision == revision + 7 && changes.count == 7)
@@ -512,7 +517,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.mergeSelectedEvents([reply(2)])
     try await waitUntil { store.history == .complete }
     #expect(store.selectedEvents == [reply(2)] && store.feed.attentionSeq == 0)
-    #expect(store.visitUnreadAnchor == nil && store.unreadDividerIndex == nil && store.unreadBelowCount == 0)
+    #expect(store.visitUnreadAnchor == nil && store.unreadDividerTarget == nil && store.unreadBelowCount == 0)
     #expect(store.markReadKey(isTranscriptVisible: true, isNearBottom: true, pendingScrollToDivider: false).eligible)
 }
 
@@ -531,8 +536,8 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(notices.last == .turnCompleted && store.selectedSession?.unread == false && store.feed.attentionSeq == 0)
     store.receive(.event(.with { $0.seq = seq + 3; $0.sessionID = id; $0.error.message = "error" }))
     store.onTranscriptBecameVisible()
-    let divider = try #require(store.unreadDividerIndex)
-    #expect(store.visitUnreadAnchor == seq && store.feed.items[divider].id == seq + 3 && store.unreadBelowCount == 1)
+    let divider = try #require(store.unreadDividerTarget)
+    #expect(store.visitUnreadAnchor == seq && divider == .row(seq + 3) && store.unreadBelowCount == 1)
     #expect(store.markReadKey(isTranscriptVisible: true, isNearBottom: true, pendingScrollToDivider: false).eligible)
 }
 
@@ -548,10 +553,64 @@ private let partialReply = Skid_V1_SessionEvent.with {
     let before = key(savedY, height: 1000, inspecting: false)
     #expect(!before.eligible && !key(0, height: 400, inspecting: true).eligible)
     let first = try #require(store.selectedEvents.first { $0.message.role == .assistant })
-    let divider = try #require(store.unreadDividerIndex)
-    #expect(store.feed.items[divider].id == first.seq && store.unreadBelowCount == 1)
+    let divider = try #require(store.unreadDividerTarget)
+    let turn = try #require(store.feed.turns.first)
+    let target: DividerTarget = turn.answer?.id == first.seq ? .answer(turnID: turn.id) : .work(turnID: turn.id, workID: first.seq)
+    #expect(divider == target && store.unreadBelowCount == 1)
     store.receive(.event(reply(seq + 1, id: id)))
     #expect(key(savedY, height: 1100, inspecting: false) == before)
     #expect(store.visitID == visit && store.visitUnreadAnchor == first.seq - 1 && store.unreadBelowCount == 1)
     #expect(key(700, height: 1100, inspecting: false).eligible)
+}
+
+@Test @MainActor func refoldOnActiveIDAndIncarnation() {
+    let store = offlineStore()
+    var session = row()
+    store.receive(.sessionUpsert(session))
+    store.selectSession("a")
+    store.receive(.event(.with { $0.seq = 1; $0.sessionID = "a"; $0.turnID = "é"; $0.message.role = .thought; $0.message.text = "x" }))
+    #expect(store.feed.turns.first?.end.isLive == false)
+    session.activeTurnID = "é"
+    store.receive(.sessionUpsert(session))
+    #expect(store.feed.turns.first?.end.isLive == true)
+    session.activeTurnID = "e\u{301}"
+    store.receive(.snapshot(.with { $0.sessions = [session] }))
+    #expect(store.feed.turns.first?.end.isLive == false)
+    session.activeTurnID = "é"
+    store.receive(.sessionUpsert(session))
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.incarnation = 1; $0.usageUpdated.contextUsed = 2 }))
+    #expect(store.feed.turns.first?.end == .cut(seq: 1, ms: 0))
+    store.selectSession(nil)
+}
+
+@Test func steerHintIsClosed() {
+    for provider: Skid_V1_Provider in [.codex, .claude, .agy, .unspecified] {
+        let session = Skid_V1_Session.with { $0.provider = provider; $0.phase = .working }
+        #expect(session.steersActiveTurn == (provider == .codex))
+    }
+}
+
+@Test @MainActor func staleImplicitEndPreservesActiveTurnPartial() {
+    let store = offlineStore()
+    var session = row()
+    session.activeTurnID = "b"
+    store.receive(.sessionUpsert(session))
+    store.selectSession("a")
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.message.role = .thought; $0.message.text = "thinking" }))
+    var partial = partialReply
+    partial.turnID = "b"
+    store.receive(.event(partial))
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.turnID = "a"; $0.turnLifecycle.started = false }))
+    #expect(store.selectedSession?.activeTurnID == "b" && store.selectedPartials[.assistant] == "partial")
+}
+
+@Test @MainActor func matchingImplicitEndClearsPartialsWithoutAttention() {
+    let store = offlineStore()
+    store.receive(.sessionUpsert(row()))
+    store.selectSession("a")
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.message.role = .thought; $0.message.text = "thinking" }))
+    store.receive(.event(partialReply))
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.turnID = "t"; $0.turnLifecycle.started = false }))
+    #expect(store.feed.turns.first?.end == .done(seq: 2, ms: 0) && store.selectedPartials.isEmpty)
+    #expect(store.feed.attentionSeq == 0 && store.selectedSession?.unread == false)
 }

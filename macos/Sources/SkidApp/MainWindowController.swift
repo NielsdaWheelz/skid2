@@ -78,9 +78,11 @@ extension AppController {
         guard case .find(let query, let index) = overlay else { return }
         let n = findCount
         guard n > 0 else { return }
-        let next = (index + n + delta) % n
+        let active = showDiff || mainWindow.transcript.hasActiveFindMatch
+        let next = active ? (index + n + delta) % n : (delta > 0 ? 0 : n - 1)
         if next == index && !showDiff {
             mainWindow.transcript.revealActiveMatch()
+            if !active { mainWindow.strip.render(self, layout) }
         } else {
             setOverlay(.find(query: query, activeIndex: next))
             render()
@@ -422,7 +424,8 @@ final class TitleStripView: Panel {
             put(field, x, 10, width - 124, 20)
             c.bind(field, .title, q, prompt: "find in session")
             let n = c.findCount
-            label("\(n == 0 ? 0 : index % n + 1) of \(n)", end - 115, 8, 80, 24, 12, 400, t.mid, align: .right)
+            let active = c.showDiff || c.mainWindow.transcript.hasActiveFindMatch
+            label("\(n > 0 && active ? index % n + 1 : 0) of \(n)", end - 115, 8, 80, 24, 12, 400, t.mid, align: .right)
             button("esc", end - 26, 8, 26, 24, size: 11, color: t.mid) { _ in c.dismissOverlay() }
         case .rename(let value, _):
             put(field, x - 6, 10, min(300, width), 20)
@@ -465,10 +468,7 @@ final class TitleStripView: Panel {
                 x += w + 10
             }
             if let scope = c.inspectedScope, c.previewID == nil {
-                let card = store.feed.items.reversed().lazy.compactMap { item -> ScopeCard? in
-                    if case .scopeCard(let card) = item.content, card.scopeID.utf8.elementsEqual(scope.id.utf8) { return card }
-                    return nil
-                }.first
+                let card = store.feed.scopeCard(id: scope.id)
                 let active = s.activeScopes.first { $0.scopeID.utf8.elementsEqual(scope.id.utf8) }
                 let label = [active?.label, card?.label].compactMap { $0 }.first { !$0.isEmpty } ?? scope.id
                 let model = [active?.model, card?.model].compactMap { $0 }.first { !$0.isEmpty } ?? ""

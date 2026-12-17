@@ -115,28 +115,28 @@ struct ThemeTests {
 }
 
 @Test func searchInReadingOrder() {
-    let inputs: [PageSearchInput] = [
-        .prose("𝄞Hit"), .prose("hit", clampID: "user"), .work("hit hit", runID: 2),
-        .work("hit", runID: 3), .work("HIT", runID: 3), .work("miss", runID: 4),
-        .prose("hit", clampID: "code"), .prose("miss", clampID: "skip"),
+    let inputs: [FindItem] = [
+        .init("heading", "𝄞Hit", turnID: 1), .init("user", "hit", turnID: 1),
+        .init("arg", "hit hit", turnID: 1, ledgerID: 2), .init("verb", "hit", turnID: 1, ledgerID: 3),
+        .init("intent", "HIT", turnID: 1, ledgerID: 3), .init("object", "miss", turnID: 1, ledgerID: 4),
+        .init("code", "hit", turnID: 5), .init("skip", "miss"),
     ]
-    let result = findPageMatches(in: inputs, query: "hit")
-    #expect(result.matches.map(\.inputIndex) == [0, 1, 2, 2, 3, 4, 6])
+    let result = findTaggedMatches(in: inputs, query: "hit")
+    #expect(result.matches.map(\.key) == ["heading", "user", "arg", "arg", "verb", "intent", "code"])
     #expect(result.matches.map(\.range) == [2, 0, 0, 4, 0, 0, 0].map { NSRange(location: $0, length: 3) })
-    #expect(result.matchedRunIDs == [2, 3])
-    #expect(result.matchedClampIDs == ["user", "code"])
-    #expect(findPageMatches(in: inputs, query: "").matches.isEmpty)
+    #expect(result.ledgerHits == [2: 2, 3: 2])
+    #expect(result.turnHits == [1: 6, 5: 1])
+    #expect(findTaggedMatches(in: inputs, query: "").matches.isEmpty)
 }
 
 @Test func pageSearchLatency() {
-    let inputs = [PageSearchInput.prose(String(repeating: "Hit ", count: 65_536), clampID: "code")]
+    let inputs = [FindItem("code", String(repeating: "Hit ", count: 65_536))]
     let start = ContinuousClock.now
-    let result = findPageMatches(in: inputs, query: "hit")
+    let result = findTaggedMatches(in: inputs, query: "hit")
     let elapsed = start.duration(to: .now)
     #expect(elapsed < .milliseconds(400))
     #expect(result.matches.count == 65_536)
     #expect(result.matches.last?.range == NSRange(location: 262_140, length: 3))
-    #expect(result.matchedClampIDs == ["code"])
 }
 
 private let nfc = "é", nfd = "e\u{301}"

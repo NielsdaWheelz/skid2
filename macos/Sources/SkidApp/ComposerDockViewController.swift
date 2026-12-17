@@ -459,7 +459,8 @@ private extension Panel {
         if case .planExit = session.pendingCard?.kind { return "or say what to change" }
         if session.pendingCard != nil { return "or tell it something else" }
         if session.isTerminal && isWakeCandidate(session, hosts: store.hosts) { return "wake it with a message" }
-        return session.hasActiveTurn ? "interject" : "what next?"
+        if session.hasActiveTurn { return session.steersActiveTurn ? "interject" : "queue for the turn's end" }
+        return "what next?"
     }
 
     private func reason(_ store: SkidStore) -> String {
@@ -474,7 +475,7 @@ private extension Panel {
             if session.phase == .starting { return "starting…" }
             if session.isTerminal {
                 if !isWakeCandidate(session, hosts: store.hosts) { return "\(session.profileKey) is unavailable" }
-                if case .exit(let exit, let atMs) = store.feed.items.last?.content {
+                if let (exit, atMs) = store.feed.lastExit {
                     let date = Date(timeIntervalSince1970: Double(atMs) / 1000)
                     let time = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
                     return (session.phase == .failed ? "failed " : "ended ") + time + (exit.reason.isEmpty ? "" : " · " + exit.reason)
@@ -636,17 +637,16 @@ private final class InteractionCardView: Panel {
             let end = plan ? max(w - key, full ? 606 : 438) : max(w - key, full ? 246 : 78)
             if plan {
                 buttons.box(0, 0, 52, 32, t.ink).label("plan", 0, 0, 52, 32, 12, 550, t.paper, align: .center)
-                let items = store.feed.items
-                let latest = items.last { if case .plan(card.providerRequestID, "plan") = $0.content { true } else { false } }
+                let latest = store.feed.latestOpenPlan(requestID: card.providerRequestID)
                 let width = end - 172 - (full ? 168 : 0)
-                if pending.isEmpty, let latest, latest.id != items.last?.id {
+                if pending.isEmpty, let latest, !latest.isLast {
                     buttons.button("ready · jump to plan", 52, 0, width, 32) { _ in
                         if model.showDiff { model.exitDiff() }
                         model.mainWindow.transcript.jumpToPlan(latest.id)
                     }
                 } else {
                     let text = latest != nil ? "ready. it is the last thing in the transcript." :
-                        !card.planExit.planMarkdown.isEmpty && store.history != .complete ? "loading plan…" : "ready to approve"
+                        !card.planExit.planMarkdown.allSatisfy(\.isWhitespace) && store.history != .complete ? "loading plan…" : "ready to approve"
                     buttons.label(pending.isEmpty ? text : pending, 64, 0, width - 12, 32)
                 }
             }

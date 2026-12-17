@@ -65,7 +65,7 @@ public struct MarkReadKey: Equatable, Sendable {
     public private(set) var selectedEventsRevision = 0
     public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
     public private(set) var history = History.incomplete
-    public private(set) var feed = FeedProjection()
+    public private(set) var feed = TurnFeed()
 
     public init(client: SkidClient, pageSize: UInt32 = 500, reconnectDelay: Duration = .milliseconds(500),
                 onEvent: @escaping @MainActor (SkidStoreEvent) -> Void) {
@@ -80,15 +80,12 @@ public struct MarkReadKey: Equatable, Sendable {
 
     public var unreadBelowCount: Int {
         guard let session = selectedSession, session.unread else { return 0 }
-        return feed.items.count { $0.attentionSeq > session.readSeq && $0.isAttention(isChild: !session.parentID.isEmpty) }
+        return feed.unreadCount(after: session.readSeq, isChild: !session.parentID.isEmpty)
     }
 
-    public var unreadDividerIndex: Int? {
+    public var unreadDividerTarget: DividerTarget? {
         guard history == .complete, let session = selectedSession, let anchor = visitUnreadAnchor else { return nil }
-        let child = !session.parentID.isEmpty
-        return feed.items.firstIndex {
-            $0.attentionSeq > anchor && ($0.isAttention(isChild: child) || (!child && $0.isAssistantMessage))
-        }
+        return feed.divider(after: anchor, isChild: !session.parentID.isEmpty)
     }
 
     public func markReadKey(isTranscriptVisible: Bool, isNearBottom: Bool, pendingScrollToDivider: Bool) -> MarkReadKey {
@@ -169,6 +166,7 @@ public struct MarkReadKey: Equatable, Sendable {
             if selectedSession == nil {
                 if selectedSessionID != nil { clearSelection(to: nil) }
             } else if let id = selectedSessionID {
+                refoldIfChanged(from: oldSelected)
                 startHistoryLoad(id: id)
             }
             onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: true))
@@ -189,6 +187,7 @@ public struct MarkReadKey: Equatable, Sendable {
         case .sessionUpsert(let session):
             let oldSelected = selectedSession
             sessions[session.sessionID] = session
+            refoldIfChanged(from: oldSelected)
             onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: false))
         case .readUpdated(let read):
             if var session = sessions[read.sessionID] {
@@ -234,17 +233,25 @@ public struct MarkReadKey: Equatable, Sendable {
                 sessions[event.sessionID]?.activeTurnStartedAtUnixMs = turn.started ? max(0, event.tsUnixMs) : 0
             }
         }
+        if case .sessionExited = event.payload {
+            sessions[event.sessionID]?.activeTurnID = ""
+            sessions[event.sessionID]?.activeTurnStartedAtUnixMs = 0
+        }
         if let session, event.seq > session.readSeq,
            (completedTurn && session.parentID.isEmpty) || event.isAttention(isChild: !session.parentID.isEmpty) {
             sessions[event.sessionID]?.unread = true
         }
         if selected {
+            if !mergeSelectedEvents([event]) { refoldIfChanged(from: session) }
             switch event.payload {
             case .message(let message): selectedPartials.removeValue(forKey: message.role)
-            case .turnLifecycle where !event.turnID.isEmpty && !staleTurnEnd, .sessionExited: selectedPartials.removeAll()
+            case .turnLifecycle where !event.turnID.isEmpty:
+                if !staleTurnEnd || (session?.activeTurnID.isEmpty != false && feed.rows.contains(where: {
+                    if case .turn(let turn) = $0 { turn.implicit && turn.end.seq == event.seq } else { false }
+                })) { selectedPartials.removeAll() }
+            case .sessionExited: selectedPartials.removeAll()
             default: break
             }
-            _ = mergeSelectedEvents([event])
         }
         onEvent(.stateChanged(partialsOnly: false))
         let kind: SkidNotice.Kind
@@ -263,8 +270,7 @@ public struct MarkReadKey: Equatable, Sendable {
     }
 
     private func validatedUnreadAnchor(_ anchor: Int64?) -> Int64? {
-        if let anchor, history == .complete, let session = selectedSession,
-           !feed.items.contains(where: { $0.attentionSeq > anchor && $0.isAttention(isChild: !session.parentID.isEmpty) }) { return nil }
+        if let anchor, history == .complete, feed.attentionSeq <= anchor { return nil }
         return anchor
     }
 
@@ -282,7 +288,7 @@ public struct MarkReadKey: Equatable, Sendable {
         visitUnreadAnchor = unreadAnchor
         history = .incomplete
         selectedEvents = []
-        feed = FeedProjection()
+        feed = TurnFeed()
         selectedPartials = [:]
     }
 
@@ -344,12 +350,21 @@ public struct MarkReadKey: Equatable, Sendable {
         let upper = selectedEvents[lower...].firstIndex { $0.seq > last.seq } ?? selectedEvents.endIndex
         let old = selectedEvents[lower..<upper]
         guard !old.elementsEqual(page) else { return false }
-        let changed = !old.lazy.filter(\.affectsRootFeed).elementsEqual(page.lazy.filter(\.affectsRootFeed))
+        let prior = lower > 0 ? selectedEvents[lower - 1].incarnation : first.incarnation
+        let changed = page.contains { $0.incarnation != prior } ||
+            !old.lazy.filter(\.affectsRootFeed).elementsEqual(page.lazy.filter(\.affectsRootFeed))
         selectedEvents.replaceSubrange(lower..<upper, with: page)
         selectedEventsRevision &+= 1
-        if changed {
-            feed = buildFeed(orderedEvents: selectedEvents, isChild: selectedSession?.parentID.isEmpty == false, reusing: feed)
-        }
+        if changed { refold() }
         return true
+    }
+
+    private func refoldIfChanged(from old: Skid_V1_Session?) {
+        if old.map({ RawUTF8($0.activeTurnID) }) != selectedSession.map({ RawUTF8($0.activeTurnID) }) { refold() }
+    }
+
+    private func refold() {
+        feed = fold(events: selectedEvents, activeTurnID: selectedSession?.activeTurnID ?? "",
+                    isChild: selectedSession?.parentID.isEmpty == false, reusing: feed)
     }
 }

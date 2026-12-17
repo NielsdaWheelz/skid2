@@ -7,19 +7,22 @@ import SkidCore
     private unowned let controller: AppController
     private let scroll = Scroll(), preview = Preview()
     private let page, sample: Page
-    private var scopedFeed: (id: RawUTF8, revision: Int, feed: FeedProjection)?
+    private var scopedFeed: (id: RawUTF8, revision: Int, active: RawUTF8, feed: TurnFeed)?
     private var visitID: Int?, previewID: String?, previewDirty = false
     private var previewTask: Task<Void, Never>?, partialTask: Task<Void, Never>?
     private var more: Press?
+    private var timer: Timer?
+    isolated deinit { timer?.invalidate() }
     private(set) var isNearBottom = true
     private(set) var pendingPlacement = false
     var findCount: Int { page.findCount }
+    var hasActiveFindMatch: Bool { page.hasActiveFindMatch }
     var scrollY: CGFloat { scroll.contentView.bounds.minY }
 
     init(_ controller: AppController) {
         self.controller = controller
         page = Page(controller)
-        sample = Page(controller)
+        sample = Page(controller, live: false)
         for (port, doc) in [(scroll, page), (preview, sample)] {
             view.addSubview(port)
             port.documentView = doc
@@ -27,6 +30,8 @@ import SkidCore
     }
 
     func reset() {
+        timer?.invalidate()
+        timer = nil
         previewTask?.cancel()
         partialTask?.cancel()
         partialTask = nil
@@ -50,9 +55,9 @@ import SkidCore
 
     func partialsChanged() {
         guard controller.inspectedScope == nil, partialTask == nil else { return }
-        partialTask = Task {
+        partialTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.0 / 30))
-            guard !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled else { return }
             if let store = controller.store { render(store, controller.layout) }
         }
     }
@@ -78,16 +83,17 @@ import SkidCore
             ? page.anchors(in: scroll.documentVisibleRect) : []
         scroll.frame = view.bounds
         scroll.isHidden = controller.showDiff || controller.previewID != nil
-        let divider = scope == nil ? store.unreadDividerIndex : nil
-        let feed: FeedProjection
+        let divider = scope == nil ? store.unreadDividerTarget : nil
+        let feed: TurnFeed
         if let scope {
             let id = RawUTF8(scope.id), revision = store.selectedEventsRevision
-            if let cached = scopedFeed, cached.id == id, cached.revision == revision {
+            let active = RawUTF8(store.selectedSession?.activeTurnID ?? "")
+            if let cached = scopedFeed, cached.id == id, cached.revision == revision, cached.active == active {
                 feed = cached.feed
             } else {
-                feed = buildFeed(orderedEvents: store.selectedEvents, scopeID: scope.id,
-                                 reusing: scopedFeed?.id == id ? scopedFeed?.feed : nil)
-                scopedFeed = (id, revision, feed)
+                feed = fold(events: store.selectedEvents, activeTurnID: active.raw, scopeID: scope.id,
+                            reusing: scopedFeed?.id == id ? scopedFeed?.feed : nil)
+                scopedFeed = (id, revision, active, feed)
             }
         } else {
             scopedFeed = nil
@@ -101,13 +107,23 @@ import SkidCore
             page.scroll(NSPoint(x: 0, y: restoringRootY))
         } else if rootPending && follow {
             if store.history == .complete {
-                if let divider {
-                    page.scroll(NSPoint(x: 0, y: page.rowY(divider) - scroll.contentSize.height / 3))
+                if let y = page.rowY("divider") {
+                    page.scroll(NSPoint(x: 0, y: y - scroll.contentSize.height / 3))
                 } else { page.scroll(NSPoint(x: 0, y: page.bounds.maxY)) }
                 pendingPlacement = false
             } else if store.visitUnreadAnchor == nil { page.scroll(NSPoint(x: 0, y: page.bounds.maxY)) }
         } else if autoFollow && (page.bounds.height != oldHeight || scroll.contentSize.height < oldViewport) {
             page.scroll(NSPoint(x: 0, y: page.bounds.maxY))
+        }
+        if controller.isTranscriptVisible && page.isLive {
+            if timer == nil {
+                timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.tick(now: Int64(Date().timeIntervalSince1970 * 1000)) }
+                }
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
         }
         more?.removeFromSuperview()
         more = nil
@@ -132,12 +148,12 @@ import SkidCore
             previewID = controller.previewID
             previewDirty = false
             if let id = previewID {
-                previewTask = Task {
+                previewTask = Task { [weak self] in
                     do {
                         let result = try await store.client.getEvents(.with { $0.sessionID = id; $0.beforeSeq = .max })
-                        guard !Task.isCancelled else { return }
-                        sample.update(buildFeed(orderedEvents: result.events), store.sessions[id], controller.layout)
-                    } catch { if !Task.isCancelled { controller.statusNotice = error.localizedDescription } }
+                        guard let self, !Task.isCancelled else { return }
+                        sample.update(fold(events: result.events, activeTurnID: store.sessions[id]?.activeTurnID ?? ""), store.sessions[id], controller.layout)
+                    } catch { if !Task.isCancelled { self?.controller.statusNotice = error.localizedDescription } }
                 }
             }
         }
@@ -158,22 +174,31 @@ import SkidCore
     func revealActiveMatch() {
         if controller.inspectedScope == nil { pendingPlacement = false }
         page.revealActiveMatch()
+        measure()
     }
 
     func jumpToTail() {
         if controller.inspectedScope == nil { pendingPlacement = false }
         page.scroll(NSPoint(x: 0, y: page.bounds.maxY))
     }
-    func jumpToPlan(_ id: Int64) {
-        if let i = page.feed?.items.firstIndex(where: { $0.id == id }) {
-            if controller.inspectedScope == nil { pendingPlacement = false }
-            page.scroll(NSPoint(x: 0, y: page.rowY(i) - scroll.contentSize.height / 2))
-        }
+    func jumpToPlan(_ id: Seq) {
+        guard let y = page.rowY("plan\(id)") else { return }
+        if controller.inspectedScope == nil { pendingPlacement = false }
+        page.scroll(NSPoint(x: 0, y: y - scroll.contentSize.height / 2))
     }
-}
 
-private extension FeedItem {
-    var user: Bool { if case .message(let m) = content { m.role == .user } else { false } }
+    func tick(now: Int64) {
+        let follow = isNearBottom && !controller.isFindOpen
+        let anchors = follow || pendingPlacement ? [] : page.anchors(in: scroll.documentVisibleRect)
+        let callback = scroll.onScroll
+        scroll.onScroll = nil
+        if page.tick(now) {
+            if follow { page.scroll(NSPoint(x: 0, y: page.bounds.maxY)) }
+            else { page.restore(anchors, in: scroll) }
+            measure()
+        }
+        scroll.onScroll = callback
+    }
 }
 
 private extension PageBlock {
@@ -186,100 +211,202 @@ private extension PageBlock {
     }
 }
 
-// Keys address rendered spans in reading order. Search and layout share the same styled strings.
-@MainActor private struct Row {
-    var spans: [(key: String, value: NSAttributedString)] = []
+final class PenView: Panel {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) { t.good.setFill(); bounds.fill() }
+}
 
-    init(_ item: FeedItem, _ t: AppTheme, _ links: Set<String>) {
-        func add(_ key: String, _ source: String, _ style: TypeStyle, _ color: NSColor) -> NSMutableAttributedString {
-            var attrs = style.attributes
-            attrs[.foregroundColor] = color
-            let value = NSMutableAttributedString(string: source, attributes: attrs)
-            spans.append((key, value))
-            return value
-        }
-        func prose(_ key: String, _ source: String, size: CGFloat = 14, weight: Int = 400,
-                   alignment: MarkdownTableColumn.Alignment = .left) {
-            let value = (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-                ?? AttributedString(source)
-            let height: CGFloat = size == 16 ? 24 : size == 14 ? 22 : size == 13 ? 20 : 16
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.minimumLineHeight = height
-            paragraph.maximumLineHeight = height
-            paragraph.alignment = alignment == .right ? .right : alignment == .center ? .center : .left
-            let result = NSMutableAttributedString()
-            for run in value.runs {
-                let intent = run.inlinePresentationIntent ?? [], range = run.range
-                let code = intent.contains(.code), bold = intent.contains(.stronglyEmphasized) ? 700 : weight
-                let style = code ? TypeStyle(12.5, height, mono: true) : TypeStyle(size, height, bold, italic: intent.contains(.emphasized))
-                var attrs: [NSAttributedString.Key: Any] = [.paragraphStyle: paragraph, .font: style.font,
-                    .baselineOffset: style.extra / 2, .foregroundColor: size == 12 ? t.mid : t.ink]
-                if code { attrs[.backgroundColor] = t.tint }
-                if intent.contains(.strikethrough) { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-                if let url = run.link {
-                    attrs[.link] = url
-                    if (url.scheme == "skid" || url.scheme == nil) && links.contains(url.lastPathComponent) {
-                        attrs[.backgroundColor] = t.tint
-                    } else { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-                }
-                result.append(NSAttributedString(string: String(value[range].characters), attributes: attrs))
-            }
-            spans.append((key, result))
-        }
-        let id = String(item.id)
-        for (i, block) in item.blocks.enumerated() {
-            let key = "\(id).\(i)"
-            switch block {
-            case .heading(let title): prose(key, title, size: 16, weight: 700)
-            case .leadIn(let title): prose(key, title, weight: 700)
-            case .paragraph(let text), .quote(let text), .listItem(_, _, let text): prose(key, text)
-            case .code(_, let text, _): _ = add(key, text, TypeStyle(12.5, 20, mono: true), t.ink)
-            case .table(let table):
-                for (c, col) in table.columns.enumerated() { prose("\(key).-1.\(c)", col.header, size: 12, alignment: col.alignment) }
-                for (r, row) in table.rows.enumerated() {
-                    for (c, cell) in row.enumerated() { prose("\(key).\(r).\(c)", cell, size: 13, alignment: table.columns[c].alignment) }
-                }
-            }
-        }
-        switch item.content {
-        case .message(let m):
-            if item.blocks.isEmpty { _ = add(id, m.text, TypeStyle(14, 22, item.user ? 550 : 400), t.ink) }
-            for (i, file) in m.attachments.enumerated() { _ = add("\(id).file\(i)", file.filename, TypeStyle(12, 16, 550), t.ink) }
-        case .work(let run):
-            for entry in run.entries {
-                switch entry {
-                case .thought(let seq, let text): _ = add("thought\(seq)", text, TypeStyle(13, 20), t.mid)
-                case .step(let step):
-                    _ = add("tool\(step.id)", step.toolName.isEmpty ? "tool" : step.toolName, TypeStyle(13, 20, 550), t.ink)
-                    _ = add("arg\(step.id)", step.summary, TypeStyle(12.5, 20, mono: true), t.ink)
-                }
-            }
-        case .scopeCard(let card):
-            _ = add(id, scopeTitle(card.label, card.model, fallback: card.scopeID), TypeStyle(13, 20, 550), t.ink)
-        case .receipt(let receipt):
-            let label = [receipt.status, receipt.toolName, receipt.summary].filter { !$0.isEmpty }.joined(separator: " · ")
-            let text = add(id, label, TypeStyle(12, 16), t.mid), n = receipt.summary.utf16.count
-            if !receipt.toolName.isEmpty && n > 0 {
-                text.addAttribute(.font, value: TypeStyle(12, 16, mono: true).font, range: NSRange(location: text.length - n, length: n))
-            }
-        case .error(let message):
-            let text = add(id, message, TypeStyle(14, 22), t.bad)
-            let start = (message as NSString).rangeOfCharacter(from: .newlines).location
-            if start != NSNotFound {
-                var attrs = TypeStyle(12, 18, mono: true).attributes
-                attrs[.foregroundColor] = t.mid
-                text.setAttributes(attrs, range: NSRange(location: start, length: text.length - start))
-            }
-        case .exit(let exit, _): _ = add(id, exit.reason, TypeStyle(12, 16), t.mid)
-        default: break
+final class BracketView: Panel {
+    var segments: [(top: CGFloat, bottom: CGFloat, settled: Bool)] = []
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func draw(_ dirtyRect: NSRect) {
+        t.mid.setFill()
+        for (top, bottom, settled) in segments {
+            let foot = bottom - (settled ? 4 : 0)
+            guard foot > top + 4 else { continue }
+            NSRect(x: 0, y: top + 4, width: 1, height: foot - top - 4).fill()
+            NSRect(x: 0, y: top + 4, width: 5, height: 1).fill()
+            if settled { NSRect(x: 0, y: foot - 1, width: 5, height: 1).fill() }
         }
     }
 }
 
+private typealias Span = (key: String, value: NSAttributedString)
+
+// A speech is a viewport anchor even when an earlier page changes the beat that contains it.
+private enum Part {
+    case user(Speech, Standing)
+    case prose(Speech, elapsed: Int?)
+    case plan(Seq, String)
+    case line(Beat, start: Int64)
+    case receipt(Seq, String, Int)
+    case error(Seq, String)
+    case scope(Seq, ScopeCard)
+    case exit(Seq, Skid_V1_SessionExitedEvent, Int64, last: Bool)
+
+    var id: Seq {
+        switch self {
+        case .user(let m, _), .prose(let m, _): m.id
+        case .line(let b, _): b.id
+        case .plan(let s, _), .receipt(let s, _, _), .error(let s, _), .scope(let s, _), .exit(let s, _, _, _): s
+        }
+    }
+    var key: String {
+        switch self {
+        case .line: "line\(id)"
+        case .plan: "plan\(id)"
+        case .receipt: "receipt\(id)"
+        default: String(id)
+        }
+    }
+}
+
+private struct Section {
+    let part: Part
+    let gap: CGFloat
+    let turn: Seq?
+    let working: Bool
+    let divider: Bool
+}
+
+private extension TurnFeed {
+    func sections(_ divider: DividerTarget?) -> [Section] {
+        var sections: [Section] = []
+        for (index, row) in rows.enumerated() {
+            var gap: CGFloat = sections.isEmpty ? 0 : 28
+            func add(_ part: Part, _ turn: Seq? = nil, work: Bool = false, target: DividerTarget? = nil) {
+                sections.append(Section(part: part, gap: gap, turn: turn, working: work, divider: divider != nil && target == divider))
+                gap = 14
+            }
+            switch row {
+            case .loose(let m, let standing): add(.user(m, standing))
+            case .error(let id, let msg): add(.error(id, msg), target: .row(id))
+            case .exit(let id, let exit, let ms): add(.exit(id, exit, ms, last: index == rows.count - 1), target: .row(id))
+            case .scopeCard(let id, let card): add(.scope(id, card))
+            case .turn(let turn):
+                let id = turn.id
+                for m in turn.prompt { add(.user(m, .idle), id); gap = 20 }
+                for item in turn.work {
+                    let target = DividerTarget.work(turnID: id, workID: item.id)
+                    switch item {
+                    case .beat(let beat):
+                        for (i, m) in beat.said.enumerated() {
+                            let provisional = turn.provisionalAnswer?.id == m.id
+                            if i > 0 { gap = provisional ? 14 : 8 }
+                            add(.prose(m, elapsed: nil), id, work: !provisional, target: i == 0 ? target : nil)
+                        }
+                        if !beat.deeds.isEmpty {
+                            if !beat.said.isEmpty { gap = 1 }
+                            add(.line(beat, start: turn.startMs), id,
+                                work: true, target: beat.said.isEmpty ? target : nil)
+                        }
+                    case .error(let s, let msg): add(.error(s, msg), id, work: true, target: target)
+                    case .plan(let s, _, let status): add(.plan(s, status), id, work: true, target: target)
+                    case .interjection(let m): add(.user(m, .idle), id, work: true)
+                    case .scopeCard(let s, let card): add(.scope(s, card), id, work: true)
+                    }
+                }
+                if let ms = turn.end.ms {
+                    let elapsed = Int(max(0, ms - turn.startMs) / 1000)
+                    if let answer = turn.answer {
+                        add(.prose(answer, elapsed: elapsed), id, target: .answer(turnID: id))
+                    } else {
+                        let label = if case .stopped = turn.end { "stopped" } else { "ended" }
+                        add(.receipt(id, label, elapsed), id, target: .receipt(turnID: id))
+                    }
+                }
+            }
+        }
+        return sections
+    }
+
+    var liveTurn: Turn? {
+        for case .turn(let turn) in rows.reversed() { return turn.end.isLive ? turn : nil }
+        return nil
+    }
+}
+
+@MainActor private func prose(_ source: String, _ t: AppTheme, _ links: Set<String>, baseItalic: Bool,
+                              size: CGFloat = 14, weight: Int = 400,
+                              alignment: MarkdownTableColumn.Alignment = .left) -> NSAttributedString {
+    let value = (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+        ?? AttributedString(source)
+    let height: CGFloat = size == 16 ? 24 : size == 14 ? 22 : size == 13 ? 20 : 16
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.minimumLineHeight = height
+    paragraph.maximumLineHeight = height
+    paragraph.alignment = alignment == .right ? .right : alignment == .center ? .center : .left
+    let result = NSMutableAttributedString()
+    for run in value.runs {
+        let intent = run.inlinePresentationIntent ?? [], range = run.range
+        let code = intent.contains(.code), bold = intent.contains(.stronglyEmphasized) ? 700 : weight
+        let style = code ? TypeStyle(12.5, height, mono: true) : TypeStyle(size, height, bold, italic: baseItalic || intent.contains(.emphasized))
+        var attrs: [NSAttributedString.Key: Any] = [.paragraphStyle: paragraph, .font: style.font,
+            .baselineOffset: style.extra / 2, .foregroundColor: size == 12 ? t.mid : t.ink]
+        if code { attrs[.backgroundColor] = t.tint }
+        if intent.contains(.strikethrough) { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        if let url = run.link {
+            attrs[.link] = url
+            if (url.scheme == "skid" || url.scheme == nil) && links.contains(url.lastPathComponent) {
+                attrs[.backgroundColor] = t.tint
+            } else { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+        }
+        result.append(NSAttributedString(string: String(value[range].characters), attributes: attrs))
+    }
+    return result
+}
+
+@MainActor private func markdown(_ id: Seq, blocks: [PageBlock], italic: Bool, theme: AppTheme, links: Set<String>) -> [Span] {
+    var spans: [Span] = []
+    for (i, block) in blocks.enumerated() {
+        let key = "\(id).\(i)"
+        func add(_ text: String, key: String = key, size: CGFloat = 14, weight: Int = 400,
+                 alignment: MarkdownTableColumn.Alignment = .left) {
+            spans.append((key, prose(text, theme, links, baseItalic: italic, size: size, weight: weight, alignment: alignment)))
+        }
+        switch block {
+        case .heading(let title): add(title, size: 16, weight: 700)
+        case .leadIn(let title): add(title, weight: 700)
+        case .paragraph(let text), .quote(let text), .listItem(_, _, let text): add(text)
+        case .code(_, let text, _): spans.append((key, styled(text, TypeStyle(12.5, 20, mono: true), theme.ink)))
+        case .table(let table):
+            for (c, col) in table.columns.enumerated() { add(col.header, key: "\(key).-1.\(c)", size: 12, alignment: col.alignment) }
+            for (r, row) in table.rows.enumerated() {
+                for (c, cell) in row.enumerated() { add(cell, key: "\(key).\(r).\(c)", size: 13, alignment: table.columns[c].alignment) }
+            }
+        }
+    }
+    return spans
+}
+
+private final class Block: Panel {
+    let gap: CGFloat
+    let working: Seq?
+    let queued: Bool
+
+    init(_ section: Section, width: CGFloat) {
+        gap = section.gap
+        working = section.working ? section.turn : nil
+        queued = if case .user(_, .waiting) = section.part { true } else { false }
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+        identifier = .init(section.part.key)
+    }
+    required init?(coder: NSCoder) { nil }
+    var line: DeedLineView? { subviews.first { $0 is DeedLineView } as? DeedLineView }
+}
+
 private final class Page: Panel, NSTextViewDelegate {
+    // A durable provisional answer can sit between two streaming roles.
+    private final class Tail: Panel {
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            let hit = super.hitTest(point)
+            return hit === self ? nil : hit
+        }
+    }
+
     private struct Inputs: Equatable {
-        let theme: AppTheme, links: Set<String>, width: CGFloat, divider: Int?
-        let pendingTools: Set<RawUTF8>, failed: Bool, wakeable: Bool, query: String
+        let appearance: NSAppearance.Name, links: Set<String>, width: CGFloat, divider: DividerTarget?
+        let pending: Set<RawUTF8>, failed: Bool, wakeable: Bool, query: String
         var index: Int
     }
     enum Anchor {
@@ -288,7 +415,9 @@ private final class Page: Panel, NSTextViewDelegate {
     }
 
     @MainActor private struct Match {
-        let key: String, view: NSTextView, range: NSRange
+        let hit: FindHit, view: NSTextView
+        var key: String { hit.key }
+        var range: NSRange { hit.range }
         var rect: NSRect {
             let manager = view.layoutManager!
             let glyphs = manager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
@@ -297,27 +426,44 @@ private final class Page: Panel, NSTextViewDelegate {
     }
 
     private var activeMatch: Match?
-    private let history = Panel(), tail = Panel()
-    private var blocks: [Panel] = []
-    private var lastWorkExpanded = false
+    private let history = Panel(), tail = Tail()
+    private let bracket = BracketView()
+    private let pen: PenView?
+    private var blocks: [Block] = []
+    private var inputs: Inputs?
+    private var cache: [Seq: [Span]] = [:]
+    private var openLedgers: Set<Seq> = [], expanded: Set<String> = []
+    private(set) var feed: TurnFeed?
+    private(set) var findCount = 0
+    private unowned let controller: AppController
+
+    init(_ controller: AppController, live: Bool = true) {
+        self.controller = controller
+        pen = live ? PenView() : nil
+        super.init(frame: .zero)
+        subviews = [history, tail]
+    }
+    required init?(coder: NSCoder) { nil }
+
+    var isLive: Bool {
+        feed?.liveTurn != nil || !tail.subviews.isEmpty ||
+            blocks.contains { $0.line?.beat.deeds.contains { $0.active(pendingIDs: inputs?.pending ?? []) } == true }
+    }
+    var hasActiveFindMatch: Bool { activeMatch != nil }
+    func rowY(_ id: String) -> CGFloat? {
+        for block in blocks {
+            if block.identifier?.rawValue == id || (id == "divider" && block.subviews.first?.identifier?.rawValue == id) {
+                return history.frame.minY + block.frame.minY
+            }
+        }
+        return nil
+    }
+
     func displayRows() {
         let clip = convert(visibleRect, to: history)
         let visible = blocks.filter { $0.frame.intersects(clip) }
         if visible != history.subviews { history.subviews = visible }
     }
-    private var inputs: Inputs?, rows: [Int64: Row] = [:]
-    private var open: [Int64: Bool] = [:], expanded: Set<String> = []
-    private(set) var feed: FeedProjection?
-    private(set) var findCount = 0
-    private unowned let controller: AppController
-    init(_ controller: AppController) {
-        self.controller = controller
-        super.init(frame: .zero)
-        subviews = [history, tail]
-    }
-    required init?(coder: NSCoder) { nil }
-    func rowY(_ index: Int) -> CGFloat { history.frame.minY + blocks[index].frame.minY }
-
     // Offscreen blocks are detached from history until displayRows runs after scrolling.
     private var anchorRows: [(NSView, [NSView])] { [(history, blocks), (tail, tail.subviews)] }
 
@@ -342,7 +488,7 @@ private final class Page: Panel, NSTextViewDelegate {
         return result
     }
 
-    private func restore(_ anchors: [Anchor], in port: NSScrollView) {
+    func restore(_ anchors: [Anchor], in port: NSScrollView) {
         for anchor in anchors {
             switch anchor {
             case let .match(key, range, offset, x):
@@ -369,12 +515,14 @@ private final class Page: Panel, NSTextViewDelegate {
     func clear() {
         activeMatch = nil
         feed = nil
-        rows.removeAll()
+        cache.removeAll()
         inputs = nil
-        open.removeAll()
+        openLedgers.removeAll()
         expanded.removeAll()
         blocks = []
-        lastWorkExpanded = false
+        findCount = 0
+        pen?.removeFromSuperview()
+        bracket.removeFromSuperview()
         history.subviews = []
         tail.subviews = []
     }
@@ -387,70 +535,182 @@ private final class Page: Panel, NSTextViewDelegate {
     }
 
     @discardableResult
-    func update(_ feed: FeedProjection, _ session: Skid_V1_Session?, _ l: PageShellLayout,
-                _ divider: Int? = nil, _ partials: [Skid_V1_MessageRole: String]? = nil, anchors: [Anchor] = []) -> Bool {
+    func update(_ feed: TurnFeed, _ session: Skid_V1_Session?, _ l: PageShellLayout,
+                _ divider: DividerTarget? = nil, _ partials: [Skid_V1_MessageRole: String]? = nil, anchors: [Anchor] = []) -> Bool {
         guard let port = enclosingScrollView, let store = controller.store else { return false }
         let query: String, index: Int
         if partials != nil, !controller.showDiff, case .find(let q, let i) = controller.overlay { (query, index) = (q, i) }
         else { (query, index) = ("", 0) }
-        let pendingTools = Set((session?.pendingInteractions ?? []).compactMap { card -> RawUTF8? in
-            guard case .permission(let p) = card.kind, !p.toolCallID.isEmpty else { return nil }
-            return RawUTF8(p.toolCallID)
-        })
-        let next = Inputs(theme: t, links: Set(store.sessions.keys), width: l.blockW, divider: divider,
-                          pendingTools: pendingTools, failed: session?.phase == .failed,
+        let pending = Set((session?.pendingInteractions ?? []).map { RawUTF8($0.providerRequestID) })
+        let next = Inputs(appearance: effectiveAppearance.name, links: Set(store.sessions.keys), width: l.blockW, divider: divider,
+                          pending: pending, failed: session?.phase == .failed,
                           wakeable: session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true,
                           query: query, index: index)
         let reveal = inputs?.query != query || inputs?.index != index
         if self.feed !== feed || inputs != next {
-            if inputs?.theme != t || inputs?.links != next.links { rows.removeAll() }
-            activeMatch = rebuild(next, feed, preserving: reveal ? nil : anchors.first)
+            if inputs?.appearance != next.appearance || inputs?.links != next.links { cache.removeAll() }
+            activeMatch = rebuild(next, feed, reveal: reveal)
             self.feed = feed
         }
         tail.subviews = []
-        let w = l.blockW, last = feed.items.last
-        var gap: CGFloat = last == nil ? 0 : last?.user == true ? 20 : 12, y: CGFloat = 0
-        if let thought = partials?[.thought] {
-            let key = -(last?.id ?? 0)
-            let visible: Bool
-            if case .work(let run) = last?.content, run.isLive {
-                visible = lastWorkExpanded
-            } else {
-                visible = open[key] ?? true
-                band(in: tail, y: gap, width: w, id: key, title: "thinking", status: "running", visible: visible)
-                y = gap + 28
-                gap = 12
-            }
-            if visible {
-                tail.box(0, y, w, 24, t.tint)
-                tail.label("thought", 14, y, 56, 24, 13, 400, t.mid)
-                tail.label(thought, 70, y, w - 106, 24, 13, 400, t.mid).identifier = .init("thought")
-                tail.box(w - 22, y + 17, 8, 2, t.good)
-                y += 24
-            }
+        for role: Skid_V1_MessageRole in [.thought, .assistant] {
+            guard let words = partials?[role], !words.isEmpty else { continue }
+            let value = styled(words, TypeStyle(14, 22, italic: role == .thought), t.ink)
+            let host = role == .assistant || partials?[.assistant]?.isEmpty != false
+            let text = drawText(value, in: tail, x: 14, y: 0, width: l.blockW - 28, host: host)
+            text.identifier = .init(role == .thought ? "thought" : "assistant")
         }
-        if let words = partials?[.assistant] {
-            let live = NSMutableAttributedString(string: words, attributes: TypeStyle(14, 22).attributes)
-            live.addAttribute(.foregroundColor, value: t.ink, range: NSRange(location: 0, length: live.length))
-            live.append(NSAttributedString(string: "_", attributes: [.font: TypeStyle(14, 22, 700).font, .foregroundColor: t.good]))
-            y += gap
-            let text = drawText(live, in: tail, x: 14, y: y, width: w - 28)
-            text.identifier = .init("assistant")
-            y += text.frame.height
-        }
-        let height = max(port.contentSize.height, history.frame.height + y + 12)
-        frame.size = NSSize(width: port.contentSize.width, height: height)
-        let x = l.blockX - l.L, bottom = height - 12 - y
-        put(history, x, bottom - history.frame.height, w, history.frame.height)
-        put(tail, x, bottom, w, y)
-        if partials == nil { scroll(NSPoint(x: 0, y: height)); displayRows() }
+        history.frame.origin.x = l.blockX - l.L
+        reflow(now: Int64(Date().timeIntervalSince1970 * 1000))
+        if partials == nil { scroll(NSPoint(x: 0, y: frame.height)); displayRows() }
         if reveal, revealActiveMatch() { return true }
         restore(anchors, in: port)
         return false
     }
 
+    private func glyphEnd(_ text: NSTextView) -> CGPoint {
+        let manager = text.layoutManager!, container = text.textContainer!
+        manager.ensureLayout(for: container)
+        guard manager.numberOfGlyphs > 0 else { return CGPoint(x: 0, y: 15) }
+        let last = manager.numberOfGlyphs - 1
+        let line = manager.lineFragmentUsedRect(forGlyphAt: last, effectiveRange: nil)
+        return CGPoint(x: line.maxX + 1, y: line.minY + manager.location(forGlyphAt: last).y + 1)
+    }
+
+    // The tail fits between durable work and queued boxes. No text is measured on a clock tick.
+    private func reflow(now: Int64) {
+        guard let port = enclosingScrollView, let input = inputs else { return }
+        let live = feed?.liveTurn, w = input.width
+        let hasActive = live?.work.contains { work in
+            switch work {
+            case .beat(let b): b.deeds.contains { $0.active(pendingIDs: input.pending) }
+            case .plan(_, let id, "plan"): !id.raw.isEmpty && input.pending.contains(id)
+            default: false
+            }
+        } == true
+        let streaming = !tail.subviews.isEmpty
+        var y: CGFloat = 0, lastGroup: Seq?, point: CGPoint?
+        var segments: [(CGFloat, CGFloat, Bool)] = []
+        func enclose(_ group: Seq, _ top: CGFloat, _ bottom: CGFloat, settled: Bool) {
+            if lastGroup == group { segments[segments.count - 1].1 = bottom }
+            else { segments.append((top, bottom, settled)) }
+            lastGroup = group
+        }
+        let split = blocks.firstIndex(where: \.queued) ?? blocks.endIndex
+        let durable = blocks[..<split]
+        let provisional = tail.subviews.first?.identifier?.rawValue == "thought" && live?.provisionalAnswer != nil
+            ? durable.last : nil
+        for block in durable where block !== provisional {
+            y += block.gap
+            block.frame.origin.y = y
+            if let line = block.line, line.beat.closedMs == nil {
+                let height = line.frame.height
+                line.step(now, pen: !streaming && !line.beat.deeds.contains { $0.active(pendingIDs: input.pending) })
+                let delta = line.frame.height - height
+                if delta != 0 {
+                    block.frame.size.height += delta
+                    for child in block.subviews where child.frame.minY > line.frame.minY { child.frame.origin.y += delta }
+                }
+                if let p = line.strip.penOrigin {
+                    point = CGPoint(x: line.frame.minX + p.x, y: y + line.frame.minY + 3 + p.y)
+                }
+            }
+            if let group = block.working { enclose(group, y, block.frame.maxY, settled: group != live?.id) }
+            y = block.frame.maxY
+        }
+
+        let tailStart = y
+        if streaming {
+            for text in tail.subviews {
+                let thought = text.identifier?.rawValue == "thought"
+                if y > 0 {
+                    if let provisional, thought { y += provisional.gap }
+                    else if y == tailStart, let live, live.work.isEmpty { y += live.prompt.isEmpty ? 28 : 20 }
+                    else { y += 14 }
+                }
+                text.frame.origin.y = y - tailStart
+                if thought { enclose(live?.id ?? 0, y, y + text.frame.height, settled: false) }
+                if let host = text as? NSTextView {
+                    let end = glyphEnd(host)
+                    point = CGPoint(x: host.frame.minX + end.x, y: y + end.y)
+                }
+                y += text.frame.height
+                if thought, let provisional {
+                    provisional.frame.origin.y = y + 14
+                    y = provisional.frame.maxY
+                }
+            }
+        } else if let live {
+            if let beat = live.openBeat, beat.deeds.isEmpty, let last = beat.said.last,
+               let block = blocks.last(where: { $0.identifier?.rawValue == String(last.id) }) {
+                func host(in view: NSView) -> NSTextView? {
+                    if let text = view as? NSTextView { return text }
+                    for child in view.subviews.reversed() { if let text = host(in: child) { return text } }
+                    return nil
+                }
+                if let text = host(in: block) {
+                    let end = block.convert(glyphEnd(text), from: text)
+                    point = CGPoint(x: end.x, y: block.frame.minY + end.y)
+                }
+            } else if live.openBeat == nil && !hasActive {
+                if y > 0 { y += !live.work.isEmpty ? 14 : live.prompt.isEmpty ? 28 : 20 }
+                point = CGPoint(x: 14, y: y + 15)
+                enclose(live.id, y, y + 22, settled: false)
+                y += 22
+            }
+        }
+        let tailHeight = y - tailStart
+        for box in blocks[split...] {
+            if y > 0 { y += 28 }
+            box.frame.origin.y = y
+            y = box.frame.maxY
+        }
+        let h = max(port.contentSize.height, y + 12), x = history.frame.minX, top = h - y - 12
+        frame.size = NSSize(width: port.contentSize.width, height: h)
+        put(history, x, top, w, y)
+        put(tail, x, top + tailStart, w, tailHeight)
+        put(bracket, x, top, 5, y)
+        bracket.segments = segments
+        bracket.needsDisplay = true
+        if let pen {
+            if let point {
+                if pen.superview == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { pen.isHidden = false }
+                put(pen, x + point.x, top + point.y, 8, 2)
+            } else { pen.removeFromSuperview() }
+        }
+    }
+
+    func tick(_ now: Int64) -> Bool {
+        guard let inputs else { return false }
+        if let pen {
+            pen.isHidden = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !pen.isHidden
+        }
+        let old = frame.height
+        for block in blocks {
+            guard let line = block.line else { continue }
+            if line.beat.closedMs != nil && line.beat.deeds.contains(where: { $0.active(pendingIDs: inputs.pending) }) {
+                line.step(now, pen: false)
+            }
+            if line.opened {
+                for case let mark as LedgerMark in block.subviews where mark.row.deed.active(pendingIDs: inputs.pending) {
+                    mark.needsDisplay = true
+                    let status = block.subviews.first { $0.identifier?.rawValue == "status\(mark.row.id)" }
+                    let value = mark.row.status(t, pending: inputs.pending, now: now)
+                    if let field = status as? NSTextField, field.stringValue != value.string { field.attributedStringValue = value }
+                }
+            }
+        }
+        reflow(now: now)
+        return frame.height != old
+    }
+
     @discardableResult
     func revealActiveMatch() -> Bool {
+        // A passive update can add a sole match without selecting it. Navigation selects it.
+        if activeMatch == nil, findCount > 0, let inputs, let feed {
+            activeMatch = rebuild(inputs, feed, reveal: true)
+            reflow(now: Int64(Date().timeIntervalSince1970 * 1000))
+        }
         guard let hit = activeMatch, let port = enclosingScrollView else { return false }
         // A repeated jump can target a row detached by displayRows.
         if !hit.view.isDescendant(of: self), let block = blocks.first(where: { hit.view.isDescendant(of: $0) }) {
@@ -462,18 +722,8 @@ private final class Page: Panel, NSTextViewDelegate {
         return true
     }
 
-    private func band(in row: Panel, y: CGFloat, width: CGFloat, id: Int64, title: String, status: String, visible: Bool) {
-        let b = row.button("", 0, y, width, 28, fill: t.tint) { [unowned self] _ in
-            open[id] = !visible
-            feed = nil
-            controller.render()
-        }
-        b.label(title, 14, 0, width - 180, 28, 12, 400, t.mid).font = TypeStyle(12, 16, pnum: true).font
-        b.label(status + (visible ? " · hide" : " · show"), width - 166, 0, 152, 28, 12, 400, t.mid, align: .right)
-    }
-
     private func drawText(_ value: NSAttributedString, in row: NSView, x: CGFloat, y: CGFloat, width: CGFloat,
-                          limit: CGFloat = .greatestFiniteMagnitude, active: NSRange? = nil) -> NSView {
+                          limit: CGFloat = .greatestFiniteMagnitude, host: Bool = false) -> NSView {
         let width = max(1, width)
         let size = value.boundingRect(with: NSSize(width: width, height: CGFloat.greatestFiniteMagnitude), options: .usesLineFragmentOrigin)
         let height = min(ceil(size.height), limit)
@@ -481,7 +731,7 @@ private final class Page: Panel, NSTextViewDelegate {
         value.enumerateAttribute(.link, in: NSRange(location: 0, length: value.length)) { url, _, stop in
             if url != nil { links = true; stop.pointee = true }
         }
-        if links || active != nil {
+        if links || host {
             let text = NSTextView(usingTextLayoutManager: false)
             text.isEditable = false
             text.drawsBackground = false
@@ -499,54 +749,123 @@ private final class Page: Panel, NSTextViewDelegate {
         return row.put(field, x - 2, y, width + 4, height)
     }
 
-    private func rebuild(_ input: Inputs, _ feed: FeedProjection, preserving anchor: Anchor?) -> Match? {
-        var input = input
-        let w = input.width, t = input.theme
+    private func rebuild(_ next: Inputs, _ feed: TurnFeed, reveal: Bool) -> Match? {
+        var input = next
+        let w = input.width, t = AppTheme(effectiveAppearance), now = Int64(Date().timeIntervalSince1970 * 1000)
+        let sections = feed.sections(input.divider)
+        let hostID = feed.liveTurn?.openBeat.flatMap { $0.deeds.isEmpty ? $0.said.last?.id : nil }
         blocks = []
-        lastWorkExpanded = false
         history.subviews = []
-        var spans: [(key: String, value: NSAttributedString)] = []
-        for item in feed.items {
-            // Older pages can supply a receipt's prompt. Later pages can finish a step.
-            if self.feed !== feed {
-                switch item.content { case .work, .receipt, .scopeCard: rows[item.id] = nil; default: break }
+        var items: [FindItem] = [], values: [String: NSAttributedString] = [:]
+        for section in sections {
+            let part = section.part, id = part.key
+            func add(_ key: String, _ value: NSAttributedString, ledger: Seq? = nil) {
+                values[key] = value
+                if !input.query.isEmpty { items.append(FindItem(key, value.string, turnID: section.turn, ledgerID: ledger)) }
             }
-            let row = rows[item.id] ?? Row(item, t, input.links)
-            rows[item.id] = row
-            spans += row.spans
+            switch part {
+            case .user(let m, let standing):
+                let quote = splitLeadingQuote(m.text), color = standing == .waiting ? t.mid : t.ink
+                if standing == .waiting { add(id + ".tag", styled("queued", TypeStyle(12, 16, 550), t.mid)) }
+                if standing == .taken { add(id + ".tag", styled("read during the turn above", TypeStyle(12, 16), t.mid)) }
+                if let q = quote.quote { add(id + ".quote", styled(q, TypeStyle(12, 16), t.mid)) }
+                add(id, styled(quote.body, TypeStyle(14, 22, 550), color))
+                for (i, file) in m.files.enumerated() { add("\(id).file\(i)", styled(file.filename, TypeStyle(12, 16, 550), color)) }
+            case .line(let beat, let start):
+                if input.query.isEmpty && !openLedgers.contains(beat.id) { continue }
+                for row in coalesceLedgerRows(beat.deeds) {
+                    let key = String(row.id)
+                    add("verb" + key, styled(row.deed.verb, TypeStyle(12, 16, 550), t.ink), ledger: beat.id)
+                    let mono = TypeStyle(11.5, 16, mono: true)
+                    let object = styled(row.directory, mono, t.mid)
+                    object.append(styled(row.object, mono, t.ink))
+                    if !row.intent.isEmpty {
+                        let space = styled(" ", TypeStyle(12, 16), t.mid)
+                        space.addAttribute(.kern, value: 10 - space.size().width, range: NSRange(location: 0, length: 1))
+                        object.append(space)
+                        object.append(styled(row.intent, TypeStyle(12, 16), t.mid))
+                    }
+                    add("object" + key, object, ledger: beat.id)
+                    let status = row.status(t, pending: input.pending, now: now)
+                    if case .tool(let tool) = row.deed, tool.state == .running { values["status" + key] = status }
+                    else { add("status" + key, status, ledger: beat.id) }
+                    if let end = row.endMs {
+                        let clock = formatElapsed(seconds: Int(max(0, end - start) / 1000))
+                        let clockText = styled(clock, TypeStyle(12, 16), t.mid)
+                        clockText.setAlignment(.right, range: NSRange(location: 0, length: clockText.length))
+                        add("clock" + key, clockText, ledger: beat.id)
+                    }
+                }
+            case .scope(_, let card):
+                add(id, styled(scopeTitle(card.label, card.model, fallback: card.scopeID), TypeStyle(13, 20, 550), t.ink))
+            case .receipt(_, let label, _): add(id, styled(label, TypeStyle(12, 16), t.mid))
+            case .prose, .plan, .error, .exit:
+                if case .plan(_, let status) = part { add(id, styled(status, TypeStyle(12, 16), t.mid)) }
+                if cache[part.id] == nil {
+                    switch part {
+                    case .error(_, let message):
+                        let value = styled(message, TypeStyle(14, 22), t.bad)
+                        let start = (message as NSString).rangeOfCharacter(from: .newlines).location
+                        if start != NSNotFound {
+                            var attrs = TypeStyle(12, 18, mono: true).attributes
+                            attrs[.foregroundColor] = t.mid
+                            value.setAttributes(attrs, range: NSRange(location: start, length: value.length - start))
+                        }
+                        cache[part.id] = [(id, value)]
+                    case .exit(_, let exit, _, _): cache[part.id] = [(id, styled(exit.reason, TypeStyle(12, 16), t.mid))]
+                    default:
+                        let italic = if case .prose(let m, _) = part { m.voice == .thought } else { false }
+                        cache[part.id] = markdown(part.id, blocks: feed.blocks[part.id] ?? [], italic: italic, theme: t, links: input.links)
+                    }
+                }
+                for span in cache[part.id]! { add(span.key, span.value) }
+            }
         }
-        let hits = findPageMatches(in: spans.map { .prose($0.value.string) }, query: input.query).matches
+
+        let result = findTaggedMatches(in: items, query: input.query), hits = result.matches
         findCount = hits.count
-        if case let .match(key, range, _, _) = anchor,
-           let i = hits.firstIndex(where: { spans[$0.inputIndex].key == key && $0.range == range }), i != input.index {
-            input.index = i
-            controller.setOverlay(.find(query: input.query, activeIndex: i))
-        }
+        let active: FindHit?
+        if reveal {
+            active = hits.isEmpty ? nil : hits[input.index % hits.count]
+        } else if let old = activeMatch, let i = hits.firstIndex(where: { $0.key == old.key && $0.range == old.range }) {
+            active = hits[i]
+            if i != input.index {
+                input.index = i
+                controller.setOverlay(.find(query: input.query, activeIndex: i))
+            }
+        } else { active = nil }
         inputs = input
-        let active = hits.isEmpty ? nil : hits[input.index % hits.count]
-        var values = Dictionary(uniqueKeysWithValues: spans), target: Match?
-        var marked: Set<String> = []
+        var marked: Set<String> = [], target: Match?
         for hit in hits {
-            let key = spans[hit.inputIndex].key
-            if marked.insert(key).inserted { values[key] = NSMutableAttributedString(attributedString: spans[hit.inputIndex].value) }
-            let text = values[key] as? NSMutableAttributedString
-            text?.addAttribute(.backgroundColor, value: hit == active ? t.tint2 : t.tint, range: hit.range)
-            if hit == active { text?.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: hit.range) }
+            let key = hit.key
+            if marked.insert(key).inserted { values[key] = NSMutableAttributedString(attributedString: values[key]!) }
+            let text = values[key] as! NSMutableAttributedString
+            text.addAttribute(.backgroundColor, value: hit == active ? t.tint2 : t.tint, range: hit.range)
+            if hit == active { text.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: hit.range) }
         }
-        var top: CGFloat = 0
-        for (index, item) in feed.items.enumerated() {
-            let id = String(item.id), block = Panel(frame: NSRect(x: 0, y: top, width: w, height: 0))
-            block.identifier = .init(id)
+
+        for section in sections {
+            let part = section.part, id = part.key, block = Block(section, width: w)
             blocks.append(block)
             func text(_ key: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, limit: CGFloat = .greatestFiniteMagnitude,
-                      in parent: NSView? = nil) -> CGFloat {
+                      in parent: NSView? = nil, single: Bool = false, host: Bool = false) -> CGFloat {
                 guard let value = values[key] else { return 0 }
-                let range = active.flatMap { spans[$0.inputIndex].key == key ? $0.range : nil }
+                let hit = active.flatMap { $0.key == key ? $0 : nil }
                 let drawn = drawText(value, in: parent ?? block, x: x, y: y, width: width,
-                                     limit: marked.contains(key) ? .greatestFiniteMagnitude : limit, active: range)
-                if let range, let v = drawn as? NSTextView {
+                                     limit: !single && marked.contains(key) ? .greatestFiniteMagnitude : limit, host: host || hit != nil)
+                drawn.identifier = .init(key)
+                if single {
+                    if let field = drawn as? NSTextField {
+                        field.maximumNumberOfLines = 1
+                        field.lineBreakMode = .byTruncatingTail
+                    } else if let view = drawn as? NSTextView {
+                        view.textContainer?.maximumNumberOfLines = 1
+                        view.textContainer?.lineBreakMode = .byTruncatingTail
+                    }
+                }
+                if let hit, let view = drawn as? NSTextView {
                     history.addSubview(block)
-                    target = Match(key: key, view: v, range: range)
+                    target = Match(hit: hit, view: view)
                 }
                 return drawn.frame.height
             }
@@ -559,91 +878,101 @@ private final class Page: Panel, NSTextViewDelegate {
                     controller.render()
                 }
             }
-            if index > 0 { top += item.user || feed.items[index - 1].user ? 20 : 12 }
+
             var y: CGFloat = 0
-            if index == input.divider {
-                block.label("new since you were here", 14, 0, 148, 16, 12, 400, t.mid)
+            if section.divider {
+                block.label("new since you were here", 14, 0, 148, 16, 12, 400, t.mid).identifier = .init("divider")
                 block.box(162, 8, w - 176, 1, t.faint)
                 y = 28
             }
-            block.frame.origin.y = top
-            if case .plan(_, let status) = item.content {
-                block.label(status, 14, y, w - 28, 16, 12, 400, t.mid)
-                y += 28
-            }
-            for (i, part) in item.blocks.enumerated() {
-                let key = "\(id).\(i)"
-                if i > 0 { y += part.gap(after: item.blocks[i - 1]) }
-                let elapsed = i == item.blocks.count - 1 ? item.elapsedSeconds : nil
-                let width = w - 28 - (elapsed != nil && !part.grounded ? 56 : 0)
-                switch part {
-                case .heading, .leadIn, .paragraph: y += text(key, 14, y, width)
-                case .listItem(let depth, let marker, _):
-                    let dx = CGFloat(depth * 18) + (marker == "–" ? 0 : 22)
-                    block.label(marker, 14 + dx - (marker == "–" ? 13 : 22), y, 22, 22, 14, 400, marker == "–" ? t.mid : t.ink)
-                    y += text(key, 14 + dx, y, width - dx)
-                case .quote, .code:
-                    let ground = block.box(0, y, w, 0, t.tint)
-                    y += 10
-                    if case .code(let language, _, let count) = part {
-                        let height = CGFloat(expanded.contains(key) || marked.contains(key) ? count : min(16, count)) * 20
-                        let strip = block.put(NSScrollView(), 14, y, width, height)
-                        strip.drawsBackground = false
-                        let body = Panel(frame: NSRect(x: 0, y: 0, width: ceil(values[key]?.size().width ?? 0) + 4, height: height))
-                        strip.documentView = body
-                        _ = text(key, 0, 0, body.bounds.width, limit: height, in: body)
-                        block.label(language, w - 110, y - 2, 96, 14, 11, 400, t.mid, align: .right)
-                        y += height
-                        if part.hiddenLineCount > 0 { more(key, "show \(part.hiddenLineCount) more lines", at: y); y += 16 }
-                    } else { y += text(key, 14, y, width) }
-                    y += 10
-                    ground.frame.size.height = y - ground.frame.minY
-                case .table(let table):
-                    var lengths = table.columns.map(\.header.count)
-                    for row in table.rows { for c in row.indices { lengths[c] = max(lengths[c], row[c].count) } }
-                    let weights = lengths.map { CGFloat(max(6, min(32, $0))) }, total = weights.reduce(0, +)
-                    for r in -1..<table.rows.count {
-                        let header = r == -1
-                        var x: CGFloat = 14, h: CGFloat = 0
-                        if !header { y += 5 }
-                        for c in header ? table.columns.indices : table.rows[r].indices {
-                            let cw = width * weights[c] / total
-                            h = max(h, text("\(key).\(r).\(c)", x, y, cw - min(16, cw / 3)))
-                            x += cw
+            switch part {
+            case .prose, .plan:
+                if case .plan = part { _ = text(id, 14, y, w - 28); y += 28 }
+                let parts = feed.blocks[part.id] ?? []
+                for (i, piece) in parts.enumerated() {
+                    let key = "\(part.id).\(i)"
+                    if i > 0 { y += piece.gap(after: parts[i - 1]) }
+                    let last = i == parts.count - 1, host = last && hostID == part.id
+                    let elapsed: Int? = if last, case .prose(_, let seconds) = part { seconds } else { nil }
+                    let width = w - 28 - (elapsed != nil && !piece.grounded ? 56 : 0)
+                    switch piece {
+                    case .heading, .leadIn, .paragraph: y += text(key, 14, y, width, host: host)
+                    case .listItem(let depth, let marker, _):
+                        let dx = CGFloat(depth * 18) + (marker == "–" ? 0 : 22)
+                        block.label(marker, 14 + dx - (marker == "–" ? 13 : 22), y, 22, 22, 14, 400, marker == "–" ? t.mid : t.ink)
+                        y += text(key, 14 + dx, y, width - dx, host: host)
+                    case .quote, .code:
+                        let ground = block.box(0, y, w, 0, t.tint)
+                        y += 10
+                        if case .code(let language, _, let count) = piece {
+                            let narration = if case .prose = part { section.working } else { false }
+                            let full = narration || expanded.contains(key) || marked.contains(key)
+                            let height = CGFloat(full ? count : min(16, count)) * 20
+                            let strip = block.put(NSScrollView(), 14, y, width, height)
+                            strip.drawsBackground = false
+                            let body = Panel(frame: NSRect(x: 0, y: 0, width: ceil(values[key]?.size().width ?? 0) + 4, height: height))
+                            strip.documentView = body
+                            _ = text(key, 0, 0, body.bounds.width, limit: height, in: body, host: host)
+                            block.label(language, w - 110, y - 2, 96, 14, 11, 400, t.mid, align: .right)
+                            y += height
+                            if !narration && piece.hiddenLineCount > 0 { more(key, "show \(piece.hiddenLineCount) more lines", at: y); y += 16 }
+                        } else { y += text(key, 14, y, width, host: host) }
+                        y += 10
+                        ground.frame.size.height = y - ground.frame.minY
+                    case .table(let table):
+                        var lengths = table.columns.map(\.header.count)
+                        for row in table.rows { for c in row.indices { lengths[c] = max(lengths[c], row[c].count) } }
+                        let weights = lengths.map { CGFloat(max(6, min(32, $0))) }, total = weights.reduce(0, +)
+                        for r in -1..<table.rows.count {
+                            let header = r == -1
+                            var x: CGFloat = 14, h: CGFloat = 0
+                            if !header { y += 5 }
+                            let columns = header ? table.columns.indices : table.rows[r].indices
+                            for c in columns {
+                                let cw = width * weights[c] / total
+                                h = max(h, text("\(key).\(r).\(c)", x, y, cw - min(16, cw / 3),
+                                                host: host && r == table.rows.count - 1 && c == columns.last))
+                                x += cw
+                            }
+                            y += h + 5
+                            block.box(14, y, width, header ? t.bw : 1, header ? t.ink : t.faint)
+                            y += header ? t.bw : 1
                         }
-                        y += h + 5
-                        block.box(14, y, width, header ? t.bw : 1, header ? t.ink : t.faint)
-                        y += header ? t.bw : 1
+                    }
+                    if let elapsed {
+                        if piece.grounded { y += 16 }
+                        block.label(formatElapsed(seconds: elapsed), w - 66, y - 16, 52, 16, 12, 400, t.mid, align: .right)
                     }
                 }
-                if let elapsed {
-                    if part.grounded { y += 16 }
-                    block.label(formatElapsed(seconds: elapsed), w - 66, y - 16, 52, 16, 12, 400, t.mid, align: .right)
+
+            case .user(let m, let standing):
+                let inset: CGFloat = w < 600 ? 48 : 96, width = w - inset - 28
+                let waiting = standing == .waiting
+                let bubble = block.box(inset, y, w - inset, 0, waiting ? .clear : t.tint2,
+                                       border: waiting ? t.mid : t.ink, line: waiting ? 1 : t.bw)
+                y += 10
+                if standing != .idle { _ = text(id + ".tag", inset + 14, y, width); y += 20 }
+                if values[id + ".quote"] != nil {
+                    block.label("re", inset + 12, y, 18, 16, 12)
+                    let height = text(id + ".quote", inset + 34, y, width - 20, limit: 16, single: active?.key != id + ".quote")
+                    y += max(16, height) + 4
                 }
-            }
-            switch item.content {
-            case .message(let m):
-                let inset: CGFloat = item.user ? (w < 600 ? 48 : 96) : 0
-                let bubble = item.user ? block.box(inset, y, w - inset, 0, t.tint2, border: t.ink, line: t.bw) : nil
-                let width = w - inset - 28
-                if item.user { y += 10 }
-                if item.blocks.isEmpty, !m.text.isEmpty {
-                    let full = !item.user || expanded.contains(id) || marked.contains(id)
+                if let value = values[id], value.length > 0 {
+                    let full = expanded.contains(id) || marked.contains(id)
                     let height = text(id, inset + 14, y, width, limit: full ? .greatestFiniteMagnitude : 132)
                     y += height
-                    if item.user, height >= 132, let value = values[id],
-                       value.boundingRect(with: NSSize(width: width, height: 176), options: .usesLineFragmentOrigin).height > 132 {
+                    if height >= 132, value.boundingRect(with: NSSize(width: width, height: 176), options: .usesLineFragmentOrigin).height > 132 {
                         y += 6
                         more(id, "show \(m.text.split(whereSeparator: \.isWhitespace).count) words", at: y)
                         y += 16
                     }
                 }
-                if !m.attachments.isEmpty {
-                    if !m.text.isEmpty { y += item.user ? 6 : 12 }
+                if !m.files.isEmpty {
+                    if !m.text.isEmpty { y += 6 }
                     let strip = block.put(NSScrollView(), inset + 14, y, width, 22), body = Panel()
                     strip.documentView = body
                     strip.drawsBackground = false
-                    for (i, file) in m.attachments.enumerated() {
+                    for (i, file) in m.files.enumerated() {
                         let key = "\(id).file\(i)", name = ceil(values[key]?.size().width ?? 0) + 4
                         let chip = body.box(body.frame.width, 0, name + 88, 22, t.paper)
                         _ = text(key, 8, 3, name, in: chip)
@@ -652,73 +981,62 @@ private final class Page: Panel, NSTextViewDelegate {
                     }
                     y += 22
                 }
-                if let bubble { y += 10; bubble.frame.size.height = y - bubble.frame.minY }
-            case .work(let run):
-                let isStepWaiting: (ToolStep) -> Bool = { $0.state == .running && $0.itemID.map(input.pendingTools.contains) == true }
-                let waiting = run.entries.contains { entry in
-                    if case .step(let step) = entry { isStepWaiting(step) } else { false }
+                y += 10
+                bubble.frame.size.height = y - bubble.frame.minY
+
+            case .line(let beat, _):
+                let manual = openLedgers.contains(beat.id)
+                let opened = manual || active?.ledgerID == beat.id
+                let line = DeedLineView(beat, width: w - 28, now: now, pending: input.pending,
+                                        opened: opened, found: result.ledgerHits[beat.id] ?? 0) { [unowned self, beatID = beat.id] in
+                    if manual { openLedgers.remove(beatID) }
+                    else if !opened { openLedgers.insert(beatID) }
+                    else { return }
+                    self.feed = nil
+                    controller.render()
                 }
-                let visible = rows[item.id]?.spans.contains { marked.contains($0.key) } == true || (open[run.id] ?? (waiting || run.isLive))
-                if index == feed.items.count - 1 { lastWorkExpanded = visible }
-                let status = waiting ? "waiting for you" : run.isLive ? "running" : run.isStopped ? "stopped" : formatElapsed(seconds: run.elapsedSeconds ?? 0)
-                let n = run.stepCount, counts = run.toolCounts.map { "\($0.name) \($0.count)" }
-                let summary = n == 0 ? "thinking" : (["\(n) \(n == 1 ? "step" : "steps")"] + counts).joined(separator: " · ")
-                band(in: block, y: y, width: w, id: run.id, title: summary, status: status, visible: visible)
-                if !visible && run.failedCount > 0 { block.label("\(run.failedCount) failed", w - 230, y, 64, 28, 11, 550, t.bad) }
-                y += 28
-                if visible {
-                    let ground = block.box(0, y, w, 0, t.tint)
-                    for entry in run.entries {
-                        switch entry {
-                        case .thought(let seq, _):
-                            block.label("thought", 14, y, 56, 24, 13, 400, t.mid)
-                            y += max(24, text("thought\(seq)", 70, y + 2, w - 84, limit: 20) + 4)
-                        case .step(let step):
-                            let tool = text("tool\(step.id)", 14, y + 2, 56, limit: 20)
-                            let arg = text("arg\(step.id)", 70, y + 2, w - 164, limit: 20)
-                            let tag: String
-                            switch step.state {
-                            case .running where isStepWaiting(step): tag = "allow?"
-                            case .running: tag = ""; block.box(w - 22, y + 17, 8, 2, t.good)
-                            case .failed: tag = "failed"
-                            case .stopped: tag = "– stopped"
-                            case .completed:
-                                tag = formatElapsed(seconds: step.elapsedSeconds ?? 0)
-                                block.icon(.tick, w - 32 - ceil(tag.size(withAttributes: TypeStyle(12, 16).attributes).width), y + 6)
-                            }
-                            block.label(tag, w - 88, y, 74, 24, 12, 400, step.state == .failed ? t.bad : t.mid, align: .right)
-                            y += max(24, max(tool, arg) + 4)
-                        }
+                block.addSubview(line)
+                line.frame.origin.y = y
+                y += line.frame.height
+                if opened {
+                    y += 2
+                    for row in coalesceLedgerRows(beat.deeds) {
+                        y += 3
+                        let key = String(row.id)
+                        block.put(LedgerMark(row, pending: input.pending), 14, y, 40, 16)
+                        _ = text("verb" + key, 54, y, 48, limit: 16, single: true)
+                        let height = text("object" + key, 102, y, w - 296)
+                        _ = text("status" + key, w - 194, y, 140, limit: 16, single: true)
+                        _ = text("clock" + key, w - 54, y, 40, limit: 16, single: true)
+                        y += max(16, height) + 3
                     }
                     y += 4
-                    ground.frame.size.height = y - ground.frame.minY
                 }
-            case .scopeCard(let card):
+            case .scope(_, let card):
                 let button = block.button("", 0, y, w, 28, fill: t.tint) { [unowned self] _ in controller.inspectScope(card.scopeID) }
                 _ = text(id, 14, 4, w - 128, limit: 20, in: button)
                 button.label("\(card.status)  →", w - 110, 0, 96, 28, 12, 400, card.status == .failed ? t.bad : t.mid, align: .right)
                 y += 28
-            case .receipt: y += text(id, 14, y, w - 28, limit: 16)
+            case .receipt(_, _, let seconds):
+                _ = text(id, 14, y, w - 86, limit: 16)
+                block.label(formatElapsed(seconds: seconds), w - 66, y, 52, 16, 12, 400, t.mid, align: .right)
+                y += 16
             case .error:
-                block.box(0, y + 5, 12, 12, .clear, border: t.bad).label("!", 0, 0, 12, 12, 10, 700, t.bad, align: .center)
-                y += text(id, 14, y, w - 28)
-            case .exit(_, let at):
-                let last = index == feed.items.count - 1, failed = last && input.failed
+                let x: CGFloat = section.working ? 32 : 14
+                block.box(section.working ? 14 : 0, y + 5, 12, 12, .clear, border: t.bad)
+                    .label("!", 0, 0, 12, 12, 10, 700, t.bad, align: .center)
+                y += max(22, text(id, x, y, w - x - 14))
+            case .exit(_, _, let at, let last):
+                let failed = last && input.failed
                 let date = Date(timeIntervalSince1970: Double(at) / 1000)
                 let stamp = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
                 block.label((failed ? "failed " : "ended ") + stamp, 14, y, 78, 16, 12, 400, failed ? t.bad : t.mid)
                 let wake = last && input.wakeable
                 if wake { block.label("send a message to wake it", w - 174, y, 160, 16, 12, 400, t.mid, align: .right) }
                 y += max(16, text(id, 92, y, w - (wake ? 274 : 106), limit: 16))
-            case .turnFooter:
-                block.label(formatElapsed(seconds: item.elapsedSeconds ?? 0), 14, y, w - 28, 16, 12, 400, t.mid, align: .right)
-                y += 16
-            case .plan: break
             }
             block.frame.size.height = y
-            top += y
         }
-        history.frame.size.height = top
         return target
     }
 }
