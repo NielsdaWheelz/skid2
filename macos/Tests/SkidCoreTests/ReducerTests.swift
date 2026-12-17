@@ -92,6 +92,19 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(receipt.status == "cancelled" && receipt.summary.isEmpty)
 }
 
+@Test func stoppedToolFinishesWorkBeforeTurnEnd() {
+    let feed = buildFeed(orderedEvents: [
+        event(1, .toolCall(.with { $0.status = .inProgress }), item: "call"),
+        event(3, .toolCall(.with { $0.status = .stopped }), item: "call"),
+    ])
+    guard case .work(let run) = feed.items.first?.content, case .step(let step) = run.entries.first else {
+        Issue.record("missing stopped step")
+        return
+    }
+    #expect(step.state == .stopped && step.finishedAtMs == 3000)
+    #expect(run.isStopped && !run.isLive && run.failedCount == 0 && run.elapsedSeconds == 2)
+}
+
 @Test func pendingAndInProgressStopOnTurnEndOrExit() {
     let events = [
         event(1, .turnLifecycle(.with { $0.started = true })),

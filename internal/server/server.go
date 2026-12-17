@@ -346,6 +346,9 @@ func terminal(child *pb.Session, t turn, events []*pb.SessionEvent) *completion 
 			return finish(exit.Ok, exit.Reason)
 		case e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started:
 			if e.TurnId == t.id {
+				if e.GetTurnLifecycle().Stopped {
+					return finish(false, "stopped")
+				}
 				return finish(true, "")
 			}
 			lastAnswer, lastErr = "", ""

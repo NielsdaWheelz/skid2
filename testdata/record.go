@@ -1,6 +1,7 @@
 //go:build ignore
 
 // Run from the repository root: go run testdata/record.go codex claude agy
+// Use -scenario turn_events to record only the in-turn scenarios.
 // Only this program contacts providers. Never persist unsanitized responses.
 package main
 
@@ -10,11 +11,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -152,7 +155,12 @@ func (r *recording) probe() {
 const prompt = "run echo hello and reply ok"
 const follow = "reply with one word ok"
 
-func (r *recording) session(native string) string {
+func (r *recording) session(native string, events bool) string {
+	if events && r.provider != "claude" {
+		check(os.WriteFile(filepath.Join(r.dir, "sample.txt"), []byte("needle\n"), 0600))
+	}
+	const interrupt = "Run exactly `sleep 30` in the foreground using the shell and wait for it to finish. No other tools."
+
 	switch r.provider {
 	case "codex":
 		defer r.codex()()
@@ -163,8 +171,37 @@ func (r *recording) session(native string) string {
 		}
 		thread := r.call("3", method, params)["thread"].(obj)
 		native = thread["id"].(string)
-		r.call("4", "turn/start", obj{"threadId": native, "model": "gpt-6.2-sol", "effort": "low", "input": []obj{{"type": "text", "text": text}}})
-		r.until(func(m obj) bool { return m["method"] == "turn/completed" })
+		input := func(text string) []obj { return []obj{{"type": "text", "text": text}} }
+		start := func(id, text string) any {
+			return r.call(id, "turn/start", obj{"threadId": native, "model": "gpt-6.2-sol", "effort": "low", "input": input(text)})["turn"].(obj)["id"]
+		}
+		end := func(m obj) bool { return m["method"] == "turn/completed" }
+		if events {
+			waitCommand := func(command string) {
+				r.until(func(m obj) bool {
+					if end(m) {
+						panic("turn ended before " + command)
+					}
+					if m["method"] != "item/started" {
+						return false
+					}
+					it := m["params"].(obj)["item"].(obj)
+					return it["type"] == "commandExecution" && strings.Contains(it["command"].(string), command)
+				})
+			}
+			start("4", "Run exactly these three separate shell commands, one at a time: `cat sample.txt`, `rg needle .`, `ls`. Then reply ok. No other tools.")
+			r.until(end)
+			turn := start("5", "Run exactly `sleep 2` in the shell and wait, then reply first. No other tools.")
+			waitCommand("sleep 2")
+			r.call("6", "turn/steer", obj{"threadId": native, "expectedTurnId": turn, "input": input("Reply second instead.")})
+			r.until(end)
+			turn = start("7", interrupt)
+			waitCommand("sleep 30")
+			r.call("8", "turn/interrupt", obj{"threadId": native, "turnId": turn})
+		} else {
+			start("4", text)
+		}
+		r.until(end)
 	case "claude":
 		args := strings.Fields("--include-partial-messages --replay-user-messages --permission-mode bypassPermissions --allow-dangerously-skip-permissions --permission-prompt-tool stdio")
 		resume := native != ""
@@ -176,12 +213,45 @@ func (r *recording) session(native string) string {
 		}
 		r.names[native] = "$var:NATIVE_ID"
 		defer r.claude(args...)()
-		user := func(text string) {
-			r.send(obj{"type": "user", "uuid": uuid.NewString(), "message": obj{"role": "user", "content": []obj{{"type": "text", "text": text}}}})
+		user := func(text string) string {
+			id := uuid.NewString()
+			r.send(obj{"type": "user", "uuid": id, "message": obj{"role": "user", "content": []obj{{"type": "text", "text": text}}}})
+			return id
+		}
+		result := func(m obj) bool { return m["type"] == "result" }
+		if events {
+			bash := func(m obj) bool {
+				if result(m) {
+					panic("result before Bash")
+				}
+				if m["type"] != "assistant" {
+					return false
+				}
+				return slices.ContainsFunc(m["message"].(obj)["content"].([]any), func(v any) bool {
+					b := v.(obj)
+					return b["type"] == "tool_use" && b["name"] == "Bash"
+				})
+			}
+			user("Use Bash to run exactly `sleep 2 && echo first` in the foreground, then reply first. No other tools.")
+			r.until(bash)
+			second := user("Reply second instead.")
+			ids, _ := r.until(result)["user_message_uuids"].([]any)
+			if !slices.Contains(ids, any(second)) {
+				r.until(result)
+			}
+			// Interrupt once at tool_use and once while Bash is executing.
+			for i, delay := range []time.Duration{0, 500 * time.Millisecond} {
+				user(interrupt)
+				r.until(bash)
+				time.Sleep(delay)
+				r.call(fmt.Sprint(i+2), "interrupt", obj{})
+				r.until(result)
+			}
+			break
 		}
 		if !resume {
 			user(prompt)
-			r.until(func(m obj) bool { return m["type"] == "result" })
+			r.until(result)
 			r.call("2", "set_model", obj{"model": "haiku"})
 			r.call("3", "apply_flag_settings", obj{"settings": obj{"effortLevel": nil}})
 		}
@@ -189,7 +259,7 @@ func (r *recording) session(native string) string {
 		if !resume {
 			r.call("4", "interrupt", obj{})
 		} else {
-			r.until(func(m obj) bool { return m["type"] == "result" })
+			r.until(result)
 		}
 	case "agy":
 		defer r.start("acp", "--stdio", "--dangerously-skip-permissions", "--include-default-customizations=false", "--gemini-dir", os.Getenv("HOME")+"/.gemini", "--app-data-dir", "antigravity-cli")()
@@ -212,12 +282,30 @@ func (r *recording) session(native string) string {
 				r.call(fmt.Sprint(id), "session/set_config_option", obj{"sessionId": native, "configId": o["id"], "value": "gemini-4-carbon"})
 			}
 		}
+		if events {
+			id++
+			r.call(fmt.Sprint(id), "session/set_config_option", obj{"sessionId": native, "configId": "thought_level", "value": "low"})
+		}
 		input := func(text string) obj {
 			return obj{"sessionId": native, "prompt": []obj{{"type": "text", "text": text}}}
 		}
 		if !resume {
-			r.call(fmt.Sprint(id+2), "session/prompt", input("only run echo hello in this empty directory and reply ok. no memory, file reads or other tools."))
-			r.send(obj{"jsonrpc": "2.0", "id": "next", "method": "session/prompt", "params": input(follow)})
+			first, next := "only run echo hello in this empty directory and reply ok. no memory, file reads or other tools.", follow
+			if events {
+				first, next = "No memory or MCP. This is a tool test. First call grep_search to search the current directory for needle, then read_file on sample.txt, then run_command for `wc -l sample.txt`. Make these three distinct tool calls even if redundant. Reply ok.", "No memory or MCP. Use run_command with WaitMsBeforeAsync 30000. "+interrupt
+			}
+			r.call(fmt.Sprint(id+2), "session/prompt", input(first))
+			r.send(obj{"jsonrpc": "2.0", "id": "next", "method": "session/prompt", "params": input(next)})
+			if events {
+				r.until(func(m obj) bool {
+					if m["id"] == "next" {
+						panic("prompt ended before run_command")
+					}
+					params, _ := m["params"].(obj)
+					u, _ := params["update"].(obj)
+					return u["sessionUpdate"] == "tool_call" && u["name"] == "run_command" && u["status"] == "in_progress"
+				})
+			}
 			r.send(obj{"jsonrpc": "2.0", "method": "session/cancel", "params": obj{"sessionId": native}})
 			r.until(func(m obj) bool { return m["id"] == "next" })
 		} else {
@@ -310,7 +398,12 @@ func main() {
 	check(os.Setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "true"))
 	// Keep account access, but exclude private hooks and custom instructions.
 	check(os.Setenv("CLAUDE_CODE_SAFE_MODE", "1"))
-	providers := os.Args[1:]
+	scenario := flag.String("scenario", "", "turn_events or empty for the default recordings")
+	flag.Parse()
+	if *scenario != "" && *scenario != "turn_events" {
+		panic("unknown scenario")
+	}
+	providers := flag.Args()
 	if len(providers) == 0 {
 		providers = []string{"codex", "claude", "agy"}
 	}
@@ -323,10 +416,15 @@ func main() {
 		check(err)
 		r.version = strings.TrimSpace(string(version))
 		fmt.Println(provider, r.version, dir)
+		if *scenario == "turn_events" {
+			r.session("", true)
+			r.save(*scenario)
+			continue
+		}
 		r.probe()
-		native := r.session("")
+		native := r.session("", false)
 		r.save("session_full")
-		r.session(native)
+		r.session(native, false)
 		r.save("resume")
 	}
 }

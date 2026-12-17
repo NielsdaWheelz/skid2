@@ -2,6 +2,7 @@ package driver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"google.golang.org/protobuf/proto"
@@ -17,6 +19,8 @@ import (
 
 func TestToolNormalization(t *testing.T) {
 	for input, want := range map[string]string{
+		"NotebookEdit": "edit", "delete": "edit", "move": "edit", "write_to_file": "edit", "edit_file": "edit",
+		"replace_file_content": "edit", "multi_replace_file_content": "edit", "ToolSearch": "grep", "call_mcp_tool": "mcp",
 		" Execute ": "bash", "apply_patch": "edit", "read_file": "read",
 		"mcp__server__read": "mcp", "Task": "agent", "Custom action": "custom", "": "tool",
 	} {
@@ -33,9 +37,168 @@ func TestToolNormalization(t *testing.T) {
 		{object{"changes": object{"z": nil, "a": nil}}, "a, z"},
 		{object{"prompt": strings.Repeat("x", 159) + "é"}, strings.Repeat("x", 159)},
 	} {
-		if got := summarizeInput(tc.input); got != tc.want {
+		if got := new(stdioProc).summarizeInput(tc.input); got != tc.want {
 			t.Errorf("%v: got %q, want %q", tc.input, got, tc.want)
 		}
+	}
+}
+
+func TestShellSummaries(t *testing.T) {
+	for command, want := range map[string]string{
+		`/bin/zsh -lc 'echo '\''yes'\'''`:    "echo 'yes'",
+		`/usr/bin/bash -cl "echo \"hi\" \\"`: `echo "hi" \`,
+		"sh\t-c\tls":                         "ls",
+		`bash -c 'a' && 'b'`:                 `'a' && 'b'`,
+		`bash -c "a" && "b"`:                 `"a" && "b"`,
+		`sh -c "a\"`:                         `"a\"`,
+		"bash -c 'ls' \t ":                   "ls",
+		"bash -c   ":                         "bash -c   ",
+		`bash -c ''`:                         `bash -c ''`,
+		`bash -c "   "`:                      `bash -c "   "`,
+		"sh -c \"\\\n\"":                     "sh -c \"\\\n\"",
+		`sh -c "echo \$x"`:                   `echo $x`,
+		`sh -c "echo \\$x"`:                  `echo \$x`,
+		"sh -c \"echo \\`x\\`\"":             "echo `x`",
+		"sh -c \"echo a\\\nb\"":              "echo ab",
+		`sh -c "echo \n"`:                    `echo \n`,
+		`sh -c 'sh -c "ls"'`:                 `sh -c "ls"`,
+		`'a'`:                                `'a'`,
+		`/usr/local/bin/bash -lc 'ls'`:       `/usr/local/bin/bash -lc 'ls'`,
+		"bash\n-c ls":                        "bash\n-c ls",
+	} {
+		if got := unwrapCommand(command); got != want {
+			t.Errorf("%q: got %q, want %q", command, got, want)
+		}
+	}
+	r := &claudeRun{stdioProc: &stdioProc{cwd: "/repo"}}
+	for _, cmd := range []string{"cd /repo\nls", "cd\n/repo; ls", "cd /repo\n&& ls", "cd /repo &&  ", "cd /other; ls",
+		"cd /repo/../repo && ls", `cd "$DIR" && ls`, `cd '/repo' 'oops' && ls`} {
+		if got := r.stripCD(cmd); got != cmd {
+			t.Errorf("stripped %q to %q", cmd, got)
+		}
+	}
+	for _, tc := range []struct{ cwd, command, want string }{
+		{"/", "cd / && ls", "ls"},
+		{"/repo", "cd\t--\t/repo/ ;\tls", "ls"},
+		{"/repo", "cd /repo&&ls", "ls"},
+		{"/a b", `cd "/a b" && ls`, "ls"},
+		{"/a'b", `cd '/a'\''b' && ls`, "ls"},
+		{"/$DIR", `cd '/$DIR' && ls`, "ls"},
+		{"/$DIR", `cd "/$DIR" && ls`, `cd "/$DIR" && ls`},
+		{"/`pwd`", "cd \"/`pwd`\"; ls", "cd \"/`pwd`\"; ls"},
+		{`/a\b`, `cd "/a\b"; ls`, `cd "/a\b"; ls`},
+		{"/a{1..1}", "cd /a{1..1} && ls", "cd /a{1..1} && ls"},
+		{"/a*", "cd /a* && ls", "cd /a* && ls"},
+		{"/link/..", "cd /; ls", "cd /; ls"},
+	} {
+		r.cwd = tc.cwd
+		if got := r.stripCD(tc.command); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.command, got, tc.want)
+		}
+	}
+}
+
+func TestToolPaths(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := home + "/repo"
+	if err := os.Mkdir(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := t.TempDir() + "/alias"
+	if err := os.Symlink(home, link); err != nil {
+		t.Fatal(err)
+	}
+	r := new(stdioProc)
+	cfg := StartConfig{CWD: link + "/repo", HomeDir: link}
+	if err := r.spawn(t.Context(), cfg, "/bin/cat", "", nil, nil, nil, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer r.stop()
+	for path, want := range map[string]string{
+		cwd + "/a": "a", link + "/repo/./b": "b", cwd: "~/repo", home: "~", link: "~",
+		link + "/other": "~/other", home + "/repo2/x": "~/repo2/x", cwd + "/..a": "..a",
+		"/else//a/./b": "/else/a/b", "./x/../y": "./x/../y", "a//b": "a//b",
+		cwd + "/link/../c": cwd + "/link/../c", cwd + "/..": cwd + "/..",
+	} {
+		if got := r.displayPath(path); got != want {
+			t.Errorf("%q: got %q, want %q", path, got, want)
+		}
+	}
+	for _, dir := range []string{cwd, link + "/repo"} {
+		if got := (&claudeRun{stdioProc: r}).stripCD("cd '" + dir + "' && ls"); got != "ls" {
+			t.Fatal(got)
+		}
+	}
+	r.cwd, r.homeDir = "/alias/../unsafe", "/link/../unsafe"
+	if got := r.displayPath("/unsafe/x"); got != "/unsafe/x" {
+		t.Fatal(got)
+	}
+	if got := r.displayPath(cwd + "/x"); got != "x" {
+		t.Fatal(got)
+	}
+	r.cwd, r.homeDir = "/"+strings.Repeat("d", 180), "/users/me"
+	for _, key := range strings.Fields("path file_path Path TargetFile AbsolutePath SearchPath DirectoryPath") {
+		if got := r.summarizeInput(object{"title": "bad", "rawInput": object{key: " " + r.cwd + "/file \t"}}); got != "file" {
+			t.Error(key, got)
+		}
+	}
+	for _, tc := range []struct {
+		in   object
+		want string
+	}{
+		{object{"changes": []any{object{"path": r.cwd + "/x"}, "/users/me/y"}}, "x, ~/y"},
+		{object{"changes": []any{" " + r.cwd + "/a ", "   "}}, "a"},
+		{object{"changes": object{r.cwd + "/x": nil, "/users/me/y": nil}}, "x, ~/y"},
+		{object{"rawInput": object{"Query": "/users/me/search"}, "title": "bad"}, "/users/me/search"},
+		{object{"rawInput": object{"Url": "https://example.test"}, "title": "bad"}, "https://example.test"},
+		{object{"rawInput": object{"CommandLine": "cat /users/me/x"}, "title": "bad"}, "cat /users/me/x"},
+	} {
+		if got := r.summarizeInput(tc.in); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestCodexActions(t *testing.T) {
+	r := &codexRun{stdioProc: &stdioProc{cwd: "/repo", events: make(chan []*pb.SessionEvent, 1), pending: map[string]pendingReq{}}}
+	read := object{"type": "read", "path": "/repo/a"}
+	search, list := object{"type": "search"}, object{"type": "listFiles"}
+	for _, tc := range []struct {
+		actions       []any
+		name, summary string
+	}{
+		{nil, "bash", "cat a b"},
+		{[]any{read, object{"type": "read", "path": " /repo/b\t"}}, "read", "a, b"},
+		{[]any{object{"type": "read"}}, "read", "cat a b"},
+		{[]any{read, object{"type": "read"}}, "read", "cat a b"},
+		{[]any{object{"type": "read", "path": " \t"}, read}, "read", "cat a b"},
+		{[]any{read, list, search}, "grep", "cat a b"},
+		{[]any{search, object{"type": "unknown"}}, "bash", "cat a b"},
+	} {
+		item := object{"type": "commandExecution", "command": `/bin/zsh -lc 'cat a b'`, "commandActions": tc.actions}
+		r.frame(object{"method": "item/started", "params": object{"item": item}})
+		codexApproval(r, 1, "item/commandExecution/requestApproval", item)
+		checkPermissionTool(t, r.stdioProc, tc.name, tc.summary, "")
+	}
+	for _, tc := range []struct{ server, tool, want string }{
+		{" files ", " stat ", "files/stat"}, {"", "stat", "file"}, {" \t", "stat", "file"}, {"files", " ", "file"},
+	} {
+		item := object{"type": "mcpToolCall", "server": tc.server, "tool": tc.tool, "arguments": object{"path": "/repo/file"}}
+		if name, summary := r.codexTool("mcpToolCall", item); name != "mcp" || summary != tc.want {
+			t.Fatal(name, summary)
+		}
+	}
+}
+
+func checkPermissionTool(t *testing.T, r *stdioProc, name, summary, intent string) {
+	t.Helper()
+	e := takeEvents(t, r, 2)
+	call, p := e[0].GetToolCall(), e[1].GetInteractionOpened().GetPermission()
+	if call.GetToolName() != name || call.Summary != summary || call.Intent != intent || p.GetToolName() != name || p.Summary != summary {
+		t.Fatal(call, p)
 	}
 }
 
@@ -216,7 +379,7 @@ func TestClaudeBackgroundTask(t *testing.T) {
 	const tool = "toolu_01XDaiki48WdQ4YqCXKR6sRw"
 	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1)},
 		tools: make(map[string][2]string), toolToTask: make(map[string]string),
-		queued: []string{"pending", turn, "id-2"}}
+		queued: []claudeInput{{id: "pending"}, {id: turn}, {id: "id-2"}}}
 	r.scan(strings.NewReader(`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-1","timestamp":"2026-12-17T00:07:34.265Z","isReplay":true}
 {"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"id-4","parent_tool_use_id":null,"uuid":"id-2","timestamp":"2026-12-17T00:06:33.653Z","isReplay":true}
 {"type":"system","subtype":"task_started","task_id":"a2ff657a3a5e1bfaa","run_id":"0mxqsvooa-2534d6e3","tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","description":"Run sleep probe","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the bash command `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with only `+"`"+`BG_OK`+"`"+`.","accepts_messages":true,"uuid":"id-5","session_id":"id-3","written_at":"2026-12-17T00:07:35.339Z"}
@@ -228,8 +391,8 @@ func TestClaudeBackgroundTask(t *testing.T) {
 		e[1].GetScopeLifecycle().GetLabel() != "Run sleep probe" || e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
 		use.ScopeId != task || use.TurnId != turn || use.WorkerSeq == 0 || use.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS ||
 		use.GetToolCall().GetToolName() != "bash" || use.GetToolCall().GetSummary() != "sleep 2 && echo BG_OK" ||
-		e[3].GetMessage().GetText() != "LAUNCHED" || e[4].GetTurnLifecycle() == nil || e[4].TurnId != turn ||
-		r.active != "" || len(r.queued) != 1 || r.queued[0] != "pending" || r.toolToTask[tool] != task {
+		e[3].GetMessage().GetText() != "LAUNCHED" || !slices.Equal(e[4].GetTurnLifecycle().GetTook(), []string{"id-2"}) || e[4].TurnId != turn ||
+		r.active != "" || len(r.queued) != 1 || r.queued[0].id != "pending" || r.toolToTask[tool] != task {
 		t.Fatal(e, r.queued, r.toolToTask)
 	}
 
@@ -252,14 +415,14 @@ func TestClaudeBackgroundTask(t *testing.T) {
 	id := e[0].TurnId
 	if !e[0].GetTurnLifecycle().GetStarted() || id == "" || id == turn || id == "pending" ||
 		!e[1].GetMessage().GetPartial() || e[1].TurnId != id || e[2].TurnId != id || e[2].GetMessage().GetPartial() ||
-		e[3].TurnId != id || e[3].GetTurnLifecycle() == nil || r.active != "" || len(r.queued) != 1 || r.queued[0] != "pending" {
+		e[3].TurnId != id || e[3].GetTurnLifecycle() == nil || r.active != "" || len(r.queued) != 1 || r.queued[0].id != "pending" {
 		t.Fatal(e, r.queued)
 	}
 
 	// claude/frames.jsonl:377. A matching uuid also owns the turn without a replay.
-	r.queued = append(r.queued, turn)
+	r.queued = append(r.queued, claudeInput{id: turn})
 	r.scan(strings.NewReader(`{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":35792,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null}},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-14","ttft_ms":583,"thinking_display":"updates","api_message_id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","user_message_uuid":"id-1","user_message_uuids":["id-1"],"owed_rows":[]}`), r.frame)
-	if e := takeEvents(t, r.stdioProc, 1)[0]; e.TurnId != turn || !e.GetTurnLifecycle().GetStarted() || len(r.queued) != 1 || r.queued[0] != "pending" {
+	if e := takeEvents(t, r.stdioProc, 1)[0]; e.TurnId != turn || !e.GetTurnLifecycle().GetStarted() || len(r.queued) != 1 || r.queued[0].id != "pending" {
 		t.Fatal(e, r.queued)
 	}
 }
@@ -301,7 +464,7 @@ func TestAgySubagents(t *testing.T) {
 	const launch = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"tool_call","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"in_progress","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"completed","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}`
 	r := &agyRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), life: t.Context(), wrapCall: rpcCall,
-		pending: make(map[string]pendingReq), writes: make(chan struct{}, 1), stdin: json.NewEncoder(io.Discard), read: make(chan struct{})}, tools: make(map[string][2]string)}
+		pending: make(map[string]pendingReq), writes: make(chan struct{}, 1), stdin: json.NewEncoder(io.Discard), read: make(chan struct{})}, tools: make(map[string]agyToolInfo)}
 	r.counter.Store(4) // recorded prompt reply id is 5
 	if err := r.startPrompt(t.Context(), agyPrompt{id: "parent"}); err != nil {
 		t.Fatal(err)
@@ -315,7 +478,7 @@ func TestAgySubagents(t *testing.T) {
 	open := e[1].GetScopeLifecycle()
 	if !e[0].GetTurnLifecycle().GetStarted() || e[1].ScopeId != call || e[1].ItemId != call || e[1].WorkerSeq == 0 ||
 		open.GetLabel() != "Quick Responder" || open.GetModel() != "flash_lite" || open.GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
-		e[2].GetInteractionOpened().GetPermission().GetToolName() != "invoke_subagent" || r.tools[call][0] != "invoke_subagent" {
+		e[2].GetInteractionOpened().GetPermission().GetToolName() != "invoke_subagent" || r.tools[call].name != "invoke_subagent" {
 		t.Fatal(e, r.tools)
 	}
 	r.scan(strings.NewReader(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting"},"messageId":"step-3"}}}
@@ -341,13 +504,13 @@ func TestAgySubagents(t *testing.T) {
 	}
 	r.scan(strings.NewReader(launch), r.frame)
 	r.finishPrompt("parent", "cancelled", nil)
-	if e := takeEvents(t, r.stdioProc, 4); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED || e[2].GetError() == nil || e[3].GetTurnLifecycle() == nil {
+	if e := takeEvents(t, r.stdioProc, 3); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED || !e[2].GetTurnLifecycle().GetStopped() {
 		t.Fatal(e)
 	}
 	r.active = "parent"
 	r.scan(strings.NewReader(launch), r.frame)
-	r.finishPrompt("parent", "", errors.New("prompt failed"))
-	if e := takeEvents(t, r.stdioProc, 4); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_FAILED || e[2].GetError() == nil {
+	r.finishPrompt("parent", "cancelled", errors.New("prompt failed"))
+	if e := takeEvents(t, r.stdioProc, 4); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_FAILED || e[2].GetError() == nil || e[3].GetTurnLifecycle().GetStopped() {
 		t.Fatal(e)
 	}
 }
@@ -379,7 +542,7 @@ func TestCodexSubagents(t *testing.T) {
 {"method":"turn/completed","params":{"threadId":"id-21","turn":{"id":"id-23","clientTurnId":null,"rootTurnId":"id-20","items":[],"itemsView":"notLoaded","status":"interrupted","error":null,"startedAt":1797466210,"completedAt":1797466213,"durationMs":2626}},"emittedAtMs":1797466213408}`), r.frame)
 	e = scopedEvents(t, r.stdioProc, child, 3)
 	if e[0].GetMessage().GetText() != "I’ll run `sleep 30`." || e[1].GetToolCall().GetToolName() != "bash" ||
-		e[1].GetToolCall().GetSummary() != "/bin/zsh -lc 'sleep 30'" || e[2].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED ||
+		e[1].GetToolCall().GetSummary() != "sleep 30" || e[2].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED ||
 		len(r.scopes) != 0 || r.active != "" || r.lastCompleted != parent {
 		t.Fatal(e, r.scopes)
 	}
@@ -609,19 +772,266 @@ func TestClaudeFunding(t *testing.T) {
 }
 
 func TestAbortedTurns(t *testing.T) {
-	for _, reason := range []string{"interrupted", "failed", "aborted_streaming", "aborted_tools", "api_error", "max_tokens", "max_turn_requests", "refusal"} {
+	for _, tc := range []struct {
+		provider, reason string
+		stopped          bool
+	}{
+		{"codex", "interrupted", true}, {"codex", "failed", false},
+		{"agy", "cancelled", true}, {"agy", "max_tokens", false}, {"agy", "max_turn_requests", false}, {"agy", "refusal", false},
+		{"claude", "aborted_streaming", true}, {"claude", "aborted_tools", true}, {"claude", "api_error", false}, {"claude", "max_tokens", false}, {"claude", "", false},
+	} {
 		r := &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}
-		switch reason {
-		case "max_tokens", "max_turn_requests", "refusal":
-			(&agyRun{stdioProc: r}).finishPrompt("turn", reason, nil)
-		case "interrupted", "failed":
-			(&codexRun{stdioProc: r}).frame(object{"method": "turn/completed", "params": object{"turn": object{"id": "turn", "status": reason}}})
-		default:
-			(&claudeRun{stdioProc: r}).frame(object{"type": "result", "subtype": "success", "is_error": false, "result": "incomplete", "terminal_reason": reason})
+		switch tc.provider {
+		case "agy":
+			a := &agyRun{stdioProc: r, queue: []agyPrompt{{id: "queued"}}}
+			a.finishPrompt("turn", tc.reason, nil)
+			if len(a.queue) > 0 {
+				t.Fatal(a.queue)
+			}
+		case "codex":
+			(&codexRun{stdioProc: r}).frame(object{"method": "turn/completed", "params": object{"turn": object{"id": "turn", "status": tc.reason}}})
+		case "claude":
+			(&claudeRun{stdioProc: r}).frame(object{"type": "result", "is_error": tc.reason == "", "result": "incomplete", "terminal_reason": tc.reason})
 		}
 		events := r.NextEvents()
-		if len(events) != 2 || events[0].GetError() == nil || events[1].GetTurnLifecycle() == nil || events[1].GetTurnLifecycle().Started {
-			t.Fatal(reason, events)
+		end := events[len(events)-1].GetTurnLifecycle()
+		if r.active != "" || end == nil || end.Started || end.Stopped != tc.stopped || tc.stopped && len(events) != 1 || !tc.stopped && (len(events) != 2 || events[0].GetError() == nil) {
+			t.Fatal(tc, events)
 		}
+	}
+}
+
+func TestClaudeToolIntent(t *testing.T) {
+	cwd := "/" + strings.Repeat("a", 170)
+	r := &claudeRun{stdioProc: &stdioProc{active: "turn", cwd: cwd, events: make(chan []*pb.SessionEvent, 1), pending: map[string]pendingReq{}}, tools: map[string][2]string{}}
+	long := strings.Repeat("x", 159)
+	for _, tc := range []struct {
+		tool                  string
+		input                 object
+		name, summary, intent string
+	}{
+		{"Bash", object{"command": "cd " + cwd + " && git status", "description": " Check\n repository "}, "bash", "git status", "Check repository"},
+		{"Bash", object{"command": "cd " + cwd + "\nls", "description": long + "é"}, "bash", "cd " + cwd[:157], long},
+		{"Bash", object{"command": " \t", "description": "Check files"}, "bash", "Check files", ""},
+		{"Read", object{"file_path": cwd + "/File", "description": "  FILE "}, "read", "File", ""},
+		{"mcp__server__tool__name", object{"query": "bad"}, "mcp", "server/tool__name", ""},
+		{"  McP__ Repo __ ListFiles  ", object{"query": "bad"}, "mcp", "Repo/ListFiles", ""},
+		{"mcp__   __tool", object{"query": "fallback"}, "mcp", "fallback", ""},
+		{"mcp__server__  ", object{"query": "fallback"}, "mcp", "fallback", ""},
+	} {
+		b := object{"type": "tool_use", "name": tc.tool, "id": "id", "input": tc.input}
+		r.frame(object{"type": "assistant", "message": object{"content": []any{b}}})
+		r.askTool(1, object{"tool_name": tc.tool, "input": tc.input, "tool_use_id": "id"})
+		checkPermissionTool(t, r.stdioProc, tc.name, tc.summary, tc.intent)
+		r.frame(object{"type": "assistant", "message": object{"content": []any{b}}})
+		if c := takeEvents(t, r.stdioProc, 1)[0].GetToolCall(); c.Intent != "" {
+			t.Fatal(c)
+		}
+		r.frame(object{"type": "user", "message": object{"content": []any{object{"type": "tool_result", "tool_use_id": "id", "is_error": true}}},
+			"tool_result_meta": []any{object{"id": "other", "call_ended": "stopped_during_run"}}})
+		if c := takeEvents(t, r.stdioProc, 1)[0].GetToolCall(); c.Status != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED || c.Intent != "" || c.Summary != tc.summary {
+			t.Fatal(c)
+		}
+	}
+}
+
+func TestAnonymousToolCalls(t *testing.T) {
+	c := &claudeRun{stdioProc: &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}, tools: map[string][2]string{}}
+	use := object{"type": "tool_use", "name": "Bash", "input": object{"command": "ls", "description": "List files"}}
+	c.frame(object{"type": "assistant", "message": object{"content": []any{use, use}}})
+	if len(c.tools) != 0 {
+		t.Fatal(c.tools)
+	}
+	c.frame(object{"type": "user", "message": object{"content": []any{object{"type": "tool_result"}}}})
+	e := takeEvents(t, c.stdioProc, 3)
+	if e[0].GetToolCall().Intent != "List files" || e[1].GetToolCall().Intent != "List files" ||
+		e[2].GetToolCall().ToolName != "tool" || e[2].GetToolCall().Summary != "" {
+		t.Fatal(e)
+	}
+
+	a := &agyRun{stdioProc: &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1), pending: map[string]pendingReq{}}, tools: map[string]agyToolInfo{}}
+	a.frame(object{"method": "session/update", "params": object{"update": object{"sessionUpdate": "tool_call", "name": "read_file", "rawInput": object{"Path": "file"}}}})
+	a.frame(object{"method": "session/request_permission", "id": 1, "params": object{"toolCall": object{}}})
+	a.frame(object{"method": "session/update", "params": object{"update": object{"sessionUpdate": "tool_call_update", "rawInput": object{"toolSummary": "Inspect"}}}})
+	e = takeEvents(t, a.stdioProc, 3)
+	p, update := e[1].GetInteractionOpened().GetPermission(), e[2].GetToolCall()
+	if len(a.tools) != 0 || p.ToolName != "tool" || p.Summary != "" || update.ToolName != "tool" || update.Summary != "" || update.Intent != "Inspect" {
+		t.Fatal(e, a.tools)
+	}
+}
+
+func TestAgyToolIntent(t *testing.T) {
+	r := &agyRun{stdioProc: &stdioProc{active: "turn", cwd: "/repo", events: make(chan []*pb.SessionEvent, 1), pending: map[string]pendingReq{}}, tools: map[string]agyToolInfo{}}
+	word := strings.Repeat("x", 159)
+	for _, tc := range []struct {
+		tool                  string
+		input                 object
+		name, summary, intent string
+	}{
+		{"run_command", object{"CommandLine": "echo hi", "toolSummary": "ECHO   HI"}, "bash", "echo hi", ""},
+		{"run_command", object{"CommandLine": word + " y", "toolSummary": word + " y"}, "bash", word, ""},
+		{"grep_search", object{"SearchPath": "/repo/src", "Query": "y", "toolSummary": "Find\ny"}, "grep", "src", "Find y"},
+		{"call_mcp_tool", object{"ServerName": " files ", "ToolName": " read ", "Query": "bad"}, "mcp", "files/read", ""},
+		{"call_mcp_tool", object{"ServerName": "files", "ToolName": " \t", "Query": "fallback"}, "mcp", "fallback", ""},
+	} {
+		u := object{"sessionUpdate": "tool_call", "toolCallId": tc.summary, "name": tc.tool, "rawInput": tc.input, "title": "bad", "status": "in_progress"}
+		r.frame(object{"method": "session/update", "params": object{"update": u}})
+		r.frame(object{"method": "session/request_permission", "id": 1, "params": object{"toolCall": u}})
+		checkPermissionTool(t, r.stdioProc, tc.name, tc.summary, tc.intent)
+		u["sessionUpdate"], u["status"] = "tool_call_update", "Cancelled"
+		r.frame(object{"method": "session/update", "params": object{"update": u}})
+		if c := takeEvents(t, r.stdioProc, 1)[0].GetToolCall(); c.Status != pb.ToolCallStatus_TOOL_CALL_STATUS_STOPPED || c.Intent != "" || c.Summary != tc.summary {
+			t.Fatal(c)
+		}
+	}
+}
+
+func TestAgySparseToolFrames(t *testing.T) {
+	r := &agyRun{stdioProc: &stdioProc{active: "turn", cwd: "/repo", events: make(chan []*pb.SessionEvent, 1), pending: map[string]pendingReq{}}, tools: map[string]agyToolInfo{}}
+	permission := func(tool object) {
+		r.frame(object{"method": "session/request_permission", "id": 1, "params": object{"toolCall": tool}})
+	}
+	update := func(u object) {
+		r.frame(object{"method": "session/update", "params": object{"update": u}})
+	}
+	permission(object{"toolCallId": "a", "name": "read_file", "rawInput": object{"Path": "/repo/file", "toolSummary": "Inspect file"}})
+	update(object{"sessionUpdate": "tool_call", "toolCallId": "a", "name": " ", "title": "Read", "rawInput": object{"toolSummary": " \t"}})
+	permission(object{"toolCallId": "a", "title": "Allow", "rawInput": object{"description": "bad", "toolSummary": "Repeat"}})
+	update(object{"sessionUpdate": "tool_call", "toolCallId": "a", "rawInput": object{"toolSummary": "Repeat"}})
+	update(object{"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed", "title": "Done"})
+	e := takeEvents(t, r.stdioProc, 5)
+	for _, i := range []int{0, 2} {
+		if p := e[i].GetInteractionOpened().GetPermission(); p.GetToolName() != "read" || p.Summary != "file" {
+			t.Fatal(e[i])
+		}
+	}
+	for i, intent := range map[int]string{1: "Inspect file", 3: "", 4: ""} {
+		if c := e[i].GetToolCall(); c.GetToolName() != "read" || c.Summary != "file" || c.Intent != intent {
+			t.Fatal(e[i])
+		}
+	}
+	update(object{"sessionUpdate": "tool_call_update", "toolCallId": "b", "title": "Run",
+		"rawInput": object{"toolSummary": "Count lines", "prompt": "ignored"}, "arguments": object{"command": "wc -l"}})
+	if c := takeEvents(t, r.stdioProc, 1)[0].GetToolCall(); c.Intent != "Count lines" || c.Summary != "wc -l" {
+		t.Fatal(c)
+	}
+	permission(object{"toolCallId": "c", "name": " ", "kind": "\t"})
+	update(object{"sessionUpdate": "tool_call", "toolCallId": "c", "kind": " execute "})
+	e = takeEvents(t, r.stdioProc, 2)
+	if e[0].GetInteractionOpened().GetPermission().ToolName != "tool" || e[1].GetToolCall().ToolName != "bash" {
+		t.Fatal(e)
+	}
+	permission(object{"toolCallId": "d", "name": " call_mcp_tool ", "rawInput": object{"ServerName": "files", "ToolName": "list"}})
+	update(object{"sessionUpdate": "tool_call_update", "toolCallId": "d", "rawInput": object{"Query": "ignored"}})
+	if c := takeEvents(t, r.stdioProc, 2)[1].GetToolCall(); c.ToolName != "mcp" || c.Summary != "files/list" {
+		t.Fatal(c)
+	}
+	permission(object{"toolCallId": "e", "name": "call_mcp_tool", "title": "Allow"})
+	update(object{"sessionUpdate": "tool_call", "toolCallId": "e", "rawInput": object{"ServerName": "files", "Query": "needle"}})
+	e = takeEvents(t, r.stdioProc, 2)
+	if e[0].GetInteractionOpened().GetPermission().Summary != "Allow" || e[1].GetToolCall().Summary != "needle" {
+		t.Error(e)
+	}
+	permission(object{"toolCallId": "f", "name": "search docs"})
+	update(object{"sessionUpdate": "tool_call", "toolCallId": "f"})
+	update(object{"sessionUpdate": "tool_call_update", "toolCallId": "f", "status": "completed"})
+	e = takeEvents(t, r.stdioProc, 3)
+	if e[0].GetInteractionOpened().GetPermission().ToolName != "search" || e[1].GetToolCall().ToolName != "search" || e[2].GetToolCall().ToolName != "search" {
+		t.Error(e)
+	}
+}
+
+func TestAgyBlockedCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &agyRun{stdioProc: &stdioProc{active: "turn", life: t.Context(), writes: make(chan struct{}, 1)}, queue: []agyPrompt{{id: "queued"}}}
+		r.writes <- struct{}{} // Another frame owns stdin.
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var err error
+		go func() { err = r.Cancel(ctx, "turn") }()
+		synctest.Wait()
+		if r.cancelled || len(r.queue) != 1 {
+			t.Fatal(r.cancelled, r.queue)
+		}
+		cancel()
+		synctest.Wait()
+		if !errors.Is(err, context.Canceled) || r.cancelled || len(r.queue) != 1 || r.queue[0].id != "queued" {
+			t.Fatal(err, r.cancelled, r.queue)
+		}
+	})
+}
+
+func TestAgyFailedToolAfterCancel(t *testing.T) {
+	r := &agyRun{stdioProc: &stdioProc{active: "turn", life: t.Context(), events: make(chan []*pb.SessionEvent, 1),
+		writes: make(chan struct{}, 1), stdin: json.NewEncoder(io.Discard)}, tools: map[string]agyToolInfo{}, queue: []agyPrompt{{id: "queued"}}}
+	for id, name := range map[string]string{"a": "run_command", "b": "run_command", "c": "run_command", "d": "read_file"} {
+		u := object{"sessionUpdate": "tool_call", "toolCallId": id, "name": name, "status": "in_progress"}
+		r.frame(object{"method": "session/update", "params": object{"update": u}})
+	}
+	takeEvents(t, r.stdioProc, 4)
+	failed := func(id string, output any) pb.ToolCallStatus {
+		u := object{"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "failed", "rawOutput": output}
+		r.frame(object{"method": "session/update", "params": object{"update": u}})
+		return takeEvents(t, r.stdioProc, 1)[0].GetToolCall().Status
+	}
+	if err := r.Cancel(t.Context(), "other"); err == nil || r.cancelled || len(r.queue) != 1 {
+		t.Fatal(err, r.cancelled, r.queue)
+	}
+	if got := failed("a", nil); got != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
+		t.Fatal(got)
+	}
+	if err := r.Cancel(t.Context(), "turn"); err != nil || !r.cancelled || len(r.queue) != 0 {
+		t.Fatal(err, r.cancelled, r.queue)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := r.Cancel(ctx, "turn"); !errors.Is(err, context.Canceled) || !r.cancelled {
+		t.Fatal(err, r.cancelled)
+	}
+	if got := failed("b", object{"output": ""}); got != pb.ToolCallStatus_TOOL_CALL_STATUS_STOPPED {
+		t.Fatal(got)
+	}
+	if got := failed("c", object{"exit_code": 1}); got != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
+		t.Fatal(got)
+	}
+	if got := failed("d", "permission denied"); got != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
+		t.Fatal(got)
+	}
+	if got := failed("unseen", nil); got != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
+		t.Fatal(got)
+	}
+	r.finishPrompt("turn", "cancelled", nil)
+	if r.cancelled {
+		t.Fatal("cancellation carried past the turn end")
+	}
+}
+
+func TestCodexToolStop(t *testing.T) {
+	r := &codexRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1)}}
+	for status, want := range map[string]pb.ToolCallStatus{"interrupted": pb.ToolCallStatus_TOOL_CALL_STATUS_STOPPED, "failed": pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED} {
+		r.frame(object{"method": "item/completed", "params": object{"item": object{"type": "commandExecution", "status": status, "success": false}}})
+		if got := takeEvents(t, r.stdioProc, 1)[0].GetToolCall().GetStatus(); got != want {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestClaudeFoldOrder(t *testing.T) {
+	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1)}, queued: []claudeInput{{id: "a"}, {id: "b"}, {id: "c"}, {id: "d"}, {id: "e"}}}
+	for _, id := range []string{"a", "d", "d", "c", "unknown"} {
+		r.frame(object{"type": "user", "isReplay": true, "uuid": id})
+	}
+	r.frame(object{"type": "result", "user_message_uuids": []any{"a", "c", "b", "b", "unknown"}, "terminal_reason": "aborted_tools", "is_error": true})
+	r.frame(object{"type": "result", "user_message_uuid": "e", "user_message_uuids": []any{"e", "b"}})
+	e := takeEvents(t, r.stdioProc, 4)
+	for i, id := range []string{"a", "e"} {
+		start, end := e[2*i], e[2*i+1]
+		if start.TurnId != id || end.TurnId != id || !proto.Equal(start.GetTurnLifecycle(), &pb.TurnLifecycleEvent{Started: true}) {
+			t.Fatal(e)
+		}
+	}
+	if !proto.Equal(e[1].GetTurnLifecycle(), &pb.TurnLifecycleEvent{Stopped: true, Took: []string{"b", "c", "d"}}) ||
+		!proto.Equal(e[3].GetTurnLifecycle(), &pb.TurnLifecycleEvent{}) || len(r.queued) > 0 {
+		t.Fatal(e, r.queued)
 	}
 }

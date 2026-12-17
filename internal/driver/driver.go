@@ -38,6 +38,7 @@ type ControlEndpoint struct{ Binary, HubURL string }
 
 type StartConfig struct {
 	SessionID, CWD, Model, Effort, NativeID string
+	HomeDir                                 string
 	Incarnation, BaseWorkerSeq              int64
 	Profile                                 Profile
 	Control                                 ControlEndpoint
@@ -249,14 +250,16 @@ type pendingReq struct {
 }
 
 type stdioProc struct {
-	sessionID, nativeID string
-	incarnation         int64
-	life                context.Context
-	halt                context.CancelFunc
-	done, read          chan struct{}
-	stdin               *json.Encoder
-	writes              chan struct{}
-	work                sync.WaitGroup
+	sessionID, nativeID      string
+	cwd, resolvedCWD         string
+	homeDir, resolvedHomeDir string
+	incarnation              int64
+	life                     context.Context
+	halt                     context.CancelFunc
+	done, read               chan struct{}
+	stdin                    *json.Encoder
+	writes                   chan struct{}
+	work                     sync.WaitGroup
 	// promptMu orders prompt writes, cancellation and advancement independently of scan.
 	promptMu sync.Mutex
 	counter  atomic.Uint64
@@ -280,6 +283,9 @@ func (r *stdioProc) spawn(ctx context.Context, c StartConfig, binary, homeKey st
 	*r = stdioProc{sessionID: c.SessionID, nativeID: c.NativeID, incarnation: c.Incarnation, seq: c.BaseWorkerSeq,
 		life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}), writes: make(chan struct{}, 1),
 		events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]pendingReq), wrapCall: wrapCall}
+	r.cwd, r.homeDir = c.CWD, c.HomeDir
+	r.resolvedCWD, _ = filepath.EvalSymlinks(r.cwd)
+	r.resolvedHomeDir, _ = filepath.EvalSymlinks(r.homeDir)
 	out, feed := io.Pipe()
 	cmd.Stdout, cmd.Stderr = feed, stderrTap
 	if stdoutTap != nil {
@@ -362,13 +368,16 @@ func (r *stdioProc) bind(id string) error {
 	return nil
 }
 
-func (r *stdioProc) turn(id string, started bool) {
-	if started {
-		r.active = id
-	} else if r.active == id {
+func (r *stdioProc) startTurn(id string) {
+	r.active = id
+	r.emit(&pb.SessionEvent{TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
+}
+
+func (r *stdioProc) endTurn(id string, stopped bool, took []string) {
+	if r.active == id {
 		r.active = ""
 	}
-	r.emit(&pb.SessionEvent{TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: started}}})
+	r.emit(&pb.SessionEvent{TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Stopped: stopped, Took: took}}})
 }
 
 func (r *stdioProc) scope(id, item string, event *pb.ScopeLifecycleEvent) {
@@ -383,8 +392,12 @@ func (r *stdioProc) message(turn, scope, item, text string, role pb.MessageRole,
 	r.emit(&pb.SessionEvent{TurnId: turn, ScopeId: scope, ItemId: item, Payload: &pb.SessionEvent_Message{Message: event}})
 }
 
-func (r *stdioProc) tool(turn, scope, item, name, summary string, status pb.ToolCallStatus) {
-	event := &pb.ToolCallEvent{ToolName: name, Summary: summary, Status: status}
+func (r *stdioProc) tool(turn, scope, item, name, summary, intent string, status pb.ToolCallStatus) {
+	intent = toolLine(intent)
+	if strings.EqualFold(intent, summary) {
+		intent = ""
+	}
+	event := &pb.ToolCallEvent{ToolName: name, Summary: summary, Intent: intent, Status: status}
 	r.emit(&pb.SessionEvent{TurnId: turn, ScopeId: scope, ItemId: item, Payload: &pb.SessionEvent_ToolCall{ToolCall: event}})
 }
 
@@ -740,9 +753,12 @@ func normalizeToolName(name string) string {
 		return "bash"
 	case "read_file", "view_file", "imageview":
 		return "read"
-	case "write", "write_file", "apply_patch", "replace", "multiedit":
+	case "write", "write_file", "apply_patch", "replace", "multiedit", "notebookedit", "delete", "move",
+		"write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content":
 		return "edit"
-	case "grep_search", "search":
+	case "call_mcp_tool":
+		return "mcp"
+	case "grep_search", "search", "toolsearch":
 		return "grep"
 	case "find", "find_by_name":
 		return "glob"
@@ -760,16 +776,64 @@ func normalizeToolName(name string) string {
 	return strings.ToValidUTF8(fields[0][:min(len(fields[0]), 32)], "")
 }
 
-func summarizeInput(input object) string {
-	s := strings.Join(strings.Fields(inputSummary(input)), " ")
-	return strings.ToValidUTF8(s[:min(len(s), 160)], "")
+const singleQuoted = `'(?:[^']|'\\'')*'`
+
+func toolLine(s string) string {
+	return strings.TrimRight(truncateUTF8(strings.Join(strings.Fields(s), " "), 160), " ")
 }
 
-func inputSummary(input object) string {
+func mcpSummary(server, tool string) string {
+	server, tool = strings.TrimSpace(server), strings.TrimSpace(tool)
+	if server == "" || tool == "" {
+		return ""
+	}
+	return toolLine(server + "/" + tool)
+}
+
+func hasParent(path string) bool {
+	return slices.Contains(strings.Split(path, "/"), "..")
+}
+
+func (r *stdioProc) displayPath(path string) string {
+	path = strings.TrimSpace(path)
+	if !filepath.IsAbs(path) || hasParent(path) {
+		return path
+	}
+	path = filepath.Clean(path)
+	// Cleaning a raw base containing .. can cross a symlink into a different tree.
+	for _, base := range []struct{ dir, prefix string }{
+		{r.resolvedCWD, ""}, {r.cwd, ""}, {r.resolvedHomeDir, "~"}, {r.homeDir, "~"},
+	} {
+		if hasParent(base.dir) {
+			continue
+		}
+		rel, err := filepath.Rel(base.dir, path)
+		if err == nil && filepath.IsLocal(rel) && (rel != "." || base.prefix == "~") {
+			return filepath.Join(base.prefix, rel)
+		}
+	}
+	return path
+}
+
+func (r *stdioProc) summarizeInput(input object) string {
+	return toolLine(r.inputSummary(input, false))
+}
+
+func (r *stdioProc) inputSummary(input object, structuredOnly bool) string {
 	if len(input) == 0 {
 		return ""
 	}
-	for _, key := range []string{"command", "cmd", "file_path", "path", "pattern", "query", "url"} {
+	for _, key := range []string{"command", "cmd", "CommandLine"} {
+		if s := str(input[key]); strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	for _, key := range []string{"file_path", "path", "Path", "TargetFile", "AbsolutePath", "SearchPath", "DirectoryPath"} {
+		if path := r.displayPath(str(input[key])); path != "" {
+			return path
+		}
+	}
+	for _, key := range []string{"pattern", "query", "url", "Query", "Url"} {
 		if s := str(input[key]); strings.TrimSpace(s) != "" {
 			return s
 		}
@@ -778,7 +842,7 @@ func inputSummary(input object) string {
 	case []any:
 		var paths []string
 		for _, change := range changes {
-			if path := cmp.Or(str(change), inputSummary(obj(change))); path != "" {
+			if path := cmp.Or(r.displayPath(str(change)), r.inputSummary(obj(change), structuredOnly)); path != "" {
 				paths = append(paths, path)
 			}
 		}
@@ -787,13 +851,20 @@ func inputSummary(input object) string {
 		}
 	case map[string]any:
 		if len(changes) > 0 {
-			return strings.Join(slices.Sorted(maps.Keys(changes)), ", ")
+			paths := slices.Sorted(maps.Keys(changes))
+			for i, path := range paths {
+				paths[i] = r.displayPath(path)
+			}
+			return strings.Join(paths, ", ")
 		}
 	}
 	for _, key := range []string{"rawInput", "input", "arguments"} {
-		if s := inputSummary(obj(input[key])); s != "" {
+		if s := r.inputSummary(obj(input[key]), structuredOnly); s != "" {
 			return s
 		}
+	}
+	if structuredOnly {
+		return ""
 	}
 	for _, key := range []string{"title", "description", "reason", "prompt"} {
 		if s := str(input[key]); strings.TrimSpace(s) != "" {

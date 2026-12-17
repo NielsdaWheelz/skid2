@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -165,17 +166,15 @@ func (r *codexRun) frame(m object) {
 		}
 	}
 	switch method {
-	case "turn/started", "turn/completed":
+	case "turn/started":
+		r.startTurn(str(obj(p["turn"])["id"]))
+	case "turn/completed":
 		t := obj(p["turn"])
-		if status := str(t["status"]); status == "failed" || status == "interrupted" {
-			r.fail(errors.New(cmp.Or(str(obj(t["error"])["message"]), "codex turn "+status)))
+		if t["status"] == "failed" {
+			r.fail(errors.New(cmp.Or(str(obj(t["error"])["message"]), "codex turn failed")))
 		}
-		started := method == "turn/started"
-		id := str(t["id"])
-		if !started {
-			r.lastCompleted = id
-		}
-		r.turn(id, started)
+		r.lastCompleted = str(t["id"])
+		r.endTurn(r.lastCompleted, t["status"] == "interrupted", nil)
 	case "item/agentMessage/delta", "item/plan/delta":
 		r.message(turn, "", item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
@@ -204,14 +203,16 @@ func (r *codexRun) frame(m object) {
 			r.message(turn, scope, id, strings.Join(paragraphs, "\n"), pb.MessageRole_MESSAGE_ROLE_THOUGHT, false)
 		case slices.Contains([]string{"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
 			"webSearch", "imageView", "imageGeneration", "functionCallOutput", "sleep"}, kind):
-			name := codexToolName(kind, it)
+			name, summary := r.codexTool(kind, it)
 			status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
 			if started {
 				status = pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS
-			} else if slices.Contains([]string{"failed", "declined", "interrupted"}, str(it["status"])) || it["success"] == false || it["failure"] != nil {
+			} else if it["status"] == "interrupted" {
+				status = pb.ToolCallStatus_TOOL_CALL_STATUS_STOPPED
+			} else if it["status"] == "failed" || it["status"] == "declined" || it["success"] == false || it["failure"] != nil {
 				status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 			}
-			r.tool(turn, scope, id, name, summarizeInput(it), status)
+			r.tool(turn, scope, id, name, summary, "", status)
 		}
 	case "thread/name/updated":
 		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: str(p["threadName"])}}})
@@ -252,7 +253,8 @@ func (r *codexRun) frame(m object) {
 
 func codexApproval(r *codexRun, id any, method string, p object) {
 	tool := strings.Split(method, "/")[1]
-	prompt := &pb.PermissionPrompt{ToolName: codexToolName(tool, p), Summary: summarizeInput(p), RawInputJson: jsonText(p), ToolCallId: str(p["itemId"])}
+	name, summary := r.codexTool(tool, p)
+	prompt := &pb.PermissionPrompt{ToolName: name, Summary: summary, RawInputJson: jsonText(p), ToolCallId: str(p["itemId"])}
 	if tool == "permissions" {
 		deny := object{"permissions": object{}, "scope": "turn"}
 		grant := p["permissions"]
@@ -325,12 +327,78 @@ func codexApproval(r *codexRun, id any, method string, p object) {
 	r.ask(id, i, respond)
 }
 
-func codexToolName(kind string, fields object) string {
-	codexTools := map[string]string{
-		"mcpToolCall": "mcp", "fileChange": "edit", "commandExecution": "bash",
-		"webSearch": "web", "imageView": "read", "collabAgentToolCall": "agent", "permissions": "perms",
+var (
+	shellPrefix = regexp.MustCompile(`^(?:/bin/|/usr/bin/)?(?:zsh|bash|sh)[ \t]+-(?:lc|cl|c)[ \t]+`)
+	shellQuoted = regexp.MustCompile(`(?s)^(?:` + singleQuoted + `|"(?:[^"\\]|\\.)*")$`)
+)
+
+func unwrapCommand(command string) string {
+	prefix := shellPrefix.FindString(command)
+	if prefix == "" {
+		return command
 	}
-	return cmp.Or(codexTools[kind], normalizeToolName(cmp.Or(str(fields["tool"]), str(fields["name"]), kind)))
+	rest := strings.TrimRight(command[len(prefix):], " \t")
+	if strings.TrimSpace(rest) == "" {
+		return command
+	}
+	if !shellQuoted.MatchString(rest) {
+		return rest
+	}
+	body := rest[1 : len(rest)-1]
+	if rest[0] == '\'' {
+		body = strings.ReplaceAll(body, `'\''`, "'")
+	} else {
+		body = strings.NewReplacer("\\\"", "\"", "\\\\", "\\", "\\$", "$", "\\`", "`", "\\\n", "").Replace(body)
+	}
+	if strings.TrimSpace(body) == "" {
+		return command
+	}
+	return body
+}
+
+func (r *codexRun) codexTool(kind string, fields object) (string, string) {
+	var name string
+	switch kind {
+	case "commandExecution":
+		command := toolLine(unwrapCommand(r.inputSummary(fields, false)))
+		actions := arr(fields["commandActions"])
+		if len(actions) == 0 {
+			return "bash", command
+		}
+		name = "read"
+		var paths []string
+		for _, raw := range actions {
+			action := obj(raw)
+			switch action["type"] {
+			case "read":
+				if path := r.displayPath(str(action["path"])); path != "" {
+					paths = append(paths, path)
+				}
+			case "search", "listFiles":
+				name = "grep"
+			default:
+				return "bash", command
+			}
+		}
+		if len(paths) == len(actions) {
+			return name, toolLine(strings.Join(paths, ", "))
+		}
+		return name, command
+	case "mcpToolCall":
+		name = "mcp"
+		if summary := mcpSummary(str(fields["server"]), str(fields["tool"])); summary != "" {
+			return name, summary
+		}
+	case "fileChange":
+		name = "edit"
+	case "collabAgentToolCall":
+		name = "agent"
+	case "webSearch", "imageView", "permissions":
+		name = normalizeToolName(kind)
+	default:
+		name = normalizeToolName(cmp.Or(str(fields["tool"]), str(fields["name"]), kind))
+	}
+	return name, r.summarizeInput(fields)
 }
 
 func codexModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {

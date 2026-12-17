@@ -32,6 +32,7 @@ import (
 
 type worker struct {
 	host, boot, root string
+	homeDir          string
 	control          driver.ControlEndpoint
 	open             func(context.Context, driver.StartConfig) (driver.RunHandle, error)
 	probe            func(context.Context, driver.Profile) ([]*pb.ModelInfo, error)
@@ -196,7 +197,7 @@ func (w *worker) run(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	machineID := detectMachineID()
-	homeDir, _ := os.UserHomeDir()
+	w.homeDir, _ = os.UserHomeDir()
 	var changed chan struct{}
 	lastErr := ""
 	err = retry(ctx, func(delay *time.Duration) (err error) {
@@ -208,7 +209,7 @@ func (w *worker) run(ctx context.Context) error {
 		}()
 		reg := w.registration()
 		reg.MachineId = machineID
-		reg.HomeDir = homeDir
+		reg.HomeDir = w.homeDir
 		stream, err := w.client.OpenCommandStream(ctx, connect.NewRequest(reg))
 		if err != nil {
 			return err
@@ -555,7 +556,7 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	if p.Home == "" {
 		return "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
 	}
-	cfg := driver.StartConfig{SessionID: c.SessionId, Control: w.control, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
+	cfg := driver.StartConfig{SessionID: c.SessionId, Control: w.control, CWD: c.Cwd, HomeDir: w.homeDir, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
 		NativeID: c.ResumeNativeId, Incarnation: c.Incarnation, BaseWorkerSeq: c.BaseWorkerSeq,
 		OnStart: func(pid int) error { return os.WriteFile(r.journal, []byte(strconv.Itoa(pid)), 0600) }}
 	if c.Cwd != "" {

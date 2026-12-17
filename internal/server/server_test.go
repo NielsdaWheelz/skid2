@@ -552,6 +552,8 @@ func TestTerminalEvidence(t *testing.T) {
 	end := func(id string) *pb.SessionEvent {
 		return &pb.SessionEvent{Incarnation: 7, TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{}}}
 	}
+	stopped := end("t")
+	stopped.GetTurnLifecycle().Stopped = true
 	old, scoped, partial := end("t"), message("nested"), message("partial")
 	old.Incarnation, scoped.ScopeId, partial.GetMessage().Partial = 0, "scope", true
 	base := []*pb.SessionEvent{old, message("stale"), end("previous")}
@@ -569,6 +571,8 @@ func TestTerminalEvidence(t *testing.T) {
 		answer string
 	}{
 		{[]*pb.SessionEvent{end("t")}, true, ""},
+		{[]*pb.SessionEvent{message("checking..."), stopped}, false, "stopped"},
+		{[]*pb.SessionEvent{fail, stopped}, false, "failed"},
 		{[]*pb.SessionEvent{message("draft"), message("final"), scoped, partial, end("t"), message("future")}, true, "final"},
 		{[]*pb.SessionEvent{fail, message("final"), end("t")}, true, "final"},
 		{[]*pb.SessionEvent{message("checking..."), fail, scoped, partial, end("t")}, false, "failed"},

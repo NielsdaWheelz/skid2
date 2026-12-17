@@ -265,6 +265,9 @@ public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIt
   case inProgress // = 2
   case completed // = 3
   case failed // = 4
+
+  /// interrupted during execution
+  case stopped // = 5
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -277,6 +280,7 @@ public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIt
     case 2: self = .inProgress
     case 3: self = .completed
     case 4: self = .failed
+    case 5: self = .stopped
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -287,6 +291,7 @@ public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIt
     case .inProgress: return 2
     case .completed: return 3
     case .failed: return 4
+    case .stopped: return 5
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -297,6 +302,7 @@ public nonisolated enum Skid_V1_ToolCallStatus: SwiftProtobuf.Enum, Swift.CaseIt
     .inProgress,
     .completed,
     .failed,
+    .stopped,
   ]
 
 }
@@ -1131,6 +1137,9 @@ public nonisolated struct Skid_V1_ToolCallEvent: Sendable {
 
   public var summary: String = String()
 
+  /// first event only, one line up to 160 bytes, omitted if equivalent to summary
+  public var intent: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1251,6 +1260,12 @@ public nonisolated struct Skid_V1_TurnLifecycleEvent: Sendable {
 
   /// true = turn started, false = turn completed
   public var started: Bool = false
+
+  /// interrupted end only
+  public var stopped: Bool = false
+
+  /// end only, queued input ids consumed by this turn
+  public var took: [String] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -2295,7 +2310,7 @@ nonisolated extension Skid_V1_ScopeStatus: SwiftProtobuf._ProtoNameProviding {
 }
 
 nonisolated extension Skid_V1_ToolCallStatus: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0TOOL_CALL_STATUS_UNSPECIFIED\0\u{2}\u{2}TOOL_CALL_STATUS_IN_PROGRESS\0\u{1}TOOL_CALL_STATUS_COMPLETED\0\u{1}TOOL_CALL_STATUS_FAILED\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0TOOL_CALL_STATUS_UNSPECIFIED\0\u{2}\u{2}TOOL_CALL_STATUS_IN_PROGRESS\0\u{1}TOOL_CALL_STATUS_COMPLETED\0\u{1}TOOL_CALL_STATUS_FAILED\0\u{1}TOOL_CALL_STATUS_STOPPED\0")
 }
 
 nonisolated extension Skid_V1_InteractionDisposition: SwiftProtobuf._ProtoNameProviding {
@@ -3726,7 +3741,7 @@ nonisolated extension Skid_V1_MessageEvent: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Skid_V1_ToolCallEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ToolCallEvent"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}tool_name\0\u{1}status\0\u{1}summary\0\u{b}detail_json\0\u{c}\u{4}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}tool_name\0\u{1}status\0\u{1}summary\0\u{2}\u{2}intent\0\u{b}detail_json\0\u{c}\u{4}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -3737,6 +3752,7 @@ nonisolated extension Skid_V1_ToolCallEvent: SwiftProtobuf.Message, SwiftProtobu
       case 1: try { try decoder.decodeSingularStringField(value: &self.toolName) }()
       case 2: try { try decoder.decodeSingularEnumField(value: &self.status) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.summary) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.intent) }()
       default: break
       }
     }
@@ -3752,6 +3768,9 @@ nonisolated extension Skid_V1_ToolCallEvent: SwiftProtobuf.Message, SwiftProtobu
     if !self.summary.isEmpty {
       try visitor.visitSingularStringField(value: self.summary, fieldNumber: 3)
     }
+    if !self.intent.isEmpty {
+      try visitor.visitSingularStringField(value: self.intent, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -3759,6 +3778,7 @@ nonisolated extension Skid_V1_ToolCallEvent: SwiftProtobuf.Message, SwiftProtobu
     if lhs.toolName != rhs.toolName {return false}
     if lhs.status != rhs.status {return false}
     if lhs.summary != rhs.summary {return false}
+    if lhs.intent != rhs.intent {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4036,7 +4056,7 @@ nonisolated extension Skid_V1_ScopeLifecycleEvent: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Skid_V1_TurnLifecycleEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TurnLifecycleEvent"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}started\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}started\0\u{1}stopped\0\u{1}took\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4045,6 +4065,8 @@ nonisolated extension Skid_V1_TurnLifecycleEvent: SwiftProtobuf.Message, SwiftPr
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularBoolField(value: &self.started) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.stopped) }()
+      case 3: try { try decoder.decodeRepeatedStringField(value: &self.took) }()
       default: break
       }
     }
@@ -4054,11 +4076,19 @@ nonisolated extension Skid_V1_TurnLifecycleEvent: SwiftProtobuf.Message, SwiftPr
     if self.started != false {
       try visitor.visitSingularBoolField(value: self.started, fieldNumber: 1)
     }
+    if self.stopped != false {
+      try visitor.visitSingularBoolField(value: self.stopped, fieldNumber: 2)
+    }
+    if !self.took.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.took, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_TurnLifecycleEvent, rhs: Skid_V1_TurnLifecycleEvent) -> Bool {
     if lhs.started != rhs.started {return false}
+    if lhs.stopped != rhs.stopped {return false}
+    if lhs.took != rhs.took {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

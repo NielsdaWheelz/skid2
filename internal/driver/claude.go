@@ -130,11 +130,16 @@ func claudeControl(id, subtype string, body object) object {
 	return object{"type": "control_request", "request_id": id, "request": body}
 }
 
+type claudeInput struct {
+	id     string
+	folded bool
+}
+
 type claudeRun struct {
 	*stdioProc
 	tools                                map[string][2]string
 	toolToTask                           map[string]string
-	queued                               []string
+	queued                               []claudeInput
 	lastText, model, effort, activeModel string
 	desync                               bool
 	contextUsed, contextSize             int64
@@ -235,12 +240,12 @@ func (r *claudeRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
 	})
 	id := uuid.NewString()
 	r.mu.Lock()
-	r.queued = append(r.queued, id)
+	r.queued = append(r.queued, claudeInput{id: id})
 	r.mu.Unlock()
 	err := r.writeFrame(ctx, object{"type": "user", "uuid": id, "message": object{"role": "user", "content": blocks}})
 	if err != nil {
 		r.mu.Lock()
-		r.popQueued(id)
+		r.queued = slices.DeleteFunc(r.queued, func(q claudeInput) bool { return q.id == id })
 		r.mu.Unlock()
 		return "", err
 	}
@@ -254,12 +259,18 @@ func (r *claudeRun) Cancel(ctx context.Context, _ string) error {
 	return r.writeFrame(ctx, claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{}))
 }
 
-func (r *claudeRun) popQueued(id string) bool {
-	i := slices.Index(r.queued, id)
+func (r *claudeRun) claimQueued(id string) bool {
+	i := slices.IndexFunc(r.queued, func(q claudeInput) bool { return q.id == id })
 	if i < 0 {
 		return false
 	}
-	r.queued = slices.Delete(r.queued, i, i+1)
+	if r.active == "" {
+		r.queued = slices.Delete(r.queued, i, i+1)
+		r.startTurn(id)
+	} else {
+		// Preserve send order until result, which can repeat or omit this replay.
+		r.queued[i].folded = true
+	}
 	return true
 }
 
@@ -279,9 +290,8 @@ func (r *claudeRun) frame(m object) {
 	scope := cmp.Or(str(m["agent_id"]), r.toolToTask[parent], parent)
 	output := slices.Contains([]string{"assistant", "user", "stream_event", "result"}, kind)
 	if output && m["isReplay"] == true {
-		// Replays acknowledge even the inputs folded into an active turn.
-		if kind == "user" && scope == "" && r.popQueued(item) && r.active == "" {
-			r.turn(item, true)
+		if kind == "user" && scope == "" {
+			r.claimQueued(item)
 		}
 		return
 	}
@@ -290,11 +300,9 @@ func (r *claudeRun) frame(m object) {
 	}
 	permission := kind == "control_request" && req["subtype"] == "can_use_tool"
 	if scope == "" && r.active == "" && (output || permission) {
-		id := str(m["user_message_uuid"])
-		if !r.popQueued(id) {
-			id = uuid.NewString()
+		if !r.claimQueued(str(m["user_message_uuid"])) {
+			r.startTurn(uuid.NewString())
 		}
-		r.turn(id, true)
 	}
 	switch kind {
 	case "control_cancel_request":
@@ -359,19 +367,33 @@ func (r *claudeRun) frame(m object) {
 			case "thinking":
 				r.message(r.active, scope, item, str(b["thinking"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, partial)
 			case "tool_use":
-				id, name := str(b["id"]), normalizeToolName(str(b["name"]))
-				summary := summarizeInput(b)
-				r.tools[id] = [2]string{name, summary}
-				r.tool(r.active, scope, id, name, summary, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
+				id := str(b["id"])
+				name, summary := r.claudeTool(str(b["name"]), b)
+				intent := str(obj(b["input"])["description"])
+				if id != "" {
+					if _, seen := r.tools[id]; seen {
+						intent = ""
+					}
+					r.tools[id] = [2]string{name, summary}
+				}
+				r.tool(r.active, scope, id, name, summary, intent, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			case "tool_result":
 				id := str(b["tool_use_id"])
 				status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
-				if b["is_error"] == true {
+				if slices.ContainsFunc(arr(m["tool_result_meta"]), func(v any) bool {
+					meta := obj(v)
+					return meta["id"] == id && meta["call_ended"] == "stopped_during_run"
+				}) {
+					status = pb.ToolCallStatus_TOOL_CALL_STATUS_STOPPED
+				} else if b["is_error"] == true {
 					status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 				}
-				t := r.tools[id]
-				delete(r.tools, id)
-				r.tool(r.active, scope, id, cmp.Or(t[0], "tool"), t[1], status)
+				var t [2]string
+				if id != "" {
+					t = r.tools[id]
+					delete(r.tools, id)
+				}
+				r.tool(r.active, scope, id, cmp.Or(t[0], "tool"), t[1], "", status)
 			}
 		}
 		if scope == "" && !partial && len(texts) > 0 {
@@ -379,16 +401,30 @@ func (r *claudeRun) frame(m object) {
 		}
 	case "result":
 		r.resultUsage(obj(m["modelUsage"]))
-		result, subtype, problems := str(m["result"]), str(m["subtype"]), arr(m["errors"])
-		if m["is_error"] == true || (subtype != "" && subtype != "success") || len(problems) > 0 {
-			r.fail(errors.New(strings.TrimSpace(subtype + " " + result + " " + fmt.Sprintln(problems...))))
-		} else if reason := str(m["terminal_reason"]); reason != "" && reason != "completed" {
-			r.fail(errors.New("claude turn ended with " + reason))
-		} else if result != "" && result != r.lastText {
-			r.message(r.active, "", item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
+		reason := str(m["terminal_reason"])
+		stopped := reason == "aborted_streaming" || reason == "aborted_tools"
+		if !stopped {
+			result, subtype, problems := str(m["result"]), str(m["subtype"]), arr(m["errors"])
+			if m["is_error"] == true || (subtype != "" && subtype != "success") || len(problems) > 0 {
+				r.fail(errors.New(strings.TrimSpace(subtype + " " + result + " " + fmt.Sprintln(problems...))))
+			} else if reason != "" && reason != "completed" {
+				r.fail(errors.New("claude turn ended with " + reason))
+			} else if result != "" && result != r.lastText {
+				r.message(r.active, "", item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
+			}
 		}
 		r.lastText = ""
-		r.turn(r.active, false)
+		var took []string
+		pending := r.queued[:0]
+		for _, q := range r.queued {
+			if q.folded || slices.Contains(arr(m["user_message_uuids"]), any(q.id)) {
+				took = append(took, q.id)
+			} else {
+				pending = append(pending, q)
+			}
+		}
+		r.queued = pending
+		r.endTurn(r.active, stopped, took)
 	}
 }
 
@@ -429,6 +465,45 @@ func (r *claudeRun) emitUsage() {
 	}})
 }
 
+var leadingCD = regexp.MustCompile(`^cd[ \t]+(?:--[ \t]+)?(` + singleQuoted + `|"[^$\x60\\"]*"|[A-Za-z0-9._/@:+-]+)[ \t]*(?:&&|;)[ \t]*`)
+
+func (r *claudeRun) stripCD(command string) string {
+	match := leadingCD.FindStringSubmatch(command)
+	if match == nil || strings.TrimSpace(command[len(match[0]):]) == "" {
+		return command
+	}
+	path := match[1]
+	switch path[0] {
+	case '\'':
+		path = strings.ReplaceAll(path[1:len(path)-1], `'\''`, "'")
+	case '"':
+		path = path[1 : len(path)-1]
+	}
+	if !filepath.IsAbs(path) || hasParent(path) {
+		return command
+	}
+	path = filepath.Clean(path)
+	if path == r.resolvedCWD || !hasParent(r.cwd) && path == filepath.Clean(r.cwd) {
+		return command[len(match[0]):]
+	}
+	return command
+}
+
+func (r *claudeRun) claudeTool(tool string, fields object) (string, string) {
+	tool = strings.TrimSpace(tool)
+	if strings.HasPrefix(strings.ToLower(tool), "mcp__") {
+		server, name, _ := strings.Cut(tool[len("mcp__"):], "__")
+		if summary := mcpSummary(server, name); summary != "" {
+			return "mcp", summary
+		}
+	}
+	name := normalizeToolName(tool)
+	if command := str(obj(fields["input"])["command"]); name == "bash" && strings.TrimSpace(command) != "" {
+		return name, toolLine(r.stripCD(command))
+	}
+	return name, r.summarizeInput(fields)
+}
+
 func (r *claudeRun) askTool(id any, req object) {
 	input, tool := object{}, str(req["tool_name"])
 	maps.Copy(input, obj(req["input"]))
@@ -444,7 +519,8 @@ func (r *claudeRun) askTool(id any, req object) {
 	case "ExitPlanMode":
 		i.Kind = &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{PlanMarkdown: str(input["plan"])}}
 	default:
-		p := &pb.PermissionPrompt{ToolName: normalizeToolName(tool), Summary: summarizeInput(req),
+		name, summary := r.claudeTool(tool, req)
+		p := &pb.PermissionPrompt{ToolName: name, Summary: summary,
 			RawInputJson: jsonText(input), ToolCallId: str(req["tool_use_id"])}
 		choices := []permissionChoice{{"allow_once", "allow once", "allow_once", allow}}
 		if suggestions := arr(req["permission_suggestions"]); len(suggestions) > 0 {

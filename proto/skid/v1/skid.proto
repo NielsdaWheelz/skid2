@@ -94,6 +94,7 @@ enum ToolCallStatus {
   TOOL_CALL_STATUS_IN_PROGRESS = 2;
   TOOL_CALL_STATUS_COMPLETED = 3;
   TOOL_CALL_STATUS_FAILED = 4;
+  TOOL_CALL_STATUS_STOPPED = 5; // interrupted during execution
 }
 
 enum InteractionDisposition {
@@ -318,6 +319,7 @@ message ToolCallEvent {
   string summary = 3;
   reserved 4;
   reserved "detail_json";
+  string intent = 5; // first event only, one line up to 160 bytes, omitted if equivalent to summary
 }
 
 message InteractionResolvedEvent {
@@ -364,6 +366,8 @@ message ScopeLifecycleEvent {
 
 message TurnLifecycleEvent {
   bool started = 1; // true = turn started, false = turn completed
+  bool stopped = 2; // interrupted end only
+  repeated string took = 3; // end only, queued input ids consumed by this turn
 }
 
 // ============================================================================

@@ -50,10 +50,16 @@ type agyOption struct {
 	configReady          chan struct{} // closed once the provider advertises this category
 }
 
+type agyToolInfo struct {
+	name, summary, intent string
+	emitted, mcpNamed     bool
+}
+
 type agyRun struct {
 	*stdioProc
 	queue         []agyPrompt
-	tools         map[string][2]string
+	tools         map[string]agyToolInfo
+	cancelled     bool
 	options       map[string]*agyOption
 	closing       atomic.Bool
 	text          strings.Builder
@@ -108,7 +114,7 @@ func agyOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	r := &agyRun{stdioProc: new(stdioProc), opening: true, model: c.Model, effort: c.Effort,
-		tools: make(map[string][2]string), options: map[string]*agyOption{
+		tools: make(map[string]agyToolInfo), options: map[string]*agyOption{
 			"model":         {configReady: make(chan struct{})},
 			"thought_level": {configReady: make(chan struct{})},
 		}}
@@ -243,11 +249,15 @@ func (r *agyRun) frame(m object) {
 	case "session/request_permission":
 		tool := obj(params["toolCall"])
 		id := str(tool["toolCallId"])
-		name, summary := agyTool(tool, r.tools[id])
+		var prior agyToolInfo
 		if id != "" {
-			r.tools[id] = [2]string{name, summary}
+			prior = r.tools[id]
 		}
-		p := &pb.PermissionPrompt{Summary: summary, ToolName: name, ToolCallId: id, RawInputJson: jsonText(tool["rawInput"])}
+		info := r.agyTool(tool, prior)
+		if id != "" {
+			r.tools[id] = info
+		}
+		p := &pb.PermissionPrompt{Summary: info.summary, ToolName: cmp.Or(info.name, "tool"), ToolCallId: id, RawInputJson: jsonText(tool["rawInput"])}
 		var options []permissionChoice
 		for _, entry := range arr(params["options"]) {
 			o := obj(entry)
@@ -290,33 +300,37 @@ func (r *agyRun) frame(m object) {
 			r.message(r.active, "", r.item, text, role, true)
 		case "tool_call", "tool_call_update":
 			id := str(u["toolCallId"])
-			var prior [2]string
-			if kind == "tool_call_update" {
+			var prior agyToolInfo
+			if id != "" {
 				prior = r.tools[id]
-				if prior[0] == "invoke_subagent" {
-					// Completion acknowledges launch. Only a failed launch ends the scope here.
-					if u["status"] == "failed" {
-						delete(r.tools, id)
-						r.scope(id, "", &pb.ScopeLifecycleEvent{Status: pb.ScopeStatus_SCOPE_STATUS_FAILED})
-					}
-					return
+			}
+			if kind == "tool_call_update" && prior.name == "invoke_subagent" {
+				// Completion acknowledges launch. Only a failed launch ends the scope here.
+				if u["status"] == "failed" {
+					delete(r.tools, id)
+					r.scope(id, "", &pb.ScopeLifecycleEvent{Status: pb.ScopeStatus_SCOPE_STATUS_FAILED})
 				}
+				return
 			}
 			r.flush()
-			name, summary := agyTool(u, prior)
-			r.tools[id] = [2]string{name, summary}
-			if kind == "tool_call" && u["name"] == "invoke_subagent" {
+			info := r.agyTool(u, prior)
+			if kind == "tool_call" && info.name == "invoke_subagent" {
 				input := obj(u["rawInput"])
 				r.scope(id, id, &pb.ScopeLifecycleEvent{Label: cmp.Or(str(input["Role"]), str(input["TypeName"]), "subagent"),
 					Model: str(input["Model"]), Status: pb.ScopeStatus_SCOPE_STATUS_RUNNING})
-				return
+			} else {
+				nameStatus := strings.ToUpper(str(u["status"]))
+				// Agy 1.5.31 reports a failed command before acknowledging session/cancel.
+				if nameStatus == "CANCELLED" || (nameStatus == "FAILED" && r.cancelled && prior.emitted && info.name == "bash" && obj(u["rawOutput"])["exit_code"] == nil) {
+					nameStatus = "STOPPED"
+				}
+				status := cmp.Or(pb.ToolCallStatus(pb.ToolCallStatus_value["TOOL_CALL_STATUS_"+nameStatus]), pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
+				r.tool(r.active, "", id, cmp.Or(info.name, "tool"), info.summary, info.intent, status)
+				info.intent, info.emitted = "", true
 			}
-			nameStatus := strings.ToUpper(str(u["status"]))
-			if u["status"] == "cancelled" {
-				nameStatus = "FAILED"
+			if id != "" {
+				r.tools[id] = info
 			}
-			status := cmp.Or(pb.ToolCallStatus(pb.ToolCallStatus_value["TOOL_CALL_STATUS_"+nameStatus]), pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
-			r.tool(r.active, "", id, name, summary, status)
 		case "usage_update":
 			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(u["used"])), ContextSize: int64(num(u["size"]))}}})
 		}
@@ -332,9 +346,32 @@ func (r *agyRun) flush() {
 	}
 }
 
-func agyTool(u object, prior [2]string) (string, string) {
-	name := cmp.Or(str(u["name"]), prior[0], str(u["kind"]))
-	return normalizeToolName(name), cmp.Or(summarizeInput(u), prior[1])
+func (r *agyRun) agyTool(u object, info agyToolInfo) agyToolInfo {
+	if raw := strings.TrimSpace(str(u["name"])); raw != "" {
+		info.name = normalizeToolName(raw)
+	} else if kind := strings.TrimSpace(str(u["kind"])); info.name == "" && kind != "" {
+		info.name = normalizeToolName(kind)
+	}
+	input := obj(u["rawInput"])
+	if !info.emitted {
+		if s := strings.TrimSpace(str(input["toolSummary"])); s != "" {
+			info.intent = s
+		}
+	}
+	if info.name == "mcp" {
+		if summary := mcpSummary(str(input["ServerName"]), str(input["ToolName"])); summary != "" {
+			info.summary = summary
+			info.mcpNamed = true
+		}
+		if info.mcpNamed {
+			return info
+		}
+	}
+	info.summary = cmp.Or(toolLine(r.inputSummary(u, true)), info.summary)
+	if info.summary == "" {
+		info.summary = r.summarizeInput(u)
+	}
+	return info
 }
 
 func (r *agyRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
@@ -379,14 +416,16 @@ func (r *agyRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
 func (r *agyRun) Cancel(ctx context.Context, id string) error {
 	r.promptMu.Lock()
 	defer r.promptMu.Unlock()
-	r.mu.Lock()
-	active := r.active
-	r.mu.Unlock()
-	if id != "" && active != id {
-		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy turn is no longer active"}
-	}
-	r.queue = nil
-	return r.writeFrame(ctx, object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": r.nativeID}})
+	return r.writeFrame(ctx, nil, func() (object, error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.active == "" || (id != "" && r.active != id) {
+			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy turn is no longer active"}
+		}
+		r.cancelled = true
+		r.queue = nil
+		return object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": r.nativeID}}, nil
+	})
 }
 
 func (r *agyRun) Close(ctx context.Context) error {
@@ -405,7 +444,7 @@ func (r *agyRun) Close(ctx context.Context) error {
 // promptMu orders the write and queued advancement. The reader only takes mu.
 func (r *agyRun) startPrompt(ctx context.Context, p agyPrompt) error {
 	r.mu.Lock()
-	r.turn(p.id, true)
+	r.startTurn(p.id)
 	r.mu.Unlock()
 	wait, err := r.startCall(ctx, "session/prompt", object{"sessionId": r.nativeID, "prompt": p.content})
 	if err != nil {
@@ -429,21 +468,24 @@ func (r *agyRun) startPrompt(ctx context.Context, p agyPrompt) error {
 
 func (r *agyRun) finishPrompt(id, stop string, err error) {
 	status := pb.ScopeStatus_SCOPE_STATUS_COMPLETED
-	if err == nil && stop != "end_turn" {
-		err = fmt.Errorf("agy prompt ended with stopReason %q", stop)
-	}
-	if err != nil {
+	switch {
+	case err == nil && stop == "cancelled":
+		status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
+	case err != nil || stop != "end_turn":
 		status = pb.ScopeStatus_SCOPE_STATUS_FAILED
-		if stop == "cancelled" {
-			status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
+		if err == nil {
+			err = fmt.Errorf("agy prompt ended with stopReason %q", stop)
 		}
+	}
+	if status != pb.ScopeStatus_SCOPE_STATUS_COMPLETED {
 		r.queue = nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.cancelled = false
 	r.flush()
 	for call, tool := range r.tools {
-		if tool[0] == "invoke_subagent" {
+		if tool.name == "invoke_subagent" {
 			r.scope(call, "", &pb.ScopeLifecycleEvent{Status: status})
 		}
 	}
@@ -451,7 +493,7 @@ func (r *agyRun) finishPrompt(id, stop string, err error) {
 	if err != nil {
 		r.fail(err)
 	}
-	r.turn(id, false)
+	r.endTurn(id, status == pb.ScopeStatus_SCOPE_STATUS_CANCELLED, nil)
 }
 
 func agyOutput(ctx context.Context, p Profile, args ...string) ([]byte, error) {

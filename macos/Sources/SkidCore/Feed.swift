@@ -34,10 +34,13 @@ public struct ToolStep: Identifiable, Sendable {
     fileprivate mutating func update(_ tool: Skid_V1_ToolCallEvent, at time: Int64) {
         if toolName.isEmpty { toolName = tool.toolName }
         if summary.isEmpty { summary = tool.summary }
-        if tool.status == .completed || tool.status == .failed {
-            state = tool.status == .completed ? .completed : .failed
-            finishedAtMs = time
+        switch tool.status {
+        case .completed: state = .completed
+        case .failed: state = .failed
+        case .stopped: state = .stopped
+        default: return
         }
+        finishedAtMs = time
     }
 }
 
@@ -76,8 +79,8 @@ public struct WorkRun: Identifiable, Sendable {
             if step.state == .running, let stoppedAt {
                 step.state = .stopped
                 step.finishedAtMs = stoppedAt
-                isStopped = true
             }
+            if step.state == .stopped { isStopped = true }
             entries[i] = .step(step)
             let name = step.toolName.isEmpty ? "tool" : step.toolName
             if let position = positions[name] { toolCounts[position].count += 1 }

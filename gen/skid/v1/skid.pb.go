@@ -306,6 +306,7 @@ const (
 	ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS ToolCallStatus = 2
 	ToolCallStatus_TOOL_CALL_STATUS_COMPLETED   ToolCallStatus = 3
 	ToolCallStatus_TOOL_CALL_STATUS_FAILED      ToolCallStatus = 4
+	ToolCallStatus_TOOL_CALL_STATUS_STOPPED     ToolCallStatus = 5 // interrupted during execution
 )
 
 // Enum value maps for ToolCallStatus.
@@ -315,12 +316,14 @@ var (
 		2: "TOOL_CALL_STATUS_IN_PROGRESS",
 		3: "TOOL_CALL_STATUS_COMPLETED",
 		4: "TOOL_CALL_STATUS_FAILED",
+		5: "TOOL_CALL_STATUS_STOPPED",
 	}
 	ToolCallStatus_value = map[string]int32{
 		"TOOL_CALL_STATUS_UNSPECIFIED": 0,
 		"TOOL_CALL_STATUS_IN_PROGRESS": 2,
 		"TOOL_CALL_STATUS_COMPLETED":   3,
 		"TOOL_CALL_STATUS_FAILED":      4,
+		"TOOL_CALL_STATUS_STOPPED":     5,
 	}
 )
 
@@ -2285,6 +2288,7 @@ type ToolCallEvent struct {
 	ToolName      string                 `protobuf:"bytes,1,opt,name=tool_name,json=toolName,proto3" json:"tool_name,omitempty"`
 	Status        ToolCallStatus         `protobuf:"varint,2,opt,name=status,proto3,enum=skid.v1.ToolCallStatus" json:"status,omitempty"`
 	Summary       string                 `protobuf:"bytes,3,opt,name=summary,proto3" json:"summary,omitempty"`
+	Intent        string                 `protobuf:"bytes,5,opt,name=intent,proto3" json:"intent,omitempty"` // first event only, one line up to 160 bytes, omitted if equivalent to summary
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2336,6 +2340,13 @@ func (x *ToolCallEvent) GetStatus() ToolCallStatus {
 func (x *ToolCallEvent) GetSummary() string {
 	if x != nil {
 		return x.Summary
+	}
+	return ""
+}
+
+func (x *ToolCallEvent) GetIntent() string {
+	if x != nil {
+		return x.Intent
 	}
 	return ""
 }
@@ -2743,6 +2754,8 @@ func (x *ScopeLifecycleEvent) GetStatus() ScopeStatus {
 type TurnLifecycleEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Started       bool                   `protobuf:"varint,1,opt,name=started,proto3" json:"started,omitempty"` // true = turn started, false = turn completed
+	Stopped       bool                   `protobuf:"varint,2,opt,name=stopped,proto3" json:"stopped,omitempty"` // interrupted end only
+	Took          []string               `protobuf:"bytes,3,rep,name=took,proto3" json:"took,omitempty"`        // end only, queued input ids consumed by this turn
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2782,6 +2795,20 @@ func (x *TurnLifecycleEvent) GetStarted() bool {
 		return x.Started
 	}
 	return false
+}
+
+func (x *TurnLifecycleEvent) GetStopped() bool {
+	if x != nil {
+		return x.Stopped
+	}
+	return false
+}
+
+func (x *TurnLifecycleEvent) GetTook() []string {
+	if x != nil {
+		return x.Took
+	}
+	return nil
 }
 
 type ProfileQuota struct {
@@ -5991,11 +6018,12 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x04role\x18\x01 \x01(\x0e2\x14.skid.v1.MessageRoleR\x04role\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12\x18\n" +
 	"\apartial\x18\x03 \x01(\bR\apartial\x129\n" +
-	"\vattachments\x18\x04 \x03(\v2\x17.skid.v1.AttachmentMetaR\vattachments\"\x8a\x01\n" +
+	"\vattachments\x18\x04 \x03(\v2\x17.skid.v1.AttachmentMetaR\vattachments\"\xa2\x01\n" +
 	"\rToolCallEvent\x12\x1b\n" +
 	"\ttool_name\x18\x01 \x01(\tR\btoolName\x12/\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x17.skid.v1.ToolCallStatusR\x06status\x12\x18\n" +
-	"\asummary\x18\x03 \x01(\tR\asummaryJ\x04\b\x04\x10\x05R\vdetail_json\"\x8d\x01\n" +
+	"\asummary\x18\x03 \x01(\tR\asummary\x12\x16\n" +
+	"\x06intent\x18\x05 \x01(\tR\x06intentJ\x04\b\x04\x10\x05R\vdetail_json\"\x8d\x01\n" +
 	"\x18InteractionResolvedEvent\x12.\n" +
 	"\x13provider_request_id\x18\x01 \x01(\tR\x11providerRequestId\x12A\n" +
 	"\vdisposition\x18\x02 \x01(\x0e2\x1f.skid.v1.InteractionDispositionR\vdisposition\">\n" +
@@ -6018,9 +6046,11 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x13ScopeLifecycleEvent\x12\x14\n" +
 	"\x05label\x18\x01 \x01(\tR\x05label\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12,\n" +
-	"\x06status\x18\x03 \x01(\x0e2\x14.skid.v1.ScopeStatusR\x06status\".\n" +
+	"\x06status\x18\x03 \x01(\x0e2\x14.skid.v1.ScopeStatusR\x06status\"\\\n" +
 	"\x12TurnLifecycleEvent\x12\x18\n" +
-	"\astarted\x18\x01 \x01(\bR\astarted\"\xa7\x02\n" +
+	"\astarted\x18\x01 \x01(\bR\astarted\x12\x18\n" +
+	"\astopped\x18\x02 \x01(\bR\astopped\x12\x12\n" +
+	"\x04took\x18\x03 \x03(\tR\x04took\"\xa7\x02\n" +
 	"\fProfileQuota\x12\x1f\n" +
 	"\vprofile_key\x18\x01 \x01(\tR\n" +
 	"profileKey\x12-\n" +
@@ -6288,12 +6318,13 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x14SCOPE_STATUS_RUNNING\x10\x01\x12\x1a\n" +
 	"\x16SCOPE_STATUS_COMPLETED\x10\x02\x12\x17\n" +
 	"\x13SCOPE_STATUS_FAILED\x10\x03\x12\x1a\n" +
-	"\x16SCOPE_STATUS_CANCELLED\x10\x04*\xb1\x01\n" +
+	"\x16SCOPE_STATUS_CANCELLED\x10\x04*\xcf\x01\n" +
 	"\x0eToolCallStatus\x12 \n" +
 	"\x1cTOOL_CALL_STATUS_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cTOOL_CALL_STATUS_IN_PROGRESS\x10\x02\x12\x1e\n" +
 	"\x1aTOOL_CALL_STATUS_COMPLETED\x10\x03\x12\x1b\n" +
-	"\x17TOOL_CALL_STATUS_FAILED\x10\x04\"\x04\b\x01\x10\x01*\x18TOOL_CALL_STATUS_PENDING*\xa6\x02\n" +
+	"\x17TOOL_CALL_STATUS_FAILED\x10\x04\x12\x1c\n" +
+	"\x18TOOL_CALL_STATUS_STOPPED\x10\x05\"\x04\b\x01\x10\x01*\x18TOOL_CALL_STATUS_PENDING*\xa6\x02\n" +
 	"\x16InteractionDisposition\x12'\n" +
 	"#INTERACTION_DISPOSITION_UNSPECIFIED\x10\x00\x12$\n" +
 	" INTERACTION_DISPOSITION_ACCEPTED\x10\x02\x12$\n" +

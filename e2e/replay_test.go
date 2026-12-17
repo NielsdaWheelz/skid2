@@ -93,6 +93,10 @@ func expand(v, actual any, vars object) any {
 			x[i] = expand(elem, got, vars)
 		}
 	case string:
+		// Restore absolute paths under the recorder's sanitized working directory.
+		if suffix, ok := strings.CutPrefix(x, "/workspace/"); ok {
+			return vars["CWD"].(string) + "/" + suffix
+		}
 		token, key, _ := strings.Cut(x, ":")
 		switch token {
 		case "$capture":

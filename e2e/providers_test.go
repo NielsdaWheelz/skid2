@@ -120,27 +120,20 @@ func completedTurn(t *testing.T, s *stack, id, turn string) []*pb.SessionEvent {
 	return history
 }
 
-// Pin the single expected error by sequence so later history checks still
-// reject failures on other turns, including turns whose id is reused on wake.
-func cancellation(t *testing.T, events []*pb.SessionEvent, turn, reason string) int64 {
+func cancellation(t *testing.T, events []*pb.SessionEvent, turn string) {
 	t.Helper()
-	var seq int64
 	for _, e := range events {
-		if e.TurnId != turn {
-			continue
+		if e.GetError() != nil {
+			t.Fatal(e)
 		}
-		if strings.Contains(e.GetError().GetMessage(), reason) {
-			seq = e.Seq
-		}
-		if e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started {
-			if seq == 0 {
-				t.Fatalf("turn %s completed without %q", turn, reason)
+		if end := e.GetTurnLifecycle(); e.TurnId == turn && end != nil && !end.Started {
+			if !end.Stopped {
+				t.Fatal(e)
 			}
-			return seq
+			return
 		}
 	}
 	t.Fatal("missing turn completion")
-	return 0
 }
 
 func TestProviderInteractions(t *testing.T) {
@@ -379,9 +372,8 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 			_, err := s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: first}))
 			check(t, err)
 			history := completedTurn(t, s, id, first)
-			var cancelled int64
 			if name == "codex" {
-				cancelled = cancellation(t, history, first, "interrupted")
+				cancellation(t, history, first)
 				var scoped []*pb.SessionEvent
 				for _, e := range history {
 					if e.ScopeId == "" {
@@ -404,7 +396,7 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 					t.Fatal(row)
 				}
 				for _, e := range history {
-					if (e.ScopeId == "" && e.GetMessage().GetText() == "foreign") || e.GetTitleUpdated().GetTitle() == "foreign" || (e.GetError() != nil && e.Seq != cancelled) {
+					if (e.ScopeId == "" && e.GetMessage().GetText() == "foreign") || e.GetTitleUpdated().GetTitle() == "foreign" || e.GetError() != nil {
 						t.Fatal(e)
 					}
 				}
@@ -585,7 +577,6 @@ func TestRecordedProviders(t *testing.T) {
 			}) {
 				t.Fatal("missing completed echo", history)
 			}
-			var cancelled int64
 			if tc.name != "codex" {
 				model := ""
 				if tc.name == "claude" {
@@ -595,7 +586,7 @@ func TestRecordedProviders(t *testing.T) {
 				_, err = s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: next}))
 				check(t, err)
 				if tc.name == "agy" {
-					cancelled = cancellation(t, completedTurn(t, s, id, next), next, "cancelled")
+					cancellation(t, completedTurn(t, s, id, next), next)
 				}
 			}
 			_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
@@ -610,7 +601,7 @@ func TestRecordedProviders(t *testing.T) {
 			}
 			var seq int64
 			for _, e := range history {
-				if (e.GetError() != nil && e.Seq != cancelled) || e.GetMessage().GetPartial() {
+				if e.GetError() != nil || e.GetMessage().GetPartial() {
 					t.Fatal(e)
 				}
 				if e.WorkerSeq > 0 {
@@ -707,5 +698,109 @@ func TestDescendantLock(t *testing.T) {
 	eventually(t, func() bool { return lock() == nil })
 	if session(t, s, id).EndReason != "signal "+syscall.SIGKILL.String() {
 		t.Fatal(session(t, s, id))
+	}
+}
+
+func TestRecordedTurnEvents(t *testing.T) {
+	replayEnv(t)
+	const (
+		active    = pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS
+		done      = pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
+		stopped   = pb.ToolCallStatus_TOOL_CALL_STATUS_STOPPED
+		interrupt = "Run exactly `sleep 30` in the foreground using the shell and wait for it to finish. No other tools."
+	)
+	type tool struct {
+		call                  int
+		name, summary, intent string
+		status                pb.ToolCallStatus
+	}
+	for name, model := range map[string]string{"codex": "gpt-6.2-sol", "claude": "sonnet", "agy": "gemini-4-carbon"} {
+		t.Run(name, func(t *testing.T) {
+			s, id := startFault(t, profile(t, name, "turn_events"), model, "low")
+			send := func(text string) string { return sendTurn(t, s, id, text, "", nil) }
+			running := func(text string) string {
+				t.Helper()
+				turn := send(text)
+				eventually(t, func() bool {
+					return slices.ContainsFunc(events(t, s, id), func(e *pb.SessionEvent) bool {
+						return e.TurnId == turn && e.GetToolCall().GetStatus() == active
+					})
+				})
+				return turn
+			}
+			finish := func(turn string, stop bool, took []string, want ...tool) {
+				t.Helper()
+				var calls []tool
+				slots := map[string]int{}
+				for _, e := range completedTurn(t, s, id, turn) {
+					if e.GetError() != nil {
+						t.Fatal(e)
+					}
+					if e.TurnId != turn {
+						continue
+					}
+					if c := e.GetToolCall(); c != nil {
+						if e.ItemId == "" || e.ScopeId != "" {
+							t.Fatal(e)
+						}
+						if slots[e.ItemId] == 0 {
+							slots[e.ItemId] = len(slots) + 1
+						}
+						calls = append(calls, tool{slots[e.ItemId], c.ToolName, c.Summary, c.Intent, c.Status})
+					}
+					if turn := e.GetTurnLifecycle(); turn != nil {
+						if turn.Started {
+							if turn.Stopped || len(turn.Took) != 0 {
+								t.Fatal(e)
+							}
+						} else if turn.Stopped != stop || !slices.Equal(turn.Took, took) {
+							t.Fatal(e)
+						}
+					}
+				}
+				if !slices.Equal(calls, want) {
+					t.Fatalf("got %v, want %v", calls, want)
+				}
+			}
+			cancel := func(text string) string {
+				t.Helper()
+				turn := running(text)
+				_, err := s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: turn}))
+				check(t, err)
+				return turn
+			}
+			switch name {
+			case "codex":
+				first := send("Run exactly these three separate shell commands, one at a time: `cat sample.txt`, `rg needle .`, `ls`. Then reply ok. No other tools.")
+				finish(first, false, nil, tool{1, "read", "sample.txt", "", active}, tool{1, "read", "sample.txt", "", done},
+					tool{2, "grep", "rg needle .", "", active}, tool{2, "grep", "rg needle .", "", done},
+					tool{3, "grep", "ls", "", active}, tool{3, "grep", "ls", "", done})
+				turn := running("Run exactly `sleep 2` in the shell and wait, then reply first. No other tools.")
+				if send("Reply second instead.") != turn {
+					t.Fatal("steer changed turn")
+				}
+				finish(turn, false, nil, tool{1, "bash", "sleep 2", "", active}, tool{1, "bash", "sleep 2", "", done})
+				// No item/completed for this command on 0.177.3.
+				finish(cancel(interrupt), true, nil, tool{1, "bash", "sleep 30", "", active})
+			case "claude":
+				turn := running("Use Bash to run exactly `sleep 2 && echo first` in the foreground, then reply first. No other tools.")
+				folded := send("Reply second instead.")
+				if folded == turn {
+					t.Fatal("missing queued id")
+				}
+				finish(turn, false, []string{folded}, tool{1, "bash", "sleep 2 && echo first", "Sleep then echo first", active}, tool{1, "bash", "sleep 2 && echo first", "", done})
+				for range 2 {
+					finish(cancel(interrupt), true, nil, tool{1, "bash", "sleep 30", "Sleep for 30 seconds", active}, tool{1, "bash", "sleep 30", "", stopped})
+				}
+			case "agy":
+				first := send("No memory or MCP. This is a tool test. First call grep_search to search the current directory for needle, then read_file on sample.txt, then run_command for `wc -l sample.txt`. Make these three distinct tool calls even if redundant. Reply ok.")
+				finish(first, false, nil, tool{1, "read", "sample.txt", "", active}, tool{1, "read", "sample.txt", "", done},
+					tool{2, "bash", `grep -rn "needle" .`, "Search for needle", active}, tool{2, "bash", `grep -rn "needle" .`, "", done},
+					tool{3, "bash", "wc -l sample.txt", "Count lines in sample.txt", active}, tool{3, "bash", "wc -l sample.txt", "", done})
+				// 1.5.31 reported a failed tool but a cancelled prompt.
+				turn := cancel("No memory or MCP. Use run_command with WaitMsBeforeAsync 30000. " + interrupt)
+				finish(turn, true, nil, tool{1, "bash", "sleep 30", "Sleep for 30 seconds", active}, tool{1, "bash", "sleep 30", "", stopped})
+			}
+		})
 	}
 }
