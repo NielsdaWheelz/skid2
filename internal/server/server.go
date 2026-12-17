@@ -157,14 +157,7 @@ func newHandler(h *hub.Hub, allowed []string, whoIs func(context.Context, string
 	mux, errs := http.NewServeMux(), connect.NewErrorWriter()
 	size := connect.WithReadMaxBytes(16 << 20)
 	mux.Handle(rpc.NewSkidServiceHandler(h, size))
-	route, worker := rpc.NewWorkerServiceHandler(h, size)
-	mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
-		if len(r.Header.Values("X-Skid-Session-Id")) > 0 {
-			_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "worker request carries a session id"))
-			return
-		}
-		worker.ServeHTTP(w, r)
-	})
+	mux.Handle(rpc.NewWorkerServiceHandler(h, size))
 	tools := NewMCPServer(h)
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return tools }, &mcp.StreamableHTTPOptions{Stateless: true, MaxRequestBodyBytes: 16 << 20}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -183,9 +176,6 @@ func newHandler(h *hub.Hub, allowed []string, whoIs func(context.Context, string
 				_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "unknown tailnet peer"))
 				return
 			}
-		}
-		if sid := r.Header.Get("X-Skid-Session-Id"); sid != "" {
-			r = r.WithContext(hub.WithSessionID(ctx, sid))
 		}
 		mux.ServeHTTP(w, r)
 	})

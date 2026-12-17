@@ -195,11 +195,10 @@ func (PermissionOptionKind) EnumDescriptor() ([]byte, []int) {
 type MessageRole int32
 
 const (
-	MessageRole_MESSAGE_ROLE_UNSPECIFIED  MessageRole = 0
-	MessageRole_MESSAGE_ROLE_USER         MessageRole = 1
-	MessageRole_MESSAGE_ROLE_ASSISTANT    MessageRole = 2
-	MessageRole_MESSAGE_ROLE_THOUGHT      MessageRole = 3
-	MessageRole_MESSAGE_ROLE_CHILD_REPORT MessageRole = 5
+	MessageRole_MESSAGE_ROLE_UNSPECIFIED MessageRole = 0
+	MessageRole_MESSAGE_ROLE_USER        MessageRole = 1
+	MessageRole_MESSAGE_ROLE_ASSISTANT   MessageRole = 2
+	MessageRole_MESSAGE_ROLE_THOUGHT     MessageRole = 3
 )
 
 // Enum value maps for MessageRole.
@@ -209,14 +208,12 @@ var (
 		1: "MESSAGE_ROLE_USER",
 		2: "MESSAGE_ROLE_ASSISTANT",
 		3: "MESSAGE_ROLE_THOUGHT",
-		5: "MESSAGE_ROLE_CHILD_REPORT",
 	}
 	MessageRole_value = map[string]int32{
-		"MESSAGE_ROLE_UNSPECIFIED":  0,
-		"MESSAGE_ROLE_USER":         1,
-		"MESSAGE_ROLE_ASSISTANT":    2,
-		"MESSAGE_ROLE_THOUGHT":      3,
-		"MESSAGE_ROLE_CHILD_REPORT": 5,
+		"MESSAGE_ROLE_UNSPECIFIED": 0,
+		"MESSAGE_ROLE_USER":        1,
+		"MESSAGE_ROLE_ASSISTANT":   2,
+		"MESSAGE_ROLE_THOUGHT":     3,
 	}
 )
 
@@ -245,6 +242,61 @@ func (x MessageRole) Number() protoreflect.EnumNumber {
 // Deprecated: Use MessageRole.Descriptor instead.
 func (MessageRole) EnumDescriptor() ([]byte, []int) {
 	return file_skid_v1_skid_proto_rawDescGZIP(), []int{3}
+}
+
+type ScopeStatus int32
+
+const (
+	ScopeStatus_SCOPE_STATUS_UNSPECIFIED ScopeStatus = 0
+	ScopeStatus_SCOPE_STATUS_RUNNING     ScopeStatus = 1
+	ScopeStatus_SCOPE_STATUS_COMPLETED   ScopeStatus = 2
+	ScopeStatus_SCOPE_STATUS_FAILED      ScopeStatus = 3
+	ScopeStatus_SCOPE_STATUS_CANCELLED   ScopeStatus = 4
+)
+
+// Enum value maps for ScopeStatus.
+var (
+	ScopeStatus_name = map[int32]string{
+		0: "SCOPE_STATUS_UNSPECIFIED",
+		1: "SCOPE_STATUS_RUNNING",
+		2: "SCOPE_STATUS_COMPLETED",
+		3: "SCOPE_STATUS_FAILED",
+		4: "SCOPE_STATUS_CANCELLED",
+	}
+	ScopeStatus_value = map[string]int32{
+		"SCOPE_STATUS_UNSPECIFIED": 0,
+		"SCOPE_STATUS_RUNNING":     1,
+		"SCOPE_STATUS_COMPLETED":   2,
+		"SCOPE_STATUS_FAILED":      3,
+		"SCOPE_STATUS_CANCELLED":   4,
+	}
+)
+
+func (x ScopeStatus) Enum() *ScopeStatus {
+	p := new(ScopeStatus)
+	*p = x
+	return p
+}
+
+func (x ScopeStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ScopeStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_skid_v1_skid_proto_enumTypes[4].Descriptor()
+}
+
+func (ScopeStatus) Type() protoreflect.EnumType {
+	return &file_skid_v1_skid_proto_enumTypes[4]
+}
+
+func (x ScopeStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ScopeStatus.Descriptor instead.
+func (ScopeStatus) EnumDescriptor() ([]byte, []int) {
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{4}
 }
 
 type ToolCallStatus int32
@@ -283,11 +335,11 @@ func (x ToolCallStatus) String() string {
 }
 
 func (ToolCallStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_skid_v1_skid_proto_enumTypes[4].Descriptor()
+	return file_skid_v1_skid_proto_enumTypes[5].Descriptor()
 }
 
 func (ToolCallStatus) Type() protoreflect.EnumType {
-	return &file_skid_v1_skid_proto_enumTypes[4]
+	return &file_skid_v1_skid_proto_enumTypes[5]
 }
 
 func (x ToolCallStatus) Number() protoreflect.EnumNumber {
@@ -296,7 +348,7 @@ func (x ToolCallStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ToolCallStatus.Descriptor instead.
 func (ToolCallStatus) EnumDescriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{4}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{5}
 }
 
 type InteractionDisposition int32
@@ -341,11 +393,11 @@ func (x InteractionDisposition) String() string {
 }
 
 func (InteractionDisposition) Descriptor() protoreflect.EnumDescriptor {
-	return file_skid_v1_skid_proto_enumTypes[5].Descriptor()
+	return file_skid_v1_skid_proto_enumTypes[6].Descriptor()
 }
 
 func (InteractionDisposition) Type() protoreflect.EnumType {
-	return &file_skid_v1_skid_proto_enumTypes[5]
+	return &file_skid_v1_skid_proto_enumTypes[6]
 }
 
 func (x InteractionDisposition) Number() protoreflect.EnumNumber {
@@ -354,7 +406,7 @@ func (x InteractionDisposition) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InteractionDisposition.Descriptor instead.
 func (InteractionDisposition) EnumDescriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{5}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{6}
 }
 
 type RefusalCode int32
@@ -423,11 +475,11 @@ func (x RefusalCode) String() string {
 }
 
 func (RefusalCode) Descriptor() protoreflect.EnumDescriptor {
-	return file_skid_v1_skid_proto_enumTypes[6].Descriptor()
+	return file_skid_v1_skid_proto_enumTypes[7].Descriptor()
 }
 
 func (RefusalCode) Type() protoreflect.EnumType {
-	return &file_skid_v1_skid_proto_enumTypes[6]
+	return &file_skid_v1_skid_proto_enumTypes[7]
 }
 
 func (x RefusalCode) Number() protoreflect.EnumNumber {
@@ -436,7 +488,7 @@ func (x RefusalCode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RefusalCode.Descriptor instead.
 func (RefusalCode) EnumDescriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{6}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{7}
 }
 
 // Attached as a Connect error detail on rejected RPCs.
@@ -631,6 +683,7 @@ type Session struct {
 	ActiveTurnStartedAtUnixMs int64                  `protobuf:"varint,27,opt,name=active_turn_started_at_unix_ms,json=activeTurnStartedAtUnixMs,proto3" json:"active_turn_started_at_unix_ms,omitempty"`
 	ContextUsed               int64                  `protobuf:"varint,28,opt,name=context_used,json=contextUsed,proto3" json:"context_used,omitempty"`
 	ContextSize               int64                  `protobuf:"varint,29,opt,name=context_size,json=contextSize,proto3" json:"context_size,omitempty"`
+	ActiveScopes              []*ActiveScope         `protobuf:"bytes,30,rep,name=active_scopes,json=activeScopes,proto3" json:"active_scopes,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -826,6 +879,73 @@ func (x *Session) GetContextSize() int64 {
 	return 0
 }
 
+func (x *Session) GetActiveScopes() []*ActiveScope {
+	if x != nil {
+		return x.ActiveScopes
+	}
+	return nil
+}
+
+type ActiveScope struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ScopeId       string                 `protobuf:"bytes,1,opt,name=scope_id,json=scopeId,proto3" json:"scope_id,omitempty"`
+	Label         string                 `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
+	Model         string                 `protobuf:"bytes,3,opt,name=model,proto3" json:"model,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ActiveScope) Reset() {
+	*x = ActiveScope{}
+	mi := &file_skid_v1_skid_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ActiveScope) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActiveScope) ProtoMessage() {}
+
+func (x *ActiveScope) ProtoReflect() protoreflect.Message {
+	mi := &file_skid_v1_skid_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActiveScope.ProtoReflect.Descriptor instead.
+func (*ActiveScope) Descriptor() ([]byte, []int) {
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *ActiveScope) GetScopeId() string {
+	if x != nil {
+		return x.ScopeId
+	}
+	return ""
+}
+
+func (x *ActiveScope) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *ActiveScope) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
 type HostInfo struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	HostId        string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
@@ -838,7 +958,7 @@ type HostInfo struct {
 
 func (x *HostInfo) Reset() {
 	*x = HostInfo{}
-	mi := &file_skid_v1_skid_proto_msgTypes[4]
+	mi := &file_skid_v1_skid_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -850,7 +970,7 @@ func (x *HostInfo) String() string {
 func (*HostInfo) ProtoMessage() {}
 
 func (x *HostInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[4]
+	mi := &file_skid_v1_skid_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -863,7 +983,7 @@ func (x *HostInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HostInfo.ProtoReflect.Descriptor instead.
 func (*HostInfo) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{4}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *HostInfo) GetHostId() string {
@@ -907,7 +1027,7 @@ type ProfileInfo struct {
 
 func (x *ProfileInfo) Reset() {
 	*x = ProfileInfo{}
-	mi := &file_skid_v1_skid_proto_msgTypes[5]
+	mi := &file_skid_v1_skid_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -919,7 +1039,7 @@ func (x *ProfileInfo) String() string {
 func (*ProfileInfo) ProtoMessage() {}
 
 func (x *ProfileInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[5]
+	mi := &file_skid_v1_skid_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -932,7 +1052,7 @@ func (x *ProfileInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfileInfo.ProtoReflect.Descriptor instead.
 func (*ProfileInfo) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{5}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ProfileInfo) GetKey() string {
@@ -983,7 +1103,7 @@ type ModelInfo struct {
 
 func (x *ModelInfo) Reset() {
 	*x = ModelInfo{}
-	mi := &file_skid_v1_skid_proto_msgTypes[6]
+	mi := &file_skid_v1_skid_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -995,7 +1115,7 @@ func (x *ModelInfo) String() string {
 func (*ModelInfo) ProtoMessage() {}
 
 func (x *ModelInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[6]
+	mi := &file_skid_v1_skid_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1008,7 +1128,7 @@ func (x *ModelInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelInfo.ProtoReflect.Descriptor instead.
 func (*ModelInfo) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{6}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ModelInfo) GetId() string {
@@ -1064,7 +1184,7 @@ type Interaction struct {
 
 func (x *Interaction) Reset() {
 	*x = Interaction{}
-	mi := &file_skid_v1_skid_proto_msgTypes[7]
+	mi := &file_skid_v1_skid_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1076,7 +1196,7 @@ func (x *Interaction) String() string {
 func (*Interaction) ProtoMessage() {}
 
 func (x *Interaction) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[7]
+	mi := &file_skid_v1_skid_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1089,7 +1209,7 @@ func (x *Interaction) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Interaction.ProtoReflect.Descriptor instead.
 func (*Interaction) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{7}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *Interaction) GetSessionId() string {
@@ -1187,7 +1307,7 @@ type PermissionOption struct {
 
 func (x *PermissionOption) Reset() {
 	*x = PermissionOption{}
-	mi := &file_skid_v1_skid_proto_msgTypes[8]
+	mi := &file_skid_v1_skid_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1199,7 +1319,7 @@ func (x *PermissionOption) String() string {
 func (*PermissionOption) ProtoMessage() {}
 
 func (x *PermissionOption) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[8]
+	mi := &file_skid_v1_skid_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1212,7 +1332,7 @@ func (x *PermissionOption) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PermissionOption.ProtoReflect.Descriptor instead.
 func (*PermissionOption) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{8}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *PermissionOption) GetOptionId() string {
@@ -1249,7 +1369,7 @@ type PermissionPrompt struct {
 
 func (x *PermissionPrompt) Reset() {
 	*x = PermissionPrompt{}
-	mi := &file_skid_v1_skid_proto_msgTypes[9]
+	mi := &file_skid_v1_skid_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1261,7 +1381,7 @@ func (x *PermissionPrompt) String() string {
 func (*PermissionPrompt) ProtoMessage() {}
 
 func (x *PermissionPrompt) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[9]
+	mi := &file_skid_v1_skid_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1274,7 +1394,7 @@ func (x *PermissionPrompt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PermissionPrompt.ProtoReflect.Descriptor instead.
 func (*PermissionPrompt) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{9}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *PermissionPrompt) GetToolName() string {
@@ -1327,7 +1447,7 @@ type QuestionItem struct {
 
 func (x *QuestionItem) Reset() {
 	*x = QuestionItem{}
-	mi := &file_skid_v1_skid_proto_msgTypes[10]
+	mi := &file_skid_v1_skid_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1339,7 +1459,7 @@ func (x *QuestionItem) String() string {
 func (*QuestionItem) ProtoMessage() {}
 
 func (x *QuestionItem) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[10]
+	mi := &file_skid_v1_skid_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1352,7 +1472,7 @@ func (x *QuestionItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionItem.ProtoReflect.Descriptor instead.
 func (*QuestionItem) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{10}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *QuestionItem) GetId() string {
@@ -1415,7 +1535,7 @@ type QuestionOption struct {
 
 func (x *QuestionOption) Reset() {
 	*x = QuestionOption{}
-	mi := &file_skid_v1_skid_proto_msgTypes[11]
+	mi := &file_skid_v1_skid_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1427,7 +1547,7 @@ func (x *QuestionOption) String() string {
 func (*QuestionOption) ProtoMessage() {}
 
 func (x *QuestionOption) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[11]
+	mi := &file_skid_v1_skid_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1440,7 +1560,7 @@ func (x *QuestionOption) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionOption.ProtoReflect.Descriptor instead.
 func (*QuestionOption) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{11}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *QuestionOption) GetValue() string {
@@ -1474,7 +1594,7 @@ type QuestionPrompt struct {
 
 func (x *QuestionPrompt) Reset() {
 	*x = QuestionPrompt{}
-	mi := &file_skid_v1_skid_proto_msgTypes[12]
+	mi := &file_skid_v1_skid_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1486,7 +1606,7 @@ func (x *QuestionPrompt) String() string {
 func (*QuestionPrompt) ProtoMessage() {}
 
 func (x *QuestionPrompt) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[12]
+	mi := &file_skid_v1_skid_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1499,7 +1619,7 @@ func (x *QuestionPrompt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionPrompt.ProtoReflect.Descriptor instead.
 func (*QuestionPrompt) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{12}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *QuestionPrompt) GetMessage() string {
@@ -1525,7 +1645,7 @@ type PlanExitPrompt struct {
 
 func (x *PlanExitPrompt) Reset() {
 	*x = PlanExitPrompt{}
-	mi := &file_skid_v1_skid_proto_msgTypes[13]
+	mi := &file_skid_v1_skid_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1537,7 +1657,7 @@ func (x *PlanExitPrompt) String() string {
 func (*PlanExitPrompt) ProtoMessage() {}
 
 func (x *PlanExitPrompt) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[13]
+	mi := &file_skid_v1_skid_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1550,7 +1670,7 @@ func (x *PlanExitPrompt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlanExitPrompt.ProtoReflect.Descriptor instead.
 func (*PlanExitPrompt) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{13}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *PlanExitPrompt) GetPlanMarkdown() string {
@@ -1569,7 +1689,7 @@ type QuestionAnswer struct {
 
 func (x *QuestionAnswer) Reset() {
 	*x = QuestionAnswer{}
-	mi := &file_skid_v1_skid_proto_msgTypes[14]
+	mi := &file_skid_v1_skid_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1581,7 +1701,7 @@ func (x *QuestionAnswer) String() string {
 func (*QuestionAnswer) ProtoMessage() {}
 
 func (x *QuestionAnswer) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[14]
+	mi := &file_skid_v1_skid_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1594,7 +1714,7 @@ func (x *QuestionAnswer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionAnswer.ProtoReflect.Descriptor instead.
 func (*QuestionAnswer) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{14}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *QuestionAnswer) GetValues() []string {
@@ -1613,7 +1733,7 @@ type QuestionAnswerMap struct {
 
 func (x *QuestionAnswerMap) Reset() {
 	*x = QuestionAnswerMap{}
-	mi := &file_skid_v1_skid_proto_msgTypes[15]
+	mi := &file_skid_v1_skid_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1625,7 +1745,7 @@ func (x *QuestionAnswerMap) String() string {
 func (*QuestionAnswerMap) ProtoMessage() {}
 
 func (x *QuestionAnswerMap) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[15]
+	mi := &file_skid_v1_skid_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1638,7 +1758,7 @@ func (x *QuestionAnswerMap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestionAnswerMap.ProtoReflect.Descriptor instead.
 func (*QuestionAnswerMap) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{15}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *QuestionAnswerMap) GetAnswers() map[string]*QuestionAnswer {
@@ -1663,7 +1783,7 @@ type InteractionAnswer struct {
 
 func (x *InteractionAnswer) Reset() {
 	*x = InteractionAnswer{}
-	mi := &file_skid_v1_skid_proto_msgTypes[16]
+	mi := &file_skid_v1_skid_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1675,7 +1795,7 @@ func (x *InteractionAnswer) String() string {
 func (*InteractionAnswer) ProtoMessage() {}
 
 func (x *InteractionAnswer) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[16]
+	mi := &file_skid_v1_skid_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1688,7 +1808,7 @@ func (x *InteractionAnswer) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InteractionAnswer.ProtoReflect.Descriptor instead.
 func (*InteractionAnswer) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{16}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *InteractionAnswer) GetKind() isInteractionAnswer_Kind {
@@ -1771,6 +1891,7 @@ type SessionEvent struct {
 	ItemId      string                 `protobuf:"bytes,5,opt,name=item_id,json=itemId,proto3" json:"item_id,omitempty"`
 	TsUnixMs    int64                  `protobuf:"varint,6,opt,name=ts_unix_ms,json=tsUnixMs,proto3" json:"ts_unix_ms,omitempty"`
 	Incarnation int64                  `protobuf:"varint,7,opt,name=incarnation,proto3" json:"incarnation,omitempty"` // identifies the emitting run, including on partials and exit
+	ScopeId     string                 `protobuf:"bytes,8,opt,name=scope_id,json=scopeId,proto3" json:"scope_id,omitempty"`
 	// Types that are valid to be assigned to Payload:
 	//
 	//	*SessionEvent_Message
@@ -1784,6 +1905,7 @@ type SessionEvent struct {
 	//	*SessionEvent_NativeIdBound
 	//	*SessionEvent_WorktreeBound
 	//	*SessionEvent_TurnLifecycle
+	//	*SessionEvent_ScopeLifecycle
 	Payload       isSessionEvent_Payload `protobuf_oneof:"payload"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1791,7 +1913,7 @@ type SessionEvent struct {
 
 func (x *SessionEvent) Reset() {
 	*x = SessionEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[17]
+	mi := &file_skid_v1_skid_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1803,7 +1925,7 @@ func (x *SessionEvent) String() string {
 func (*SessionEvent) ProtoMessage() {}
 
 func (x *SessionEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[17]
+	mi := &file_skid_v1_skid_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1816,7 +1938,7 @@ func (x *SessionEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionEvent.ProtoReflect.Descriptor instead.
 func (*SessionEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{17}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SessionEvent) GetSeq() int64 {
@@ -1866,6 +1988,13 @@ func (x *SessionEvent) GetIncarnation() int64 {
 		return x.Incarnation
 	}
 	return 0
+}
+
+func (x *SessionEvent) GetScopeId() string {
+	if x != nil {
+		return x.ScopeId
+	}
+	return ""
 }
 
 func (x *SessionEvent) GetPayload() isSessionEvent_Payload {
@@ -1974,6 +2103,15 @@ func (x *SessionEvent) GetTurnLifecycle() *TurnLifecycleEvent {
 	return nil
 }
 
+func (x *SessionEvent) GetScopeLifecycle() *ScopeLifecycleEvent {
+	if x != nil {
+		if x, ok := x.Payload.(*SessionEvent_ScopeLifecycle); ok {
+			return x.ScopeLifecycle
+		}
+	}
+	return nil
+}
+
 type isSessionEvent_Payload interface {
 	isSessionEvent_Payload()
 }
@@ -2022,6 +2160,10 @@ type SessionEvent_TurnLifecycle struct {
 	TurnLifecycle *TurnLifecycleEvent `protobuf:"bytes,20,opt,name=turn_lifecycle,json=turnLifecycle,proto3,oneof"`
 }
 
+type SessionEvent_ScopeLifecycle struct {
+	ScopeLifecycle *ScopeLifecycleEvent `protobuf:"bytes,21,opt,name=scope_lifecycle,json=scopeLifecycle,proto3,oneof"`
+}
+
 func (*SessionEvent_Message) isSessionEvent_Payload() {}
 
 func (*SessionEvent_ToolCall) isSessionEvent_Payload() {}
@@ -2044,6 +2186,8 @@ func (*SessionEvent_WorktreeBound) isSessionEvent_Payload() {}
 
 func (*SessionEvent_TurnLifecycle) isSessionEvent_Payload() {}
 
+func (*SessionEvent_ScopeLifecycle) isSessionEvent_Payload() {}
+
 type MessageEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Role          MessageRole            `protobuf:"varint,1,opt,name=role,proto3,enum=skid.v1.MessageRole" json:"role,omitempty"`
@@ -2056,7 +2200,7 @@ type MessageEvent struct {
 
 func (x *MessageEvent) Reset() {
 	*x = MessageEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[18]
+	mi := &file_skid_v1_skid_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2068,7 +2212,7 @@ func (x *MessageEvent) String() string {
 func (*MessageEvent) ProtoMessage() {}
 
 func (x *MessageEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[18]
+	mi := &file_skid_v1_skid_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2081,7 +2225,7 @@ func (x *MessageEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MessageEvent.ProtoReflect.Descriptor instead.
 func (*MessageEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{18}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *MessageEvent) GetRole() MessageRole {
@@ -2123,7 +2267,7 @@ type ToolCallEvent struct {
 
 func (x *ToolCallEvent) Reset() {
 	*x = ToolCallEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[19]
+	mi := &file_skid_v1_skid_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2135,7 +2279,7 @@ func (x *ToolCallEvent) String() string {
 func (*ToolCallEvent) ProtoMessage() {}
 
 func (x *ToolCallEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[19]
+	mi := &file_skid_v1_skid_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2148,7 +2292,7 @@ func (x *ToolCallEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ToolCallEvent.ProtoReflect.Descriptor instead.
 func (*ToolCallEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{19}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *ToolCallEvent) GetToolName() string {
@@ -2182,7 +2326,7 @@ type InteractionResolvedEvent struct {
 
 func (x *InteractionResolvedEvent) Reset() {
 	*x = InteractionResolvedEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[20]
+	mi := &file_skid_v1_skid_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2194,7 +2338,7 @@ func (x *InteractionResolvedEvent) String() string {
 func (*InteractionResolvedEvent) ProtoMessage() {}
 
 func (x *InteractionResolvedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[20]
+	mi := &file_skid_v1_skid_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2207,7 +2351,7 @@ func (x *InteractionResolvedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InteractionResolvedEvent.ProtoReflect.Descriptor instead.
 func (*InteractionResolvedEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{20}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *InteractionResolvedEvent) GetProviderRequestId() string {
@@ -2233,7 +2377,7 @@ type TitleUpdatedEvent struct {
 
 func (x *TitleUpdatedEvent) Reset() {
 	*x = TitleUpdatedEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[21]
+	mi := &file_skid_v1_skid_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2245,7 +2389,7 @@ func (x *TitleUpdatedEvent) String() string {
 func (*TitleUpdatedEvent) ProtoMessage() {}
 
 func (x *TitleUpdatedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[21]
+	mi := &file_skid_v1_skid_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2258,7 +2402,7 @@ func (x *TitleUpdatedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TitleUpdatedEvent.ProtoReflect.Descriptor instead.
 func (*TitleUpdatedEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{21}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *TitleUpdatedEvent) GetTitle() string {
@@ -2278,7 +2422,7 @@ type UsageUpdatedEvent struct {
 
 func (x *UsageUpdatedEvent) Reset() {
 	*x = UsageUpdatedEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[22]
+	mi := &file_skid_v1_skid_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2290,7 +2434,7 @@ func (x *UsageUpdatedEvent) String() string {
 func (*UsageUpdatedEvent) ProtoMessage() {}
 
 func (x *UsageUpdatedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[22]
+	mi := &file_skid_v1_skid_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2303,7 +2447,7 @@ func (x *UsageUpdatedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UsageUpdatedEvent.ProtoReflect.Descriptor instead.
 func (*UsageUpdatedEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{22}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *UsageUpdatedEvent) GetContextUsed() int64 {
@@ -2330,7 +2474,7 @@ type SessionExitedEvent struct {
 
 func (x *SessionExitedEvent) Reset() {
 	*x = SessionExitedEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[23]
+	mi := &file_skid_v1_skid_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2342,7 +2486,7 @@ func (x *SessionExitedEvent) String() string {
 func (*SessionExitedEvent) ProtoMessage() {}
 
 func (x *SessionExitedEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[23]
+	mi := &file_skid_v1_skid_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2355,7 +2499,7 @@ func (x *SessionExitedEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SessionExitedEvent.ProtoReflect.Descriptor instead.
 func (*SessionExitedEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{23}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *SessionExitedEvent) GetOk() bool {
@@ -2382,7 +2526,7 @@ type ErrorEvent struct {
 
 func (x *ErrorEvent) Reset() {
 	*x = ErrorEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[24]
+	mi := &file_skid_v1_skid_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2394,7 +2538,7 @@ func (x *ErrorEvent) String() string {
 func (*ErrorEvent) ProtoMessage() {}
 
 func (x *ErrorEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[24]
+	mi := &file_skid_v1_skid_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2407,7 +2551,7 @@ func (x *ErrorEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ErrorEvent.ProtoReflect.Descriptor instead.
 func (*ErrorEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{24}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ErrorEvent) GetCode() RefusalCode {
@@ -2433,7 +2577,7 @@ type NativeIdBoundEvent struct {
 
 func (x *NativeIdBoundEvent) Reset() {
 	*x = NativeIdBoundEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[25]
+	mi := &file_skid_v1_skid_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2445,7 +2589,7 @@ func (x *NativeIdBoundEvent) String() string {
 func (*NativeIdBoundEvent) ProtoMessage() {}
 
 func (x *NativeIdBoundEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[25]
+	mi := &file_skid_v1_skid_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2458,7 +2602,7 @@ func (x *NativeIdBoundEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NativeIdBoundEvent.ProtoReflect.Descriptor instead.
 func (*NativeIdBoundEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{25}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *NativeIdBoundEvent) GetNativeId() string {
@@ -2477,7 +2621,7 @@ type WorktreeBoundEvent struct {
 
 func (x *WorktreeBoundEvent) Reset() {
 	*x = WorktreeBoundEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[26]
+	mi := &file_skid_v1_skid_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2489,7 +2633,7 @@ func (x *WorktreeBoundEvent) String() string {
 func (*WorktreeBoundEvent) ProtoMessage() {}
 
 func (x *WorktreeBoundEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[26]
+	mi := &file_skid_v1_skid_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2502,7 +2646,7 @@ func (x *WorktreeBoundEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorktreeBoundEvent.ProtoReflect.Descriptor instead.
 func (*WorktreeBoundEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{26}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *WorktreeBoundEvent) GetWorktreePath() string {
@@ -2510,6 +2654,66 @@ func (x *WorktreeBoundEvent) GetWorktreePath() string {
 		return x.WorktreePath
 	}
 	return ""
+}
+
+type ScopeLifecycleEvent struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Label         string                 `protobuf:"bytes,1,opt,name=label,proto3" json:"label,omitempty"`
+	Model         string                 `protobuf:"bytes,2,opt,name=model,proto3" json:"model,omitempty"`
+	Status        ScopeStatus            `protobuf:"varint,3,opt,name=status,proto3,enum=skid.v1.ScopeStatus" json:"status,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ScopeLifecycleEvent) Reset() {
+	*x = ScopeLifecycleEvent{}
+	mi := &file_skid_v1_skid_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ScopeLifecycleEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ScopeLifecycleEvent) ProtoMessage() {}
+
+func (x *ScopeLifecycleEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_skid_v1_skid_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ScopeLifecycleEvent.ProtoReflect.Descriptor instead.
+func (*ScopeLifecycleEvent) Descriptor() ([]byte, []int) {
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *ScopeLifecycleEvent) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *ScopeLifecycleEvent) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *ScopeLifecycleEvent) GetStatus() ScopeStatus {
+	if x != nil {
+		return x.Status
+	}
+	return ScopeStatus_SCOPE_STATUS_UNSPECIFIED
 }
 
 type TurnLifecycleEvent struct {
@@ -2521,7 +2725,7 @@ type TurnLifecycleEvent struct {
 
 func (x *TurnLifecycleEvent) Reset() {
 	*x = TurnLifecycleEvent{}
-	mi := &file_skid_v1_skid_proto_msgTypes[27]
+	mi := &file_skid_v1_skid_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2533,7 +2737,7 @@ func (x *TurnLifecycleEvent) String() string {
 func (*TurnLifecycleEvent) ProtoMessage() {}
 
 func (x *TurnLifecycleEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[27]
+	mi := &file_skid_v1_skid_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2546,7 +2750,7 @@ func (x *TurnLifecycleEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TurnLifecycleEvent.ProtoReflect.Descriptor instead.
 func (*TurnLifecycleEvent) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{27}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *TurnLifecycleEvent) GetStarted() bool {
@@ -2569,7 +2773,7 @@ type ProfileQuota struct {
 
 func (x *ProfileQuota) Reset() {
 	*x = ProfileQuota{}
-	mi := &file_skid_v1_skid_proto_msgTypes[28]
+	mi := &file_skid_v1_skid_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2581,7 +2785,7 @@ func (x *ProfileQuota) String() string {
 func (*ProfileQuota) ProtoMessage() {}
 
 func (x *ProfileQuota) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[28]
+	mi := &file_skid_v1_skid_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2594,7 +2798,7 @@ func (x *ProfileQuota) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProfileQuota.ProtoReflect.Descriptor instead.
 func (*ProfileQuota) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{28}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ProfileQuota) GetProfileKey() string {
@@ -2642,7 +2846,7 @@ type GetSnapshotRequest struct {
 
 func (x *GetSnapshotRequest) Reset() {
 	*x = GetSnapshotRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[29]
+	mi := &file_skid_v1_skid_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2654,7 +2858,7 @@ func (x *GetSnapshotRequest) String() string {
 func (*GetSnapshotRequest) ProtoMessage() {}
 
 func (x *GetSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[29]
+	mi := &file_skid_v1_skid_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2667,7 +2871,7 @@ func (x *GetSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*GetSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{29}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *GetSnapshotRequest) GetIncludeEnded() bool {
@@ -2696,7 +2900,7 @@ type GetSnapshotResponse struct {
 
 func (x *GetSnapshotResponse) Reset() {
 	*x = GetSnapshotResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[30]
+	mi := &file_skid_v1_skid_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2708,7 +2912,7 @@ func (x *GetSnapshotResponse) String() string {
 func (*GetSnapshotResponse) ProtoMessage() {}
 
 func (x *GetSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[30]
+	mi := &file_skid_v1_skid_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2721,7 +2925,7 @@ func (x *GetSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*GetSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{30}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *GetSnapshotResponse) GetLatestSeq() int64 {
@@ -2763,7 +2967,7 @@ type SubscribeEventsRequest struct {
 
 func (x *SubscribeEventsRequest) Reset() {
 	*x = SubscribeEventsRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[31]
+	mi := &file_skid_v1_skid_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2775,7 +2979,7 @@ func (x *SubscribeEventsRequest) String() string {
 func (*SubscribeEventsRequest) ProtoMessage() {}
 
 func (x *SubscribeEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[31]
+	mi := &file_skid_v1_skid_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2788,7 +2992,7 @@ func (x *SubscribeEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscribeEventsRequest.ProtoReflect.Descriptor instead.
 func (*SubscribeEventsRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{31}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *SubscribeEventsRequest) GetAfterSeq() int64 {
@@ -2823,7 +3027,7 @@ type ReadCursorUpdate struct {
 
 func (x *ReadCursorUpdate) Reset() {
 	*x = ReadCursorUpdate{}
-	mi := &file_skid_v1_skid_proto_msgTypes[32]
+	mi := &file_skid_v1_skid_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2835,7 +3039,7 @@ func (x *ReadCursorUpdate) String() string {
 func (*ReadCursorUpdate) ProtoMessage() {}
 
 func (x *ReadCursorUpdate) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[32]
+	mi := &file_skid_v1_skid_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2848,7 +3052,7 @@ func (x *ReadCursorUpdate) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadCursorUpdate.ProtoReflect.Descriptor instead.
 func (*ReadCursorUpdate) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{32}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ReadCursorUpdate) GetSessionId() string {
@@ -2882,7 +3086,7 @@ type ResyncRequired struct {
 
 func (x *ResyncRequired) Reset() {
 	*x = ResyncRequired{}
-	mi := &file_skid_v1_skid_proto_msgTypes[33]
+	mi := &file_skid_v1_skid_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2894,7 +3098,7 @@ func (x *ResyncRequired) String() string {
 func (*ResyncRequired) ProtoMessage() {}
 
 func (x *ResyncRequired) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[33]
+	mi := &file_skid_v1_skid_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2907,7 +3111,7 @@ func (x *ResyncRequired) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResyncRequired.ProtoReflect.Descriptor instead.
 func (*ResyncRequired) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{33}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ResyncRequired) GetLatestSeq() int64 {
@@ -2942,7 +3146,7 @@ type SubscribeEventsResponse struct {
 
 func (x *SubscribeEventsResponse) Reset() {
 	*x = SubscribeEventsResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[34]
+	mi := &file_skid_v1_skid_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2954,7 +3158,7 @@ func (x *SubscribeEventsResponse) String() string {
 func (*SubscribeEventsResponse) ProtoMessage() {}
 
 func (x *SubscribeEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[34]
+	mi := &file_skid_v1_skid_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2967,7 +3171,7 @@ func (x *SubscribeEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscribeEventsResponse.ProtoReflect.Descriptor instead.
 func (*SubscribeEventsResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{34}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *SubscribeEventsResponse) GetUpdate() isSubscribeEventsResponse_Update {
@@ -3096,7 +3300,7 @@ type StartSessionRequest struct {
 	Effort         string                 `protobuf:"bytes,8,opt,name=effort,proto3" json:"effort,omitempty"`
 	InitialPrompt  string                 `protobuf:"bytes,9,opt,name=initial_prompt,json=initialPrompt,proto3" json:"initial_prompt,omitempty"`
 	Attachments    []*AttachmentUpload    `protobuf:"bytes,10,rep,name=attachments,proto3" json:"attachments,omitempty"`
-	ParentId       string                 `protobuf:"bytes,11,opt,name=parent_id,json=parentId,proto3" json:"parent_id,omitempty"` // defaults to the caller session id
+	ParentId       string                 `protobuf:"bytes,11,opt,name=parent_id,json=parentId,proto3" json:"parent_id,omitempty"`
 	ManualTitle    string                 `protobuf:"bytes,12,opt,name=manual_title,json=manualTitle,proto3" json:"manual_title,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
@@ -3104,7 +3308,7 @@ type StartSessionRequest struct {
 
 func (x *StartSessionRequest) Reset() {
 	*x = StartSessionRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[35]
+	mi := &file_skid_v1_skid_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3116,7 +3320,7 @@ func (x *StartSessionRequest) String() string {
 func (*StartSessionRequest) ProtoMessage() {}
 
 func (x *StartSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[35]
+	mi := &file_skid_v1_skid_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3129,7 +3333,7 @@ func (x *StartSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSessionRequest.ProtoReflect.Descriptor instead.
 func (*StartSessionRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{35}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *StartSessionRequest) GetHostId() string {
@@ -3212,7 +3416,7 @@ type StartSessionResponse struct {
 
 func (x *StartSessionResponse) Reset() {
 	*x = StartSessionResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[36]
+	mi := &file_skid_v1_skid_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3224,7 +3428,7 @@ func (x *StartSessionResponse) String() string {
 func (*StartSessionResponse) ProtoMessage() {}
 
 func (x *StartSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[36]
+	mi := &file_skid_v1_skid_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3237,7 +3441,7 @@ func (x *StartSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSessionResponse.ProtoReflect.Descriptor instead.
 func (*StartSessionResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{36}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *StartSessionResponse) GetSession() *Session {
@@ -3268,7 +3472,7 @@ type SendMessageRequest struct {
 
 func (x *SendMessageRequest) Reset() {
 	*x = SendMessageRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[37]
+	mi := &file_skid_v1_skid_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3280,7 +3484,7 @@ func (x *SendMessageRequest) String() string {
 func (*SendMessageRequest) ProtoMessage() {}
 
 func (x *SendMessageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[37]
+	mi := &file_skid_v1_skid_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3293,7 +3497,7 @@ func (x *SendMessageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendMessageRequest.ProtoReflect.Descriptor instead.
 func (*SendMessageRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{37}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *SendMessageRequest) GetSessionId() string {
@@ -3334,13 +3538,14 @@ func (x *SendMessageRequest) GetEffort() string {
 type SendMessageResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	TurnId        string                 `protobuf:"bytes,1,opt,name=turn_id,json=turnId,proto3" json:"turn_id,omitempty"`
+	Incarnation   int64                  `protobuf:"varint,2,opt,name=incarnation,proto3" json:"incarnation,omitempty"` // run selected at submission
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SendMessageResponse) Reset() {
 	*x = SendMessageResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[38]
+	mi := &file_skid_v1_skid_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3352,7 +3557,7 @@ func (x *SendMessageResponse) String() string {
 func (*SendMessageResponse) ProtoMessage() {}
 
 func (x *SendMessageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[38]
+	mi := &file_skid_v1_skid_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3365,7 +3570,7 @@ func (x *SendMessageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendMessageResponse.ProtoReflect.Descriptor instead.
 func (*SendMessageResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{38}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *SendMessageResponse) GetTurnId() string {
@@ -3373,6 +3578,13 @@ func (x *SendMessageResponse) GetTurnId() string {
 		return x.TurnId
 	}
 	return ""
+}
+
+func (x *SendMessageResponse) GetIncarnation() int64 {
+	if x != nil {
+		return x.Incarnation
+	}
+	return 0
 }
 
 type AnswerInteractionRequest struct {
@@ -3386,7 +3598,7 @@ type AnswerInteractionRequest struct {
 
 func (x *AnswerInteractionRequest) Reset() {
 	*x = AnswerInteractionRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[39]
+	mi := &file_skid_v1_skid_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3398,7 +3610,7 @@ func (x *AnswerInteractionRequest) String() string {
 func (*AnswerInteractionRequest) ProtoMessage() {}
 
 func (x *AnswerInteractionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[39]
+	mi := &file_skid_v1_skid_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3411,7 +3623,7 @@ func (x *AnswerInteractionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AnswerInteractionRequest.ProtoReflect.Descriptor instead.
 func (*AnswerInteractionRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{39}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *AnswerInteractionRequest) GetSessionId() string {
@@ -3443,7 +3655,7 @@ type AnswerInteractionResponse struct {
 
 func (x *AnswerInteractionResponse) Reset() {
 	*x = AnswerInteractionResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[40]
+	mi := &file_skid_v1_skid_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3455,7 +3667,7 @@ func (x *AnswerInteractionResponse) String() string {
 func (*AnswerInteractionResponse) ProtoMessage() {}
 
 func (x *AnswerInteractionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[40]
+	mi := &file_skid_v1_skid_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3468,7 +3680,7 @@ func (x *AnswerInteractionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AnswerInteractionResponse.ProtoReflect.Descriptor instead.
 func (*AnswerInteractionResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{40}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{42}
 }
 
 type RenameSessionRequest struct {
@@ -3481,7 +3693,7 @@ type RenameSessionRequest struct {
 
 func (x *RenameSessionRequest) Reset() {
 	*x = RenameSessionRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[41]
+	mi := &file_skid_v1_skid_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3493,7 +3705,7 @@ func (x *RenameSessionRequest) String() string {
 func (*RenameSessionRequest) ProtoMessage() {}
 
 func (x *RenameSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[41]
+	mi := &file_skid_v1_skid_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3506,7 +3718,7 @@ func (x *RenameSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RenameSessionRequest.ProtoReflect.Descriptor instead.
 func (*RenameSessionRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{41}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *RenameSessionRequest) GetSessionId() string {
@@ -3532,7 +3744,7 @@ type RenameSessionResponse struct {
 
 func (x *RenameSessionResponse) Reset() {
 	*x = RenameSessionResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[42]
+	mi := &file_skid_v1_skid_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3544,7 +3756,7 @@ func (x *RenameSessionResponse) String() string {
 func (*RenameSessionResponse) ProtoMessage() {}
 
 func (x *RenameSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[42]
+	mi := &file_skid_v1_skid_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3557,7 +3769,7 @@ func (x *RenameSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RenameSessionResponse.ProtoReflect.Descriptor instead.
 func (*RenameSessionResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{42}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *RenameSessionResponse) GetTitle() string {
@@ -3577,7 +3789,7 @@ type CancelTurnRequest struct {
 
 func (x *CancelTurnRequest) Reset() {
 	*x = CancelTurnRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[43]
+	mi := &file_skid_v1_skid_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3589,7 +3801,7 @@ func (x *CancelTurnRequest) String() string {
 func (*CancelTurnRequest) ProtoMessage() {}
 
 func (x *CancelTurnRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[43]
+	mi := &file_skid_v1_skid_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3602,7 +3814,7 @@ func (x *CancelTurnRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelTurnRequest.ProtoReflect.Descriptor instead.
 func (*CancelTurnRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{43}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *CancelTurnRequest) GetSessionId() string {
@@ -3627,7 +3839,7 @@ type CancelTurnResponse struct {
 
 func (x *CancelTurnResponse) Reset() {
 	*x = CancelTurnResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[44]
+	mi := &file_skid_v1_skid_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3639,7 +3851,7 @@ func (x *CancelTurnResponse) String() string {
 func (*CancelTurnResponse) ProtoMessage() {}
 
 func (x *CancelTurnResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[44]
+	mi := &file_skid_v1_skid_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3652,7 +3864,7 @@ func (x *CancelTurnResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelTurnResponse.ProtoReflect.Descriptor instead.
 func (*CancelTurnResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{44}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{46}
 }
 
 type CloseSessionRequest struct {
@@ -3665,7 +3877,7 @@ type CloseSessionRequest struct {
 
 func (x *CloseSessionRequest) Reset() {
 	*x = CloseSessionRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[45]
+	mi := &file_skid_v1_skid_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3677,7 +3889,7 @@ func (x *CloseSessionRequest) String() string {
 func (*CloseSessionRequest) ProtoMessage() {}
 
 func (x *CloseSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[45]
+	mi := &file_skid_v1_skid_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3690,7 +3902,7 @@ func (x *CloseSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseSessionRequest.ProtoReflect.Descriptor instead.
 func (*CloseSessionRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{45}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *CloseSessionRequest) GetSessionId() string {
@@ -3716,7 +3928,7 @@ type CloseSessionResponse struct {
 
 func (x *CloseSessionResponse) Reset() {
 	*x = CloseSessionResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[46]
+	mi := &file_skid_v1_skid_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3728,7 +3940,7 @@ func (x *CloseSessionResponse) String() string {
 func (*CloseSessionResponse) ProtoMessage() {}
 
 func (x *CloseSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[46]
+	mi := &file_skid_v1_skid_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3741,7 +3953,7 @@ func (x *CloseSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CloseSessionResponse.ProtoReflect.Descriptor instead.
 func (*CloseSessionResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{46}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *CloseSessionResponse) GetClosingSessionIds() []string {
@@ -3763,7 +3975,7 @@ type GetEventsRequest struct {
 
 func (x *GetEventsRequest) Reset() {
 	*x = GetEventsRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[47]
+	mi := &file_skid_v1_skid_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3775,7 +3987,7 @@ func (x *GetEventsRequest) String() string {
 func (*GetEventsRequest) ProtoMessage() {}
 
 func (x *GetEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[47]
+	mi := &file_skid_v1_skid_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3788,7 +4000,7 @@ func (x *GetEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventsRequest.ProtoReflect.Descriptor instead.
 func (*GetEventsRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{47}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *GetEventsRequest) GetSessionId() string {
@@ -3829,7 +4041,7 @@ type GetEventsResponse struct {
 
 func (x *GetEventsResponse) Reset() {
 	*x = GetEventsResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[48]
+	mi := &file_skid_v1_skid_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3841,7 +4053,7 @@ func (x *GetEventsResponse) String() string {
 func (*GetEventsResponse) ProtoMessage() {}
 
 func (x *GetEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[48]
+	mi := &file_skid_v1_skid_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3854,7 +4066,7 @@ func (x *GetEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetEventsResponse.ProtoReflect.Descriptor instead.
 func (*GetEventsResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{48}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *GetEventsResponse) GetEvents() []*SessionEvent {
@@ -3882,7 +4094,7 @@ type GetDiffRequest struct {
 
 func (x *GetDiffRequest) Reset() {
 	*x = GetDiffRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[49]
+	mi := &file_skid_v1_skid_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3894,7 +4106,7 @@ func (x *GetDiffRequest) String() string {
 func (*GetDiffRequest) ProtoMessage() {}
 
 func (x *GetDiffRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[49]
+	mi := &file_skid_v1_skid_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3907,7 +4119,7 @@ func (x *GetDiffRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDiffRequest.ProtoReflect.Descriptor instead.
 func (*GetDiffRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{49}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *GetDiffRequest) GetSessionId() string {
@@ -3943,7 +4155,7 @@ type DiffFile struct {
 
 func (x *DiffFile) Reset() {
 	*x = DiffFile{}
-	mi := &file_skid_v1_skid_proto_msgTypes[50]
+	mi := &file_skid_v1_skid_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3955,7 +4167,7 @@ func (x *DiffFile) String() string {
 func (*DiffFile) ProtoMessage() {}
 
 func (x *DiffFile) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[50]
+	mi := &file_skid_v1_skid_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3968,7 +4180,7 @@ func (x *DiffFile) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiffFile.ProtoReflect.Descriptor instead.
 func (*DiffFile) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{50}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *DiffFile) GetStatus() string {
@@ -4013,7 +4225,7 @@ type DiffPayload struct {
 
 func (x *DiffPayload) Reset() {
 	*x = DiffPayload{}
-	mi := &file_skid_v1_skid_proto_msgTypes[51]
+	mi := &file_skid_v1_skid_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4025,7 +4237,7 @@ func (x *DiffPayload) String() string {
 func (*DiffPayload) ProtoMessage() {}
 
 func (x *DiffPayload) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[51]
+	mi := &file_skid_v1_skid_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4038,7 +4250,7 @@ func (x *DiffPayload) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiffPayload.ProtoReflect.Descriptor instead.
 func (*DiffPayload) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{51}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *DiffPayload) GetIsGitRepo() bool {
@@ -4092,7 +4304,7 @@ type GetDiffResponse struct {
 
 func (x *GetDiffResponse) Reset() {
 	*x = GetDiffResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[52]
+	mi := &file_skid_v1_skid_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4104,7 +4316,7 @@ func (x *GetDiffResponse) String() string {
 func (*GetDiffResponse) ProtoMessage() {}
 
 func (x *GetDiffResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[52]
+	mi := &file_skid_v1_skid_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4117,7 +4329,7 @@ func (x *GetDiffResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetDiffResponse.ProtoReflect.Descriptor instead.
 func (*GetDiffResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{52}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *GetDiffResponse) GetDiff() *DiffPayload {
@@ -4135,7 +4347,7 @@ type GetQuotaRequest struct {
 
 func (x *GetQuotaRequest) Reset() {
 	*x = GetQuotaRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[53]
+	mi := &file_skid_v1_skid_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4147,7 +4359,7 @@ func (x *GetQuotaRequest) String() string {
 func (*GetQuotaRequest) ProtoMessage() {}
 
 func (x *GetQuotaRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[53]
+	mi := &file_skid_v1_skid_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4160,7 +4372,7 @@ func (x *GetQuotaRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetQuotaRequest.ProtoReflect.Descriptor instead.
 func (*GetQuotaRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{53}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{55}
 }
 
 type GetQuotaResponse struct {
@@ -4172,7 +4384,7 @@ type GetQuotaResponse struct {
 
 func (x *GetQuotaResponse) Reset() {
 	*x = GetQuotaResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[54]
+	mi := &file_skid_v1_skid_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4184,7 +4396,7 @@ func (x *GetQuotaResponse) String() string {
 func (*GetQuotaResponse) ProtoMessage() {}
 
 func (x *GetQuotaResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[54]
+	mi := &file_skid_v1_skid_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4197,7 +4409,7 @@ func (x *GetQuotaResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetQuotaResponse.ProtoReflect.Descriptor instead.
 func (*GetQuotaResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{54}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *GetQuotaResponse) GetQuotas() []*ProfileQuota {
@@ -4217,7 +4429,7 @@ type MarkReadRequest struct {
 
 func (x *MarkReadRequest) Reset() {
 	*x = MarkReadRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[55]
+	mi := &file_skid_v1_skid_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4229,7 +4441,7 @@ func (x *MarkReadRequest) String() string {
 func (*MarkReadRequest) ProtoMessage() {}
 
 func (x *MarkReadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[55]
+	mi := &file_skid_v1_skid_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4242,7 +4454,7 @@ func (x *MarkReadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MarkReadRequest.ProtoReflect.Descriptor instead.
 func (*MarkReadRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{55}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *MarkReadRequest) GetSessionId() string {
@@ -4267,7 +4479,7 @@ type MarkReadResponse struct {
 
 func (x *MarkReadResponse) Reset() {
 	*x = MarkReadResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[56]
+	mi := &file_skid_v1_skid_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4279,7 +4491,7 @@ func (x *MarkReadResponse) String() string {
 func (*MarkReadResponse) ProtoMessage() {}
 
 func (x *MarkReadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[56]
+	mi := &file_skid_v1_skid_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4292,7 +4504,7 @@ func (x *MarkReadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MarkReadResponse.ProtoReflect.Descriptor instead.
 func (*MarkReadResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{56}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{58}
 }
 
 type LiveRun struct {
@@ -4305,7 +4517,7 @@ type LiveRun struct {
 
 func (x *LiveRun) Reset() {
 	*x = LiveRun{}
-	mi := &file_skid_v1_skid_proto_msgTypes[57]
+	mi := &file_skid_v1_skid_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4317,7 +4529,7 @@ func (x *LiveRun) String() string {
 func (*LiveRun) ProtoMessage() {}
 
 func (x *LiveRun) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[57]
+	mi := &file_skid_v1_skid_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4330,7 +4542,7 @@ func (x *LiveRun) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LiveRun.ProtoReflect.Descriptor instead.
 func (*LiveRun) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{57}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *LiveRun) GetSessionId() string {
@@ -4362,7 +4574,7 @@ type OpenCommandStreamRequest struct {
 
 func (x *OpenCommandStreamRequest) Reset() {
 	*x = OpenCommandStreamRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[58]
+	mi := &file_skid_v1_skid_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4374,7 +4586,7 @@ func (x *OpenCommandStreamRequest) String() string {
 func (*OpenCommandStreamRequest) ProtoMessage() {}
 
 func (x *OpenCommandStreamRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[58]
+	mi := &file_skid_v1_skid_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4387,7 +4599,7 @@ func (x *OpenCommandStreamRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenCommandStreamRequest.ProtoReflect.Descriptor instead.
 func (*OpenCommandStreamRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{58}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *OpenCommandStreamRequest) GetHostId() string {
@@ -4451,7 +4663,7 @@ type UpdateProfilesRequest struct {
 
 func (x *UpdateProfilesRequest) Reset() {
 	*x = UpdateProfilesRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[59]
+	mi := &file_skid_v1_skid_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4463,7 +4675,7 @@ func (x *UpdateProfilesRequest) String() string {
 func (*UpdateProfilesRequest) ProtoMessage() {}
 
 func (x *UpdateProfilesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[59]
+	mi := &file_skid_v1_skid_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4476,7 +4688,7 @@ func (x *UpdateProfilesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateProfilesRequest.ProtoReflect.Descriptor instead.
 func (*UpdateProfilesRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{59}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *UpdateProfilesRequest) GetHostId() string {
@@ -4515,7 +4727,7 @@ type UpdateProfilesResponse struct {
 
 func (x *UpdateProfilesResponse) Reset() {
 	*x = UpdateProfilesResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[60]
+	mi := &file_skid_v1_skid_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4527,7 +4739,7 @@ func (x *UpdateProfilesResponse) String() string {
 func (*UpdateProfilesResponse) ProtoMessage() {}
 
 func (x *UpdateProfilesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[60]
+	mi := &file_skid_v1_skid_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4540,7 +4752,7 @@ func (x *UpdateProfilesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateProfilesResponse.ProtoReflect.Descriptor instead.
 func (*UpdateProfilesResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{60}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{62}
 }
 
 type OpenCommandStreamResponse struct {
@@ -4552,7 +4764,7 @@ type OpenCommandStreamResponse struct {
 
 func (x *OpenCommandStreamResponse) Reset() {
 	*x = OpenCommandStreamResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[61]
+	mi := &file_skid_v1_skid_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4564,7 +4776,7 @@ func (x *OpenCommandStreamResponse) String() string {
 func (*OpenCommandStreamResponse) ProtoMessage() {}
 
 func (x *OpenCommandStreamResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[61]
+	mi := &file_skid_v1_skid_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4577,7 +4789,7 @@ func (x *OpenCommandStreamResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenCommandStreamResponse.ProtoReflect.Descriptor instead.
 func (*OpenCommandStreamResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{61}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *OpenCommandStreamResponse) GetCommand() *WorkerCommand {
@@ -4606,7 +4818,7 @@ type WorkerCommand struct {
 
 func (x *WorkerCommand) Reset() {
 	*x = WorkerCommand{}
-	mi := &file_skid_v1_skid_proto_msgTypes[62]
+	mi := &file_skid_v1_skid_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4618,7 +4830,7 @@ func (x *WorkerCommand) String() string {
 func (*WorkerCommand) ProtoMessage() {}
 
 func (x *WorkerCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[62]
+	mi := &file_skid_v1_skid_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4631,7 +4843,7 @@ func (x *WorkerCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkerCommand.ProtoReflect.Descriptor instead.
 func (*WorkerCommand) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{62}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *WorkerCommand) GetCommandId() string {
@@ -4776,7 +4988,7 @@ type StartRunCommand struct {
 
 func (x *StartRunCommand) Reset() {
 	*x = StartRunCommand{}
-	mi := &file_skid_v1_skid_proto_msgTypes[63]
+	mi := &file_skid_v1_skid_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4788,7 +5000,7 @@ func (x *StartRunCommand) String() string {
 func (*StartRunCommand) ProtoMessage() {}
 
 func (x *StartRunCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[63]
+	mi := &file_skid_v1_skid_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4801,7 +5013,7 @@ func (x *StartRunCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartRunCommand.ProtoReflect.Descriptor instead.
 func (*StartRunCommand) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{63}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *StartRunCommand) GetSessionId() string {
@@ -4894,7 +5106,7 @@ type SendInputCommand struct {
 
 func (x *SendInputCommand) Reset() {
 	*x = SendInputCommand{}
-	mi := &file_skid_v1_skid_proto_msgTypes[64]
+	mi := &file_skid_v1_skid_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4906,7 +5118,7 @@ func (x *SendInputCommand) String() string {
 func (*SendInputCommand) ProtoMessage() {}
 
 func (x *SendInputCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[64]
+	mi := &file_skid_v1_skid_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4919,7 +5131,7 @@ func (x *SendInputCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendInputCommand.ProtoReflect.Descriptor instead.
 func (*SendInputCommand) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{64}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *SendInputCommand) GetSessionId() string {
@@ -4967,7 +5179,7 @@ type CancelTurnCommand struct {
 
 func (x *CancelTurnCommand) Reset() {
 	*x = CancelTurnCommand{}
-	mi := &file_skid_v1_skid_proto_msgTypes[65]
+	mi := &file_skid_v1_skid_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4979,7 +5191,7 @@ func (x *CancelTurnCommand) String() string {
 func (*CancelTurnCommand) ProtoMessage() {}
 
 func (x *CancelTurnCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[65]
+	mi := &file_skid_v1_skid_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4992,7 +5204,7 @@ func (x *CancelTurnCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelTurnCommand.ProtoReflect.Descriptor instead.
 func (*CancelTurnCommand) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{65}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *CancelTurnCommand) GetSessionId() string {
@@ -5020,7 +5232,7 @@ type AnswerInteractionCommand struct {
 
 func (x *AnswerInteractionCommand) Reset() {
 	*x = AnswerInteractionCommand{}
-	mi := &file_skid_v1_skid_proto_msgTypes[66]
+	mi := &file_skid_v1_skid_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5032,7 +5244,7 @@ func (x *AnswerInteractionCommand) String() string {
 func (*AnswerInteractionCommand) ProtoMessage() {}
 
 func (x *AnswerInteractionCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[66]
+	mi := &file_skid_v1_skid_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5045,7 +5257,7 @@ func (x *AnswerInteractionCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AnswerInteractionCommand.ProtoReflect.Descriptor instead.
 func (*AnswerInteractionCommand) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{66}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *AnswerInteractionCommand) GetSessionId() string {
@@ -5079,7 +5291,7 @@ type StopSessionCommand struct {
 
 func (x *StopSessionCommand) Reset() {
 	*x = StopSessionCommand{}
-	mi := &file_skid_v1_skid_proto_msgTypes[67]
+	mi := &file_skid_v1_skid_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5091,7 +5303,7 @@ func (x *StopSessionCommand) String() string {
 func (*StopSessionCommand) ProtoMessage() {}
 
 func (x *StopSessionCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[67]
+	mi := &file_skid_v1_skid_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5104,7 +5316,7 @@ func (x *StopSessionCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopSessionCommand.ProtoReflect.Descriptor instead.
 func (*StopSessionCommand) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{67}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *StopSessionCommand) GetSessionId() string {
@@ -5132,7 +5344,7 @@ type ReadDiffCommand struct {
 
 func (x *ReadDiffCommand) Reset() {
 	*x = ReadDiffCommand{}
-	mi := &file_skid_v1_skid_proto_msgTypes[68]
+	mi := &file_skid_v1_skid_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5144,7 +5356,7 @@ func (x *ReadDiffCommand) String() string {
 func (*ReadDiffCommand) ProtoMessage() {}
 
 func (x *ReadDiffCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[68]
+	mi := &file_skid_v1_skid_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5157,7 +5369,7 @@ func (x *ReadDiffCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadDiffCommand.ProtoReflect.Descriptor instead.
 func (*ReadDiffCommand) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{68}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *ReadDiffCommand) GetCwd() string {
@@ -5190,7 +5402,7 @@ type ReadQuotaCommand struct {
 
 func (x *ReadQuotaCommand) Reset() {
 	*x = ReadQuotaCommand{}
-	mi := &file_skid_v1_skid_proto_msgTypes[69]
+	mi := &file_skid_v1_skid_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5202,7 +5414,7 @@ func (x *ReadQuotaCommand) String() string {
 func (*ReadQuotaCommand) ProtoMessage() {}
 
 func (x *ReadQuotaCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[69]
+	mi := &file_skid_v1_skid_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5215,7 +5427,7 @@ func (x *ReadQuotaCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadQuotaCommand.ProtoReflect.Descriptor instead.
 func (*ReadQuotaCommand) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{69}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *ReadQuotaCommand) GetProfileKey() string {
@@ -5236,7 +5448,7 @@ type ReportEventsRequest struct {
 
 func (x *ReportEventsRequest) Reset() {
 	*x = ReportEventsRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[70]
+	mi := &file_skid_v1_skid_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5248,7 +5460,7 @@ func (x *ReportEventsRequest) String() string {
 func (*ReportEventsRequest) ProtoMessage() {}
 
 func (x *ReportEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[70]
+	mi := &file_skid_v1_skid_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5261,7 +5473,7 @@ func (x *ReportEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportEventsRequest.ProtoReflect.Descriptor instead.
 func (*ReportEventsRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{70}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *ReportEventsRequest) GetHostId() string {
@@ -5294,7 +5506,7 @@ type ReportEventsResponse struct {
 
 func (x *ReportEventsResponse) Reset() {
 	*x = ReportEventsResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[71]
+	mi := &file_skid_v1_skid_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5306,7 +5518,7 @@ func (x *ReportEventsResponse) String() string {
 func (*ReportEventsResponse) ProtoMessage() {}
 
 func (x *ReportEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[71]
+	mi := &file_skid_v1_skid_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5319,7 +5531,7 @@ func (x *ReportEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportEventsResponse.ProtoReflect.Descriptor instead.
 func (*ReportEventsResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{71}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *ReportEventsResponse) GetFencedSessionIds() []string {
@@ -5348,7 +5560,7 @@ type ReportCommandResultRequest struct {
 
 func (x *ReportCommandResultRequest) Reset() {
 	*x = ReportCommandResultRequest{}
-	mi := &file_skid_v1_skid_proto_msgTypes[72]
+	mi := &file_skid_v1_skid_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5360,7 +5572,7 @@ func (x *ReportCommandResultRequest) String() string {
 func (*ReportCommandResultRequest) ProtoMessage() {}
 
 func (x *ReportCommandResultRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[72]
+	mi := &file_skid_v1_skid_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5373,7 +5585,7 @@ func (x *ReportCommandResultRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCommandResultRequest.ProtoReflect.Descriptor instead.
 func (*ReportCommandResultRequest) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{72}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *ReportCommandResultRequest) GetHostId() string {
@@ -5475,7 +5687,7 @@ type ReportCommandResultResponse struct {
 
 func (x *ReportCommandResultResponse) Reset() {
 	*x = ReportCommandResultResponse{}
-	mi := &file_skid_v1_skid_proto_msgTypes[73]
+	mi := &file_skid_v1_skid_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5487,7 +5699,7 @@ func (x *ReportCommandResultResponse) String() string {
 func (*ReportCommandResultResponse) ProtoMessage() {}
 
 func (x *ReportCommandResultResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_skid_v1_skid_proto_msgTypes[73]
+	mi := &file_skid_v1_skid_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5500,7 +5712,7 @@ func (x *ReportCommandResultResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportCommandResultResponse.ProtoReflect.Descriptor instead.
 func (*ReportCommandResultResponse) Descriptor() ([]byte, []int) {
-	return file_skid_v1_skid_proto_rawDescGZIP(), []int{73}
+	return file_skid_v1_skid_proto_rawDescGZIP(), []int{75}
 }
 
 var File_skid_v1_skid_proto protoreflect.FileDescriptor
@@ -5518,7 +5730,7 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x0eAttachmentMeta\x12\x1a\n" +
 	"\bfilename\x18\x01 \x01(\tR\bfilename\x12\x1d\n" +
 	"\n" +
-	"size_bytes\x18\x03 \x01(\x03R\tsizeBytesJ\x04\b\x02\x10\x03J\x04\b\x04\x10\x05R\tmime_typeR\x06sha256\"\xce\x06\n" +
+	"size_bytes\x18\x03 \x01(\x03R\tsizeBytesJ\x04\b\x02\x10\x03J\x04\b\x04\x10\x05R\tmime_typeR\x06sha256\"\x89\a\n" +
 	"\aSession\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -5545,7 +5757,12 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x0eactive_turn_id\x18\x1a \x01(\tR\factiveTurnId\x12A\n" +
 	"\x1eactive_turn_started_at_unix_ms\x18\x1b \x01(\x03R\x19activeTurnStartedAtUnixMs\x12!\n" +
 	"\fcontext_used\x18\x1c \x01(\x03R\vcontextUsed\x12!\n" +
-	"\fcontext_size\x18\x1d \x01(\x03R\vcontextSizeJ\x04\b\f\x10\rR\rmanual_titled\"\xa5\x01\n" +
+	"\fcontext_size\x18\x1d \x01(\x03R\vcontextSize\x129\n" +
+	"\ractive_scopes\x18\x1e \x03(\v2\x14.skid.v1.ActiveScopeR\factiveScopesJ\x04\b\f\x10\rR\rmanual_titled\"T\n" +
+	"\vActiveScope\x12\x19\n" +
+	"\bscope_id\x18\x01 \x01(\tR\ascopeId\x12\x14\n" +
+	"\x05label\x18\x02 \x01(\tR\x05label\x12\x14\n" +
+	"\x05model\x18\x03 \x01(\tR\x05model\"\xa5\x01\n" +
 	"\bHostInfo\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x16\n" +
 	"\x06online\x18\x02 \x01(\bR\x06online\x120\n" +
@@ -5620,7 +5837,7 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x10question_answers\x18\x02 \x01(\v2\x1a.skid.v1.QuestionAnswerMapH\x00R\x0fquestionAnswers\x12#\n" +
 	"\fapprove_plan\x18\x03 \x01(\bH\x00R\vapprovePlan\x12\x18\n" +
 	"\x06cancel\x18\x04 \x01(\bH\x00R\x06cancelB\x06\n" +
-	"\x04kind\"\xb0\a\n" +
+	"\x04kind\"\x94\b\n" +
 	"\fSessionEvent\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x1d\n" +
 	"\n" +
@@ -5631,7 +5848,8 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\aitem_id\x18\x05 \x01(\tR\x06itemId\x12\x1c\n" +
 	"\n" +
 	"ts_unix_ms\x18\x06 \x01(\x03R\btsUnixMs\x12 \n" +
-	"\vincarnation\x18\a \x01(\x03R\vincarnation\x121\n" +
+	"\vincarnation\x18\a \x01(\x03R\vincarnation\x12\x19\n" +
+	"\bscope_id\x18\b \x01(\tR\ascopeId\x121\n" +
 	"\amessage\x18\n" +
 	" \x01(\v2\x15.skid.v1.MessageEventH\x00R\amessage\x125\n" +
 	"\ttool_call\x18\v \x01(\v2\x16.skid.v1.ToolCallEventH\x00R\btoolCall\x12E\n" +
@@ -5643,7 +5861,8 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x05error\x18\x11 \x01(\v2\x13.skid.v1.ErrorEventH\x00R\x05error\x12E\n" +
 	"\x0fnative_id_bound\x18\x12 \x01(\v2\x1b.skid.v1.NativeIdBoundEventH\x00R\rnativeIdBound\x12D\n" +
 	"\x0eworktree_bound\x18\x13 \x01(\v2\x1b.skid.v1.WorktreeBoundEventH\x00R\rworktreeBound\x12D\n" +
-	"\x0eturn_lifecycle\x18\x14 \x01(\v2\x1b.skid.v1.TurnLifecycleEventH\x00R\rturnLifecycleB\t\n" +
+	"\x0eturn_lifecycle\x18\x14 \x01(\v2\x1b.skid.v1.TurnLifecycleEventH\x00R\rturnLifecycle\x12G\n" +
+	"\x0fscope_lifecycle\x18\x15 \x01(\v2\x1c.skid.v1.ScopeLifecycleEventH\x00R\x0escopeLifecycleB\t\n" +
 	"\apayload\"\xa1\x01\n" +
 	"\fMessageEvent\x12(\n" +
 	"\x04role\x18\x01 \x01(\x0e2\x14.skid.v1.MessageRoleR\x04role\x12\x12\n" +
@@ -5672,7 +5891,11 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\x12NativeIdBoundEvent\x12\x1b\n" +
 	"\tnative_id\x18\x01 \x01(\tR\bnativeId\"9\n" +
 	"\x12WorktreeBoundEvent\x12#\n" +
-	"\rworktree_path\x18\x01 \x01(\tR\fworktreePath\".\n" +
+	"\rworktree_path\x18\x01 \x01(\tR\fworktreePath\"o\n" +
+	"\x13ScopeLifecycleEvent\x12\x14\n" +
+	"\x05label\x18\x01 \x01(\tR\x05label\x12\x14\n" +
+	"\x05model\x18\x02 \x01(\tR\x05model\x12,\n" +
+	"\x06status\x18\x03 \x01(\x0e2\x14.skid.v1.ScopeStatusR\x06status\".\n" +
 	"\x12TurnLifecycleEvent\x12\x18\n" +
 	"\astarted\x18\x01 \x01(\bR\astarted\"\xa7\x02\n" +
 	"\fProfileQuota\x12\x1f\n" +
@@ -5742,9 +5965,10 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\vattachments\x18\x03 \x03(\v2\x19.skid.v1.AttachmentUploadR\vattachments\x12\x14\n" +
 	"\x05model\x18\x04 \x01(\tR\x05model\x12\x1b\n" +
 	"\x06effort\x18\x05 \x01(\tH\x00R\x06effort\x88\x01\x01B\t\n" +
-	"\a_effort\".\n" +
+	"\a_effort\"P\n" +
 	"\x13SendMessageResponse\x12\x17\n" +
-	"\aturn_id\x18\x01 \x01(\tR\x06turnId\"\x9d\x01\n" +
+	"\aturn_id\x18\x01 \x01(\tR\x06turnId\x12 \n" +
+	"\vincarnation\x18\x02 \x01(\x03R\vincarnation\"\x9d\x01\n" +
 	"\x18AnswerInteractionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x02 \x01(\tR\tsessionId\x12.\n" +
@@ -5925,13 +6149,18 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"!PERMISSION_OPTION_KIND_ALLOW_ONCE\x10\x01\x12'\n" +
 	"#PERMISSION_OPTION_KIND_ALLOW_ALWAYS\x10\x02\x12&\n" +
 	"\"PERMISSION_OPTION_KIND_REJECT_ONCE\x10\x03\x12(\n" +
-	"$PERMISSION_OPTION_KIND_REJECT_ALWAYS\x10\x04*\xb2\x01\n" +
+	"$PERMISSION_OPTION_KIND_REJECT_ALWAYS\x10\x04*\xb4\x01\n" +
 	"\vMessageRole\x12\x1c\n" +
 	"\x18MESSAGE_ROLE_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11MESSAGE_ROLE_USER\x10\x01\x12\x1a\n" +
 	"\x16MESSAGE_ROLE_ASSISTANT\x10\x02\x12\x18\n" +
-	"\x14MESSAGE_ROLE_THOUGHT\x10\x03\x12\x1d\n" +
-	"\x19MESSAGE_ROLE_CHILD_REPORT\x10\x05\"\x04\b\x04\x10\x04*\x13MESSAGE_ROLE_SYSTEM*\xb1\x01\n" +
+	"\x14MESSAGE_ROLE_THOUGHT\x10\x03\"\x04\b\x04\x10\x04\"\x04\b\x05\x10\x05*\x13MESSAGE_ROLE_SYSTEM*\x19MESSAGE_ROLE_CHILD_REPORT*\x96\x01\n" +
+	"\vScopeStatus\x12\x1c\n" +
+	"\x18SCOPE_STATUS_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14SCOPE_STATUS_RUNNING\x10\x01\x12\x1a\n" +
+	"\x16SCOPE_STATUS_COMPLETED\x10\x02\x12\x17\n" +
+	"\x13SCOPE_STATUS_FAILED\x10\x03\x12\x1a\n" +
+	"\x16SCOPE_STATUS_CANCELLED\x10\x04*\xb1\x01\n" +
 	"\x0eToolCallStatus\x12 \n" +
 	"\x1cTOOL_CALL_STATUS_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cTOOL_CALL_STATUS_IN_PROGRESS\x10\x02\x12\x1e\n" +
@@ -5992,201 +6221,207 @@ func file_skid_v1_skid_proto_rawDescGZIP() []byte {
 	return file_skid_v1_skid_proto_rawDescData
 }
 
-var file_skid_v1_skid_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_skid_v1_skid_proto_msgTypes = make([]protoimpl.MessageInfo, 75)
+var file_skid_v1_skid_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
+var file_skid_v1_skid_proto_msgTypes = make([]protoimpl.MessageInfo, 77)
 var file_skid_v1_skid_proto_goTypes = []any{
 	(Provider)(0),                       // 0: skid.v1.Provider
 	(SessionPhase)(0),                   // 1: skid.v1.SessionPhase
 	(PermissionOptionKind)(0),           // 2: skid.v1.PermissionOptionKind
 	(MessageRole)(0),                    // 3: skid.v1.MessageRole
-	(ToolCallStatus)(0),                 // 4: skid.v1.ToolCallStatus
-	(InteractionDisposition)(0),         // 5: skid.v1.InteractionDisposition
-	(RefusalCode)(0),                    // 6: skid.v1.RefusalCode
-	(*RefusalDetail)(nil),               // 7: skid.v1.RefusalDetail
-	(*AttachmentUpload)(nil),            // 8: skid.v1.AttachmentUpload
-	(*AttachmentMeta)(nil),              // 9: skid.v1.AttachmentMeta
-	(*Session)(nil),                     // 10: skid.v1.Session
-	(*HostInfo)(nil),                    // 11: skid.v1.HostInfo
-	(*ProfileInfo)(nil),                 // 12: skid.v1.ProfileInfo
-	(*ModelInfo)(nil),                   // 13: skid.v1.ModelInfo
-	(*Interaction)(nil),                 // 14: skid.v1.Interaction
-	(*PermissionOption)(nil),            // 15: skid.v1.PermissionOption
-	(*PermissionPrompt)(nil),            // 16: skid.v1.PermissionPrompt
-	(*QuestionItem)(nil),                // 17: skid.v1.QuestionItem
-	(*QuestionOption)(nil),              // 18: skid.v1.QuestionOption
-	(*QuestionPrompt)(nil),              // 19: skid.v1.QuestionPrompt
-	(*PlanExitPrompt)(nil),              // 20: skid.v1.PlanExitPrompt
-	(*QuestionAnswer)(nil),              // 21: skid.v1.QuestionAnswer
-	(*QuestionAnswerMap)(nil),           // 22: skid.v1.QuestionAnswerMap
-	(*InteractionAnswer)(nil),           // 23: skid.v1.InteractionAnswer
-	(*SessionEvent)(nil),                // 24: skid.v1.SessionEvent
-	(*MessageEvent)(nil),                // 25: skid.v1.MessageEvent
-	(*ToolCallEvent)(nil),               // 26: skid.v1.ToolCallEvent
-	(*InteractionResolvedEvent)(nil),    // 27: skid.v1.InteractionResolvedEvent
-	(*TitleUpdatedEvent)(nil),           // 28: skid.v1.TitleUpdatedEvent
-	(*UsageUpdatedEvent)(nil),           // 29: skid.v1.UsageUpdatedEvent
-	(*SessionExitedEvent)(nil),          // 30: skid.v1.SessionExitedEvent
-	(*ErrorEvent)(nil),                  // 31: skid.v1.ErrorEvent
-	(*NativeIdBoundEvent)(nil),          // 32: skid.v1.NativeIdBoundEvent
-	(*WorktreeBoundEvent)(nil),          // 33: skid.v1.WorktreeBoundEvent
-	(*TurnLifecycleEvent)(nil),          // 34: skid.v1.TurnLifecycleEvent
-	(*ProfileQuota)(nil),                // 35: skid.v1.ProfileQuota
-	(*GetSnapshotRequest)(nil),          // 36: skid.v1.GetSnapshotRequest
-	(*GetSnapshotResponse)(nil),         // 37: skid.v1.GetSnapshotResponse
-	(*SubscribeEventsRequest)(nil),      // 38: skid.v1.SubscribeEventsRequest
-	(*ReadCursorUpdate)(nil),            // 39: skid.v1.ReadCursorUpdate
-	(*ResyncRequired)(nil),              // 40: skid.v1.ResyncRequired
-	(*SubscribeEventsResponse)(nil),     // 41: skid.v1.SubscribeEventsResponse
-	(*StartSessionRequest)(nil),         // 42: skid.v1.StartSessionRequest
-	(*StartSessionResponse)(nil),        // 43: skid.v1.StartSessionResponse
-	(*SendMessageRequest)(nil),          // 44: skid.v1.SendMessageRequest
-	(*SendMessageResponse)(nil),         // 45: skid.v1.SendMessageResponse
-	(*AnswerInteractionRequest)(nil),    // 46: skid.v1.AnswerInteractionRequest
-	(*AnswerInteractionResponse)(nil),   // 47: skid.v1.AnswerInteractionResponse
-	(*RenameSessionRequest)(nil),        // 48: skid.v1.RenameSessionRequest
-	(*RenameSessionResponse)(nil),       // 49: skid.v1.RenameSessionResponse
-	(*CancelTurnRequest)(nil),           // 50: skid.v1.CancelTurnRequest
-	(*CancelTurnResponse)(nil),          // 51: skid.v1.CancelTurnResponse
-	(*CloseSessionRequest)(nil),         // 52: skid.v1.CloseSessionRequest
-	(*CloseSessionResponse)(nil),        // 53: skid.v1.CloseSessionResponse
-	(*GetEventsRequest)(nil),            // 54: skid.v1.GetEventsRequest
-	(*GetEventsResponse)(nil),           // 55: skid.v1.GetEventsResponse
-	(*GetDiffRequest)(nil),              // 56: skid.v1.GetDiffRequest
-	(*DiffFile)(nil),                    // 57: skid.v1.DiffFile
-	(*DiffPayload)(nil),                 // 58: skid.v1.DiffPayload
-	(*GetDiffResponse)(nil),             // 59: skid.v1.GetDiffResponse
-	(*GetQuotaRequest)(nil),             // 60: skid.v1.GetQuotaRequest
-	(*GetQuotaResponse)(nil),            // 61: skid.v1.GetQuotaResponse
-	(*MarkReadRequest)(nil),             // 62: skid.v1.MarkReadRequest
-	(*MarkReadResponse)(nil),            // 63: skid.v1.MarkReadResponse
-	(*LiveRun)(nil),                     // 64: skid.v1.LiveRun
-	(*OpenCommandStreamRequest)(nil),    // 65: skid.v1.OpenCommandStreamRequest
-	(*UpdateProfilesRequest)(nil),       // 66: skid.v1.UpdateProfilesRequest
-	(*UpdateProfilesResponse)(nil),      // 67: skid.v1.UpdateProfilesResponse
-	(*OpenCommandStreamResponse)(nil),   // 68: skid.v1.OpenCommandStreamResponse
-	(*WorkerCommand)(nil),               // 69: skid.v1.WorkerCommand
-	(*StartRunCommand)(nil),             // 70: skid.v1.StartRunCommand
-	(*SendInputCommand)(nil),            // 71: skid.v1.SendInputCommand
-	(*CancelTurnCommand)(nil),           // 72: skid.v1.CancelTurnCommand
-	(*AnswerInteractionCommand)(nil),    // 73: skid.v1.AnswerInteractionCommand
-	(*StopSessionCommand)(nil),          // 74: skid.v1.StopSessionCommand
-	(*ReadDiffCommand)(nil),             // 75: skid.v1.ReadDiffCommand
-	(*ReadQuotaCommand)(nil),            // 76: skid.v1.ReadQuotaCommand
-	(*ReportEventsRequest)(nil),         // 77: skid.v1.ReportEventsRequest
-	(*ReportEventsResponse)(nil),        // 78: skid.v1.ReportEventsResponse
-	(*ReportCommandResultRequest)(nil),  // 79: skid.v1.ReportCommandResultRequest
-	(*ReportCommandResultResponse)(nil), // 80: skid.v1.ReportCommandResultResponse
-	nil,                                 // 81: skid.v1.QuestionAnswerMap.AnswersEntry
+	(ScopeStatus)(0),                    // 4: skid.v1.ScopeStatus
+	(ToolCallStatus)(0),                 // 5: skid.v1.ToolCallStatus
+	(InteractionDisposition)(0),         // 6: skid.v1.InteractionDisposition
+	(RefusalCode)(0),                    // 7: skid.v1.RefusalCode
+	(*RefusalDetail)(nil),               // 8: skid.v1.RefusalDetail
+	(*AttachmentUpload)(nil),            // 9: skid.v1.AttachmentUpload
+	(*AttachmentMeta)(nil),              // 10: skid.v1.AttachmentMeta
+	(*Session)(nil),                     // 11: skid.v1.Session
+	(*ActiveScope)(nil),                 // 12: skid.v1.ActiveScope
+	(*HostInfo)(nil),                    // 13: skid.v1.HostInfo
+	(*ProfileInfo)(nil),                 // 14: skid.v1.ProfileInfo
+	(*ModelInfo)(nil),                   // 15: skid.v1.ModelInfo
+	(*Interaction)(nil),                 // 16: skid.v1.Interaction
+	(*PermissionOption)(nil),            // 17: skid.v1.PermissionOption
+	(*PermissionPrompt)(nil),            // 18: skid.v1.PermissionPrompt
+	(*QuestionItem)(nil),                // 19: skid.v1.QuestionItem
+	(*QuestionOption)(nil),              // 20: skid.v1.QuestionOption
+	(*QuestionPrompt)(nil),              // 21: skid.v1.QuestionPrompt
+	(*PlanExitPrompt)(nil),              // 22: skid.v1.PlanExitPrompt
+	(*QuestionAnswer)(nil),              // 23: skid.v1.QuestionAnswer
+	(*QuestionAnswerMap)(nil),           // 24: skid.v1.QuestionAnswerMap
+	(*InteractionAnswer)(nil),           // 25: skid.v1.InteractionAnswer
+	(*SessionEvent)(nil),                // 26: skid.v1.SessionEvent
+	(*MessageEvent)(nil),                // 27: skid.v1.MessageEvent
+	(*ToolCallEvent)(nil),               // 28: skid.v1.ToolCallEvent
+	(*InteractionResolvedEvent)(nil),    // 29: skid.v1.InteractionResolvedEvent
+	(*TitleUpdatedEvent)(nil),           // 30: skid.v1.TitleUpdatedEvent
+	(*UsageUpdatedEvent)(nil),           // 31: skid.v1.UsageUpdatedEvent
+	(*SessionExitedEvent)(nil),          // 32: skid.v1.SessionExitedEvent
+	(*ErrorEvent)(nil),                  // 33: skid.v1.ErrorEvent
+	(*NativeIdBoundEvent)(nil),          // 34: skid.v1.NativeIdBoundEvent
+	(*WorktreeBoundEvent)(nil),          // 35: skid.v1.WorktreeBoundEvent
+	(*ScopeLifecycleEvent)(nil),         // 36: skid.v1.ScopeLifecycleEvent
+	(*TurnLifecycleEvent)(nil),          // 37: skid.v1.TurnLifecycleEvent
+	(*ProfileQuota)(nil),                // 38: skid.v1.ProfileQuota
+	(*GetSnapshotRequest)(nil),          // 39: skid.v1.GetSnapshotRequest
+	(*GetSnapshotResponse)(nil),         // 40: skid.v1.GetSnapshotResponse
+	(*SubscribeEventsRequest)(nil),      // 41: skid.v1.SubscribeEventsRequest
+	(*ReadCursorUpdate)(nil),            // 42: skid.v1.ReadCursorUpdate
+	(*ResyncRequired)(nil),              // 43: skid.v1.ResyncRequired
+	(*SubscribeEventsResponse)(nil),     // 44: skid.v1.SubscribeEventsResponse
+	(*StartSessionRequest)(nil),         // 45: skid.v1.StartSessionRequest
+	(*StartSessionResponse)(nil),        // 46: skid.v1.StartSessionResponse
+	(*SendMessageRequest)(nil),          // 47: skid.v1.SendMessageRequest
+	(*SendMessageResponse)(nil),         // 48: skid.v1.SendMessageResponse
+	(*AnswerInteractionRequest)(nil),    // 49: skid.v1.AnswerInteractionRequest
+	(*AnswerInteractionResponse)(nil),   // 50: skid.v1.AnswerInteractionResponse
+	(*RenameSessionRequest)(nil),        // 51: skid.v1.RenameSessionRequest
+	(*RenameSessionResponse)(nil),       // 52: skid.v1.RenameSessionResponse
+	(*CancelTurnRequest)(nil),           // 53: skid.v1.CancelTurnRequest
+	(*CancelTurnResponse)(nil),          // 54: skid.v1.CancelTurnResponse
+	(*CloseSessionRequest)(nil),         // 55: skid.v1.CloseSessionRequest
+	(*CloseSessionResponse)(nil),        // 56: skid.v1.CloseSessionResponse
+	(*GetEventsRequest)(nil),            // 57: skid.v1.GetEventsRequest
+	(*GetEventsResponse)(nil),           // 58: skid.v1.GetEventsResponse
+	(*GetDiffRequest)(nil),              // 59: skid.v1.GetDiffRequest
+	(*DiffFile)(nil),                    // 60: skid.v1.DiffFile
+	(*DiffPayload)(nil),                 // 61: skid.v1.DiffPayload
+	(*GetDiffResponse)(nil),             // 62: skid.v1.GetDiffResponse
+	(*GetQuotaRequest)(nil),             // 63: skid.v1.GetQuotaRequest
+	(*GetQuotaResponse)(nil),            // 64: skid.v1.GetQuotaResponse
+	(*MarkReadRequest)(nil),             // 65: skid.v1.MarkReadRequest
+	(*MarkReadResponse)(nil),            // 66: skid.v1.MarkReadResponse
+	(*LiveRun)(nil),                     // 67: skid.v1.LiveRun
+	(*OpenCommandStreamRequest)(nil),    // 68: skid.v1.OpenCommandStreamRequest
+	(*UpdateProfilesRequest)(nil),       // 69: skid.v1.UpdateProfilesRequest
+	(*UpdateProfilesResponse)(nil),      // 70: skid.v1.UpdateProfilesResponse
+	(*OpenCommandStreamResponse)(nil),   // 71: skid.v1.OpenCommandStreamResponse
+	(*WorkerCommand)(nil),               // 72: skid.v1.WorkerCommand
+	(*StartRunCommand)(nil),             // 73: skid.v1.StartRunCommand
+	(*SendInputCommand)(nil),            // 74: skid.v1.SendInputCommand
+	(*CancelTurnCommand)(nil),           // 75: skid.v1.CancelTurnCommand
+	(*AnswerInteractionCommand)(nil),    // 76: skid.v1.AnswerInteractionCommand
+	(*StopSessionCommand)(nil),          // 77: skid.v1.StopSessionCommand
+	(*ReadDiffCommand)(nil),             // 78: skid.v1.ReadDiffCommand
+	(*ReadQuotaCommand)(nil),            // 79: skid.v1.ReadQuotaCommand
+	(*ReportEventsRequest)(nil),         // 80: skid.v1.ReportEventsRequest
+	(*ReportEventsResponse)(nil),        // 81: skid.v1.ReportEventsResponse
+	(*ReportCommandResultRequest)(nil),  // 82: skid.v1.ReportCommandResultRequest
+	(*ReportCommandResultResponse)(nil), // 83: skid.v1.ReportCommandResultResponse
+	nil,                                 // 84: skid.v1.QuestionAnswerMap.AnswersEntry
 }
 var file_skid_v1_skid_proto_depIdxs = []int32{
-	6,  // 0: skid.v1.RefusalDetail.code:type_name -> skid.v1.RefusalCode
+	7,  // 0: skid.v1.RefusalDetail.code:type_name -> skid.v1.RefusalCode
 	0,  // 1: skid.v1.Session.provider:type_name -> skid.v1.Provider
 	1,  // 2: skid.v1.Session.phase:type_name -> skid.v1.SessionPhase
-	14, // 3: skid.v1.Session.pending_interactions:type_name -> skid.v1.Interaction
-	12, // 4: skid.v1.HostInfo.profiles:type_name -> skid.v1.ProfileInfo
-	0,  // 5: skid.v1.ProfileInfo.provider:type_name -> skid.v1.Provider
-	13, // 6: skid.v1.ProfileInfo.models:type_name -> skid.v1.ModelInfo
-	16, // 7: skid.v1.Interaction.permission:type_name -> skid.v1.PermissionPrompt
-	19, // 8: skid.v1.Interaction.question:type_name -> skid.v1.QuestionPrompt
-	20, // 9: skid.v1.Interaction.plan_exit:type_name -> skid.v1.PlanExitPrompt
-	2,  // 10: skid.v1.PermissionOption.option_kind:type_name -> skid.v1.PermissionOptionKind
-	15, // 11: skid.v1.PermissionPrompt.options:type_name -> skid.v1.PermissionOption
-	18, // 12: skid.v1.QuestionItem.options:type_name -> skid.v1.QuestionOption
-	17, // 13: skid.v1.QuestionPrompt.items:type_name -> skid.v1.QuestionItem
-	81, // 14: skid.v1.QuestionAnswerMap.answers:type_name -> skid.v1.QuestionAnswerMap.AnswersEntry
-	22, // 15: skid.v1.InteractionAnswer.question_answers:type_name -> skid.v1.QuestionAnswerMap
-	25, // 16: skid.v1.SessionEvent.message:type_name -> skid.v1.MessageEvent
-	26, // 17: skid.v1.SessionEvent.tool_call:type_name -> skid.v1.ToolCallEvent
-	14, // 18: skid.v1.SessionEvent.interaction_opened:type_name -> skid.v1.Interaction
-	27, // 19: skid.v1.SessionEvent.interaction_resolved:type_name -> skid.v1.InteractionResolvedEvent
-	28, // 20: skid.v1.SessionEvent.title_updated:type_name -> skid.v1.TitleUpdatedEvent
-	29, // 21: skid.v1.SessionEvent.usage_updated:type_name -> skid.v1.UsageUpdatedEvent
-	30, // 22: skid.v1.SessionEvent.session_exited:type_name -> skid.v1.SessionExitedEvent
-	31, // 23: skid.v1.SessionEvent.error:type_name -> skid.v1.ErrorEvent
-	32, // 24: skid.v1.SessionEvent.native_id_bound:type_name -> skid.v1.NativeIdBoundEvent
-	33, // 25: skid.v1.SessionEvent.worktree_bound:type_name -> skid.v1.WorktreeBoundEvent
-	34, // 26: skid.v1.SessionEvent.turn_lifecycle:type_name -> skid.v1.TurnLifecycleEvent
-	3,  // 27: skid.v1.MessageEvent.role:type_name -> skid.v1.MessageRole
-	9,  // 28: skid.v1.MessageEvent.attachments:type_name -> skid.v1.AttachmentMeta
-	4,  // 29: skid.v1.ToolCallEvent.status:type_name -> skid.v1.ToolCallStatus
-	5,  // 30: skid.v1.InteractionResolvedEvent.disposition:type_name -> skid.v1.InteractionDisposition
-	6,  // 31: skid.v1.ErrorEvent.code:type_name -> skid.v1.RefusalCode
-	0,  // 32: skid.v1.ProfileQuota.provider:type_name -> skid.v1.Provider
-	11, // 33: skid.v1.GetSnapshotResponse.hosts:type_name -> skid.v1.HostInfo
-	10, // 34: skid.v1.GetSnapshotResponse.sessions:type_name -> skid.v1.Session
-	35, // 35: skid.v1.GetSnapshotResponse.quotas:type_name -> skid.v1.ProfileQuota
-	36, // 36: skid.v1.SubscribeEventsRequest.snapshot:type_name -> skid.v1.GetSnapshotRequest
-	24, // 37: skid.v1.SubscribeEventsResponse.event:type_name -> skid.v1.SessionEvent
-	10, // 38: skid.v1.SubscribeEventsResponse.session_upsert:type_name -> skid.v1.Session
-	11, // 39: skid.v1.SubscribeEventsResponse.host_updated:type_name -> skid.v1.HostInfo
-	35, // 40: skid.v1.SubscribeEventsResponse.quota_updated:type_name -> skid.v1.ProfileQuota
-	39, // 41: skid.v1.SubscribeEventsResponse.read_updated:type_name -> skid.v1.ReadCursorUpdate
-	40, // 42: skid.v1.SubscribeEventsResponse.resync_required:type_name -> skid.v1.ResyncRequired
-	37, // 43: skid.v1.SubscribeEventsResponse.snapshot:type_name -> skid.v1.GetSnapshotResponse
-	8,  // 44: skid.v1.StartSessionRequest.attachments:type_name -> skid.v1.AttachmentUpload
-	10, // 45: skid.v1.StartSessionResponse.session:type_name -> skid.v1.Session
-	8,  // 46: skid.v1.SendMessageRequest.attachments:type_name -> skid.v1.AttachmentUpload
-	23, // 47: skid.v1.AnswerInteractionRequest.answer:type_name -> skid.v1.InteractionAnswer
-	24, // 48: skid.v1.GetEventsResponse.events:type_name -> skid.v1.SessionEvent
-	57, // 49: skid.v1.DiffPayload.files:type_name -> skid.v1.DiffFile
-	58, // 50: skid.v1.GetDiffResponse.diff:type_name -> skid.v1.DiffPayload
-	35, // 51: skid.v1.GetQuotaResponse.quotas:type_name -> skid.v1.ProfileQuota
-	12, // 52: skid.v1.OpenCommandStreamRequest.profiles:type_name -> skid.v1.ProfileInfo
-	64, // 53: skid.v1.OpenCommandStreamRequest.live_runs:type_name -> skid.v1.LiveRun
-	12, // 54: skid.v1.UpdateProfilesRequest.profiles:type_name -> skid.v1.ProfileInfo
-	69, // 55: skid.v1.OpenCommandStreamResponse.command:type_name -> skid.v1.WorkerCommand
-	70, // 56: skid.v1.WorkerCommand.start_run:type_name -> skid.v1.StartRunCommand
-	71, // 57: skid.v1.WorkerCommand.send_input:type_name -> skid.v1.SendInputCommand
-	72, // 58: skid.v1.WorkerCommand.cancel_turn:type_name -> skid.v1.CancelTurnCommand
-	73, // 59: skid.v1.WorkerCommand.answer_interaction:type_name -> skid.v1.AnswerInteractionCommand
-	74, // 60: skid.v1.WorkerCommand.stop_session:type_name -> skid.v1.StopSessionCommand
-	75, // 61: skid.v1.WorkerCommand.read_diff:type_name -> skid.v1.ReadDiffCommand
-	76, // 62: skid.v1.WorkerCommand.read_quota:type_name -> skid.v1.ReadQuotaCommand
-	8,  // 63: skid.v1.StartRunCommand.attachments:type_name -> skid.v1.AttachmentUpload
-	8,  // 64: skid.v1.SendInputCommand.attachments:type_name -> skid.v1.AttachmentUpload
-	23, // 65: skid.v1.AnswerInteractionCommand.answer:type_name -> skid.v1.InteractionAnswer
-	24, // 66: skid.v1.ReportEventsRequest.events:type_name -> skid.v1.SessionEvent
-	6,  // 67: skid.v1.ReportCommandResultRequest.error_code:type_name -> skid.v1.RefusalCode
-	58, // 68: skid.v1.ReportCommandResultRequest.diff:type_name -> skid.v1.DiffPayload
-	35, // 69: skid.v1.ReportCommandResultRequest.quota:type_name -> skid.v1.ProfileQuota
-	21, // 70: skid.v1.QuestionAnswerMap.AnswersEntry.value:type_name -> skid.v1.QuestionAnswer
-	36, // 71: skid.v1.SkidService.GetSnapshot:input_type -> skid.v1.GetSnapshotRequest
-	38, // 72: skid.v1.SkidService.SubscribeEvents:input_type -> skid.v1.SubscribeEventsRequest
-	42, // 73: skid.v1.SkidService.StartSession:input_type -> skid.v1.StartSessionRequest
-	44, // 74: skid.v1.SkidService.SendMessage:input_type -> skid.v1.SendMessageRequest
-	46, // 75: skid.v1.SkidService.AnswerInteraction:input_type -> skid.v1.AnswerInteractionRequest
-	48, // 76: skid.v1.SkidService.RenameSession:input_type -> skid.v1.RenameSessionRequest
-	50, // 77: skid.v1.SkidService.CancelTurn:input_type -> skid.v1.CancelTurnRequest
-	52, // 78: skid.v1.SkidService.CloseSession:input_type -> skid.v1.CloseSessionRequest
-	54, // 79: skid.v1.SkidService.GetEvents:input_type -> skid.v1.GetEventsRequest
-	56, // 80: skid.v1.SkidService.GetDiff:input_type -> skid.v1.GetDiffRequest
-	60, // 81: skid.v1.SkidService.GetQuota:input_type -> skid.v1.GetQuotaRequest
-	62, // 82: skid.v1.SkidService.MarkRead:input_type -> skid.v1.MarkReadRequest
-	65, // 83: skid.v1.WorkerService.OpenCommandStream:input_type -> skid.v1.OpenCommandStreamRequest
-	66, // 84: skid.v1.WorkerService.UpdateProfiles:input_type -> skid.v1.UpdateProfilesRequest
-	77, // 85: skid.v1.WorkerService.ReportEvents:input_type -> skid.v1.ReportEventsRequest
-	79, // 86: skid.v1.WorkerService.ReportCommandResult:input_type -> skid.v1.ReportCommandResultRequest
-	37, // 87: skid.v1.SkidService.GetSnapshot:output_type -> skid.v1.GetSnapshotResponse
-	41, // 88: skid.v1.SkidService.SubscribeEvents:output_type -> skid.v1.SubscribeEventsResponse
-	43, // 89: skid.v1.SkidService.StartSession:output_type -> skid.v1.StartSessionResponse
-	45, // 90: skid.v1.SkidService.SendMessage:output_type -> skid.v1.SendMessageResponse
-	47, // 91: skid.v1.SkidService.AnswerInteraction:output_type -> skid.v1.AnswerInteractionResponse
-	49, // 92: skid.v1.SkidService.RenameSession:output_type -> skid.v1.RenameSessionResponse
-	51, // 93: skid.v1.SkidService.CancelTurn:output_type -> skid.v1.CancelTurnResponse
-	53, // 94: skid.v1.SkidService.CloseSession:output_type -> skid.v1.CloseSessionResponse
-	55, // 95: skid.v1.SkidService.GetEvents:output_type -> skid.v1.GetEventsResponse
-	59, // 96: skid.v1.SkidService.GetDiff:output_type -> skid.v1.GetDiffResponse
-	61, // 97: skid.v1.SkidService.GetQuota:output_type -> skid.v1.GetQuotaResponse
-	63, // 98: skid.v1.SkidService.MarkRead:output_type -> skid.v1.MarkReadResponse
-	68, // 99: skid.v1.WorkerService.OpenCommandStream:output_type -> skid.v1.OpenCommandStreamResponse
-	67, // 100: skid.v1.WorkerService.UpdateProfiles:output_type -> skid.v1.UpdateProfilesResponse
-	78, // 101: skid.v1.WorkerService.ReportEvents:output_type -> skid.v1.ReportEventsResponse
-	80, // 102: skid.v1.WorkerService.ReportCommandResult:output_type -> skid.v1.ReportCommandResultResponse
-	87, // [87:103] is the sub-list for method output_type
-	71, // [71:87] is the sub-list for method input_type
-	71, // [71:71] is the sub-list for extension type_name
-	71, // [71:71] is the sub-list for extension extendee
-	0,  // [0:71] is the sub-list for field type_name
+	16, // 3: skid.v1.Session.pending_interactions:type_name -> skid.v1.Interaction
+	12, // 4: skid.v1.Session.active_scopes:type_name -> skid.v1.ActiveScope
+	14, // 5: skid.v1.HostInfo.profiles:type_name -> skid.v1.ProfileInfo
+	0,  // 6: skid.v1.ProfileInfo.provider:type_name -> skid.v1.Provider
+	15, // 7: skid.v1.ProfileInfo.models:type_name -> skid.v1.ModelInfo
+	18, // 8: skid.v1.Interaction.permission:type_name -> skid.v1.PermissionPrompt
+	21, // 9: skid.v1.Interaction.question:type_name -> skid.v1.QuestionPrompt
+	22, // 10: skid.v1.Interaction.plan_exit:type_name -> skid.v1.PlanExitPrompt
+	2,  // 11: skid.v1.PermissionOption.option_kind:type_name -> skid.v1.PermissionOptionKind
+	17, // 12: skid.v1.PermissionPrompt.options:type_name -> skid.v1.PermissionOption
+	20, // 13: skid.v1.QuestionItem.options:type_name -> skid.v1.QuestionOption
+	19, // 14: skid.v1.QuestionPrompt.items:type_name -> skid.v1.QuestionItem
+	84, // 15: skid.v1.QuestionAnswerMap.answers:type_name -> skid.v1.QuestionAnswerMap.AnswersEntry
+	24, // 16: skid.v1.InteractionAnswer.question_answers:type_name -> skid.v1.QuestionAnswerMap
+	27, // 17: skid.v1.SessionEvent.message:type_name -> skid.v1.MessageEvent
+	28, // 18: skid.v1.SessionEvent.tool_call:type_name -> skid.v1.ToolCallEvent
+	16, // 19: skid.v1.SessionEvent.interaction_opened:type_name -> skid.v1.Interaction
+	29, // 20: skid.v1.SessionEvent.interaction_resolved:type_name -> skid.v1.InteractionResolvedEvent
+	30, // 21: skid.v1.SessionEvent.title_updated:type_name -> skid.v1.TitleUpdatedEvent
+	31, // 22: skid.v1.SessionEvent.usage_updated:type_name -> skid.v1.UsageUpdatedEvent
+	32, // 23: skid.v1.SessionEvent.session_exited:type_name -> skid.v1.SessionExitedEvent
+	33, // 24: skid.v1.SessionEvent.error:type_name -> skid.v1.ErrorEvent
+	34, // 25: skid.v1.SessionEvent.native_id_bound:type_name -> skid.v1.NativeIdBoundEvent
+	35, // 26: skid.v1.SessionEvent.worktree_bound:type_name -> skid.v1.WorktreeBoundEvent
+	37, // 27: skid.v1.SessionEvent.turn_lifecycle:type_name -> skid.v1.TurnLifecycleEvent
+	36, // 28: skid.v1.SessionEvent.scope_lifecycle:type_name -> skid.v1.ScopeLifecycleEvent
+	3,  // 29: skid.v1.MessageEvent.role:type_name -> skid.v1.MessageRole
+	10, // 30: skid.v1.MessageEvent.attachments:type_name -> skid.v1.AttachmentMeta
+	5,  // 31: skid.v1.ToolCallEvent.status:type_name -> skid.v1.ToolCallStatus
+	6,  // 32: skid.v1.InteractionResolvedEvent.disposition:type_name -> skid.v1.InteractionDisposition
+	7,  // 33: skid.v1.ErrorEvent.code:type_name -> skid.v1.RefusalCode
+	4,  // 34: skid.v1.ScopeLifecycleEvent.status:type_name -> skid.v1.ScopeStatus
+	0,  // 35: skid.v1.ProfileQuota.provider:type_name -> skid.v1.Provider
+	13, // 36: skid.v1.GetSnapshotResponse.hosts:type_name -> skid.v1.HostInfo
+	11, // 37: skid.v1.GetSnapshotResponse.sessions:type_name -> skid.v1.Session
+	38, // 38: skid.v1.GetSnapshotResponse.quotas:type_name -> skid.v1.ProfileQuota
+	39, // 39: skid.v1.SubscribeEventsRequest.snapshot:type_name -> skid.v1.GetSnapshotRequest
+	26, // 40: skid.v1.SubscribeEventsResponse.event:type_name -> skid.v1.SessionEvent
+	11, // 41: skid.v1.SubscribeEventsResponse.session_upsert:type_name -> skid.v1.Session
+	13, // 42: skid.v1.SubscribeEventsResponse.host_updated:type_name -> skid.v1.HostInfo
+	38, // 43: skid.v1.SubscribeEventsResponse.quota_updated:type_name -> skid.v1.ProfileQuota
+	42, // 44: skid.v1.SubscribeEventsResponse.read_updated:type_name -> skid.v1.ReadCursorUpdate
+	43, // 45: skid.v1.SubscribeEventsResponse.resync_required:type_name -> skid.v1.ResyncRequired
+	40, // 46: skid.v1.SubscribeEventsResponse.snapshot:type_name -> skid.v1.GetSnapshotResponse
+	9,  // 47: skid.v1.StartSessionRequest.attachments:type_name -> skid.v1.AttachmentUpload
+	11, // 48: skid.v1.StartSessionResponse.session:type_name -> skid.v1.Session
+	9,  // 49: skid.v1.SendMessageRequest.attachments:type_name -> skid.v1.AttachmentUpload
+	25, // 50: skid.v1.AnswerInteractionRequest.answer:type_name -> skid.v1.InteractionAnswer
+	26, // 51: skid.v1.GetEventsResponse.events:type_name -> skid.v1.SessionEvent
+	60, // 52: skid.v1.DiffPayload.files:type_name -> skid.v1.DiffFile
+	61, // 53: skid.v1.GetDiffResponse.diff:type_name -> skid.v1.DiffPayload
+	38, // 54: skid.v1.GetQuotaResponse.quotas:type_name -> skid.v1.ProfileQuota
+	14, // 55: skid.v1.OpenCommandStreamRequest.profiles:type_name -> skid.v1.ProfileInfo
+	67, // 56: skid.v1.OpenCommandStreamRequest.live_runs:type_name -> skid.v1.LiveRun
+	14, // 57: skid.v1.UpdateProfilesRequest.profiles:type_name -> skid.v1.ProfileInfo
+	72, // 58: skid.v1.OpenCommandStreamResponse.command:type_name -> skid.v1.WorkerCommand
+	73, // 59: skid.v1.WorkerCommand.start_run:type_name -> skid.v1.StartRunCommand
+	74, // 60: skid.v1.WorkerCommand.send_input:type_name -> skid.v1.SendInputCommand
+	75, // 61: skid.v1.WorkerCommand.cancel_turn:type_name -> skid.v1.CancelTurnCommand
+	76, // 62: skid.v1.WorkerCommand.answer_interaction:type_name -> skid.v1.AnswerInteractionCommand
+	77, // 63: skid.v1.WorkerCommand.stop_session:type_name -> skid.v1.StopSessionCommand
+	78, // 64: skid.v1.WorkerCommand.read_diff:type_name -> skid.v1.ReadDiffCommand
+	79, // 65: skid.v1.WorkerCommand.read_quota:type_name -> skid.v1.ReadQuotaCommand
+	9,  // 66: skid.v1.StartRunCommand.attachments:type_name -> skid.v1.AttachmentUpload
+	9,  // 67: skid.v1.SendInputCommand.attachments:type_name -> skid.v1.AttachmentUpload
+	25, // 68: skid.v1.AnswerInteractionCommand.answer:type_name -> skid.v1.InteractionAnswer
+	26, // 69: skid.v1.ReportEventsRequest.events:type_name -> skid.v1.SessionEvent
+	7,  // 70: skid.v1.ReportCommandResultRequest.error_code:type_name -> skid.v1.RefusalCode
+	61, // 71: skid.v1.ReportCommandResultRequest.diff:type_name -> skid.v1.DiffPayload
+	38, // 72: skid.v1.ReportCommandResultRequest.quota:type_name -> skid.v1.ProfileQuota
+	23, // 73: skid.v1.QuestionAnswerMap.AnswersEntry.value:type_name -> skid.v1.QuestionAnswer
+	39, // 74: skid.v1.SkidService.GetSnapshot:input_type -> skid.v1.GetSnapshotRequest
+	41, // 75: skid.v1.SkidService.SubscribeEvents:input_type -> skid.v1.SubscribeEventsRequest
+	45, // 76: skid.v1.SkidService.StartSession:input_type -> skid.v1.StartSessionRequest
+	47, // 77: skid.v1.SkidService.SendMessage:input_type -> skid.v1.SendMessageRequest
+	49, // 78: skid.v1.SkidService.AnswerInteraction:input_type -> skid.v1.AnswerInteractionRequest
+	51, // 79: skid.v1.SkidService.RenameSession:input_type -> skid.v1.RenameSessionRequest
+	53, // 80: skid.v1.SkidService.CancelTurn:input_type -> skid.v1.CancelTurnRequest
+	55, // 81: skid.v1.SkidService.CloseSession:input_type -> skid.v1.CloseSessionRequest
+	57, // 82: skid.v1.SkidService.GetEvents:input_type -> skid.v1.GetEventsRequest
+	59, // 83: skid.v1.SkidService.GetDiff:input_type -> skid.v1.GetDiffRequest
+	63, // 84: skid.v1.SkidService.GetQuota:input_type -> skid.v1.GetQuotaRequest
+	65, // 85: skid.v1.SkidService.MarkRead:input_type -> skid.v1.MarkReadRequest
+	68, // 86: skid.v1.WorkerService.OpenCommandStream:input_type -> skid.v1.OpenCommandStreamRequest
+	69, // 87: skid.v1.WorkerService.UpdateProfiles:input_type -> skid.v1.UpdateProfilesRequest
+	80, // 88: skid.v1.WorkerService.ReportEvents:input_type -> skid.v1.ReportEventsRequest
+	82, // 89: skid.v1.WorkerService.ReportCommandResult:input_type -> skid.v1.ReportCommandResultRequest
+	40, // 90: skid.v1.SkidService.GetSnapshot:output_type -> skid.v1.GetSnapshotResponse
+	44, // 91: skid.v1.SkidService.SubscribeEvents:output_type -> skid.v1.SubscribeEventsResponse
+	46, // 92: skid.v1.SkidService.StartSession:output_type -> skid.v1.StartSessionResponse
+	48, // 93: skid.v1.SkidService.SendMessage:output_type -> skid.v1.SendMessageResponse
+	50, // 94: skid.v1.SkidService.AnswerInteraction:output_type -> skid.v1.AnswerInteractionResponse
+	52, // 95: skid.v1.SkidService.RenameSession:output_type -> skid.v1.RenameSessionResponse
+	54, // 96: skid.v1.SkidService.CancelTurn:output_type -> skid.v1.CancelTurnResponse
+	56, // 97: skid.v1.SkidService.CloseSession:output_type -> skid.v1.CloseSessionResponse
+	58, // 98: skid.v1.SkidService.GetEvents:output_type -> skid.v1.GetEventsResponse
+	62, // 99: skid.v1.SkidService.GetDiff:output_type -> skid.v1.GetDiffResponse
+	64, // 100: skid.v1.SkidService.GetQuota:output_type -> skid.v1.GetQuotaResponse
+	66, // 101: skid.v1.SkidService.MarkRead:output_type -> skid.v1.MarkReadResponse
+	71, // 102: skid.v1.WorkerService.OpenCommandStream:output_type -> skid.v1.OpenCommandStreamResponse
+	70, // 103: skid.v1.WorkerService.UpdateProfiles:output_type -> skid.v1.UpdateProfilesResponse
+	81, // 104: skid.v1.WorkerService.ReportEvents:output_type -> skid.v1.ReportEventsResponse
+	83, // 105: skid.v1.WorkerService.ReportCommandResult:output_type -> skid.v1.ReportCommandResultResponse
+	90, // [90:106] is the sub-list for method output_type
+	74, // [74:90] is the sub-list for method input_type
+	74, // [74:74] is the sub-list for extension type_name
+	74, // [74:74] is the sub-list for extension extendee
+	0,  // [0:74] is the sub-list for field type_name
 }
 
 func init() { file_skid_v1_skid_proto_init() }
@@ -6194,18 +6429,18 @@ func file_skid_v1_skid_proto_init() {
 	if File_skid_v1_skid_proto != nil {
 		return
 	}
-	file_skid_v1_skid_proto_msgTypes[7].OneofWrappers = []any{
+	file_skid_v1_skid_proto_msgTypes[8].OneofWrappers = []any{
 		(*Interaction_Permission)(nil),
 		(*Interaction_Question)(nil),
 		(*Interaction_PlanExit)(nil),
 	}
-	file_skid_v1_skid_proto_msgTypes[16].OneofWrappers = []any{
+	file_skid_v1_skid_proto_msgTypes[17].OneofWrappers = []any{
 		(*InteractionAnswer_PermissionOptionId)(nil),
 		(*InteractionAnswer_QuestionAnswers)(nil),
 		(*InteractionAnswer_ApprovePlan)(nil),
 		(*InteractionAnswer_Cancel)(nil),
 	}
-	file_skid_v1_skid_proto_msgTypes[17].OneofWrappers = []any{
+	file_skid_v1_skid_proto_msgTypes[18].OneofWrappers = []any{
 		(*SessionEvent_Message)(nil),
 		(*SessionEvent_ToolCall)(nil),
 		(*SessionEvent_InteractionOpened)(nil),
@@ -6217,9 +6452,10 @@ func file_skid_v1_skid_proto_init() {
 		(*SessionEvent_NativeIdBound)(nil),
 		(*SessionEvent_WorktreeBound)(nil),
 		(*SessionEvent_TurnLifecycle)(nil),
+		(*SessionEvent_ScopeLifecycle)(nil),
 	}
-	file_skid_v1_skid_proto_msgTypes[28].OneofWrappers = []any{}
-	file_skid_v1_skid_proto_msgTypes[34].OneofWrappers = []any{
+	file_skid_v1_skid_proto_msgTypes[30].OneofWrappers = []any{}
+	file_skid_v1_skid_proto_msgTypes[36].OneofWrappers = []any{
 		(*SubscribeEventsResponse_Event)(nil),
 		(*SubscribeEventsResponse_SessionUpsert)(nil),
 		(*SubscribeEventsResponse_HostUpdated)(nil),
@@ -6228,8 +6464,8 @@ func file_skid_v1_skid_proto_init() {
 		(*SubscribeEventsResponse_ResyncRequired)(nil),
 		(*SubscribeEventsResponse_Snapshot)(nil),
 	}
-	file_skid_v1_skid_proto_msgTypes[37].OneofWrappers = []any{}
-	file_skid_v1_skid_proto_msgTypes[62].OneofWrappers = []any{
+	file_skid_v1_skid_proto_msgTypes[39].OneofWrappers = []any{}
+	file_skid_v1_skid_proto_msgTypes[64].OneofWrappers = []any{
 		(*WorkerCommand_StartRun)(nil),
 		(*WorkerCommand_SendInput)(nil),
 		(*WorkerCommand_CancelTurn)(nil),
@@ -6238,8 +6474,8 @@ func file_skid_v1_skid_proto_init() {
 		(*WorkerCommand_ReadDiff)(nil),
 		(*WorkerCommand_ReadQuota)(nil),
 	}
-	file_skid_v1_skid_proto_msgTypes[64].OneofWrappers = []any{}
-	file_skid_v1_skid_proto_msgTypes[72].OneofWrappers = []any{
+	file_skid_v1_skid_proto_msgTypes[66].OneofWrappers = []any{}
+	file_skid_v1_skid_proto_msgTypes[74].OneofWrappers = []any{
 		(*ReportCommandResultRequest_TurnId)(nil),
 		(*ReportCommandResultRequest_Diff)(nil),
 		(*ReportCommandResultRequest_Quota)(nil),
@@ -6249,8 +6485,8 @@ func file_skid_v1_skid_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_skid_v1_skid_proto_rawDesc), len(file_skid_v1_skid_proto_rawDesc)),
-			NumEnums:      7,
-			NumMessages:   75,
+			NumEnums:      8,
+			NumMessages:   77,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

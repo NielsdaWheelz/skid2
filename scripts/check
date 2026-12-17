@@ -60,7 +60,9 @@ reject 'unknown parent' 'FOREIGN KEY' "UPDATE sessions SET parent_id='missing' W
 reject 'self parent' CHECK "UPDATE sessions SET parent_id=id WHERE id='a'"
 reject 'duplicate worker_seq' UNIQUE "INSERT INTO events(session_id,worker_seq,kind,event_json,ts_ms) VALUES ('a',1,'message','{}',2)"
 reject 'invalid interaction json' CHECK "UPDATE pending_interactions SET payload_json='oops'"
-reject 'empty pending_report' CHECK "INSERT INTO pending_reports(to_session_id,body_text) VALUES ('a','')"
+reject 'empty scope id' CHECK "INSERT INTO active_scopes VALUES ('a','',1)"
+reject 'unknown scope session' 'FOREIGN KEY' "INSERT INTO active_scopes VALUES ('missing','s',1)"
+reject 'unknown scope opening' 'FOREIGN KEY' "INSERT INTO active_scopes VALUES ('a','s',2)"
 
 python3 - <<'PY'
 from pathlib import Path

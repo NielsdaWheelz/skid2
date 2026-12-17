@@ -270,7 +270,7 @@ func TestHubWorkerOverHTTP(t *testing.T) {
 			t.Fatal(s, err)
 		}
 		msg, err := call(h.SendMessage, ctx, &pb.SendMessageRequest{SessionId: id, Text: text})
-		if err != nil || msg.GetTurnId() != "turn" {
+		if err != nil || msg.GetTurnId() != "turn" || msg.Incarnation != s.Incarnation {
 			t.Fatal(msg, err)
 		}
 		eventually(t, func() bool {
@@ -333,11 +333,11 @@ func (p testPeer) event(e *pb.SessionEvent) {
 	}
 }
 
-func (p testPeer) start(ctx context.Context, key string) (string, context.Context) {
+func (p testPeer) start(parent, key string) string {
 	p.t.Helper()
 	done := make(chan error, 1)
 	go func() {
-		_, e := call(p.StartSession, ctx, &pb.StartSessionRequest{HostId: p.id, ProfileKey: "test", Cwd: "/", ManualTitle: key})
+		_, e := call(p.StartSession, p.t.Context(), &pb.StartSessionRequest{ParentId: parent, HostId: p.id, ProfileKey: "test", Cwd: "/", ManualTitle: key})
 		done <- e
 	}()
 	cmd := next(p.t, p.commands)
@@ -346,7 +346,7 @@ func (p testPeer) start(ctx context.Context, key string) (string, context.Contex
 		p.t.Fatal(cmd)
 	}
 	p.ack(cmd, done)
-	return id, WithSessionID(ctx, id)
+	return id
 }
 
 func (p testPeer) ack(cmd *pb.WorkerCommand, done <-chan error) {
@@ -360,7 +360,7 @@ func (p testPeer) ack(cmd *pb.WorkerCommand, done <-chan error) {
 func TestSubscriberOverflow(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "stream")
+	id := p.start("", "stream")
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var latest int64
@@ -412,7 +412,7 @@ func TestSnapshotFirstSubscription(t *testing.T) {
 	}
 
 	peer, _ := registerHost(t, h, "host", "1")
-	id, _ := peer.start(ctx, "before")
+	id := peer.start("", "before")
 	rename := func(title string) {
 		t.Helper()
 		if _, err := call(h.RenameSession, ctx, &pb.RenameSessionRequest{SessionId: id, ManualTitle: title}); err != nil {
@@ -442,7 +442,7 @@ func TestSnapshotFirstSubscription(t *testing.T) {
 func TestReplayToLiveWatermark(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "replay")
+	id := p.start("", "replay")
 	message := func(n int64, partial bool) *pb.SessionEvent {
 		return &pb.SessionEvent{SessionId: id, WorkerSeq: n, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: fmt.Sprint(n), Partial: partial, Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT}}}
 	}
@@ -485,8 +485,8 @@ func TestReplayToLiveWatermark(t *testing.T) {
 func TestWriterCollisionRollsBackEvent(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	owner, _ := p.start(ctx, "owner")
-	contender, _ := p.start(ctx, "contender")
+	owner := p.start("", "owner")
+	contender := p.start("", "contender")
 	bind := func(id string) *pb.SessionEvent {
 		return &pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "shared"}}}
 	}
@@ -512,7 +512,7 @@ func TestPartialWhileWriterBusy(t *testing.T) {
 	path, ctx := filepath.Join(t.TempDir(), "hub.sqlite"), t.Context()
 	h := testHubAt(t, path)
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "run")
+	id := p.start("", "run")
 	sub := make(chan *update, 2)
 	h.mu.Lock()
 	h.subs[sub] = &pb.SubscribeEventsRequest{SessionId: id}
@@ -692,67 +692,198 @@ func TestStartFailureAndTimeout(t *testing.T) {
 	}
 }
 
-func TestStartParentAndTreeLimits(t *testing.T) {
-	h := newTestHub(t)
+func TestAncestorClosureAndOrderedUpsert(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	root, rootCtx := p.start(t.Context(), "root")
-	dormant, _ := p.start(rootCtx, "dormant")
-	p.dormant(dormant)
-	if report := next(t, p.commands).GetSendInput(); report.GetSessionId() != root {
-		t.Fatal(report)
-	}
-	parent := rootCtx
-	var last string
-	for depth := 1; depth <= 4; depth++ {
-		last, parent = p.start(parent, fmt.Sprint(depth))
-	}
-	if p.session(last).ParentId == "" {
-		t.Fatal("missing parent")
-	}
-	_, err := call(h.StartSession, parent, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/"})
-	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED)
-	// Explicit parent wins over the header, and shares the same ancestor-wide limit.
-	done := make(chan error, 1)
-	go func() {
-		s, e := call(h.StartSession, parent, &pb.StartSessionRequest{ParentId: root, HostId: "a", ProfileKey: "test", Cwd: "/"})
-		if e == nil && s.GetSession().GetParentId() != root {
-			e = errors.New("explicit parent lost")
-		}
-		done <- e
-	}()
-	cmd := next(t, p.commands)
-	p.ack(cmd, done)
-	for i := 5; i < 16; i++ {
-		p.start(rootCtx, "sibling")
-	}
-	_, err = call(h.StartSession, t.Context(), &pb.StartSessionRequest{ParentId: root, HostId: "a", ProfileKey: "test", Cwd: "/"})
-	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED)
-	wake := &pb.SendMessageRequest{SessionId: dormant, Text: "wake"}
-	_, err = call(h.SendMessage, t.Context(), wake)
-	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED)
-	if _, err := call(h.CloseSession, t.Context(), &pb.CloseSessionRequest{SessionId: root, IncludeChildren: true}); err != nil {
+	// Oldest id wins any tie for the most recently ended row.
+	decoy := p.start("", "decoy")
+	root := p.start("", "root")
+	middle := p.start(root, "middle")
+	sub := make(chan *update, 32)
+	if _, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{}, sub); err != nil {
 		t.Fatal(err)
 	}
-	_, err = call(h.SendMessage, t.Context(), wake)
-	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
-	for range 17 {
-		p.result(&pb.ReportCommandResultRequest{CommandId: next(t, p.commands).CommandId})
+	upserts := func() []string {
+		var ids []string
+		for len(sub) > 0 {
+			if s := (<-sub).GetSessionUpsert(); s != nil {
+				ids = append(ids, s.SessionId)
+			}
+		}
+		return ids
 	}
-	p.ack(p.send(wake))
-	if p.session(dormant).ParentId != root {
-		t.Fatal("wake lost dormant parent")
+	child := p.start(middle, "child")
+	if got := upserts(); !slices.Equal(got, []string{child, child}) {
+		t.Fatal("birth upserts", got)
+	}
+	p.dormant(middle)
+	p.dormant(root)
+	p.dormant(decoy)
+	family := []string{root, middle, child}
+	snapshot := func(ended bool, want ...string) {
+		t.Helper()
+		snap, err := call(h.GetSnapshot, ctx, &pb.GetSnapshotRequest{IncludeEnded: ended, EndedLimit: 1})
+		var ids []string
+		for _, s := range snap.GetSessions() {
+			ids = append(ids, s.SessionId)
+		}
+		if err != nil || !slices.Equal(ids, want) {
+			t.Fatalf("snapshot %v, want %v: %v", ids, want, err)
+		}
+	}
+	snapshot(true, decoy, root, middle, child)
+	snapshot(false, family...)
+	p.dormant(child)
+	snapshot(false)
+	_, err := call(h.StartSession, ctx, &pb.StartSessionRequest{ParentId: middle, HostId: "a", ProfileKey: "test", Cwd: "/"})
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
+	upserts()
+	p.ack(p.send(&pb.SendMessageRequest{SessionId: child, Text: "wake"}))
+	// The first three frames publish the wake. Activation updates just the child.
+	if got := upserts(); !slices.Equal(got, []string{root, middle, child, child}) {
+		t.Fatal("wake and activation upserts", got)
+	}
+	snapshot(true, decoy, root, middle, child)
+}
+
+func TestUnlimitedTreeAndClosingAncestor(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, _ := registerHost(t, h, "a", "1")
+	root := p.start("", "root")
+	parent := root
+	for range 5 {
+		parent = p.start(parent, "level")
+	}
+	leaf := p.start(parent, "leaf")
+	p.dormant(leaf)
+	p.dormant(parent)
+	for range 17 {
+		p.start(root, "sibling")
+	}
+	out, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: root, IncludeChildren: true})
+	if err != nil || len(out.ClosingSessionIds) != 22 {
+		t.Fatal(out, err)
+	}
+	_, err = call(h.SendMessage, ctx, &pb.SendMessageRequest{SessionId: leaf, Text: "wake"})
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
+}
+
+func TestActiveScopesAndChildAttention(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, _ := registerHost(t, h, "a", "1")
+	root := p.start("", "root")
+	child := p.start(root, "child")
+	sub := make(chan *update, 32)
+	if _, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{}, sub); err != nil {
+		t.Fatal(err)
+	}
+	scope := func(seq int64, status pb.ScopeStatus, label string) {
+		t.Helper()
+		life := &pb.ScopeLifecycleEvent{Label: label, Model: "model", Status: status}
+		p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: seq, ScopeId: "s", Payload: &pb.SessionEvent_ScopeLifecycle{ScopeLifecycle: life}})
+		if len(sub) != 2 || (<-sub).GetEvent().GetScopeLifecycle() != life {
+			t.Fatal("expected lifecycle and upsert")
+		}
+		s := (<-sub).GetSessionUpsert()
+		if !proto.Equal(s, p.session(child)) || s.Unread {
+			t.Fatal(s)
+		}
+		if status == pb.ScopeStatus_SCOPE_STATUS_RUNNING {
+			want := &pb.ActiveScope{ScopeId: "s", Label: label, Model: "model"}
+			if len(s.ActiveScopes) != 1 || !proto.Equal(s.ActiveScopes[0], want) {
+				t.Fatal(s)
+			}
+		} else if len(s.ActiveScopes) != 0 {
+			t.Fatal("terminal scope survived", s)
+		}
+	}
+	scope(1, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "first")
+	scope(2, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "renamed")
+	reply := &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT}}
+	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 3, ScopeId: "s", Payload: reply})
+	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 4, ScopeId: "s", Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
+	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 5, Payload: reply})
+	if len(sub) != 3 || (<-sub).GetEvent().GetScopeId() != "s" || (<-sub).GetEvent().GetToolCall() == nil || (<-sub).GetEvent().GetMessage() == nil || p.session(child).Unread {
+		t.Fatal("history dirtied child")
+	}
+	scope(6, pb.ScopeStatus_SCOPE_STATUS_COMPLETED, "")
+	scope(7, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "again")
+	scope(8, pb.ScopeStatus_SCOPE_STATUS_FAILED, "")
+	scope(9, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "again")
+	scope(10, pb.ScopeStatus_SCOPE_STATUS_CANCELLED, "")
+	scope(11, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "open")
+	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: child}); err != nil {
+		t.Fatal(err)
+	}
+	if next(t, p.commands).GetStopSession().GetSessionId() != child {
+		t.Fatal("missing child stop")
+	}
+	exit := exitEvent(child, false, "signal SIGTERM")
+	exit.WorkerSeq = 12
+	p.event(exit)
+	if s := p.session(child); s.Unread || s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || len(s.ActiveScopes) != 0 {
+		t.Fatal(s)
+	}
+	rows, err := call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: child, AfterSeq: exit.Seq - 1})
+	if err != nil || len(rows.Events) != 1 || !rows.Events[0].GetSessionExited().GetOk() || rows.Events[0].GetSessionExited().Reason != "signal SIGTERM" {
+		t.Fatal(rows, err)
+	}
+	other := p.start(root, "failed")
+	i := &pb.Interaction{SessionId: other, ProviderRequestId: "q", Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
+	failed := exitEvent(other, false, "crash")
+	failed.WorkerSeq = 3
+	for _, e := range []*pb.SessionEvent{
+		{SessionId: other, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}},
+		{SessionId: other, WorkerSeq: 2, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "oops"}}},
+		failed,
+	} {
+		p.event(e)
+		if !p.session(other).Unread {
+			t.Fatal("missing attention", e)
+		}
+		if _, err := call(h.MarkRead, ctx, &pb.MarkReadRequest{SessionId: other, ThroughSeq: e.Seq}); err != nil || p.session(other).Unread {
+			t.Fatal("cursor did not clear attention", err)
+		}
+	}
+	rows, err = call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: root})
+	if err != nil || len(rows.Events) != 0 || p.session(root).Unread {
+		t.Fatal("child exit changed parent", rows, err)
+	}
+	for len(sub) > 0 {
+		if s := (<-sub).GetSessionUpsert(); s.GetSessionId() == root {
+			t.Fatal("child exit dirtied root", s)
+		}
+	}
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 1, ScopeId: "s", Payload: reply})
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 2, ScopeId: "s", Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 3, ScopeId: "s", Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{}}})
+	if len(sub) != 3 || (<-sub).GetEvent().GetMessage() == nil || (<-sub).GetEvent().GetToolCall() == nil || (<-sub).GetEvent().GetError() == nil || p.session(root).Unread {
+		t.Fatal("scoped history dirtied root")
+	}
+	blocking := &pb.Interaction{SessionId: root, ProviderRequestId: "q", IsBlocking: true, Kind: i.Kind}
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 4, ScopeId: "s", Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: blocking}})
+	if len(sub) != 2 || (<-sub).GetEvent().GetInteractionOpened() == nil {
+		t.Fatal("expected scoped interaction and upsert")
+	}
+	if s := (<-sub).GetSessionUpsert(); s.GetSessionId() != root || s.Phase != pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION || s.Unread || !proto.Equal(pending(s, "q"), blocking) {
+		t.Fatal("missing blocking interaction", s)
+	}
+	resolved := &pb.InteractionResolvedEvent{ProviderRequestId: "q", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED}
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 5, ScopeId: "s", Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: resolved}})
+	if len(sub) != 2 || (<-sub).GetEvent().GetInteractionResolved() == nil {
+		t.Fatal("expected scoped resolution and upsert")
+	}
+	if s := (<-sub).GetSessionUpsert(); s.GetSessionId() != root || s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || s.Unread || len(s.PendingInteractions) != 0 {
+		t.Fatal("scoped interaction survived resolution", s)
 	}
 }
-func TestAnswerAndDeferredReport(t *testing.T) {
+
+func TestConcurrentAnswer(t *testing.T) {
 	h := newTestHub(t)
 	p, _ := registerHost(t, h, "a", "1")
-	root, rootCtx := p.start(t.Context(), "root")
-	child, _ := p.start(rootCtx, "child")
+	root := p.start("", "root")
 	i := &pb.Interaction{SessionId: root, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_Permission{Permission: &pb.PermissionPrompt{Options: []*pb.PermissionOption{{OptionId: "remember", OptionKind: pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS}}}}}
 	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
-	e := exitEvent(child, true, "exit 0")
-	e.WorkerSeq = 1
-	p.event(e)
 	done := make(chan error, 2)
 	q := &pb.AnswerInteractionRequest{SessionId: root, ProviderRequestId: "q", Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_PermissionOptionId{PermissionOptionId: "remember"}}}
 	for range 2 {
@@ -764,10 +895,6 @@ func TestAnswerAndDeferredReport(t *testing.T) {
 	}
 	codeIs(t, <-done, pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING)
 	p.ack(cmd, done)
-	report := next(t, p.commands).GetSendInput()
-	if report.GetSessionId() != root || !strings.Contains(report.Text, child) {
-		t.Fatal(report)
-	}
 	rows, e2 := call(h.GetEvents, t.Context(), &pb.GetEventsRequest{SessionId: root})
 	if e2 != nil || !slices.ContainsFunc(rows.Events, func(e *pb.SessionEvent) bool {
 		return e.GetInteractionResolved().GetDisposition() == pb.InteractionDisposition_INTERACTION_DISPOSITION_ACCEPTED
@@ -777,22 +904,14 @@ func TestAnswerAndDeferredReport(t *testing.T) {
 	_, err := call(h.AnswerInteraction, t.Context(), q)
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING)
 }
-func TestReconnectStopsBeforeDrain(t *testing.T) {
+func TestReconnectStopsOrphan(t *testing.T) {
 	h := newTestHub(t)
 	a, drop := registerHost(t, h, "a", "1")
-	id, parentCtx := a.start(t.Context(), "parent")
-	missing, _ := a.start(t.Context(), "missing")
-	b, _ := registerHost(t, h, "b", "1")
-	child, _ := b.start(parentCtx, "child")
+	id := a.start("", "parent")
+	missing := a.start("", "missing")
 	drop()
-	e := exitEvent(child, true, "exit 0")
-	e.WorkerSeq = 1
-	b.event(e)
 	a, _ = registerHost(t, h, "a", "2", id, "orphan")
 	if cmd := next(t, a.commands); cmd.GetStopSession().GetSessionId() != "orphan" {
-		t.Fatal(cmd)
-	}
-	if cmd := next(t, a.commands); !strings.Contains(cmd.GetSendInput().GetText(), child) {
 		t.Fatal(cmd)
 	}
 	s, err := h.st.Read(t.Context()).GetSession(missing)
@@ -844,7 +963,7 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 		if err != nil || len(snap.Quotas) != 2 || snap.Quotas[0].ProfileKey != "other" || snap.Quotas[1].ProfileKey != "test" {
 			t.Fatal(snap, err)
 		}
-		id, _ := p.start(ctx, "s")
+		id := p.start("", "s")
 		for seq := range int64(2) {
 			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: seq + 1, TurnId: "turn", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{}}})
 		}
@@ -1025,8 +1144,8 @@ func TestQuotaDisconnectAndRemoval(t *testing.T) {
 func TestClosePreservesObservedExit(t *testing.T) {
 	h := newTestHub(t)
 	p, drop := registerHost(t, h, "a", "1")
-	parent, parentCtx := p.start(t.Context(), "parent")
-	child, _ := p.start(parentCtx, "child")
+	parent := p.start("", "parent")
+	child := p.start(parent, "child")
 	if _, err := call(h.CloseSession, t.Context(), &pb.CloseSessionRequest{SessionId: parent}); err == nil {
 		t.Fatal("closed a parent with a live child")
 	}
@@ -1058,13 +1177,9 @@ func TestClosePreservesObservedExit(t *testing.T) {
 func TestLostAnswerReceiptReconcilesOnRetry(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	id, parent := p.start(ctx, "parent")
-	child, _ := p.start(parent, "child")
+	id := p.start("", "parent")
 	i := &pb.Interaction{SessionId: id, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
-	e := exitEvent(child, true, "exit 0")
-	e.WorkerSeq = 1
-	p.event(e)
 	q := &pb.AnswerInteractionRequest{SessionId: id, ProviderRequestId: "q", Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: true}}}
 	lost, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1086,15 +1201,12 @@ func TestLostAnswerReceiptReconcilesOnRetry(t *testing.T) {
 	if err != nil || len(s.PendingInteractions) != 0 || s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
 		t.Fatal(s, err)
 	}
-	if report := next(t, p.commands).GetSendInput(); report.GetSessionId() != id || !strings.Contains(report.Text, child) {
-		t.Fatal(report)
-	}
 }
 
 func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	active, _ := p.start(ctx, "active")
+	active := p.start("", "active")
 	turn := &pb.SessionEvent{SessionId: active, WorkerSeq: 1, TurnId: "live", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}}
 	p.event(turn)
 	done := make(chan error, 1)
@@ -1103,15 +1215,6 @@ func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 		done <- err
 	}()
 	id := next(t, p.commands).GetStartRun().GetSessionId()
-	err := h.write(ctx, func(c *change) error {
-		if err := c.EnqueueReport(id, "interrupted"); err != nil {
-			return err
-		}
-		return c.EnqueueReport(active, "child finished")
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	sub := make(chan *update, 8)
 	h.mu.Lock()
 	delete(h.owners, active)
@@ -1126,9 +1229,6 @@ func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 	if err != nil || s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason != "worker disconnected" {
 		t.Fatal(s, err)
 	}
-	if cmd := next(t, p.commands).GetSendInput(); cmd.GetSessionId() != active || cmd.Text != "child finished" {
-		t.Fatal(cmd)
-	}
 	if s := p.session(active); s.Phase != pb.SessionPhase_SESSION_PHASE_WORKING || s.ActiveTurnId != turn.TurnId || s.ActiveTurnStartedAtUnixMs != turn.TsUnixMs {
 		t.Fatal(s)
 	}
@@ -1137,47 +1237,41 @@ func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 	if len(sub) != 2 || (<-sub).GetHostUpdated() == nil || (<-sub).GetEvent() != delta {
 		t.Fatal("expected only host update and partial for the surviving session")
 	}
-	// The interrupted start must not have drained its report.
-	p.start(ctx, "next")
 }
 
 func TestReconnectRollbackKeepsPreviousStream(t *testing.T) {
 	path, ctx := filepath.Join(t.TempDir(), "hub.sqlite"), t.Context()
 	h := testHubAt(t, path)
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "parent")
-	if err := h.write(ctx, func(c *change) error { return c.EnqueueReport(id, "pending") }); err != nil {
-		t.Fatal(err)
-	}
+	id := p.start("", "parent")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	if _, err = db.Exec("CREATE TRIGGER block_drain BEFORE DELETE ON pending_reports BEGIN SELECT raise(ABORT,'rollback'); END"); err != nil {
+	if _, err = db.Exec("CREATE TRIGGER block_exit BEFORE INSERT ON events BEGIN SELECT raise(ABORT,'rollback'); END"); err != nil {
 		t.Fatal(err)
 	}
-	err = h.openCommandStream(ctx, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", LiveRuns: []*pb.LiveRun{{SessionId: id}, {SessionId: "orphan"}}}, func(*pb.OpenCommandStreamResponse) error { t.Fatal("rolled-back stream opened"); return nil })
+	err = h.openCommandStream(ctx, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", LiveRuns: []*pb.LiveRun{{SessionId: "orphan"}}}, func(*pb.OpenCommandStreamResponse) error { t.Fatal("rolled-back stream opened"); return nil })
 	if err == nil {
 		t.Fatal("registration committed")
 	}
-	var count int
-	if err := db.QueryRow("SELECT count(*) FROM pending_reports WHERE to_session_id=?", id).Scan(&count); err != nil || count != 1 {
-		t.Fatal(count, err)
+	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal(s)
 	}
-	p.start(ctx, "same stream")
+	p.start("", "same stream")
 }
 
 func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 	path, ctx := filepath.Join(t.TempDir(), "batch.db"), t.Context()
 	h := testHubAt(t, path)
 	p, _ := registerHost(t, h, "a", "1")
-	id, parent := p.start(ctx, "run")
-	other, _ := p.start(parent, "owner")
+	id := p.start("", "run")
+	other := p.start(id, "owner")
 	bind := &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "taken"}}
 	p.event(&pb.SessionEvent{SessionId: other, WorkerSeq: 1, Payload: bind})
 	sub := make(chan *update, 32)
-	if _, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{SessionId: id}, sub); err != nil {
+	if _, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{}, sub); err != nil {
 		t.Fatal(err)
 	}
 	db, err := sql.Open("sqlite", path)
@@ -1243,8 +1337,8 @@ func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 	if !p.session(id).Unread || p.latestSeq() != 5 {
 		t.Fatal("lost attention or committed rejected event")
 	}
-	// The exit and parent report are already queued when the last write fails.
-	if _, err := db.Exec(`CREATE TRIGGER reject_report BEFORE INSERT ON pending_reports
+	// The exit is already queued when the last write fails.
+	if _, err := db.Exec(`CREATE TRIGGER reject_exit BEFORE UPDATE OF lifecycle ON sessions
 		BEGIN SELECT raise(ABORT,'rejected'); END`); err != nil {
 		t.Fatal(err)
 	}

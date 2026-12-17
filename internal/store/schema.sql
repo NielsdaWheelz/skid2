@@ -45,12 +45,13 @@ CREATE TABLE IF NOT EXISTS events (
     kind            TEXT NOT NULL CHECK(kind IN (
                         'message', 'tool_call', 'interaction_opened', 'interaction_resolved',
                         'title_updated', 'usage_updated', 'session_exited', 'error', 'native_id_bound',
-                        'worktree_bound', 'turn_lifecycle'
+                        'worktree_bound', 'turn_lifecycle', 'scope_lifecycle'
                     )),
     event_json      TEXT NOT NULL CHECK(json_valid(event_json)),
     ts_ms           INTEGER NOT NULL
 ) STRICT;
 
+-- migrate: restore events
 CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_exit ON events(session_id, seq) WHERE kind = 'session_exited';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_events_worker_seq
@@ -76,16 +77,37 @@ BEGIN
     SELECT CASE WHEN changes() = 0 THEN raise(ABORT, 'native id already bound') END;
 END;
 
--- Both worker events and hub reports/exits advance attention.
 CREATE TRIGGER IF NOT EXISTS apply_session_metrics AFTER INSERT ON events
-WHEN NEW.kind IN ('interaction_opened','error','session_exited','usage_updated')
-  OR (NEW.kind='message' AND NEW.event_json->>'$.message.role' IN ('MESSAGE_ROLE_ASSISTANT','MESSAGE_ROLE_CHILD_REPORT'))
+WHEN NEW.kind IN ('usage_updated','session_exited')
+  OR ((NEW.kind IN ('interaction_opened','error')
+       OR (NEW.kind='message' AND NEW.event_json->>'$.message.role' = 'MESSAGE_ROLE_ASSISTANT'))
+      AND coalesce(NEW.event_json->>'$.scopeId','') = '')
 BEGIN
     UPDATE sessions SET
         attention_seq = iif(NEW.kind != 'usage_updated', NEW.seq, attention_seq),
         context_used = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextUsed' AS INTEGER),0)), context_used),
         context_size = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextSize' AS INTEGER),0)), context_size)
-    WHERE id = NEW.session_id;
+    WHERE id = NEW.session_id
+      AND (NEW.kind != 'message' OR parent_id IS NULL)
+      AND (NEW.kind != 'session_exited' OR parent_id IS NULL OR NOT coalesce(NEW.event_json->>'$.sessionExited.ok',0));
+END;
+
+CREATE TABLE IF NOT EXISTS active_scopes (
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    scope_id    TEXT NOT NULL CHECK(scope_id != ''),
+    opening_seq INTEGER NOT NULL REFERENCES events(seq) ON DELETE CASCADE,
+    PRIMARY KEY (session_id, scope_id)
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS apply_scope AFTER INSERT ON events
+WHEN NEW.kind = 'scope_lifecycle'
+BEGIN
+    INSERT INTO active_scopes(session_id,scope_id,opening_seq)
+    SELECT NEW.session_id, NEW.event_json->>'$.scopeId', NEW.seq
+    WHERE NEW.event_json->>'$.scopeLifecycle.status' = 'SCOPE_STATUS_RUNNING'
+    ON CONFLICT(session_id,scope_id) DO UPDATE SET opening_seq=excluded.opening_seq;
+    DELETE FROM active_scopes WHERE session_id=NEW.session_id AND scope_id=NEW.event_json->>'$.scopeId'
+        AND NEW.event_json->>'$.scopeLifecycle.status' IN ('SCOPE_STATUS_COMPLETED','SCOPE_STATUS_FAILED','SCOPE_STATUS_CANCELLED');
 END;
 
 CREATE TABLE IF NOT EXISTS pending_interactions (
@@ -108,18 +130,11 @@ BEGIN
     UPDATE sessions SET updated_at_ms=CAST(round(unixepoch('subsec')*1000) AS INTEGER) WHERE id=NEW.session_id;
 END;
 
-CREATE TABLE IF NOT EXISTS pending_reports (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    to_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-    body_text     TEXT NOT NULL CHECK(body_text != '')
-) STRICT;
-CREATE INDEX IF NOT EXISTS idx_pending_reports_target ON pending_reports(to_session_id, id);
-
 CREATE TRIGGER IF NOT EXISTS clear_finished_requests AFTER UPDATE OF lifecycle ON sessions
 WHEN NEW.lifecycle IN ('ended', 'failed')
 BEGIN
     DELETE FROM pending_interactions WHERE session_id = NEW.id;
-    DELETE FROM pending_reports WHERE to_session_id = NEW.id;
+    DELETE FROM active_scopes WHERE session_id = NEW.id;
 END;
 
 -- The lifecycle fence, current turn and blocking requests determine the public phase.
@@ -134,6 +149,11 @@ SELECT id, host_id, lifecycle, created_at_ms, json_object(
     'incarnation',coalesce((SELECT max(seq) FROM events WHERE session_id=state.id AND kind='session_exited'),0),
     'readSeq',read_seq,'unread',json(iif(unread,'true','false')),'endReason',end_reason,
     'createdAtUnixMs',created_at_ms,'updatedAtUnixMs',updated_at_ms,
+    'activeScopes',json((SELECT json_group_array(json_object('scopeId',a.scope_id,
+                                'label',coalesce(e.event_json->>'$.scopeLifecycle.label',''),
+                                'model',coalesce(e.event_json->>'$.scopeLifecycle.model',''))
+                                ORDER BY a.opening_seq, a.scope_id)
+                        FROM active_scopes a JOIN events e ON e.seq=a.opening_seq WHERE a.session_id=state.id)),
     'pendingInteractions',json((SELECT json_group_array(json(payload_json) ORDER BY created_at_ms,provider_request_id)
                                FROM pending_interactions WHERE session_id=state.id))
 ) AS snapshot
@@ -146,4 +166,5 @@ FROM (
     FROM sessions
 ) AS state;
 
-PRAGMA user_version = 1;
+-- migrate: backfill child attention
+PRAGMA user_version = 2;

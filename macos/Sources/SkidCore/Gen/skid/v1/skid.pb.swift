@@ -177,7 +177,6 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
   case user // = 1
   case assistant // = 2
   case thought // = 3
-  case childReport // = 5
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -190,7 +189,6 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
     case 1: self = .user
     case 2: self = .assistant
     case 3: self = .thought
-    case 5: self = .childReport
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -201,7 +199,6 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
     case .user: return 1
     case .assistant: return 2
     case .thought: return 3
-    case .childReport: return 5
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -212,7 +209,52 @@ public nonisolated enum Skid_V1_MessageRole: SwiftProtobuf.Enum, Swift.CaseItera
     .user,
     .assistant,
     .thought,
-    .childReport,
+  ]
+
+}
+
+public nonisolated enum Skid_V1_ScopeStatus: SwiftProtobuf.Enum, Swift.CaseIterable {
+  public typealias RawValue = Int
+  case unspecified // = 0
+  case running // = 1
+  case completed // = 2
+  case failed // = 3
+  case cancelled // = 4
+  case UNRECOGNIZED(Int)
+
+  public init() {
+    self = .unspecified
+  }
+
+  public init?(rawValue: Int) {
+    switch rawValue {
+    case 0: self = .unspecified
+    case 1: self = .running
+    case 2: self = .completed
+    case 3: self = .failed
+    case 4: self = .cancelled
+    default: self = .UNRECOGNIZED(rawValue)
+    }
+  }
+
+  public var rawValue: Int {
+    switch self {
+    case .unspecified: return 0
+    case .running: return 1
+    case .completed: return 2
+    case .failed: return 3
+    case .cancelled: return 4
+    case .UNRECOGNIZED(let i): return i
+    }
+  }
+
+  // The compiler won't synthesize support with the UNRECOGNIZED case.
+  public static let allCases: [Skid_V1_ScopeStatus] = [
+    .unspecified,
+    .running,
+    .completed,
+    .failed,
+    .cancelled,
   ]
 
 }
@@ -562,11 +604,32 @@ public nonisolated struct Skid_V1_Session: @unchecked Sendable {
     set {_uniqueStorage()._contextSize = newValue}
   }
 
+  public var activeScopes: [Skid_V1_ActiveScope] {
+    get {_storage._activeScopes}
+    set {_uniqueStorage()._activeScopes = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+public nonisolated struct Skid_V1_ActiveScope: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var scopeID: String = String()
+
+  public var label: String = String()
+
+  public var model: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 public nonisolated struct Skid_V1_HostInfo: Sendable {
@@ -858,116 +921,153 @@ public nonisolated struct Skid_V1_InteractionAnswer: Sendable {
   public init() {}
 }
 
-public nonisolated struct Skid_V1_SessionEvent: Sendable {
+public nonisolated struct Skid_V1_SessionEvent: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
   /// 0 for ephemeral in-memory partial deltas
-  public var seq: Int64 = 0
+  public var seq: Int64 {
+    get {_storage._seq}
+    set {_uniqueStorage()._seq = newValue}
+  }
 
   /// monotonic per session_id for ReportEvents dedup
-  public var workerSeq: Int64 = 0
+  public var workerSeq: Int64 {
+    get {_storage._workerSeq}
+    set {_uniqueStorage()._workerSeq = newValue}
+  }
 
-  public var sessionID: String = String()
+  public var sessionID: String {
+    get {_storage._sessionID}
+    set {_uniqueStorage()._sessionID = newValue}
+  }
 
-  public var turnID: String = String()
+  public var turnID: String {
+    get {_storage._turnID}
+    set {_uniqueStorage()._turnID = newValue}
+  }
 
-  public var itemID: String = String()
+  public var itemID: String {
+    get {_storage._itemID}
+    set {_uniqueStorage()._itemID = newValue}
+  }
 
-  public var tsUnixMs: Int64 = 0
+  public var tsUnixMs: Int64 {
+    get {_storage._tsUnixMs}
+    set {_uniqueStorage()._tsUnixMs = newValue}
+  }
 
   /// identifies the emitting run, including on partials and exit
-  public var incarnation: Int64 = 0
+  public var incarnation: Int64 {
+    get {_storage._incarnation}
+    set {_uniqueStorage()._incarnation = newValue}
+  }
 
-  public var payload: Skid_V1_SessionEvent.OneOf_Payload? = nil
+  public var scopeID: String {
+    get {_storage._scopeID}
+    set {_uniqueStorage()._scopeID = newValue}
+  }
+
+  public var payload: OneOf_Payload? {
+    get {return _storage._payload}
+    set {_uniqueStorage()._payload = newValue}
+  }
 
   public var message: Skid_V1_MessageEvent {
     get {
-      if case .message(let v)? = payload {return v}
+      if case .message(let v)? = _storage._payload {return v}
       return Skid_V1_MessageEvent()
     }
-    set {payload = .message(newValue)}
+    set {_uniqueStorage()._payload = .message(newValue)}
   }
 
   public var toolCall: Skid_V1_ToolCallEvent {
     get {
-      if case .toolCall(let v)? = payload {return v}
+      if case .toolCall(let v)? = _storage._payload {return v}
       return Skid_V1_ToolCallEvent()
     }
-    set {payload = .toolCall(newValue)}
+    set {_uniqueStorage()._payload = .toolCall(newValue)}
   }
 
   public var interactionOpened: Skid_V1_Interaction {
     get {
-      if case .interactionOpened(let v)? = payload {return v}
+      if case .interactionOpened(let v)? = _storage._payload {return v}
       return Skid_V1_Interaction()
     }
-    set {payload = .interactionOpened(newValue)}
+    set {_uniqueStorage()._payload = .interactionOpened(newValue)}
   }
 
   public var interactionResolved: Skid_V1_InteractionResolvedEvent {
     get {
-      if case .interactionResolved(let v)? = payload {return v}
+      if case .interactionResolved(let v)? = _storage._payload {return v}
       return Skid_V1_InteractionResolvedEvent()
     }
-    set {payload = .interactionResolved(newValue)}
+    set {_uniqueStorage()._payload = .interactionResolved(newValue)}
   }
 
   public var titleUpdated: Skid_V1_TitleUpdatedEvent {
     get {
-      if case .titleUpdated(let v)? = payload {return v}
+      if case .titleUpdated(let v)? = _storage._payload {return v}
       return Skid_V1_TitleUpdatedEvent()
     }
-    set {payload = .titleUpdated(newValue)}
+    set {_uniqueStorage()._payload = .titleUpdated(newValue)}
   }
 
   public var usageUpdated: Skid_V1_UsageUpdatedEvent {
     get {
-      if case .usageUpdated(let v)? = payload {return v}
+      if case .usageUpdated(let v)? = _storage._payload {return v}
       return Skid_V1_UsageUpdatedEvent()
     }
-    set {payload = .usageUpdated(newValue)}
+    set {_uniqueStorage()._payload = .usageUpdated(newValue)}
   }
 
   public var sessionExited: Skid_V1_SessionExitedEvent {
     get {
-      if case .sessionExited(let v)? = payload {return v}
+      if case .sessionExited(let v)? = _storage._payload {return v}
       return Skid_V1_SessionExitedEvent()
     }
-    set {payload = .sessionExited(newValue)}
+    set {_uniqueStorage()._payload = .sessionExited(newValue)}
   }
 
   public var error: Skid_V1_ErrorEvent {
     get {
-      if case .error(let v)? = payload {return v}
+      if case .error(let v)? = _storage._payload {return v}
       return Skid_V1_ErrorEvent()
     }
-    set {payload = .error(newValue)}
+    set {_uniqueStorage()._payload = .error(newValue)}
   }
 
   public var nativeIDBound: Skid_V1_NativeIdBoundEvent {
     get {
-      if case .nativeIDBound(let v)? = payload {return v}
+      if case .nativeIDBound(let v)? = _storage._payload {return v}
       return Skid_V1_NativeIdBoundEvent()
     }
-    set {payload = .nativeIDBound(newValue)}
+    set {_uniqueStorage()._payload = .nativeIDBound(newValue)}
   }
 
   public var worktreeBound: Skid_V1_WorktreeBoundEvent {
     get {
-      if case .worktreeBound(let v)? = payload {return v}
+      if case .worktreeBound(let v)? = _storage._payload {return v}
       return Skid_V1_WorktreeBoundEvent()
     }
-    set {payload = .worktreeBound(newValue)}
+    set {_uniqueStorage()._payload = .worktreeBound(newValue)}
   }
 
   public var turnLifecycle: Skid_V1_TurnLifecycleEvent {
     get {
-      if case .turnLifecycle(let v)? = payload {return v}
+      if case .turnLifecycle(let v)? = _storage._payload {return v}
       return Skid_V1_TurnLifecycleEvent()
     }
-    set {payload = .turnLifecycle(newValue)}
+    set {_uniqueStorage()._payload = .turnLifecycle(newValue)}
+  }
+
+  public var scopeLifecycle: Skid_V1_ScopeLifecycleEvent {
+    get {
+      if case .scopeLifecycle(let v)? = _storage._payload {return v}
+      return Skid_V1_ScopeLifecycleEvent()
+    }
+    set {_uniqueStorage()._payload = .scopeLifecycle(newValue)}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -984,10 +1084,13 @@ public nonisolated struct Skid_V1_SessionEvent: Sendable {
     case nativeIDBound(Skid_V1_NativeIdBoundEvent)
     case worktreeBound(Skid_V1_WorktreeBoundEvent)
     case turnLifecycle(Skid_V1_TurnLifecycleEvent)
+    case scopeLifecycle(Skid_V1_ScopeLifecycleEvent)
 
   }
 
   public init() {}
+
+  fileprivate var _storage = _StorageClass.defaultInstance
 }
 
 public nonisolated struct Skid_V1_MessageEvent: Sendable {
@@ -1110,6 +1213,22 @@ public nonisolated struct Skid_V1_WorktreeBoundEvent: Sendable {
   // methods supported on all messages.
 
   public var worktreePath: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Skid_V1_ScopeLifecycleEvent: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var label: String = String()
+
+  public var model: String = String()
+
+  public var status: Skid_V1_ScopeStatus = .unspecified
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1349,7 +1468,6 @@ public nonisolated struct Skid_V1_StartSessionRequest: Sendable {
 
   public var attachments: [Skid_V1_AttachmentUpload] = []
 
-  /// defaults to the caller session id
   public var parentID: String = String()
 
   public var manualTitle: String = String()
@@ -1419,6 +1537,9 @@ public nonisolated struct Skid_V1_SendMessageResponse: Sendable {
   // methods supported on all messages.
 
   public var turnID: String = String()
+
+  /// run selected at submission
+  public var incarnation: Int64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -2122,7 +2243,11 @@ nonisolated extension Skid_V1_PermissionOptionKind: SwiftProtobuf._ProtoNameProv
 }
 
 nonisolated extension Skid_V1_MessageRole: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0MESSAGE_ROLE_UNSPECIFIED\0\u{1}MESSAGE_ROLE_USER\0\u{1}MESSAGE_ROLE_ASSISTANT\0\u{1}MESSAGE_ROLE_THOUGHT\0\u{2}\u{2}MESSAGE_ROLE_CHILD_REPORT\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0MESSAGE_ROLE_UNSPECIFIED\0\u{1}MESSAGE_ROLE_USER\0\u{1}MESSAGE_ROLE_ASSISTANT\0\u{1}MESSAGE_ROLE_THOUGHT\0")
+}
+
+nonisolated extension Skid_V1_ScopeStatus: SwiftProtobuf._ProtoNameProviding {
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0SCOPE_STATUS_UNSPECIFIED\0\u{1}SCOPE_STATUS_RUNNING\0\u{1}SCOPE_STATUS_COMPLETED\0\u{1}SCOPE_STATUS_FAILED\0\u{1}SCOPE_STATUS_CANCELLED\0")
 }
 
 nonisolated extension Skid_V1_ToolCallStatus: SwiftProtobuf._ProtoNameProviding {
@@ -2249,7 +2374,7 @@ nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Session"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{3}parent_id\0\u{3}host_id\0\u{1}provider\0\u{3}profile_key\0\u{3}native_id\0\u{1}cwd\0\u{3}worktree_path\0\u{1}phase\0\u{2}\u{2}title\0\u{2}\u{2}model\0\u{1}effort\0\u{1}unread\0\u{3}read_seq\0\u{4}\u{5}created_at_unix_ms\0\u{3}updated_at_unix_ms\0\u{3}pending_interactions\0\u{3}end_reason\0\u{1}incarnation\0\u{3}active_turn_id\0\u{3}active_turn_started_at_unix_ms\0\u{3}context_used\0\u{3}context_size\0\u{b}manual_titled\0\u{c}\u{c}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{3}parent_id\0\u{3}host_id\0\u{1}provider\0\u{3}profile_key\0\u{3}native_id\0\u{1}cwd\0\u{3}worktree_path\0\u{1}phase\0\u{2}\u{2}title\0\u{2}\u{2}model\0\u{1}effort\0\u{1}unread\0\u{3}read_seq\0\u{4}\u{5}created_at_unix_ms\0\u{3}updated_at_unix_ms\0\u{3}pending_interactions\0\u{3}end_reason\0\u{1}incarnation\0\u{3}active_turn_id\0\u{3}active_turn_started_at_unix_ms\0\u{3}context_used\0\u{3}context_size\0\u{3}active_scopes\0\u{b}manual_titled\0\u{c}\u{c}\u{1}")
 
   fileprivate class _StorageClass {
     var _sessionID: String = String()
@@ -2275,6 +2400,7 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
     var _activeTurnStartedAtUnixMs: Int64 = 0
     var _contextUsed: Int64 = 0
     var _contextSize: Int64 = 0
+    var _activeScopes: [Skid_V1_ActiveScope] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -2308,6 +2434,7 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
       _activeTurnStartedAtUnixMs = source._activeTurnStartedAtUnixMs
       _contextUsed = source._contextUsed
       _contextSize = source._contextSize
+      _activeScopes = source._activeScopes
     }
   }
 
@@ -2349,6 +2476,7 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
         case 27: try { try decoder.decodeSingularInt64Field(value: &_storage._activeTurnStartedAtUnixMs) }()
         case 28: try { try decoder.decodeSingularInt64Field(value: &_storage._contextUsed) }()
         case 29: try { try decoder.decodeSingularInt64Field(value: &_storage._contextSize) }()
+        case 30: try { try decoder.decodeRepeatedMessageField(value: &_storage._activeScopes) }()
         default: break
         }
       }
@@ -2426,6 +2554,9 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
       if _storage._contextSize != 0 {
         try visitor.visitSingularInt64Field(value: _storage._contextSize, fieldNumber: 29)
       }
+      if !_storage._activeScopes.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._activeScopes, fieldNumber: 30)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -2458,10 +2589,51 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
         if _storage._activeTurnStartedAtUnixMs != rhs_storage._activeTurnStartedAtUnixMs {return false}
         if _storage._contextUsed != rhs_storage._contextUsed {return false}
         if _storage._contextSize != rhs_storage._contextSize {return false}
+        if _storage._activeScopes != rhs_storage._activeScopes {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Skid_V1_ActiveScope: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ActiveScope"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}scope_id\0\u{1}label\0\u{1}model\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.scopeID) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.label) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.model) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.scopeID.isEmpty {
+      try visitor.visitSingularStringField(value: self.scopeID, fieldNumber: 1)
+    }
+    if !self.label.isEmpty {
+      try visitor.visitSingularStringField(value: self.label, fieldNumber: 2)
+    }
+    if !self.model.isEmpty {
+      try visitor.visitSingularStringField(value: self.model, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Skid_V1_ActiveScope, rhs: Skid_V1_ActiveScope) -> Bool {
+    if lhs.scopeID != rhs.scopeID {return false}
+    if lhs.label != rhs.label {return false}
+    if lhs.model != rhs.model {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3119,254 +3291,328 @@ nonisolated extension Skid_V1_InteractionAnswer: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Skid_V1_SessionEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SessionEvent"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}worker_seq\0\u{3}session_id\0\u{3}turn_id\0\u{3}item_id\0\u{3}ts_unix_ms\0\u{1}incarnation\0\u{2}\u{3}message\0\u{3}tool_call\0\u{3}interaction_opened\0\u{3}interaction_resolved\0\u{3}title_updated\0\u{3}usage_updated\0\u{3}session_exited\0\u{1}error\0\u{3}native_id_bound\0\u{3}worktree_bound\0\u{3}turn_lifecycle\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}seq\0\u{3}worker_seq\0\u{3}session_id\0\u{3}turn_id\0\u{3}item_id\0\u{3}ts_unix_ms\0\u{1}incarnation\0\u{3}scope_id\0\u{2}\u{2}message\0\u{3}tool_call\0\u{3}interaction_opened\0\u{3}interaction_resolved\0\u{3}title_updated\0\u{3}usage_updated\0\u{3}session_exited\0\u{1}error\0\u{3}native_id_bound\0\u{3}worktree_bound\0\u{3}turn_lifecycle\0\u{3}scope_lifecycle\0")
+
+  fileprivate class _StorageClass {
+    var _seq: Int64 = 0
+    var _workerSeq: Int64 = 0
+    var _sessionID: String = String()
+    var _turnID: String = String()
+    var _itemID: String = String()
+    var _tsUnixMs: Int64 = 0
+    var _incarnation: Int64 = 0
+    var _scopeID: String = String()
+    var _payload: Skid_V1_SessionEvent.OneOf_Payload?
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _seq = source._seq
+      _workerSeq = source._workerSeq
+      _sessionID = source._sessionID
+      _turnID = source._turnID
+      _itemID = source._itemID
+      _tsUnixMs = source._tsUnixMs
+      _incarnation = source._incarnation
+      _scopeID = source._scopeID
+      _payload = source._payload
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularInt64Field(value: &self.seq) }()
-      case 2: try { try decoder.decodeSingularInt64Field(value: &self.workerSeq) }()
-      case 3: try { try decoder.decodeSingularStringField(value: &self.sessionID) }()
-      case 4: try { try decoder.decodeSingularStringField(value: &self.turnID) }()
-      case 5: try { try decoder.decodeSingularStringField(value: &self.itemID) }()
-      case 6: try { try decoder.decodeSingularInt64Field(value: &self.tsUnixMs) }()
-      case 7: try { try decoder.decodeSingularInt64Field(value: &self.incarnation) }()
-      case 10: try {
-        var v: Skid_V1_MessageEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .message(let m) = current {v = m; self.payload = nil}
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularInt64Field(value: &_storage._seq) }()
+        case 2: try { try decoder.decodeSingularInt64Field(value: &_storage._workerSeq) }()
+        case 3: try { try decoder.decodeSingularStringField(value: &_storage._sessionID) }()
+        case 4: try { try decoder.decodeSingularStringField(value: &_storage._turnID) }()
+        case 5: try { try decoder.decodeSingularStringField(value: &_storage._itemID) }()
+        case 6: try { try decoder.decodeSingularInt64Field(value: &_storage._tsUnixMs) }()
+        case 7: try { try decoder.decodeSingularInt64Field(value: &_storage._incarnation) }()
+        case 8: try { try decoder.decodeSingularStringField(value: &_storage._scopeID) }()
+        case 10: try {
+          var v: Skid_V1_MessageEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .message(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .message(v)
+          }
+        }()
+        case 11: try {
+          var v: Skid_V1_ToolCallEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .toolCall(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .toolCall(v)
+          }
+        }()
+        case 12: try {
+          var v: Skid_V1_Interaction?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .interactionOpened(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .interactionOpened(v)
+          }
+        }()
+        case 13: try {
+          var v: Skid_V1_InteractionResolvedEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .interactionResolved(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .interactionResolved(v)
+          }
+        }()
+        case 14: try {
+          var v: Skid_V1_TitleUpdatedEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .titleUpdated(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .titleUpdated(v)
+          }
+        }()
+        case 15: try {
+          var v: Skid_V1_UsageUpdatedEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .usageUpdated(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .usageUpdated(v)
+          }
+        }()
+        case 16: try {
+          var v: Skid_V1_SessionExitedEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .sessionExited(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .sessionExited(v)
+          }
+        }()
+        case 17: try {
+          var v: Skid_V1_ErrorEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .error(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .error(v)
+          }
+        }()
+        case 18: try {
+          var v: Skid_V1_NativeIdBoundEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .nativeIDBound(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .nativeIDBound(v)
+          }
+        }()
+        case 19: try {
+          var v: Skid_V1_WorktreeBoundEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .worktreeBound(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .worktreeBound(v)
+          }
+        }()
+        case 20: try {
+          var v: Skid_V1_TurnLifecycleEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .turnLifecycle(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .turnLifecycle(v)
+          }
+        }()
+        case 21: try {
+          var v: Skid_V1_ScopeLifecycleEvent?
+          var hadOneofValue = false
+          if let current = _storage._payload {
+            hadOneofValue = true
+            if case .scopeLifecycle(let m) = current {v = m; _storage._payload = nil}
+          }
+          try decoder.decodeSingularMessageField(value: &v)
+          if let v = v {
+            if hadOneofValue {try decoder.handleConflictingOneOf()}
+            _storage._payload = .scopeLifecycle(v)
+          }
+        }()
+        default: break
         }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .message(v)
-        }
-      }()
-      case 11: try {
-        var v: Skid_V1_ToolCallEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .toolCall(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .toolCall(v)
-        }
-      }()
-      case 12: try {
-        var v: Skid_V1_Interaction?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .interactionOpened(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .interactionOpened(v)
-        }
-      }()
-      case 13: try {
-        var v: Skid_V1_InteractionResolvedEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .interactionResolved(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .interactionResolved(v)
-        }
-      }()
-      case 14: try {
-        var v: Skid_V1_TitleUpdatedEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .titleUpdated(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .titleUpdated(v)
-        }
-      }()
-      case 15: try {
-        var v: Skid_V1_UsageUpdatedEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .usageUpdated(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .usageUpdated(v)
-        }
-      }()
-      case 16: try {
-        var v: Skid_V1_SessionExitedEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .sessionExited(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .sessionExited(v)
-        }
-      }()
-      case 17: try {
-        var v: Skid_V1_ErrorEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .error(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .error(v)
-        }
-      }()
-      case 18: try {
-        var v: Skid_V1_NativeIdBoundEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .nativeIDBound(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .nativeIDBound(v)
-        }
-      }()
-      case 19: try {
-        var v: Skid_V1_WorktreeBoundEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .worktreeBound(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .worktreeBound(v)
-        }
-      }()
-      case 20: try {
-        var v: Skid_V1_TurnLifecycleEvent?
-        var hadOneofValue = false
-        if let current = self.payload {
-          hadOneofValue = true
-          if case .turnLifecycle(let m) = current {v = m; self.payload = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.payload = .turnLifecycle(v)
-        }
-      }()
-      default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    if self.seq != 0 {
-      try visitor.visitSingularInt64Field(value: self.seq, fieldNumber: 1)
-    }
-    if self.workerSeq != 0 {
-      try visitor.visitSingularInt64Field(value: self.workerSeq, fieldNumber: 2)
-    }
-    if !self.sessionID.isEmpty {
-      try visitor.visitSingularStringField(value: self.sessionID, fieldNumber: 3)
-    }
-    if !self.turnID.isEmpty {
-      try visitor.visitSingularStringField(value: self.turnID, fieldNumber: 4)
-    }
-    if !self.itemID.isEmpty {
-      try visitor.visitSingularStringField(value: self.itemID, fieldNumber: 5)
-    }
-    if self.tsUnixMs != 0 {
-      try visitor.visitSingularInt64Field(value: self.tsUnixMs, fieldNumber: 6)
-    }
-    if self.incarnation != 0 {
-      try visitor.visitSingularInt64Field(value: self.incarnation, fieldNumber: 7)
-    }
-    switch self.payload {
-    case .message?: try {
-      guard case .message(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 10)
-    }()
-    case .toolCall?: try {
-      guard case .toolCall(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 11)
-    }()
-    case .interactionOpened?: try {
-      guard case .interactionOpened(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 12)
-    }()
-    case .interactionResolved?: try {
-      guard case .interactionResolved(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 13)
-    }()
-    case .titleUpdated?: try {
-      guard case .titleUpdated(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
-    }()
-    case .usageUpdated?: try {
-      guard case .usageUpdated(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 15)
-    }()
-    case .sessionExited?: try {
-      guard case .sessionExited(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 16)
-    }()
-    case .error?: try {
-      guard case .error(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 17)
-    }()
-    case .nativeIDBound?: try {
-      guard case .nativeIDBound(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 18)
-    }()
-    case .worktreeBound?: try {
-      guard case .worktreeBound(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 19)
-    }()
-    case .turnLifecycle?: try {
-      guard case .turnLifecycle(let v)? = self.payload else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 20)
-    }()
-    case nil: break
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      if _storage._seq != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._seq, fieldNumber: 1)
+      }
+      if _storage._workerSeq != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._workerSeq, fieldNumber: 2)
+      }
+      if !_storage._sessionID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._sessionID, fieldNumber: 3)
+      }
+      if !_storage._turnID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._turnID, fieldNumber: 4)
+      }
+      if !_storage._itemID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._itemID, fieldNumber: 5)
+      }
+      if _storage._tsUnixMs != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._tsUnixMs, fieldNumber: 6)
+      }
+      if _storage._incarnation != 0 {
+        try visitor.visitSingularInt64Field(value: _storage._incarnation, fieldNumber: 7)
+      }
+      if !_storage._scopeID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._scopeID, fieldNumber: 8)
+      }
+      switch _storage._payload {
+      case .message?: try {
+        guard case .message(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 10)
+      }()
+      case .toolCall?: try {
+        guard case .toolCall(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 11)
+      }()
+      case .interactionOpened?: try {
+        guard case .interactionOpened(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 12)
+      }()
+      case .interactionResolved?: try {
+        guard case .interactionResolved(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 13)
+      }()
+      case .titleUpdated?: try {
+        guard case .titleUpdated(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
+      }()
+      case .usageUpdated?: try {
+        guard case .usageUpdated(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 15)
+      }()
+      case .sessionExited?: try {
+        guard case .sessionExited(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 16)
+      }()
+      case .error?: try {
+        guard case .error(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 17)
+      }()
+      case .nativeIDBound?: try {
+        guard case .nativeIDBound(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 18)
+      }()
+      case .worktreeBound?: try {
+        guard case .worktreeBound(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 19)
+      }()
+      case .turnLifecycle?: try {
+        guard case .turnLifecycle(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 20)
+      }()
+      case .scopeLifecycle?: try {
+        guard case .scopeLifecycle(let v)? = _storage._payload else { preconditionFailure() }
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 21)
+      }()
+      case nil: break
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_SessionEvent, rhs: Skid_V1_SessionEvent) -> Bool {
-    if lhs.seq != rhs.seq {return false}
-    if lhs.workerSeq != rhs.workerSeq {return false}
-    if lhs.sessionID != rhs.sessionID {return false}
-    if lhs.turnID != rhs.turnID {return false}
-    if lhs.itemID != rhs.itemID {return false}
-    if lhs.tsUnixMs != rhs.tsUnixMs {return false}
-    if lhs.incarnation != rhs.incarnation {return false}
-    if lhs.payload != rhs.payload {return false}
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._seq != rhs_storage._seq {return false}
+        if _storage._workerSeq != rhs_storage._workerSeq {return false}
+        if _storage._sessionID != rhs_storage._sessionID {return false}
+        if _storage._turnID != rhs_storage._turnID {return false}
+        if _storage._itemID != rhs_storage._itemID {return false}
+        if _storage._tsUnixMs != rhs_storage._tsUnixMs {return false}
+        if _storage._incarnation != rhs_storage._incarnation {return false}
+        if _storage._scopeID != rhs_storage._scopeID {return false}
+        if _storage._payload != rhs_storage._payload {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -3682,6 +3928,46 @@ nonisolated extension Skid_V1_WorktreeBoundEvent: SwiftProtobuf.Message, SwiftPr
 
   public static func ==(lhs: Skid_V1_WorktreeBoundEvent, rhs: Skid_V1_WorktreeBoundEvent) -> Bool {
     if lhs.worktreePath != rhs.worktreePath {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Skid_V1_ScopeLifecycleEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ScopeLifecycleEvent"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}label\0\u{1}model\0\u{1}status\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.label) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.model) }()
+      case 3: try { try decoder.decodeSingularEnumField(value: &self.status) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.label.isEmpty {
+      try visitor.visitSingularStringField(value: self.label, fieldNumber: 1)
+    }
+    if !self.model.isEmpty {
+      try visitor.visitSingularStringField(value: self.model, fieldNumber: 2)
+    }
+    if self.status != .unspecified {
+      try visitor.visitSingularEnumField(value: self.status, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Skid_V1_ScopeLifecycleEvent, rhs: Skid_V1_ScopeLifecycleEvent) -> Bool {
+    if lhs.label != rhs.label {return false}
+    if lhs.model != rhs.model {return false}
+    if lhs.status != rhs.status {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4292,7 +4578,7 @@ nonisolated extension Skid_V1_SendMessageRequest: SwiftProtobuf.Message, SwiftPr
 
 nonisolated extension Skid_V1_SendMessageResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SendMessageResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}turn_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}turn_id\0\u{1}incarnation\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4301,6 +4587,7 @@ nonisolated extension Skid_V1_SendMessageResponse: SwiftProtobuf.Message, SwiftP
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.turnID) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.incarnation) }()
       default: break
       }
     }
@@ -4310,11 +4597,15 @@ nonisolated extension Skid_V1_SendMessageResponse: SwiftProtobuf.Message, SwiftP
     if !self.turnID.isEmpty {
       try visitor.visitSingularStringField(value: self.turnID, fieldNumber: 1)
     }
+    if self.incarnation != 0 {
+      try visitor.visitSingularInt64Field(value: self.incarnation, fieldNumber: 2)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_SendMessageResponse, rhs: Skid_V1_SendMessageResponse) -> Bool {
     if lhs.turnID != rhs.turnID {return false}
+    if lhs.incarnation != rhs.incarnation {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

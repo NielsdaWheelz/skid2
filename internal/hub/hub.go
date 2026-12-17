@@ -22,12 +22,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-type callerKey struct{}
-
-func WithSessionID(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, callerKey{}, id)
-}
-
 func RefusalError(code pb.RefusalCode, msg string) *connect.Error {
 	return refusal(code, errors.New(msg))
 }
@@ -53,7 +47,6 @@ func mapped(err error) error {
 		store.ErrNotFound: pb.RefusalCode_REFUSAL_CODE_NOT_FOUND, store.ErrConflict: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT,
 		store.ErrSessionClosed: pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING,
 		store.ErrSessionEnded:  pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED,
-		store.ErrTreeLimit:     pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED,
 		store.ErrHasChildren:   pb.RefusalCode_REFUSAL_CODE_HAS_CHILDREN,
 		store.ErrInvalidState:  pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT,
 	} {
@@ -115,23 +108,25 @@ func New(st *store.Store) *Hub {
 type change struct {
 	*store.Tx
 	*Hub
-	after     []func()
-	dirty     map[string]bool
-	reconnect *host
+	after           []func()
+	dirty           map[string]struct{}
+	expandAncestors bool
 }
 
 func (c *change) onCommit(f func()) { c.after = append(c.after, f) }
 func (c *change) emit(u *update)    { c.onCommit(func() { c.broadcast(u) }) }
 func (h *Hub) write(ctx context.Context, fn func(*change) error) error {
 	return h.st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
-		c := &change{Tx: tx, Hub: h, dirty: map[string]bool{}}
+		c := &change{Tx: tx, Hub: h, dirty: map[string]struct{}{}}
 		if err := fn(c); err != nil {
 			return nil, err
 		}
-		for id := range c.dirty {
-			if err := c.publish(id); err != nil {
-				return nil, err
-			}
+		sessions, err := c.ListDirty(slices.Collect(maps.Keys(c.dirty)), c.expandAncestors)
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range sessions {
+			c.emit(&update{Update: &pb.SubscribeEventsResponse_SessionUpsert{SessionUpsert: s}})
 		}
 		return func() {
 			h.mu.Lock()
@@ -167,12 +162,13 @@ func (c *change) appendEvent(s *pb.Session, e *pb.SessionEvent) (bool, error) {
 	c.emit(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
 	m, u := e.GetMessage(), e.GetUsageUpdated()
 	switch {
-	case e.GetToolCall() != nil,
-		m != nil && m.Role != pb.MessageRole_MESSAGE_ROLE_ASSISTANT && m.Role != pb.MessageRole_MESSAGE_ROLE_CHILD_REPORT,
+	case e.ScopeId != "" && (m != nil || e.GetError() != nil),
+		e.GetToolCall() != nil,
+		m != nil && (m.Role != pb.MessageRole_MESSAGE_ROLE_ASSISTANT || s.ParentId != ""),
 		u != nil && max(0, u.ContextUsed) == s.ContextUsed && max(0, u.ContextSize) == s.ContextSize:
 		// History alone changed.
 	default:
-		c.dirty[e.SessionId] = true
+		c.dirty[e.SessionId] = struct{}{}
 	}
 	return true, nil
 }
@@ -282,7 +278,6 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 			log.Printf("worker identity or boot rejected host=%s boot=%s", id, n.boot)
 			return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "worker identity or boot mismatch")
 		}
-		c.reconnect = n
 		sessions, err := c.ListNonTerminalByHost(id)
 		if err != nil {
 			return err
@@ -306,7 +301,6 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 			} else if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
 				delete(live, sid)
 				c.onCommit(func() { h.owners[sid] = owner{id, inc} })
-				err = c.drain(s, n)
 			}
 			if err != nil {
 				return err
@@ -476,33 +470,6 @@ func (h *Hub) MarkRead(ctx context.Context, req *connect.Request[pb.MarkReadRequ
 	return connect.NewResponse(&pb.MarkReadResponse{}), mapped(err)
 }
 
-func (c *change) publish(id string) error {
-	s, err := c.GetSession(id)
-	if err != nil {
-		return err
-	}
-	c.emit(&update{Update: &pb.SubscribeEventsResponse_SessionUpsert{SessionUpsert: s}})
-	n := c.reconnect
-	if n == nil || n.id != s.HostId {
-		n = c.node(s.HostId)
-	}
-	return c.drain(s, n)
-}
-
-func (c *change) drain(s *pb.Session, n *host) error {
-	id := s.SessionId
-	if !n.online() || (s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE && s.Phase != pb.SessionPhase_SESSION_PHASE_WORKING) {
-		return nil
-	}
-	reports, err := c.TakePendingReports(id)
-	for _, body := range reports {
-		c.onCommit(func() {
-			n.push(&pb.WorkerCommand{CommandId: uuid.NewString(), Kind: &pb.WorkerCommand_SendInput{SendInput: &pb.SendInputCommand{SessionId: id, Text: body}}})
-		})
-	}
-	return err
-}
-
 func message(s *pb.Session, turn string, m *pb.MessageEvent) *pb.SessionEvent {
 	return &pb.SessionEvent{SessionId: s.SessionId, Incarnation: s.Incarnation, TurnId: turn, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_Message{Message: m}}
 }
@@ -510,27 +477,17 @@ func exitEvent(id string, ok bool, reason string) *pb.SessionEvent {
 	return &pb.SessionEvent{SessionId: id, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: ok, Reason: reason}}}
 }
 func (c *change) finish(s *pb.Session, e *pb.SessionEvent) error {
+	exit := e.GetSessionExited()
+	phase := pb.SessionPhase_SESSION_PHASE_FAILED
+	if exit.Ok || (s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING && e.WorkerSeq > 0) {
+		phase = pb.SessionPhase_SESSION_PHASE_ENDED
+	}
+	exit.Ok = phase == pb.SessionPhase_SESSION_PHASE_ENDED
 	e.Incarnation = s.Incarnation
 	if fresh, err := c.appendEvent(s, e); err != nil || !fresh {
 		return err
 	}
-	exit := e.GetSessionExited()
-	phase := pb.SessionPhase_SESSION_PHASE_FAILED
-	if exit.Ok || (s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING && c.reconnect == nil) {
-		phase = pb.SessionPhase_SESSION_PHASE_ENDED
-	}
-	if err := c.FinishSession(s.SessionId, phase, exit.Reason); err != nil || s.ParentId == "" {
-		return err
-	}
-	target, err := c.GetSession(s.ParentId)
-	if err != nil || target.Phase >= pb.SessionPhase_SESSION_PHASE_CLOSING {
-		return err
-	}
-	body := fmt.Sprintf("session %s (%s) %s", s.SessionId, s.Title, strings.ToLower(strings.TrimPrefix(phase.String(), "SESSION_PHASE_")))
-	if _, err := c.appendEvent(target, message(target, "", &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_CHILD_REPORT, Text: body})); err != nil {
-		return err
-	}
-	return c.EnqueueReport(s.ParentId, body)
+	return c.FinishSession(s.SessionId, phase, exit.Reason)
 }
 
 func (c *change) apply(hostID string, e *pb.SessionEvent) error {
@@ -601,14 +558,18 @@ func (c *change) durable(q *pb.ReportEventsRequest, events []*pb.SessionEvent, o
 		return err
 	}
 	for _, e := range events {
-		after, dirty := len(c.after), maps.Clone(c.dirty)
+		id, after := e.GetSessionId(), len(c.after)
+		_, hadDirty := c.dirty[id]
 		fenced, err := c.Savepoint(func() error { return c.apply(q.HostId, e) })
 		if err != nil {
 			return err
 		}
 		if fenced {
-			c.after, c.dirty = c.after[:after], dirty
-			out.FencedSessionIds = append(out.FencedSessionIds, e.GetSessionId())
+			c.after = c.after[:after]
+			if !hadDirty {
+				delete(c.dirty, id)
+			}
+			out.FencedSessionIds = append(out.FencedSessionIds, id)
 		}
 	}
 	return nil
@@ -659,7 +620,7 @@ func (h *Hub) ReportCommandResult(ctx context.Context, req *connect.Request[pb.R
 		err = h.writeSession(ctx, id, func(c *change, s *pb.Session) error {
 			if s.HostId == q.HostId && s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING &&
 				q.CommandId == stopID(id, s.Incarnation) && h.node(q.HostId).boot == q.WorkerBootId {
-				return c.finish(s, exitEvent(id, false, "stopped"))
+				return c.finish(s, exitEvent(id, true, "stopped"))
 			}
 			return nil
 		})
@@ -753,15 +714,15 @@ func (h *Hub) StartSession(ctx context.Context, req *connect.Request[pb.StartSes
 		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
 	}
 	input := &pb.SendInputCommand{SessionId: uuid.Must(uuid.NewV7()).String(), Text: q.InitialPrompt, Attachments: q.Attachments, Model: q.Model, Effort: &q.Effort}
-	out, err := h.submit(ctx, input, q)
+	out, _, err := h.submit(ctx, input, q)
 	return connect.NewResponse(out), err
 }
 
 func (h *Hub) SendMessage(ctx context.Context, req *connect.Request[pb.SendMessageRequest]) (*connect.Response[pb.SendMessageResponse], error) {
 	q := req.Msg
 	input := &pb.SendInputCommand{SessionId: q.SessionId, Text: q.Text, Attachments: q.Attachments, Model: q.Model, Effort: q.Effort}
-	out, err := h.submit(ctx, input, nil)
-	return connect.NewResponse(&pb.SendMessageResponse{TurnId: out.GetTurnId()}), err
+	out, inc, err := h.submit(ctx, input, nil)
+	return connect.NewResponse(&pb.SendMessageResponse{TurnId: out.GetTurnId(), Incarnation: inc}), err
 }
 
 func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.StartRunCommand, error) {
@@ -785,11 +746,12 @@ func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, cr
 	if input.Effort == nil && run.Model == s.Model {
 		run.Effort = s.Effort
 	}
-	c.dirty[s.SessionId] = true
+	c.dirty[s.SessionId] = struct{}{}
 	if create != nil {
 		title := sanitizeTitle(cmp.Or(strings.Join(strings.Fields(input.Text), " "), filepath.Base(s.Cwd)))
 		return run, c.CreateSession(s.SessionId, create, provider, title)
 	}
+	c.expandAncestors = true
 	var err error
 	run.BaseWorkerSeq, err = c.ReopenSession(s)
 	return run, err
@@ -816,10 +778,10 @@ func resolveHostCWD(raw, home string) (string, error) {
 
 // Decide between input and startup under the writer lock. A close or reconnect
 // can only observe a starting row after its command has a waiter and a stream slot.
-func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.StartSessionResponse, error) {
+func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.StartSessionResponse, int64, error) {
 	m, err := prompt(input.Text, input.Attachments)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	id := input.SessionId
 	var w *receipt
@@ -861,10 +823,9 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 			if err != nil {
 				return err
 			}
-			parent, _ := ctx.Value(callerKey{}).(string)
 			create = &pb.StartSessionRequest{
 				HostId: create.HostId, ProfileKey: create.ProfileKey, Cwd: cwd, CreateWorktree: create.CreateWorktree,
-				Model: create.Model, Effort: create.Effort, ParentId: cmp.Or(create.ParentId, parent), ManualTitle: create.ManualTitle,
+				Model: create.Model, Effort: create.Effort, ParentId: create.ParentId, ManualTitle: create.ManualTitle,
 			}
 			s.Cwd = cwd
 		}
@@ -881,7 +842,7 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 		return nil
 	})
 	if err != nil {
-		return nil, mapped(err)
+		return nil, 0, mapped(err)
 	}
 	res, err := h.wait(ctx, w, timeout)
 	out := &pb.StartSessionResponse{TurnId: res.GetTurnId()}
@@ -901,7 +862,7 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 				return err
 			}
 			if changed || starting {
-				c.dirty[id] = true
+				c.dirty[id] = struct{}{}
 			}
 			if starting {
 				out.Session, err = c.Activate(id)
@@ -920,7 +881,7 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 			err = errors.Join(err, cleanup)
 		}
 	}
-	return out, err
+	return out, inc, err
 }
 
 func pending(s *pb.Session, id string) *pb.Interaction {
@@ -968,7 +929,7 @@ func (c *change) settleAnswer(s *pb.Session, q *pb.AnswerInteractionCommand, res
 		return cmp.Or[error](resultError(res), RefusalError(pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING, "interaction resolved"))
 	}
 	if res.ErrorCode != 0 {
-		c.dirty[q.SessionId] = true
+		c.dirty[q.SessionId] = struct{}{}
 		return c.DeleteInteraction(q.SessionId, q.ProviderRequestId)
 	}
 	v := &pb.InteractionResolvedEvent{ProviderRequestId: q.ProviderRequestId, Disposition: disposition(s.Provider, i, q.Answer)}
@@ -1012,7 +973,7 @@ func (h *Hub) CloseSession(ctx context.Context, req *connect.Request[pb.CloseSes
 			if err != nil {
 				return err
 			}
-			c.dirty[id] = true
+			c.dirty[id] = struct{}{}
 			c.onCommit(func() { c.hosts[s.HostId].stop(id, s.Incarnation) })
 		}
 		slices.Sort(out.ClosingSessionIds)

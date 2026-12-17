@@ -30,9 +30,13 @@ func (p testPeer) latestSeq() int64 {
 
 func (p testPeer) send(q *pb.SendMessageRequest) (*pb.WorkerCommand, <-chan error) {
 	p.t.Helper()
+	inc := p.session(q.SessionId).Incarnation
 	done := make(chan error, 1)
 	go func() {
-		_, err := call(p.SendMessage, p.t.Context(), q)
+		res, err := call(p.SendMessage, p.t.Context(), q)
+		if err == nil && res.Incarnation != inc {
+			err = fmt.Errorf("receipt for incarnation %d, submitted to %d", res.Incarnation, inc)
+		}
 		done <- err
 	}()
 	return next(p.t, p.commands), done
@@ -52,7 +56,7 @@ func TestWakeFencesDelayedStartExitAndStop(t *testing.T) {
 		t.Run(fmt.Sprintf("failed=%t", failed), func(t *testing.T) {
 			h, ctx := newTestHub(t), t.Context()
 			p, _ := registerHost(t, h, "a", "1")
-			id, _ := p.start(ctx, "same")
+			id := p.start("", "same")
 			first := p.dormant(id)
 			old, oldDone := p.send(&pb.SendMessageRequest{SessionId: id, Text: "late", Model: "obsolete"})
 			if old.GetStartRun().GetIncarnation() != first || strings.HasPrefix(old.CommandId, "start:") {
@@ -124,7 +128,7 @@ func TestWakeFencesDelayedStartExitAndStop(t *testing.T) {
 func TestWakePreflightAndSettings(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, drop := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "settings")
+	id := p.start("", "settings")
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: "/tree"}}})
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "thread"}}})
 	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "set", Model: "good", Effort: new("high")})
@@ -206,7 +210,7 @@ func TestWakePreflightAndSettings(t *testing.T) {
 func TestWakeFencesOldInputAndInteractions(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "same")
+	id := p.start("", "same")
 	inc := p.dormant(id)
 	q := &pb.SendMessageRequest{SessionId: id, Text: "wake"}
 	wake := func(inc, seq int64) string {
@@ -242,9 +246,9 @@ func TestWakeFencesOldInputAndInteractions(t *testing.T) {
 }
 
 func TestWakeReconnectRequiresExactInventory(t *testing.T) {
-	h, ctx := newTestHub(t), t.Context()
+	h := newTestHub(t)
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "same")
+	id := p.start("", "same")
 	inc := p.dormant(id)
 	p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "wake"}))
 	ch, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", LiveRuns: []*pb.LiveRun{
@@ -268,7 +272,7 @@ func TestWakeReconnectRequiresExactInventory(t *testing.T) {
 func TestForeignHostCannotProbeIncarnation(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "owned")
+	id := p.start("", "owned")
 	registerHost(t, h, "b", "1")
 	for _, partial := range []bool{false, true} {
 		e := &pb.SessionEvent{SessionId: id, Incarnation: 31, WorkerSeq: 1, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Partial: partial}}}
@@ -280,9 +284,9 @@ func TestForeignHostCannotProbeIncarnation(t *testing.T) {
 func TestWakeHistoricalWriterConflict(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "old")
+	id := p.start("", "old")
 	inc := p.dormant(id)
-	other, _ := p.start(ctx, "other")
+	other := p.start("", "other")
 	p.event(&pb.SessionEvent{SessionId: other, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "native-" + id}}})
 	_, err := call(h.SendMessage, ctx, &pb.SendMessageRequest{SessionId: id, Text: "wake"})
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
@@ -294,7 +298,7 @@ func TestWakeHistoricalWriterConflict(t *testing.T) {
 func TestClosingAcceptsDelayedMetadataBindings(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
-	id, _ := p.start(ctx, "fast-close")
+	id := p.start("", "fast-close")
 	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id}); err != nil {
 		t.Fatal(err)
 	}

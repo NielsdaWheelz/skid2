@@ -176,7 +176,7 @@ import Testing
         SkidNotice(seq: 23, sessionID: "a", sessionTitle: "session a", kind: .interactionOpened(opened)),
         SkidNotice(seq: 24, sessionID: "a", sessionTitle: "session a", kind: .error("live error")),
         SkidNotice(seq: 25, sessionID: "a", sessionTitle: "session a", kind: .sessionExited(ok: true, reason: "done")),
-        SkidNotice(seq: 26, sessionID: "b", sessionTitle: "session b", kind: .sessionExited(ok: false, reason: "stopped")),
+        SkidNotice(seq: 26, sessionID: "b", sessionTitle: "session b", kind: .sessionExited(ok: true, reason: "stopped")),
     ])
 
     listening.cancel()
@@ -463,6 +463,28 @@ private final class HistoryProtocol: URLProtocol, @unchecked Sendable {
     #expect(store.history == .incomplete && store.visitUnreadAnchor == nil)
 }
 
+@Test @MainActor func liveUnreadRespectsScopeAndParent() {
+    let store = offlineStore()
+    var child = row("b", read: 1)
+    child.parentID = "a"
+    store.receive(.snapshot(.with { $0.sessions = [row(read: 1), child]; $0.latestSeq = 1 }))
+    store.receive(.event(reply(2, id: "b")))
+    #expect(store.sessions["b"]?.unread == false)
+    store.receive(.event(.with { $0.sessionID = "b"; $0.seq = 3; $0.sessionExited.ok = true }))
+    #expect(store.sessions["b"]?.unread == false)
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 4; $0.scopeID = "s"; $0.message.role = .assistant }))
+    #expect(store.sessions["a"]?.unread == false)
+
+    store.receive(.event(.with { $0.sessionID = "b"; $0.seq = 5; $0.error.message = "failed" }))
+    #expect(store.sessions["b"]?.unread == true)
+    store.receive(.readUpdated(.with { $0.sessionID = "b"; $0.readSeq = 5 }))
+    store.receive(.event(.with { $0.sessionID = "b"; $0.seq = 6; $0.interactionOpened.permission = .init() }))
+    #expect(store.sessions["b"]?.unread == true)
+    store.receive(.readUpdated(.with { $0.sessionID = "b"; $0.readSeq = 6 }))
+    store.receive(.event(.with { $0.sessionID = "b"; $0.seq = 7; $0.sessionExited.ok = false }))
+    #expect(store.sessions["b"]?.unread == true)
+}
+
 @Test @MainActor func remoteReadRemovesUnpinnedFailedRoot() {
     var changes: [String] = []
     let store = offlineStore { event in
@@ -489,7 +511,7 @@ private final class HistoryProtocol: URLProtocol, @unchecked Sendable {
     store.receive(.event(reply(3, .user)))
     store.receive(.event(reply(4, .assistant)))
     store.receive(.event(.with { $0.seq = 5; $0.sessionID = "a"; $0.toolCall.status = .completed }))
-    store.receive(.event(reply(6, .childReport)))
+    store.receive(.event(reply(6, .assistant)))
     store.receive(.event(.with { $0.seq = 7; $0.sessionID = "a"; $0.interactionOpened.permission = .init() }))
     #expect(!key().eligible)
     try await waitUntil { store.history == .complete }

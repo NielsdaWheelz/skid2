@@ -10,17 +10,6 @@ extension Skid_V1_SessionEvent {
     }
 }
 
-public struct ChildReportRef: Sendable {
-    public let sessionID: String
-    public let displayLabel: String
-
-    fileprivate init?(_ text: String) {
-        guard let match = text.wholeMatch(of: /session (\S+) \(([\s\S]*)\) (failed|ended)/) else { return nil }
-        sessionID = String(match.1)
-        displayLabel = "\(match.2.isEmpty ? sessionID : String(match.2)) · \(match.3)"
-    }
-}
-
 public struct ToolStep: Identifiable, Sendable {
     public enum State: Sendable { case running, completed, failed, stopped }
     public let id, startedAtMs: Int64
@@ -104,7 +93,7 @@ public struct Receipt: Sendable {
 
 public struct FeedItem: Identifiable, Sendable {
     public enum Content: Sendable {
-        case message(Skid_V1_MessageEvent), work(WorkRun), childReport(ChildReportRef)
+        case message(Skid_V1_MessageEvent), work(WorkRun)
         case plan(requestID: String, status: String)
         case receipt(Receipt), error(String), exit(Skid_V1_SessionExitedEvent, atMs: Int64), turnFooter
     }
@@ -115,8 +104,8 @@ public struct FeedItem: Identifiable, Sendable {
 
     public var isAttention: Bool {
         switch content {
-        case .plan, .childReport, .error, .exit: true
-        case .message(let message): message.role == .assistant || message.role == .childReport
+        case .plan, .error, .exit: true
+        case .message(let message): message.role == .assistant
         default: false
         }
     }
@@ -189,13 +178,9 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent], reusing prev
             run?.entries.append(.thought(id: seq, text: message.text))
         case .message(let message):
             flush(at: time)
-            if message.role == .childReport, let ref = ChildReportRef(message.text) {
-                items.append(.init(id: seq, content: .childReport(ref)))
-            } else {
-                if message.role == .user, !message.text.isEmpty { prompts.append((seq, message.text)) }
-                items.append(.init(id: seq, content: .message(message),
-                                   blocks: message.role == .assistant ? blocks(at: seq, markdown: message.text) : []))
-            }
+            if message.role == .user, !message.text.isEmpty { prompts.append((seq, message.text)) }
+            items.append(.init(id: seq, content: .message(message),
+                               blocks: message.role == .assistant ? blocks(at: seq, markdown: message.text) : []))
         case .interactionOpened(let card):
             var index: Int?
             if case .planExit(let plan) = card.kind, !plan.planMarkdown.isEmpty {

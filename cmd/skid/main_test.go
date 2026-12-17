@@ -50,6 +50,31 @@ func TestReadRegularRejectsFIFO(t *testing.T) {
 	}
 }
 
+func TestStartParent(t *testing.T) {
+	t.Setenv("SKID_SESSION_ID", "inherited")
+	for _, want := range []string{"inherited", "explicit"} {
+		handler := connect.NewUnaryHandler(rpc.SkidServiceStartSessionProcedure,
+			func(_ context.Context, req *connect.Request[pb.StartSessionRequest]) (*connect.Response[pb.StartSessionResponse], error) {
+				if req.Msg.ParentId != want {
+					t.Errorf("parent %q, want %q", req.Msg.ParentId, want)
+				}
+				return connect.NewResponse(&pb.StartSessionResponse{}), nil
+			})
+		server := httptest.NewUnstartedServer(handler)
+		server.Config.Protocols = new(http.Protocols)
+		server.Config.Protocols.SetUnencryptedHTTP2(true)
+		server.Start()
+		defer server.Close()
+		args := []string{"--hub", server.URL, "start"}
+		if want == "explicit" {
+			args = append(args, "--parent", want)
+		}
+		if err := run(t.Context(), args); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSendEffortPresence(t *testing.T) {
 	seen := make(chan *pb.SendMessageRequest, 1)
 	handler := connect.NewUnaryHandler(rpc.SkidServiceSendMessageProcedure,

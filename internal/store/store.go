@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"os"
@@ -28,7 +29,6 @@ var (
 	ErrInvalidState  = errors.New("invalid state")
 	ErrSessionClosed = errors.New("session closed")
 	ErrSessionEnded  = errors.New("session ended")
-	ErrTreeLimit     = errors.New("session tree limit reached")
 )
 
 func normalize(err error) error {
@@ -92,35 +92,42 @@ func Open(path string) (*Store, error) {
 
 // Identify the database before even changing its journal mode.
 func initialize(db *sql.DB) error {
-	var version, tables, known, views int
-	err := db.QueryRow(`SELECT (SELECT user_version FROM pragma_user_version),
-		count(*) FILTER (WHERE type='table'),
-		count(*) FILTER (WHERE type='table' AND name IN ('sessions','events','pending_interactions','pending_reports')),
-		count(*) FILTER (WHERE type='view' AND name='session_snapshots')
-		FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'`).Scan(&version, &tables, &known, &views)
+	var version, objects int
+	var valid bool
+	err := db.QueryRow(`SELECT user_version, count(name),
+		count(*) FILTER (WHERE type='table')=4 AND
+		count(*) FILTER (WHERE strict AND name IN ('sessions','events','pending_interactions',
+			iif(user_version=2,'active_scopes','pending_reports')))=4
+		FROM pragma_user_version LEFT JOIN pragma_table_list ON schema='main' AND name NOT GLOB 'sqlite_*'`).Scan(&version, &objects, &valid)
 	if err != nil {
 		return err
 	}
-	if version < 0 || version > 1 || (version == 1 && views == 0) || ((version != 0 || tables != 0) && known != 4) {
+	fresh := version == 0 && objects == 0
+	if version < 0 || version > 2 || (!fresh && !valid) {
 		return errors.New("incompatible skid database")
 	}
-	if tables != 0 {
-		columns := "e.item_id"
-		if version == 1 {
-			columns = "s.active_turn_started_ms,s.attention_seq,s.context_used,s.context_size"
-			if _, err := db.Exec("SELECT id,host_id,lifecycle,created_at_ms,snapshot FROM session_snapshots LIMIT 0"); err != nil {
-				return err
-			}
-		}
-		if _, err := db.Exec(`SELECT s.id,s.parent_id,s.host_id,s.provider,s.profile_key,s.native_id,s.cwd,s.worktree_path,
+	if !fresh {
+		probe := `SELECT s.id,s.parent_id,s.host_id,s.provider,s.profile_key,s.native_id,s.cwd,s.worktree_path,
 			s.lifecycle,s.active_turn,s.auto_title,s.manual_title,s.model,s.effort,s.read_seq,s.end_reason,s.created_at_ms,s.updated_at_ms,
 			e.seq,e.session_id,e.worker_seq,e.turn_id,e.kind,e.event_json,e.ts_ms,
-			i.session_id,i.provider_request_id,i.is_blocking,i.payload_json,i.created_at_ms,p.id,p.to_session_id,p.body_text,` + columns + `
-			FROM sessions s, events e, pending_interactions i, pending_reports p LIMIT 0`); err != nil {
+			i.session_id,i.provider_request_id,i.is_blocking,i.payload_json,i.created_at_ms
+			FROM sessions s, events e, pending_interactions i LIMIT 0;`
+		if version == 0 {
+			probe += "SELECT item_id FROM events LIMIT 0;"
+		} else {
+			probe += `SELECT active_turn_started_ms,attention_seq,context_used,context_size FROM sessions LIMIT 0;
+				SELECT id,host_id,lifecycle,created_at_ms,snapshot FROM session_snapshots LIMIT 0;`
+		}
+		if version == 2 {
+			probe += "SELECT session_id,scope_id,opening_seq FROM active_scopes LIMIT 0;"
+		} else {
+			probe += "SELECT id,to_session_id,body_text FROM pending_reports LIMIT 0;"
+		}
+		if _, err := db.Exec(probe); err != nil {
 			return err
 		}
 	}
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 1 {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 2 {
 		return err
 	}
 	tx, err := db.Begin() // _txlock=immediate
@@ -128,13 +135,35 @@ func initialize(db *sql.DB) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if tables != 0 {
-		if _, err := tx.Exec(upgradeV0); err != nil {
-			return err
+	ddl := schema
+	if !fresh {
+		if version == 0 {
+			if _, err := tx.Exec(upgradeV0); err != nil {
+				return err
+			}
 		}
+		tables, rest, _ := strings.Cut(schema, "-- migrate: restore events")
+		projections, stamp, _ := strings.Cut(rest, "-- migrate: backfill child attention")
+		ddl = `DROP TRIGGER IF EXISTS clear_finished_requests;
+			DROP TABLE pending_reports;
+			DROP VIEW IF EXISTS session_snapshots;
+			ALTER TABLE events RENAME TO old_events;` + tables + `
+			INSERT INTO events SELECT seq,session_id,worker_seq,turn_id,kind,event_json,ts_ms FROM old_events;
+			DROP TABLE old_events;` + projections + `
+			UPDATE sessions SET attention_seq = coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id AND (
+				(kind IN ('interaction_opened','error') AND coalesce(event_json->>'$.scopeId','')='')
+				OR (kind='session_exited' AND NOT coalesce(event_json->>'$.sessionExited.ok',0)))),0)
+			WHERE parent_id IS NOT NULL;` + stamp
 	}
-	if _, err := tx.Exec(schema); err != nil {
+	if _, err := tx.Exec(ddl); err != nil {
 		return err
+	}
+	broken, err := value[bool](tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)"))
+	if err != nil {
+		return err
+	}
+	if broken {
+		return errors.New("foreign key violation")
 	}
 	return tx.Commit()
 }
@@ -150,7 +179,6 @@ ALTER TABLE sessions ADD COLUMN active_turn_started_ms INTEGER NOT NULL DEFAULT 
 ALTER TABLE sessions ADD COLUMN attention_seq INTEGER NOT NULL DEFAULT 0 CHECK(attention_seq >= 0);
 ALTER TABLE sessions ADD COLUMN context_used INTEGER NOT NULL DEFAULT 0 CHECK(context_used >= 0);
 ALTER TABLE sessions ADD COLUMN context_size INTEGER NOT NULL DEFAULT 0 CHECK(context_size >= 0);
-ALTER TABLE events DROP COLUMN item_id;
 UPDATE sessions SET
 	attention_seq = coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id AND
 		(kind IN ('interaction_opened','error','session_exited') OR
@@ -160,9 +188,7 @@ UPDATE sessions SET
 UPDATE sessions SET active_turn_started_ms = max(0,coalesce((SELECT ts_ms FROM events
 	WHERE session_id=sessions.id AND kind='turn_lifecycle' AND turn_id=sessions.active_turn
 	AND seq > ` + incarnation + ` AND event_json->>'$.turnLifecycle.started'
-	ORDER BY seq DESC LIMIT 1),0)) WHERE active_turn != '';
-DROP TRIGGER IF EXISTS apply_worker_metadata;
-DROP VIEW IF EXISTS session_snapshots;`
+	ORDER BY seq DESC LIMIT 1),0)) WHERE active_turn != '';`
 
 func (s *Store) Close() error { return s.db.Close() }
 
@@ -294,10 +320,34 @@ func OpenOnly(s *pb.Session, err error) (*pb.Session, error) {
 	return s, err
 }
 
+// Each walk starts at a selected session. Its distance to the root minus
+// the hops already taken gives the current row's depth in the whole tree.
+const orderedSessions = `), lineage(origin,id,hops) AS (
+	SELECT id,id,0 FROM selected
+	UNION ALL
+	SELECT l.origin,s.parent_id,l.hops+1
+	FROM lineage l JOIN sessions s ON s.id=l.id WHERE s.parent_id IS NOT NULL
+), ranked AS (
+	SELECT id,hops,max(hops) OVER (PARTITION BY origin)-hops AS depth FROM lineage
+)
+SELECT snapshot FROM (SELECT DISTINCT id,depth FROM ranked WHERE hops=0 OR ?)
+JOIN session_snapshots USING(id) ORDER BY depth,id`
+
 func (r Reader) ListSessions(includeEnded bool, endedLimit int) ([]*pb.Session, error) {
-	return list(r, decodeSession, sessionSelect+live+` OR (? AND id IN (
-		SELECT id FROM sessions WHERE lifecycle IN ('ended','failed') ORDER BY updated_at_ms DESC,id LIMIT ?))
-		ORDER BY created_at_ms,id`, includeEnded, max(0, endedLimit))
+	return list(r, decodeSession, `WITH RECURSIVE selected(id) AS (
+		SELECT id FROM sessions WHERE `+live+` OR (? AND id IN (
+			SELECT id FROM sessions WHERE lifecycle IN ('ended','failed') ORDER BY updated_at_ms DESC,id LIMIT ?))
+		`+orderedSessions, includeEnded, max(0, endedLimit), true)
+}
+
+func (r Reader) ListDirty(ids []string, expand bool) ([]*pb.Session, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	data, _ := json.Marshal(ids)
+	return list(r, decodeSession, `WITH RECURSIVE selected(id) AS (
+		SELECT value FROM json_each(?)
+		`+orderedSessions, string(data), expand)
 }
 
 func (r Reader) ListNonTerminalByHost(host string) ([]*pb.Session, error) {
@@ -306,24 +356,15 @@ func (r Reader) ListNonTerminalByHost(host string) ([]*pb.Session, error) {
 
 // A wake may pass through dormant ancestors, but never a closing subtree.
 func (r Reader) checkTree(parent string, wake bool) error {
-	var open, fits bool
-	err := r.q.QueryRowContext(r.ctx, `WITH RECURSIVE ancestors(id,parent_id,depth) AS (
-		SELECT id,parent_id,0 FROM sessions WHERE id=?1 UNION ALL
-		SELECT s.id,s.parent_id,a.depth+1 FROM sessions s JOIN ancestors a ON s.id=a.parent_id),
-	root AS (SELECT id,depth FROM ancestors WHERE parent_id IS NULL),
-	tree(id) AS (SELECT id FROM root UNION ALL SELECT s.id FROM sessions s JOIN tree ON s.parent_id=tree.id)
-	SELECT NOT EXISTS (SELECT 1 FROM sessions WHERE id IN (SELECT id FROM ancestors) AND lifecycle='closing')
-		AND (?2 OR (SELECT `+openPhase+` FROM sessions WHERE id=?1)),
-		depth<4 AND (SELECT count(*) FROM sessions WHERE id IN tree AND id!=root.id AND `+live+`)<16 FROM root`, parent, wake).Scan(&open, &fits)
-	switch {
-	case err != nil:
-		return normalize(err)
-	case !open:
+	open, err := value[bool](r.q.QueryRowContext(r.ctx, `WITH RECURSIVE ancestors(id,parent_id,lifecycle) AS (
+		SELECT id,parent_id,lifecycle FROM sessions WHERE id=?1 UNION ALL
+		SELECT s.id,s.parent_id,s.lifecycle FROM sessions s JOIN ancestors a ON s.id=a.parent_id)
+	SELECT (?2 OR `+live+`) AND NOT EXISTS (SELECT 1 FROM ancestors WHERE lifecycle='closing')
+	FROM ancestors WHERE id=?1`, parent, wake))
+	if err == nil && !open {
 		return ErrSessionClosed
-	case !fits:
-		return ErrTreeLimit
 	}
-	return nil
+	return err
 }
 
 func (t *Tx) CreateSession(id string, q *pb.StartSessionRequest, provider pb.Provider, autoTitle string) error {
@@ -481,16 +522,4 @@ func (t *Tx) DeleteInteraction(id, request string) error {
 		return err
 	}
 	return t.exec("UPDATE sessions SET updated_at_ms="+now+" WHERE id=?", id)
-}
-
-func (t *Tx) EnqueueReport(id, body string) error {
-	return t.exec("INSERT INTO pending_reports(to_session_id,body_text) VALUES(?,?)", id, body)
-}
-
-func (t *Tx) TakePendingReports(id string) ([]string, error) {
-	reports, err := list(t.Reader, value[string], "SELECT body_text FROM pending_reports WHERE to_session_id=? ORDER BY id", id)
-	if err == nil && len(reports) > 0 {
-		err = t.exec("DELETE FROM pending_reports WHERE to_session_id=?", id)
-	}
-	return reports, err
 }

@@ -213,7 +213,6 @@ private extension PageBlock {
                     _ = add("arg\(step.id)", step.summary, TypeStyle(12.5, 20, mono: true), t.ink)
                 }
             }
-        case .childReport(let ref): _ = add(id, ref.displayLabel, TypeStyle(13, 18), links.contains(ref.sessionID) ? t.ink : t.mid)
         case .receipt(let receipt):
             let label = [receipt.status, receipt.toolName, receipt.summary].filter { !$0.isEmpty }.joined(separator: " · ")
             let text = add(id, label, TypeStyle(12, 16), t.mid), n = receipt.summary.utf16.count
@@ -565,14 +564,6 @@ private final class Page: Panel, NSTextViewDelegate {
                     y += 4
                     ground.frame.size.height = y - ground.frame.minY
                 }
-            case .childReport(let ref):
-                let parent: NSView
-                if input.links.contains(ref.sessionID) {
-                    let width = min(w - 16, ceil(values[id]?.size().width ?? 0) + 16)
-                    parent = block.button("", 8, y, width, 22, fill: t.tint) { [unowned controller] _ in controller.selectSession(ref.sessionID) }
-                } else { parent = block }
-                _ = text(id, parent === block ? 14 : 6, parent === block ? y : 2, w - 28, limit: 18, in: parent)
-                y += 22
             case .receipt: y += text(id, 14, y, w - 28, limit: 16)
             case .error:
                 block.box(0, y + 5, 12, 12, .clear, border: t.bad).label("!", 0, 0, 12, 12, 10, 700, t.bad, align: .center)

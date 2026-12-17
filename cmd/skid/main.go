@@ -41,11 +41,7 @@ type settings struct {
 	Profiles              json.RawMessage
 }
 
-type roundTrip func(*http.Request) (*http.Response, error)
-
-func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-func endpoint(socket, url, command string) (*http.Client, string) {
+func endpoint(socket, url string) (*http.Client, string) {
 	transport := new(http.Transport)
 	if path, ok := strings.CutPrefix(url, "unix://"); ok || socket != "" {
 		transport, url = server.UnixTransport(cmp.Or(socket, path)), "http://unix"
@@ -54,14 +50,7 @@ func endpoint(socket, url, command string) (*http.Client, string) {
 	transport.Protocols.SetUnencryptedHTTP2(true)
 	transport.Protocols.SetHTTP2(true)
 	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second, WriteByteTimeout: 15 * time.Second}
-	sessionID := os.Getenv("SKID_SESSION_ID")
-	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
-		if command != "worker" && sessionID != "" {
-			r = r.Clone(r.Context())
-			r.Header.Set("X-Skid-Session-Id", sessionID)
-		}
-		return transport.RoundTrip(r)
-	})}, strings.TrimRight(url, "/")
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: transport}, strings.TrimRight(url, "/")
 }
 
 func bindSocket(path string) (net.Listener, error) {
@@ -263,7 +252,7 @@ func run(ctx context.Context, args []string) error {
 	if command == "hub" {
 		return serve(ctx, cfg)
 	}
-	client, base := endpoint(*socket, cmp.Or(target, "unix://"+cfg.Unix), command)
+	client, base := endpoint(*socket, cmp.Or(target, "unix://"+cfg.Unix))
 	c := rpc.NewSkidServiceClient(client, base)
 	var r connect.AnyResponse
 	var err error
@@ -291,7 +280,7 @@ func run(ctx context.Context, args []string) error {
 		r, err = c.GetSnapshot(ctx, connect.NewRequest(q))
 	case "start":
 		q := &pb.StartSessionRequest{HostId: s["host"], ProfileKey: s["profile"], Cwd: s["cwd"], CreateWorktree: *b["worktree"],
-			Model: s["model"], Effort: s["effort"], ManualTitle: s["title"], ParentId: s["parent"], InitialPrompt: tail, Attachments: files}
+			Model: s["model"], Effort: s["effort"], ManualTitle: s["title"], ParentId: cmp.Or(s["parent"], os.Getenv("SKID_SESSION_ID")), InitialPrompt: tail, Attachments: files}
 		r, err = c.StartSession(ctx, connect.NewRequest(q))
 	case "send":
 		q := &pb.SendMessageRequest{SessionId: id, Model: s["model"], Text: tail, Attachments: files}

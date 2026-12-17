@@ -208,15 +208,6 @@ func TestTailnetAuth(t *testing.T) {
 			if (tc.want == 0 && err != nil) || (tc.want != 0 && connect.CodeOf(err) != tc.want) {
 				t.Fatalf("worker auth: %v", err)
 			}
-			if tc.want == 0 {
-				for _, values := range [][]string{{"caller"}, {"", "caller"}} {
-					req := connect.NewRequest(&pb.ReportEventsRequest{HostId: "laptop", WorkerBootId: "boot"})
-					req.Header()["X-Skid-Session-Id"] = values
-					if _, err := worker.ReportEvents(ctx, req); connect.CodeOf(err) != connect.CodePermissionDenied {
-						t.Fatalf("worker with session headers %q: %v", values, err)
-					}
-				}
-			}
 		})
 	}
 }
@@ -251,19 +242,6 @@ func TestBrowserHeadersRejectedEverywhere(t *testing.T) {
 			t.Fatalf("%s %v: got %d, want 403", tc.path, tc.hdr, res.StatusCode)
 		}
 	}
-}
-
-type mcpTransport struct {
-	http.RoundTripper
-	sid atomic.Pointer[string]
-}
-
-func (tr *mcpTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if sid := tr.sid.Load(); sid != nil {
-		req = req.Clone(req.Context())
-		req.Header.Set("X-Skid-Session-Id", *sid)
-	}
-	return tr.RoundTripper.RoundTrip(req)
 }
 
 func TestMCPTools(t *testing.T) {
@@ -322,9 +300,8 @@ func TestMCPTools(t *testing.T) {
 		}
 	}
 
-	tr := &mcpTransport{RoundTripper: ts.Client().Transport}
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: ts.URL + "/mcp", HTTPClient: &http.Client{Transport: tr}}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: ts.URL + "/mcp", HTTPClient: ts.Client()}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,11 +406,10 @@ func TestMCPTools(t *testing.T) {
 		t.Fatal(turn)
 	}
 
-	tr.sid.Store(&sid)
 	child := new(pb.StartSessionResponse)
-	call("spawn_session", map[string]any{"host_id": "laptop", "profile_key": "p", "cwd": "/child"}, child)
+	call("spawn_session", map[string]any{"host_id": "laptop", "profile_key": "p", "cwd": "/child", "parent_id": sid}, child)
 	if child.Session.ParentId != sid || nextCmd().GetStartRun().GetSessionId() != child.Session.SessionId {
-		t.Fatalf("session header did not supply parent: %v", child)
+		t.Fatalf("explicit parent lost: %v", child)
 	}
 	closed := new(pb.CloseSessionResponse)
 	call("close_session", map[string]any{"session_id": child.Session.SessionId}, closed)

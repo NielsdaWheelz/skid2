@@ -28,10 +28,12 @@ public enum SkidStoreEvent: Sendable {
 }
 
 extension Skid_V1_SessionEvent {
-    var isAttention: Bool {
-        switch payload {
-        case .error, .sessionExited, .interactionOpened: true
-        case .message(let message): message.role == .assistant || message.role == .childReport
+    func isAttention(isChild: Bool) -> Bool {
+        guard scopeID.isEmpty else { return false }
+        return switch payload {
+        case .error, .interactionOpened: true
+        case .sessionExited(let exit): !isChild || !exit.ok
+        case .message(let message): !isChild && message.role == .assistant
         default: false
         }
     }
@@ -213,7 +215,9 @@ public struct MarkReadKey: Equatable, Sendable {
         }
         streamSeq = event.seq
         let session = sessions[event.sessionID]
-        if event.isAttention, let session, event.seq > session.readSeq { sessions[event.sessionID]?.unread = true }
+        if event.isAttention(isChild: !(session?.parentID.isEmpty ?? true)), let session, event.seq > session.readSeq {
+            sessions[event.sessionID]?.unread = true
+        }
         let staleTurnEnd: Bool
         if case .turnLifecycle(let turn) = event.payload {
             staleTurnEnd = !turn.started && session.map { !$0.activeTurnID.utf8.elementsEqual(event.turnID.utf8) } == true

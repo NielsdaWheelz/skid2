@@ -140,6 +140,15 @@ func TestSessionTree(t *testing.T) {
 		check(t, err)
 		slices.Sort(ids)
 		equal(t, strings.Join(ids, ","), "leaf,root")
+		check(t, tx.FinishSession("root", pb.SessionPhase_SESSION_PHASE_ENDED, "done"))
+		check(t, tx.FinishSession("leaf", pb.SessionPhase_SESSION_PHASE_ENDED, "done"))
+		check(t, tx.exec("UPDATE sessions SET updated_at_ms=0 WHERE id!='leaf'"))
+		rows, err := tx.ListSessions(true, 1)
+		check(t, err)
+		equal(t, len(rows), 3)
+		equal(t, rows[0].SessionId, "root")
+		equal(t, rows[1].SessionId, "middle")
+		equal(t, rows[2].SessionId, "leaf")
 	})
 }
 
@@ -246,7 +255,7 @@ func TestPublicationOrderAndRollback(t *testing.T) {
 	}
 }
 
-func TestUpgradeV0ToV1(t *testing.T) {
+func TestUpgradeV1ToV2(t *testing.T) {
 	seed := func(t *testing.T, ddl string) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "old.db")
@@ -257,6 +266,29 @@ func TestUpgradeV0ToV1(t *testing.T) {
 		check(t, db.Close())
 		return path
 	}
+	// Restore the old kind constraint, queue, cleanup trigger and snapshot shape.
+	v1 := strings.Replace(schema, ", 'scope_lifecycle'", "", 1) + `
+	DROP VIEW session_snapshots;
+	DROP TRIGGER clear_finished_requests;
+	DROP TRIGGER apply_scope;
+	DROP TRIGGER apply_session_metrics;
+	CREATE TRIGGER IF NOT EXISTS apply_session_metrics AFTER INSERT ON events
+	WHEN NEW.kind IN ('interaction_opened','error','session_exited','usage_updated')
+	  OR (NEW.kind='message' AND NEW.event_json->>'$.message.role' IN ('MESSAGE_ROLE_ASSISTANT','MESSAGE_ROLE_CHILD_REPORT'))
+	BEGIN
+	    UPDATE sessions SET
+	        attention_seq = iif(NEW.kind != 'usage_updated', NEW.seq, attention_seq),
+	        context_used = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextUsed' AS INTEGER),0)), context_used),
+	        context_size = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextSize' AS INTEGER),0)), context_size)
+	    WHERE id = NEW.session_id;
+	END;
+	DROP TABLE active_scopes;
+	CREATE TABLE pending_reports(id INTEGER PRIMARY KEY, to_session_id TEXT REFERENCES sessions(id), body_text TEXT) STRICT;
+	CREATE INDEX idx_pending_reports_target ON pending_reports(to_session_id,id);
+	CREATE TRIGGER clear_finished_requests AFTER UPDATE OF lifecycle ON sessions
+	BEGIN DELETE FROM pending_reports WHERE to_session_id=NEW.id; END;
+	CREATE VIEW session_snapshots AS SELECT id,host_id,lifecycle,created_at_ms,'{}' AS snapshot FROM sessions;
+	PRAGMA user_version=1;`
 	for name, ddl := range map[string]string{
 		"prototype sessions": "CREATE TABLE sessions(id TEXT PRIMARY KEY, failure_message TEXT); INSERT INTO sessions VALUES ('s','previous failure')",
 		"legacy event kinds": `CREATE TABLE events(seq INTEGER PRIMARY KEY, kind TEXT CHECK(kind IN ('interaction_open','exit')), payload_json TEXT);
@@ -264,11 +296,15 @@ func TestUpgradeV0ToV1(t *testing.T) {
 		"partial v0": "CREATE TABLE sessions(end_reason,lifecycle,active_turn); CREATE TABLE events(seq,event_json)",
 		"missing v0 column": `CREATE TABLE sessions(end_reason,lifecycle,active_turn); CREATE TABLE events(seq,item_id);
 			CREATE TABLE pending_interactions(x); CREATE TABLE pending_reports(x)`,
-		"foreign v1":     "CREATE TABLE foreign_data(x); PRAGMA user_version=1",
-		"missing column": schema + "ALTER TABLE pending_reports DROP COLUMN body_text;",
-		"missing view":   schema + "DROP VIEW session_snapshots;",
-		"future":         schema + "PRAGMA user_version=2;",
-		"negative":       schema + "PRAGMA user_version=-1;",
+		"foreign v1":        "CREATE TABLE foreign_data(x); PRAGMA user_version=1",
+		"missing v1 column": v1 + "ALTER TABLE pending_reports DROP COLUMN body_text;",
+		"foreign v2":        "CREATE TABLE foreign_data(x); PRAGMA user_version=2",
+		"v1 as v2":          v1 + "PRAGMA user_version=2;",
+		"missing v2 column": schema + "ALTER TABLE active_scopes RENAME COLUMN opening_seq TO other;",
+		"missing view":      schema + "DROP VIEW session_snapshots;",
+		"extra table":       schema + "CREATE TABLE foreign_data(x);",
+		"future":            schema + "PRAGMA user_version=3;",
+		"negative":          schema + "PRAGMA user_version=-1;",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := seed(t, ddl)
@@ -290,8 +326,69 @@ func TestUpgradeV0ToV1(t *testing.T) {
 		})
 	}
 
+	ledger := func(db *sql.DB) string {
+		t.Helper()
+		rows, err := value[string](db.QueryRow("SELECT json_group_array(json_array(seq,hex(event_json)) ORDER BY seq) FROM events"))
+		check(t, err)
+		return rows
+	}
+	path := seed(t, v1+`
+	INSERT INTO sessions(id,parent_id,host_id,provider,profile_key,cwd,lifecycle,read_seq,created_at_ms,updated_at_ms)
+	VALUES ('root',NULL,'h','codex','p','/','active',0,1,1), ('child','root','h','codex','p','/','ended',7,2,2);
+	INSERT INTO pending_reports VALUES(1,'root','obsolete');
+	INSERT INTO events(seq,session_id,kind,event_json,ts_ms) VALUES
+	(3,'root','message','{ "message": {"role":"MESSAGE_ROLE_CHILD_REPORT"} }',1),
+	(7,'child','session_exited','{"sessionExited":{"reason":"signal SIGTERM"}}',2),
+	(9,'child','message','{"message":{"role":"MESSAGE_ROLE_ASSISTANT"}}',3),
+	(15,'child','session_exited','{"sessionExited": {"ok":true}}',4);
+	UPDATE sessions SET native_id='thread' WHERE id='child';`)
+	old, err := sql.Open("sqlite", path)
+	check(t, err)
+	before := ledger(old)
+	check(t, old.Close())
+	db := database(t, path)
+	equal(t, ledger(db.db), before)
+	var version, violations, retired, attention int
+	check(t, db.db.QueryRow(`SELECT user_version,(SELECT count(*) FROM pragma_foreign_key_check),
+		(SELECT count(*) FROM sqlite_schema WHERE name IN ('pending_reports','idx_pending_reports_target')),
+		(SELECT attention_seq FROM sessions WHERE id='child') FROM pragma_user_version`).Scan(&version, &violations, &retired, &attention))
+	equal(t, version, 2)
+	equal(t, violations+retired, 0)
+	equal(t, attention, 7)
+	r := db.Read(t.Context())
+	child, err := r.GetSession("child")
+	check(t, err)
+	equal(t, child.Unread, false)
+	root, err := r.GetSession("root")
+	check(t, err)
+	equal(t, root.Unread, true)
+	events, _, err := r.ListEvents("root", 0, 0, 1)
+	check(t, err)
+	equal(t, events[0].GetMessage().Role, pb.MessageRole_MESSAGE_ROLE_UNSPECIFIED)
+	write(t, db, func(tx *Tx) {
+		e := &pb.SessionEvent{SessionId: "root", ScopeId: "s", Payload: &pb.SessionEvent_ScopeLifecycle{ScopeLifecycle: &pb.ScopeLifecycleEvent{Status: pb.ScopeStatus_SCOPE_STATUS_RUNNING}}}
+		_, err := tx.AppendEvent(e)
+		check(t, err)
+		equal(t, e.Seq, int64(16))
+
+		_, err = tx.ReopenSession(child)
+		check(t, err)
+		msg := event("child", 1)
+		msg.Incarnation = child.Incarnation
+		msg.GetMessage().Role = pb.MessageRole_MESSAGE_ROLE_ASSISTANT
+		_, err = tx.AppendEvent(msg)
+		check(t, err)
+		child, err := tx.GetSession("child")
+		check(t, err)
+		equal(t, child.Unread, false)
+	})
+	check(t, db.Close())
+	s, err := database(t, path).Read(t.Context()).GetSession("root")
+	check(t, err)
+	equal(t, s.ActiveScopes[0].ScopeId, "s")
+
 	// Restore the four v0 tables on disk. The old trigger and view must be replaced.
-	v0 := schema + `
+	v0 := v1 + `
 	DROP TRIGGER apply_session_metrics;
 	DROP TRIGGER apply_worker_metadata;
 	DROP VIEW session_snapshots;
@@ -329,38 +426,43 @@ func TestUpgradeV0ToV1(t *testing.T) {
 	('woken','','usage_updated','{"usageUpdated":{"contextUsed":"10","contextSize":"50"}}',15),
 	('woken','','session_exited','{"sessionExited":{}}',16),
 	('woken','','usage_updated','{"usageUpdated":{"contextUsed":"27","contextSize":"120"}}',17);`
-	path := seed(t, v0+history)
-	ledger := func(db *sql.DB) string {
-		t.Helper()
-		rows, err := value[string](db.QueryRow("SELECT json_group_array(event_json ORDER BY seq) FROM events"))
-		check(t, err)
-		return rows
-	}
-	old, err := sql.Open("sqlite", path)
+	path = seed(t, v0+history)
+	old, err = sql.Open("sqlite", path)
 	check(t, err)
-	before := ledger(old)
-	// Force an error after the table changes, then retry on the same file.
-	_, err = old.Exec(`CREATE TRIGGER fail_backfill BEFORE UPDATE ON sessions BEGIN SELECT raise(ABORT,'backfill'); END`)
+	before = ledger(old)
+	// A dangling parent survives the ledger copy. The final foreign key check
+	// must roll back both upgrades, including the v0 column changes.
+	_, err = old.Exec("UPDATE sessions SET parent_id='missing' WHERE id='woken'")
 	check(t, err)
 	if st, err := Open(path); err == nil {
 		check(t, st.Close())
-		t.Fatal("committed interrupted migration")
+		t.Fatal("committed broken foreign key")
 	}
-	_, err = old.Exec("DROP TRIGGER fail_backfill")
+	equal(t, ledger(old), before)
+	var item, queue int
+	check(t, old.QueryRow(`SELECT user_version, (SELECT count(*) FROM pragma_table_info('events') WHERE name='item_id'),
+		(SELECT count(*) FROM sqlite_schema WHERE name='pending_reports') FROM pragma_user_version`).Scan(&version, &item, &queue))
+	equal(t, version, 0)
+	equal(t, item, 1)
+	equal(t, queue, 1)
+	_, err = old.Exec("UPDATE sessions SET parent_id='live' WHERE id='woken'")
 	check(t, err)
 	check(t, old.Close())
-	db := database(t, path)
+	db = database(t, path)
 	equal(t, ledger(db.db), before)
-	version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
+	version, err = value[int](db.db.QueryRow("PRAGMA user_version"))
 	check(t, err)
-	equal(t, version, 1)
-	r := db.Read(t.Context())
+	equal(t, version, 2)
+	r = db.Read(t.Context())
 	live, err := r.GetSession("live")
 	check(t, err)
 	equal(t, live.Incarnation, int64(3))
 	equal(t, live.ActiveTurnId, "turn")
 	equal(t, live.ActiveTurnStartedAtUnixMs, int64(44))
 	equal(t, live.Unread, true)
+	woken, err := r.GetSession("woken")
+	check(t, err)
+	equal(t, woken.Unread, true)
 	count, err := value[int](db.db.QueryRow("SELECT count(*) FROM pragma_table_info('events') WHERE name='item_id'"))
 	check(t, err)
 	equal(t, count, 0)
@@ -374,7 +476,7 @@ func TestUpgradeV0ToV1(t *testing.T) {
 	check(t, err)
 	equal(t, more, false)
 	equal(t, len(events), 17)
-	equal(t, events[4].GetMessage().Role, pb.MessageRole_MESSAGE_ROLE_CHILD_REPORT)
+	equal(t, events[4].GetMessage().Role, pb.MessageRole_MESSAGE_ROLE_UNSPECIFIED)
 	equal(t, events[8].ItemId, "tool")
 	equal(t, events[8].GetToolCall().Status, pb.ToolCallStatus_TOOL_CALL_STATUS_UNSPECIFIED)
 	equal(t, events[9].GetUsageUpdated().ContextUsed, int64(0))

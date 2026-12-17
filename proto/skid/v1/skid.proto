@@ -74,7 +74,16 @@ enum MessageRole {
   MESSAGE_ROLE_THOUGHT = 3;
   reserved 4;
   reserved "MESSAGE_ROLE_SYSTEM";
-  MESSAGE_ROLE_CHILD_REPORT = 5;
+  reserved 5;
+  reserved "MESSAGE_ROLE_CHILD_REPORT";
+}
+
+enum ScopeStatus {
+  SCOPE_STATUS_UNSPECIFIED = 0;
+  SCOPE_STATUS_RUNNING = 1;
+  SCOPE_STATUS_COMPLETED = 2;
+  SCOPE_STATUS_FAILED = 3;
+  SCOPE_STATUS_CANCELLED = 4;
 }
 
 enum ToolCallStatus {
@@ -167,6 +176,13 @@ message Session {
   int64 active_turn_started_at_unix_ms = 27;
   int64 context_used = 28;
   int64 context_size = 29;
+  repeated ActiveScope active_scopes = 30;
+}
+
+message ActiveScope {
+  string scope_id = 1;
+  string label = 2;
+  string model = 3;
 }
 
 message HostInfo {
@@ -270,6 +286,7 @@ message SessionEvent {
   string item_id = 5;
   int64 ts_unix_ms = 6;
   int64 incarnation = 7; // identifies the emitting run, including on partials and exit
+  string scope_id = 8;
   oneof payload {
     MessageEvent message = 10;
     ToolCallEvent tool_call = 11;
@@ -282,6 +299,7 @@ message SessionEvent {
     NativeIdBoundEvent native_id_bound = 18;
     WorktreeBoundEvent worktree_bound = 19;
     TurnLifecycleEvent turn_lifecycle = 20;
+    ScopeLifecycleEvent scope_lifecycle = 21;
   }
 }
 
@@ -334,6 +352,12 @@ message NativeIdBoundEvent {
 
 message WorktreeBoundEvent {
   string worktree_path = 1;
+}
+
+message ScopeLifecycleEvent {
+  string label = 1;
+  string model = 2;
+  ScopeStatus status = 3;
 }
 
 message TurnLifecycleEvent {
@@ -412,7 +436,7 @@ message StartSessionRequest {
   string effort = 8;
   string initial_prompt = 9;
   repeated AttachmentUpload attachments = 10;
-  string parent_id = 11; // defaults to the caller session id
+  string parent_id = 11;
   string manual_title = 12;
   reserved 13;
   reserved "resume_native_id";
@@ -434,6 +458,7 @@ message SendMessageRequest {
 
 message SendMessageResponse {
   string turn_id = 1;
+  int64 incarnation = 2; // run selected at submission
 }
 
 message AnswerInteractionRequest {
