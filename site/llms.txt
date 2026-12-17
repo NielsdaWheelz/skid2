@@ -1,0 +1,30 @@
+# Skíðblaðnir
+
+> Every tmux session on every machine you own, on your desktop and your Android
+> phone. The same live terminals, straight over your tailnet. Nothing hosted, no
+> skid account, nothing to migrate.
+
+Skíðblaðnir (SKEETH-blahth-neer). Call it skid.
+
+skid itself hosts nothing and has no account; Tailscale needs an account, and may
+carry traffic through its encrypted DERP relays when no direct path exists.
+Skíðblaðnir is a single-user prototype, built and run by one person.
+
+When not to use skid:
+
+- You use an iPhone. There is no iOS app.
+- Your computers run Windows, macOS before 26 or on an Intel processor, or Linux on
+  arm64.
+- You are a team. A fleet has one owner, and every device in it can open a shell on
+  every computer.
+- You don't use Tailscale, or you want a hosted relay.
+- You want a chat interface to your agents. The phone shows their terminals.
+
+## Project
+
+- [Site](https://skid.nielseriknandal.com/)
+- [Releases](https://github.com/NielsdaWheelz/skidbladnir/releases)
+
+## License
+
+- [Apache License, Version 2.0](https://github.com/NielsdaWheelz/skidbladnir/blob/main/LICENSE): Copyright 2026 Niels-Erik Nandal. The bundled fonts and xterm.js keep their own licenses.
