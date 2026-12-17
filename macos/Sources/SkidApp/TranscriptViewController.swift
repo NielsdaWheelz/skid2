@@ -1,11 +1,21 @@
 import AppKit
 import SkidCore
 
+enum RootScroll { case y(CGFloat), turn(Seq) }
+
+private enum TurnFold: Int { case open, half, folded }
+
+private struct PageCursor: Equatable {
+    let turn: Seq
+    let beat: Seq?
+}
+
 @MainActor final class TranscriptViewController {
     private final class Preview: Scroll { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
     let view = Panel()
     private unowned let controller: AppController
-    private let scroll = Scroll(), preview = Preview()
+    private let scroll = Scroll(), preview = Preview(), contents = Scroll()
+    private let head, mirror: Press
     private let page, sample: Page
     private var scopedFeed: (id: RawUTF8, revision: Int, active: RawUTF8, feed: TurnFeed)?
     private var visitID: Int?, previewID: String?, previewDirty = false
@@ -23,10 +33,20 @@ import SkidCore
         self.controller = controller
         page = Page(controller)
         sample = Page(controller, live: false)
-        for (port, doc) in [(scroll, page), (preview, sample)] {
+        head = Press(nil, nil, .clear) { [unowned controller] _ in
+            let transcript = controller.mainWindow.transcript
+            if let turn = transcript.page.runningHead(at: transcript.scrollY) {
+                transcript.cancelPlacement()
+                transcript.scrollToTurn(turn.id)
+            }
+        }
+        mirror = Press(nil, nil, .clear) { [unowned controller] _ in controller.mainWindow.transcript.jumpToTail() }
+        for (port, doc) in [(scroll, page), (preview, sample), (contents, Panel())] {
             view.addSubview(port)
             port.documentView = doc
         }
+        view.addSubview(head)
+        view.addSubview(mirror)
     }
 
     func reset() {
@@ -39,6 +59,7 @@ import SkidCore
         previewDirty = false
         visitID = nil
         scopedFeed = nil
+        contents.documentView?.subviews = []
         page.clear()
         sample.clear()
     }
@@ -54,7 +75,7 @@ import SkidCore
     }
 
     func partialsChanged() {
-        guard controller.inspectedScope == nil, partialTask == nil else { return }
+        guard controller.inspectedScope == nil, !controller.inContents, partialTask == nil else { return }
         partialTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.0 / 30))
             guard let self, !Task.isCancelled else { return }
@@ -62,7 +83,7 @@ import SkidCore
         }
     }
 
-    func render(_ store: SkidStore, _ layout: PageShellLayout, restoringRootY: CGFloat? = nil) {
+    func render(_ store: SkidStore, _ layout: PageShellLayout, restoring: RootScroll? = nil) {
         partialTask?.cancel()
         partialTask = nil
         // A frame change can reflect an intermediate clip before the new rows exist.
@@ -79,10 +100,17 @@ import SkidCore
         let oldHeight = page.bounds.height, oldViewport = scroll.contentSize.height
         let follow = controller.isTranscriptVisible && !controller.isFindOpen
         let autoFollow = isNearBottom && follow
-        let anchors = !autoFollow && !rootPending && restoringRootY == nil && oldHeight > 0
+        let anchors = !autoFollow && !rootPending && restoring == nil && oldHeight > 0
             ? page.anchors(in: scroll.documentVisibleRect) : []
         scroll.frame = view.bounds
-        scroll.isHidden = controller.showDiff || controller.previewID != nil
+        contents.isHidden = !controller.inContents || controller.showDiff || controller.previewID != nil || scope != nil
+        scroll.isHidden = controller.showDiff || controller.previewID != nil || !contents.isHidden
+        if !contents.isHidden {
+            contents.frame = view.bounds
+            renderContents(store, layout)
+        } else if !controller.inContents {
+            contents.documentView?.subviews = []
+        }
         let divider = scope == nil ? store.unreadDividerTarget : nil
         let feed: TurnFeed
         if let scope {
@@ -103,8 +131,11 @@ import SkidCore
                                    scope == nil ? store.selectedPartials : [:], anchors: anchors)
         if revealed && rootPending {
             pendingPlacement = false
-        } else if let restoringRootY, !rootPending {
-            page.scroll(NSPoint(x: 0, y: restoringRootY))
+        } else if let restoring, !rootPending {
+            switch restoring {
+            case .y(let y): page.scroll(NSPoint(x: 0, y: y))
+            case .turn(let id): scrollToTurn(id)
+            }
         } else if rootPending && follow {
             if store.history == .complete {
                 if let y = page.rowY("divider") {
@@ -127,8 +158,8 @@ import SkidCore
         }
         more?.removeFromSuperview()
         more = nil
-        let count = scope == nil ? store.unreadBelowCount : 0
-        if !scroll.isHidden, !controller.isFindOpen, count > 0 {
+        let count = store.unreadBelowCount
+        if overlaysAllowed, page.feed?.liveTurn == nil, count > 0 {
             more = view.button("↓ \(count) new   ⌘↓", layout.blockX - layout.L + layout.blockW - 112,
                                view.bounds.height - 24, 112, 24, size: 12,
                                fill: view.t.paper.blended(withFraction: view.t.tokens.tint, of: view.t.ink)) {
@@ -138,7 +169,7 @@ import SkidCore
         measure()
         scroll.onScroll = { [weak self] in
             guard let self else { return }
-            if controller.inspectedScope == nil { pendingPlacement = false }
+            cancelPlacement()
             measure()
         }
         preview.isHidden = controller.previewID == nil
@@ -164,26 +195,163 @@ import SkidCore
     }
 
     private var atBottom: Bool { page.bounds.maxY - scroll.contentView.bounds.maxY <= 24 }
-    private func measure() {
+    private var overlaysAllowed: Bool {
+        !scroll.isHidden && !controller.inContents && controller.inspectedScope == nil && !controller.isFindOpen
+    }
+    private func measure(now: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
         page.displayRows()
         isNearBottom = atBottom
         controller.reevaluateRead()
         more?.isHidden = isNearBottom
+        updateOverlays(now: now)
+    }
+
+    func cancelPlacement() {
+        if controller.inspectedScope == nil { pendingPlacement = false }
+    }
+
+    private func scrollToTurn(_ id: Seq) {
+        if let frame = page.turnFrame(id) { page.scroll(NSPoint(x: 0, y: frame.minY)) }
+    }
+
+    func jumpToTop() {
+        if controller.inContents { selectTurn(controller.store?.feed.turns.first?.id) }
+        else {
+            cancelPlacement()
+            page.scroll(.zero)
+        }
+    }
+
+    func moveCursor(_ delta: Int, byTurn: Bool) {
+        if controller.inContents {
+            let turns = controller.store?.feed.turns ?? []
+            let index = contentsIndex(selectedRow, in: turns)
+            selectTurn(index.map { turns[min(turns.count - 1, max(0, $0 + delta))].id } ?? turns.last?.id)
+        } else {
+            cancelPlacement()
+            page.moveCursor(delta, byTurn: byTurn)
+        }
+    }
+
+    func disclose(right: Bool, byTurn: Bool) { page.disclose(right: right, byTurn: byTurn) }
+    func clearCursor() -> Bool { page.clearCursor() }
+
+    func activateCursor() {
+        if controller.inContents { jumpToTurn(selectedRow) }
+        else { page.activateCursor() }
+    }
+
+    private func jumpToTurn(_ row: NSView?) {
+        let turns = controller.store?.feed.turns ?? []
+        if let index = contentsIndex(row, in: turns) { controller.exitContents(jumpingToTurn: turns[index].id) }
+        else if let selectedRow { mark(selectedRow, selected: false) }
+    }
+
+    private var selectedRow: Press? {
+        contents.documentView?.subviews.first { ($0 as? Press)?.state == .on } as? Press
+    }
+
+    private func contentsIndex(_ row: NSView?, in turns: [Turn]) -> Int? {
+        guard let row else { return nil }
+        let id = row.identifier.flatMap { Seq($0.rawValue) }
+        if let index = turns.firstIndex(where: { $0.id == id }) { return index }
+        // Backfill can replace the start of an implicit turn, or even its first beat.
+        let member = Seq(row.tag)
+        return turns.firstIndex { turn in
+            turn.answer?.id == member || turn.work.contains { work in
+                if work.id == member { return true }
+                guard case .beat(let beat) = work else { return false }
+                return beat.said.contains { $0.id == member } || beat.deeds.contains { $0.id == member }
+            }
+        }
+    }
+
+    private func mark(_ row: Press, selected: Bool) {
+        row.state = selected ? .on : .off
+        row.paint(row.fill)
+        row.subviews.last?.isHidden = !selected
+    }
+
+    private func selectTurn(_ id: Seq?) {
+        guard let id, let row = contents.documentView?.subviews.first(where: { $0.identifier?.rawValue == String(id) }) as? Press else { return }
+        if let previous = selectedRow { mark(previous, selected: false) }
+        mark(row, selected: true)
+        row.scrollToVisible(row.bounds)
+    }
+
+    private func renderContents(_ store: SkidStore, _ layout: PageShellLayout) {
+        let doc = contents.documentView!, turns = store.feed.turns, t = view.t
+        let x = layout.blockX - layout.L, w = layout.blockW
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let pending = Set((store.selectedSession?.pendingInteractions ?? []).map { RawUTF8($0.providerRequestID) })
+        let selected = contentsIndex(selectedRow, in: turns)
+        doc.subviews = []
+        var y: CGFloat = 0
+        for (index, turn) in turns.enumerated() {
+            let id = turn.id
+            let row = doc.button("", x, y, w, 0) { [unowned self] in jumpToTurn($0) }
+            row.identifier = .init(String(id))
+            row.tag = Int(turn.work.first?.id ?? turn.answer?.id ?? id)
+            turn.drawPrompt(in: row, width: w - 28, contents: true)
+            let line = StripLine(merging: turn.beats, items: turn.work.count, width: w - 88, now: now, pending: pending, found: 0, toggle: nil)
+            row.addSubview(line)
+            line.frame.origin.y = 26
+            let foot = line.frame.maxY
+            row.label(turn.clock(now), w - 70, foot - 19, 56, 16, 12, 400, t.mid, align: .right)
+            let preview: String
+            if let answer = turn.answer { preview = firstAnswerPreview(answer.text) }
+            else if case .stopped = turn.end { preview = "stopped" }
+            else { preview = turn.end.isLive ? "working" : "ended without an answer" }
+            let label = row.label(preview, 14, foot, w - 28, 16, 12, 400, t.mid)
+            if turn.end.isLive { row.box(18 + label.intrinsicContentSize.width, foot + 11, 8, 2, t.good) }
+            row.frame.size.height = foot + 24
+            row.box(0, 0, t.bw, row.bounds.height, t.ink)
+            mark(row, selected: index == selected)
+            y = row.frame.maxY + 14
+        }
+        doc.frame.size = NSSize(width: contents.contentSize.width, height: max(contents.contentSize.height, y - 14))
+    }
+
+    private func updateOverlays(now: Int64) {
+        let h = scroll.contentSize.height, l = controller.layout, w = l.blockW, t = view.t
+        let live = page.feed?.liveTurn
+        mirror.isHidden = !overlaysAllowed || isNearBottom || live == nil || h < 52
+        let running = overlaysAllowed && h >= (mirror.isHidden ? 52 : 80) ? page.runningHead(at: scrollY) : nil
+        head.isHidden = running == nil
+        func bar(_ button: Press, bottom: Bool) {
+            button.frame = NSRect(x: l.blockX - l.L, y: bottom ? view.bounds.height - 28 : 0, width: w, height: 28)
+            button.subviews = []
+            button.box(0, 0, w, 28, t.paper)
+            if bottom { button.box(0, 0, w, 28, t.tint) }
+            button.box(0, bottom ? 0 : 27, w, 1, t.faint)
+        }
+        if let turn = running {
+            bar(head, bottom: false)
+            let right: CGFloat = turn.end.isLive ? w - 28 : w - 14
+            turn.drawPrompt(in: head, width: right - 80, contents: false)
+            head.label(turn.clock(now), right - 58, 6, 58, 16, 12, 400, t.mid, align: .right)
+            if turn.end.isLive { head.box(w - 22, 17, 8, 2, t.good).isHidden = page.penHidden }
+        }
+        if !mirror.isHidden, let live {
+            bar(mirror, bottom: true)
+            mirror.label("⌘↓", w - 46, 7, 32, 14, 11, 400, t.mid, align: .right)
+            page.drawMirror(live, in: mirror, now: now)
+        }
     }
 
     func revealActiveMatch() {
-        if controller.inspectedScope == nil { pendingPlacement = false }
+        cancelPlacement()
         page.revealActiveMatch()
         measure()
     }
 
     func jumpToTail() {
-        if controller.inspectedScope == nil { pendingPlacement = false }
+        cancelPlacement()
         page.scroll(NSPoint(x: 0, y: page.bounds.maxY))
     }
     func jumpToPlan(_ id: Seq) {
-        guard let y = page.rowY("plan\(id)") else { return }
-        if controller.inspectedScope == nil { pendingPlacement = false }
+        guard let y = page.revealPlan(id) else { return }
+        cancelPlacement()
         page.scroll(NSPoint(x: 0, y: y - scroll.contentSize.height / 2))
     }
 
@@ -195,9 +363,29 @@ import SkidCore
         if page.tick(now) {
             if follow { page.scroll(NSPoint(x: 0, y: page.bounds.maxY)) }
             else { page.restore(anchors, in: scroll) }
-            measure()
-        }
+            measure(now: now)
+        } else { updateOverlays(now: now) }
         scroll.onScroll = callback
+    }
+}
+
+private extension Turn {
+    func workingSpeeches(in beat: Beat) -> [Speech] {
+        guard let provisional = provisionalAnswer?.id else { return beat.said }
+        return beat.said.filter { $0.id != provisional }
+    }
+
+    func effectiveFold(_ levels: [Seq: TurnFold], active: FindHit?) -> TurnFold {
+        end.isLive || active?.turnID == id ? .open : levels[id] ?? .open
+    }
+
+    func clock(_ now: Int64) -> String { formatElapsed(seconds: Int(max(0, (end.ms ?? now) - startMs) / 1000)) }
+
+    @MainActor func drawPrompt(in row: NSView, width: CGFloat, contents: Bool) {
+        let first = prompt.first?.text.split(whereSeparator: \.isNewline).first
+        let title = first?.split(whereSeparator: \.isWhitespace).joined(separator: " ") ?? ""
+        row.label(title.isEmpty ? "no prompt" : title, 14, contents ? 8 : 6, width, contents ? 18 : 16,
+                  contents ? 13 : 12, title.isEmpty ? 400 : 550, title.isEmpty ? row.t.mid : row.t.ink)
     }
 }
 
@@ -231,6 +419,33 @@ final class BracketView: Panel {
     }
 }
 
+final class ReplyGutter: Panel {
+    let beat: Beat
+    private unowned let controller: AppController
+
+    init(_ beat: Beat, _ controller: AppController) {
+        self.beat = beat
+        self.controller = controller
+        super.init(frame: .zero)
+        addTrackingArea(.init(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited], owner: self))
+    }
+    required init?(coder: NSCoder) { nil }
+
+    private var active: Bool { controller.activeReplyRef?.beatID == beat.id }
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+    override func mouseDown(with event: NSEvent) { controller.setReplyRef(active ? nil : beat.reply) }
+    override func mouseEntered(with event: NSEvent) { show(hover: true) }
+    override func mouseExited(with event: NSEvent) { show(hover: false) }
+    func show(hover: Bool) {
+        subviews = []
+        if active || hover {
+            let color = active ? t.ink : t.mid
+            box(22, 0, 1, bounds.height, color)
+            label("re", 4, 4, 18, 14, 10, active ? 700 : 400, color)
+        }
+    }
+}
+
 private typealias Span = (key: String, value: NSAttributedString)
 
 // A speech is a viewport anchor even when an earlier page changes the beat that contains it.
@@ -239,6 +454,7 @@ private enum Part {
     case prose(Speech, elapsed: Int?)
     case plan(Seq, String)
     case line(Beat, start: Int64)
+    case merged(Seq, [Beat], items: Int)
     case receipt(Seq, String, Int)
     case error(Seq, String)
     case scope(Seq, ScopeCard)
@@ -248,12 +464,13 @@ private enum Part {
         switch self {
         case .user(let m, _), .prose(let m, _): m.id
         case .line(let b, _): b.id
-        case .plan(let s, _), .receipt(let s, _, _), .error(let s, _), .scope(let s, _), .exit(let s, _, _, _): s
+        case .merged(let s, _, _), .plan(let s, _), .receipt(let s, _, _), .error(let s, _), .scope(let s, _), .exit(let s, _, _, _): s
         }
     }
     var key: String {
         switch self {
         case .line: "line\(id)"
+        case .merged: "merged\(id)"
         case .plan: "plan\(id)"
         case .receipt: "receipt\(id)"
         default: String(id)
@@ -265,17 +482,21 @@ private struct Section {
     let part: Part
     let gap: CGFloat
     let turn: Seq?
+    let beat: Beat?
     let working: Bool
     let divider: Bool
 }
 
 private extension TurnFeed {
-    func sections(_ divider: DividerTarget?) -> [Section] {
+    func sections(_ divider: DividerTarget?, folds: [Seq: TurnFold] = [:], ledgers: Set<Seq> = [], active: FindHit? = nil) -> [Section] {
         var sections: [Section] = []
         for (index, row) in rows.enumerated() {
             var gap: CGFloat = sections.isEmpty ? 0 : 28
-            func add(_ part: Part, _ turn: Seq? = nil, work: Bool = false, target: DividerTarget? = nil) {
-                sections.append(Section(part: part, gap: gap, turn: turn, working: work, divider: divider != nil && target == divider))
+            var hiddenDivider = false
+            func add(_ part: Part, _ turn: Seq? = nil, beat: Beat? = nil, work: Bool = false, target: DividerTarget? = nil) {
+                sections.append(Section(part: part, gap: gap, turn: turn, beat: beat, working: work,
+                                        divider: hiddenDivider || (divider != nil && target == divider)))
+                hiddenDivider = false
                 gap = 14
             }
             switch row {
@@ -286,25 +507,42 @@ private extension TurnFeed {
             case .turn(let turn):
                 let id = turn.id
                 for m in turn.prompt { add(.user(m, .idle), id); gap = 20 }
+                let level = turn.effectiveFold(folds, active: active)
+                let start = sections.count
+                var merged: [Beat] = []
                 for item in turn.work {
-                    let target = DividerTarget.work(turnID: id, workID: item.id)
+                    // The next emitted row owns the divider, even if folding hides several items.
+                    if divider == .work(turnID: id, workID: item.id) { hiddenDivider = true }
+                    if level == .folded {
+                        if case .beat(let beat) = item { merged.append(beat) }
+                        continue
+                    }
                     switch item {
-                    case .beat(let beat):
-                        for (i, m) in beat.said.enumerated() {
-                            let provisional = turn.provisionalAnswer?.id == m.id
-                            if i > 0 { gap = provisional ? 14 : 8 }
-                            add(.prose(m, elapsed: nil), id, work: !provisional, target: i == 0 ? target : nil)
+                    case .beat(var beat):
+                        let speeches = beat.said
+                        beat.said = turn.workingSpeeches(in: beat)
+                        for (i, m) in speeches.enumerated() {
+                            let working = i < beat.said.count
+                            if i > 0 { gap = working ? 8 : 14 }
+                            add(.prose(m, elapsed: nil), id, beat: beat, work: working)
                         }
                         if !beat.deeds.isEmpty {
+                            if level == .half && !ledgers.contains(beat.id) {
+                                merged.append(beat)
+                                continue
+                            }
                             if !beat.said.isEmpty { gap = 1 }
-                            add(.line(beat, start: turn.startMs), id,
-                                work: true, target: beat.said.isEmpty ? target : nil)
+                            add(.line(beat, start: turn.startMs), id, beat: beat, work: true)
                         }
-                    case .error(let s, let msg): add(.error(s, msg), id, work: true, target: target)
-                    case .plan(let s, _, let status): add(.plan(s, status), id, work: true, target: target)
+                    case .error(let s, let msg): add(.error(s, msg), id, work: true)
+                    case .plan(let s, _, let status): add(.plan(s, status), id, work: true)
                     case .interjection(let m): add(.user(m, .idle), id, work: true)
                     case .scopeCard(let s, let card): add(.scope(s, card), id, work: true)
                     }
+                }
+                if !merged.isEmpty || (level == .folded && !turn.work.isEmpty) {
+                    if sections.count > start { gap = 10 }
+                    add(.merged(id, merged, items: turn.work.count), id, work: true)
                 }
                 if let ms = turn.end.ms {
                     let elapsed = Int(max(0, ms - turn.startMs) / 1000)
@@ -380,14 +618,13 @@ private extension TurnFeed {
 }
 
 private final class Block: Panel {
-    let gap: CGFloat
-    let working: Seq?
-    let queued: Bool
+    let section: Section
+    var gap: CGFloat { section.gap }
+    var working: Seq? { section.working ? section.turn : nil }
+    var queued: Bool { if case .user(_, .waiting) = section.part { true } else { false } }
 
     init(_ section: Section, width: CGFloat) {
-        gap = section.gap
-        working = section.working ? section.turn : nil
-        queued = if case .user(_, .waiting) = section.part { true } else { false }
+        self.section = section
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 0))
         identifier = .init(section.part.key)
     }
@@ -433,6 +670,8 @@ private final class Page: Panel, NSTextViewDelegate {
     private var inputs: Inputs?
     private var cache: [Seq: [Span]] = [:]
     private var openLedgers: Set<Seq> = [], expanded: Set<String> = []
+    private var foldLevels: [Seq: TurnFold] = [:]
+    private var cursor: PageCursor?
     private(set) var feed: TurnFeed?
     private(set) var findCount = 0
     private unowned let controller: AppController
@@ -450,6 +689,220 @@ private final class Page: Panel, NSTextViewDelegate {
             blocks.contains { $0.line?.beat.deeds.contains { $0.active(pendingIDs: inputs?.pending ?? []) } == true }
     }
     var hasActiveFindMatch: Bool { activeMatch != nil }
+    var penHidden: Bool { pen?.isHidden == true }
+
+    func drawMirror(_ live: Turn, in row: NSView, now: Int64) {
+        let width = row.bounds.width - 66, pending = inputs?.pending ?? []
+        func words(_ text: String? = nil, thought: Bool = false) {
+            let last = text.map { "…" + ($0.split(whereSeparator: \.isNewline).last ?? "") } ?? "working"
+            let field = row.label(last, 14, 6, width - 14, 16, 12, 400, text == nil ? t.mid : t.ink)
+            field.font = TypeStyle(12, 16, italic: thought).font
+            field.lineBreakMode = .byTruncatingHead
+            row.box(18 + min(field.frame.width, field.intrinsicContentSize.width), 17, 8, 2, t.good).isHidden = penHidden
+        }
+        let partials = controller.store?.selectedPartials
+        for role: Skid_V1_MessageRole in [.assistant, .thought] {
+            if let text = partials?[role], !text.isEmpty { return words(text, thought: role == .thought) }
+        }
+        if let beat = live.openBeat, beat.deeds.isEmpty, let speech = beat.said.last {
+            return words(speech.text, thought: speech.voice == .thought)
+        }
+        var ask: Ask?
+        for case .beat(let beat) in live.work.reversed() {
+            for deed in beat.deeds.reversed() where deed.active(pendingIDs: pending) {
+                switch deed {
+                case .tool(let tool):
+                    let duration = formatDuration(seconds: deed.seconds(until: now))
+                    let space = ceil(duration.size(withAttributes: TypeStyle(12, 16).attributes).width) + 12
+                    let name = tool.name.isEmpty ? deed.verb : tool.name
+                    let object = row.label(deed.object.isEmpty ? name : deed.object, 14, 6, width - space, 16, 11.5, mono: true)
+                    let right = min(object.frame.width, object.intrinsicContentSize.width)
+                    row.label(duration, 20 + right, 6, space, 16, 12, 400, t.mid)
+                    return
+                case .ask(let a): if ask == nil { ask = a }
+                }
+            }
+        }
+        func waiting(_ tag: String, _ object: String) {
+            let label = row.label(tag, 14, 6, width, 16, 12, 550)
+            let offset = label.intrinsicContentSize.width + 6
+            row.label(object, 14 + offset, 6, width - offset, 16, 11.5, mono: true)
+        }
+        if let ask { return waiting(waitingWord(for: ask.card), ask.label) }
+        for case .plan(_, let id, "plan") in live.work where pending.contains(id) && !id.raw.isEmpty {
+            return waiting("plan", "ready to approve")
+        }
+        words()
+    }
+
+    private var turns: [Turn] { feed?.turns ?? [] }
+
+    private func targets(_ turn: Turn, byTurn: Bool = true) -> [PageCursor] {
+        let beats = turn.beats.filter { !$0.deeds.isEmpty || !turn.workingSpeeches(in: $0).isEmpty }
+        if (byTurn && beats.isEmpty) || (!turn.work.isEmpty && turn.effectiveFold(foldLevels, active: activeMatch?.hit) == .folded) {
+            return [PageCursor(turn: turn.id, beat: nil)]
+        }
+        return beats.map { PageCursor(turn: turn.id, beat: $0.id) }
+    }
+
+    private var selectedBeat: Beat? {
+        guard let cursor, let id = cursor.beat, let turn = turns.first(where: { $0.id == cursor.turn }),
+              var beat = turn.beats.first(where: { $0.id == id }) else { return nil }
+        beat.said = turn.workingSpeeches(in: beat)
+        return beat
+    }
+
+    func activateCursor() {
+        if let beat = selectedBeat, !beat.said.isEmpty { controller.setReplyRef(beat.reply) }
+    }
+
+    func clearCursor() -> Bool {
+        guard cursor != nil else { return false }
+        cursor = nil
+        bracket.subviews = []
+        return true
+    }
+
+    func moveCursor(_ delta: Int, byTurn: Bool) {
+        let turns = turns
+        guard let last = turns.last else { return }
+        if byTurn {
+            if let index = turns.firstIndex(where: { $0.id == cursor?.turn }) {
+                let next = index + delta
+                guard turns.indices.contains(next) else { return }
+                cursor = targets(turns[next]).first
+            } else { cursor = targets(last).first }
+        } else {
+            let all = turns.flatMap { targets($0, byTurn: false) }
+            if let index = all.firstIndex(where: { $0 == cursor }) {
+                cursor = all[min(all.count - 1, max(0, index + delta))]
+            } else if let cursor {
+                // Option navigation can leave us between two bare-arrow stops.
+                let next = delta < 0 ? all.last { $0.turn < cursor.turn } : all.first { $0.turn > cursor.turn }
+                self.cursor = next ?? cursor
+            } else { cursor = all.last }
+        }
+        revealCursor()
+    }
+
+    private func revealCursor() {
+        if let rect = drawCursor() { scrollToVisible(rect.insetBy(dx: 0, dy: -28)) }
+    }
+
+    func disclose(right: Bool, byTurn: Bool) {
+        guard let cursor else { return }
+        if byTurn || (right && cursor.beat == nil && foldLevels[cursor.turn] == .folded) {
+            stepFold(cursor.turn, by: right ? -1 : 1)
+        } else if let beat = selectedBeat, !beat.deeds.isEmpty, openLedgers.contains(beat.id) != right {
+            setLedger(beat.id, open: right)
+        }
+        revealCursor()
+    }
+
+    private func setLedger(_ beat: Seq, open: Bool) {
+        if open { openLedgers.insert(beat) } else { openLedgers.remove(beat) }
+        feed = nil
+        controller.render()
+    }
+
+    private func stepFold(_ id: Seq, by delta: Int) {
+        let current = foldLevels[id] ?? .open
+        if let next = TurnFold(rawValue: current.rawValue + delta) { setFold(next, id) }
+    }
+
+    private func setFold(_ level: TurnFold, _ id: Seq) {
+        guard (foldLevels[id] ?? .open) != level,
+              let turn = turns.first(where: { $0.id == id }), !turn.end.isLive, !turn.work.isEmpty,
+              let rect = turnFrame(id), let port = enclosingScrollView else { return }
+        // Keep the visible words of this turn in place. If they disappear, fall back to its top.
+        let reading = level != .folded && rect.minY < visibleRect.minY ? anchors(in: visibleRect, working: id) : []
+        let y = min(rect.minY, visibleRect.minY)
+        foldLevels[id] = level == .open ? nil : level
+        if let cursor, cursor.turn == id, level == .folded || cursor.beat == nil {
+            self.cursor = targets(turn).first
+        }
+        feed = nil
+        controller.mainWindow.transcript.cancelPlacement()
+        controller.render(restoring: .y(y))
+        restore(reading, in: port)
+    }
+
+    func turnFrame(_ id: Seq) -> NSRect? {
+        let first = blocks.first { $0.section.turn == id }
+        let last = blocks.last { $0.section.turn == id }
+        var rect = first.map { $0.frame.union(last!.frame).offsetBy(dx: history.frame.minX, dy: history.frame.minY) }
+        if let live = feed?.liveTurn, live.id == id {
+            if !tail.subviews.isEmpty {
+                let stream = tail.subviews.reduce(NSRect.null) { $0.union($1.frame) }
+                    .offsetBy(dx: tail.frame.minX, dy: tail.frame.minY)
+                rect = rect?.union(stream) ?? stream
+            } else if live.openBeat == nil, pen?.superview != nil, let end = bracket.segments.last?.bottom {
+                let idle = NSRect(x: history.frame.minX, y: history.frame.minY + end - 22, width: history.frame.width, height: 22)
+                rect = rect?.union(idle) ?? idle
+            }
+        }
+        return rect
+    }
+
+    func runningHead(at y: CGFloat) -> Turn? {
+        let top = y - history.frame.minY
+        if let live = feed?.liveTurn, let rect = turnFrame(live.id), rect.minY < y {
+            guard rect.maxY > y + 28 else { return nil }
+            if let prompt = live.prompt.last, let block = blocks.last(where: { $0.section.part.id == prompt.id }),
+               block.frame.maxY >= top { return nil }
+            return live
+        }
+        // The last block bounds a settled turn. Stop at the first block crossing the top.
+        var turn: Seq?, promptMaxY: CGFloat?
+        for block in blocks.reversed() {
+            guard let id = block.section.turn else { continue }
+            if turn != id {
+                guard block.frame.maxY > top + 28 else { return nil }
+                turn = id
+                promptMaxY = nil
+            }
+            if case .user = block.section.part, !block.section.working, promptMaxY == nil { promptMaxY = block.frame.maxY }
+            if block.frame.minY < top {
+                if let promptMaxY, promptMaxY >= top { return nil }
+                return turns.last { $0.id == id }
+            }
+        }
+        return nil
+    }
+
+    @discardableResult private func drawCursor() -> NSRect? {
+        bracket.subviews = []
+        guard let cursor, controller.inspectedScope == nil else { return nil }
+        let rect: NSRect?
+        if let beat = cursor.beat {
+            var rows = blocks.filter { $0.section.working && $0.section.beat?.id == beat }
+            if rows.isEmpty, let merged = blocks.first(where: { $0.section.part.key == "merged\(cursor.turn)" }) {
+                rows = [merged]
+            }
+            let span = rows.first.map { first in
+                let top = first.frame.minY + (first.section.divider ? 28 : 0)
+                return NSRect(x: 0, y: top, width: history.frame.width, height: rows.last!.frame.maxY - top)
+            }
+            rect = span?.offsetBy(dx: history.frame.minX, dy: history.frame.minY)
+        } else { rect = turnFrame(cursor.turn) }
+        if let rect {
+            var top = rect.minY - history.frame.minY
+            if cursor.beat == nil, let divider = blocks.first(where: { $0.section.turn == cursor.turn && $0.section.divider }) {
+                if top < divider.frame.minY { bracket.box(0, top, t.bw, divider.frame.minY - top, t.ink) }
+                top = divider.frame.minY + 28
+            }
+            bracket.box(0, top, t.bw, rect.maxY - history.frame.minY - top, t.ink)
+        }
+        return rect
+    }
+
+    func revealPlan(_ id: Seq) -> CGFloat? {
+        guard let turn = turns.first(where: { $0.work.contains { $0.id == id } }) else { return nil }
+        if controller.inContents { controller.exitContents(jumpingToTurn: turn.id) }
+        if foldLevels[turn.id] == .folded { setFold(.open, turn.id) }
+        return rowY("plan\(id)")
+    }
+
     func rowY(_ id: String) -> CGFloat? {
         for block in blocks {
             if block.identifier?.rawValue == id || (id == "divider" && block.subviews.first?.identifier?.rawValue == id) {
@@ -462,14 +915,17 @@ private final class Page: Panel, NSTextViewDelegate {
     func displayRows() {
         let clip = convert(visibleRect, to: history)
         let visible = blocks.filter { $0.frame.intersects(clip) }
-        if visible != history.subviews { history.subviews = visible }
+        if visible != history.subviews {
+            history.subviews = visible
+            updateGutters()
+        }
     }
     // Offscreen blocks are detached from history until displayRows runs after scrolling.
     private var anchorRows: [(NSView, [NSView])] { [(history, blocks), (tail, tail.subviews)] }
 
-    func anchors(in viewport: NSRect) -> [Anchor] {
+    func anchors(in viewport: NSRect, working turn: Seq? = nil) -> [Anchor] {
         var result: [Anchor] = []
-        if controller.isFindOpen, let hit = activeMatch, hit.view.isDescendant(of: self),
+        if turn == nil, controller.isFindOpen, let hit = activeMatch, hit.view.isDescendant(of: self),
            let port = hit.view.enclosingScrollView {
             let rect = hit.rect, inPage = convert(rect, from: hit.view)
             if inPage.intersects(viewport) && (port === enclosingScrollView || port.documentView.map {
@@ -482,6 +938,7 @@ private final class Page: Panel, NSTextViewDelegate {
         for (parent, views) in anchorRows {
             let clip = convert(viewport, to: parent)
             for view in views where view.frame.intersects(clip) {
+                if let turn, (view as? Block)?.working != turn { continue }
                 if let id = view.identifier { result.append(.row(id, view.frame.minY - clip.minY)) }
             }
         }
@@ -518,11 +975,15 @@ private final class Page: Panel, NSTextViewDelegate {
         cache.removeAll()
         inputs = nil
         openLedgers.removeAll()
+        foldLevels.removeAll()
+        cursor = nil
         expanded.removeAll()
         blocks = []
         findCount = 0
         pen?.removeFromSuperview()
         bracket.removeFromSuperview()
+        bracket.subviews = []
+        for gutter in subviews where gutter is ReplyGutter { gutter.removeFromSuperview() }
         history.subviews = []
         tail.subviews = []
     }
@@ -551,6 +1012,10 @@ private final class Page: Panel, NSTextViewDelegate {
             if inputs?.appearance != next.appearance || inputs?.links != next.links { cache.removeAll() }
             activeMatch = rebuild(next, feed, reveal: reveal)
             self.feed = feed
+            if let cursor, controller.inspectedScope == nil {
+                let available = turns.first { $0.id == cursor.turn }.map { targets($0) } ?? []
+                if !available.contains(cursor) { self.cursor = nil }
+            }
         }
         tail.subviews = []
         for role: Skid_V1_MessageRole in [.thought, .assistant] {
@@ -562,10 +1027,26 @@ private final class Page: Panel, NSTextViewDelegate {
         }
         history.frame.origin.x = l.blockX - l.L
         reflow(now: Int64(Date().timeIntervalSince1970 * 1000))
+        updateGutters()
         if partials == nil { scroll(NSPoint(x: 0, y: frame.height)); displayRows() }
         if reveal, revealActiveMatch() { return true }
         restore(anchors, in: port)
         return false
+    }
+
+    private func updateGutters() {
+        for gutter in subviews where gutter is ReplyGutter { gutter.removeFromSuperview() }
+        guard pen != nil, !controller.inContents, controller.inspectedScope == nil else { return }
+        let clip = convert(visibleRect, to: history)
+        for (i, block) in blocks.enumerated() {
+            guard block.section.working, let beat = block.section.beat, beat.said.first?.id == block.section.part.id,
+                  case .prose = block.section.part else { continue }
+            let top = block.frame.minY + (block.section.divider ? 28 : 0)
+            let bottom = blocks[i + beat.said.count - 1].frame.maxY
+            guard top < clip.maxY, bottom > clip.minY else { continue }
+            let gutter = put(ReplyGutter(beat, controller), history.frame.minX - 22, history.frame.minY + top, 24, bottom - top)
+            gutter.show(hover: false)
+        }
     }
 
     private func glyphEnd(_ text: NSTextView) -> CGPoint {
@@ -678,6 +1159,7 @@ private final class Page: Panel, NSTextViewDelegate {
                 put(pen, x + point.x, top + point.y, 8, 2)
             } else { pen.removeFromSuperview() }
         }
+        drawCursor()
     }
 
     func tick(_ now: Int64) -> Bool {
@@ -685,7 +1167,7 @@ private final class Page: Panel, NSTextViewDelegate {
         if let pen {
             pen.isHidden = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !pen.isHidden
         }
-        let old = frame.height
+        let old = frame.height, oldTop = history.frame.minY
         for block in blocks {
             guard let line = block.line else { continue }
             if line.beat.closedMs != nil && line.beat.deeds.contains(where: { $0.active(pendingIDs: inputs.pending) }) {
@@ -701,6 +1183,7 @@ private final class Page: Panel, NSTextViewDelegate {
             }
         }
         reflow(now: now)
+        if history.frame.minY != oldTop { updateGutters() }
         return frame.height != old
     }
 
@@ -710,6 +1193,7 @@ private final class Page: Panel, NSTextViewDelegate {
         if activeMatch == nil, findCount > 0, let inputs, let feed {
             activeMatch = rebuild(inputs, feed, reveal: true)
             reflow(now: Int64(Date().timeIntervalSince1970 * 1000))
+            updateGutters()
         }
         guard let hit = activeMatch, let port = enclosingScrollView else { return false }
         // A repeated jump can target a row detached by displayRows.
@@ -761,9 +1245,10 @@ private final class Page: Panel, NSTextViewDelegate {
             let part = section.part, id = part.key
             func add(_ key: String, _ value: NSAttributedString, ledger: Seq? = nil) {
                 values[key] = value
-                if !input.query.isEmpty { items.append(FindItem(key, value.string, turnID: section.turn, ledgerID: ledger)) }
+                if !input.query.isEmpty { items.append(FindItem(key, value.string, turnID: section.working ? section.turn : nil, ledgerID: ledger)) }
             }
             switch part {
+            case .merged: break
             case .user(let m, let standing):
                 let quote = splitLeadingQuote(m.text), color = standing == .waiting ? t.mid : t.ink
                 if standing == .waiting { add(id + ".tag", styled("queued", TypeStyle(12, 16, 550), t.mid)) }
@@ -844,7 +1329,8 @@ private final class Page: Panel, NSTextViewDelegate {
             if hit == active { text.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: hit.range) }
         }
 
-        for section in sections {
+        let visible = foldLevels.isEmpty ? sections : feed.sections(input.divider, folds: foldLevels, ledgers: openLedgers, active: active)
+        for section in visible {
             let part = section.part, id = part.key, block = Block(section, width: w)
             blocks.append(block)
             func text(_ key: String, _ x: CGFloat, _ y: CGFloat, _ width: CGFloat, limit: CGFloat = .greatestFiniteMagnitude,
@@ -984,16 +1470,23 @@ private final class Page: Panel, NSTextViewDelegate {
                 y += 10
                 bubble.frame.size.height = y - bubble.frame.minY
 
+            case .merged(let turn, let beats, let count):
+                let found = foldLevels[turn] == .folded ? result.turnHits[turn] ?? 0 : beats.reduce(0) { $0 + (result.ledgerHits[$1.id] ?? 0) }
+                let line = StripLine(merging: beats, items: count, width: w - 28, now: now, pending: input.pending, found: found) {
+                    [unowned self] option in
+                    setFold(option ? .folded : .open, turn)
+                }
+                block.addSubview(line)
+                line.frame.origin.y = y
+                y += line.frame.height
             case .line(let beat, _):
                 let manual = openLedgers.contains(beat.id)
                 let opened = manual || active?.ledgerID == beat.id
                 let line = DeedLineView(beat, width: w - 28, now: now, pending: input.pending,
-                                        opened: opened, found: result.ledgerHits[beat.id] ?? 0) { [unowned self, beatID = beat.id] in
-                    if manual { openLedgers.remove(beatID) }
-                    else if !opened { openLedgers.insert(beatID) }
-                    else { return }
-                    self.feed = nil
-                    controller.render()
+                                        opened: opened, found: result.ledgerHits[beat.id] ?? 0) {
+                    [unowned self, turn = section.turn!, beatID = beat.id] option in
+                    if option { stepFold(turn, by: 1) }
+                    else if manual || !opened { setLedger(beatID, open: !opened) }
                 }
                 block.addSubview(line)
                 line.frame.origin.y = y

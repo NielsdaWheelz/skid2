@@ -242,6 +242,21 @@ func matchRanges(in text: String, query: String) -> [NSRange] {
     return ranges
 }
 
+public func formatQuotedReply(quote: String, body: String) -> String {
+    let lines = quote.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    return lines.map { "> " + $0 }.joined(separator: "\n") + "\n\n" + body
+}
+
+public func firstAnswerPreview(_ markdown: String) -> String {
+    for line in markdown.split(whereSeparator: \.isNewline) where matchHeading(line) == nil {
+        let text = String(matchQuote(line) ?? matchList(line)?.body ?? line).trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { continue }
+        let plain = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnly))
+        return plain.map { String($0.characters) } ?? text
+    }
+    return ""
+}
+
 public func splitLeadingQuote(_ text: String) -> (quote: String?, body: String) {
     var rest = text[...], lines: [Substring] = []
     while !rest.isEmpty {
@@ -269,7 +284,7 @@ public struct FindItem: Sendable {
 public struct FindHit: Equatable, Sendable {
     public let key: String
     public let range: NSRange
-    public let ledgerID: Seq?
+    public let turnID, ledgerID: Seq?
 }
 
 public struct TurnFindResult: Sendable {
@@ -282,7 +297,7 @@ public func findTaggedMatches(in items: [FindItem], query: String) -> TurnFindRe
     for item in items {
         let ranges = matchRanges(in: item.text, query: query)
         guard !ranges.isEmpty else { continue }
-        matches += ranges.map { FindHit(key: item.key, range: $0, ledgerID: item.ledgerID) }
+        matches += ranges.map { FindHit(key: item.key, range: $0, turnID: item.turnID, ledgerID: item.ledgerID) }
         if let id = item.ledgerID { ledgers[id, default: 0] += ranges.count }
         if let id = item.turnID { turns[id, default: 0] += ranges.count }
     }

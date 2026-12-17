@@ -52,6 +52,8 @@ public struct Turn: Identifiable, Sendable {
     public var end: End = .live
     public let startMs: Int64
 
+    public var beats: [Beat] { work.compactMap { if case .beat(let b) = $0 { b } else { nil } } }
+
     public var openBeat: Beat? {
         if case .beat(let beat) = work.last, beat.closedMs == nil { return beat }
         return nil
@@ -202,6 +204,7 @@ public enum DividerTarget: Equatable, Sendable {
 
 public final class TurnFeed: Sendable {
     public let rows: [Row]
+    public var turns: [Turn] { rows.compactMap { if case .turn(let t) = $0 { t } else { nil } } }
     public let blocks: [Seq: [PageBlock]]
     public let prompts: [(seq: Seq, text: String)]
     public let attentionSeq: Seq

@@ -180,11 +180,13 @@ class Scroll: NSScrollView {
 final class Press: NSButton {
     let run: (NSView) -> Void
     let glyph: Glyph?
-    let fill, hover: NSColor
+    private let ground: NSColor
+    let hover: NSColor
+    var fill: NSColor { state == .on ? hover : ground }
     init(_ glyph: Glyph?, _ fill: NSColor?, _ hover: NSColor, _ run: @escaping (NSView) -> Void) {
         self.run = run
         self.glyph = glyph
-        self.fill = fill ?? .clear
+        ground = fill ?? .clear
         self.hover = fill ?? hover
         super.init(frame: .zero)
         isBordered = false

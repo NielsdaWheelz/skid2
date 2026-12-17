@@ -15,7 +15,7 @@ final class MenuItem: NSMenuItem {
 
 enum SkidCommand: Int {
     case blank, child, stop, close, jump, first, second, third, fourth, answer, finder, find, next, previous
-    case forward, backward, rename, attach, model, left, right, tail
+    case forward, backward, rename, attach, model, left, right, contents, tail
     var option: Int? { switch self { case .first: 0; case .second: 1; case .third: 2; case .fourth: 3; default: nil } }
 }
 
@@ -50,6 +50,7 @@ enum SkidCommand: Int {
         }
         add(.left, "Toggle Sessions", "s", .control)
         add(.right, "Toggle Manifest", "i", .control)
+        add(.contents, "Toggle Contents", "o", .control)
         add(.blank, "New Session", "n")
         add(.child, "New Child Session", "N", .shift)
         add(.stop, "Stop Turn", ".")
@@ -124,6 +125,7 @@ extension AppController: NSMenuItemValidation {
             guard let draft = activeCard, let index = command.option, case .permission(let p) = draft.interaction.kind else { return false }
             return answerableCard(draft) && p.options.indices.contains(index)
         case .attach: return canCompose && activeBuffer.delivery != .sending
+        case .contents: return !showDiff && inspectedScope == nil && selectedSession != nil
         case .tail: return !showDiff && (!mainWindow.editing || (mainWindow.firstResponder as? PasteDropTextView)?.caretAtEnd == true)
         case .forward, .backward: return !store.sessions.isEmpty
         default: return false
@@ -160,7 +162,10 @@ extension AppController: NSMenuItemValidation {
         case .attach: chooseAttachments()
         case .model: openModelPicker()
         case .left, .right: toggleColumn(left: command == .left)
-        case .tail: mainWindow.transcript.jumpToTail()
+        case .contents: inContents ? exitContents() : enterContents()
+        case .tail:
+            if inContents { exitContents() }
+            mainWindow.transcript.jumpToTail()
         }
     }
 }

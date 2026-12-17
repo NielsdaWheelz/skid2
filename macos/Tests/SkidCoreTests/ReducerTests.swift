@@ -112,15 +112,10 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(resolve("", canChange: true).overrides.effort == nil)
 }
 
-extension TurnFeed {
-    var turns: [Turn] { rows.compactMap { if case .turn(let t) = $0 { t } else { nil } } }
-    fileprivate var loose: [(Speech, Standing)] {
+private extension TurnFeed {
+    var loose: [(Speech, Standing)] {
         rows.compactMap { if case .loose(let m, let s) = $0 { (m, s) } else { nil } }
     }
-}
-
-extension Turn {
-    var beats: [Beat] { work.compactMap { if case .beat(let b) = $0 { b } else { nil } } }
 }
 
 private extension Beat {
@@ -507,6 +502,31 @@ private func tool(_ name: String, _ object: String = "", _ state: ToolState = .d
     #expect(splitLeadingQuote("> a\n> b\n\nbody") == ("a b", "body"))
     #expect(splitLeadingQuote("plain\n> q") == (nil, "plain\n> q"))
     #expect(splitLeadingQuote("> q") == ("q", ""))
+}
+
+@Test func replyAndContentsText() {
+    #expect(formatQuotedReply(quote: "a\r\n\nb\n", body: "  go\n") == "> a\n> \n> b\n> \n\n  go\n")
+    #expect(formatQuotedReply(quote: "a\nb", body: "") == "> a\n> b\n\n")
+    #expect(firstAnswerPreview("\n# title\n ## intro\n\n **ok** [here](https://example.org)\nnext") == "ok here")
+    #expect(firstAnswerPreview("#one\n# two") == "#one")
+    #expect(firstAnswerPreview("# one\n \n### two") == "")
+    #expect(firstAnswerPreview("   ") == "")
+}
+
+@Test func mergedCountsAndHiddenWork() throws {
+    let feed = fold(events: [start(), say(2), say(3, .assistant), call(4), say(5), call(6), end(7)])
+    var beats = try #require(feed.turns.first?.beats)
+    beats[0].deeds = [tool("edit", "a/f, b/f"), tool("bash", "false", .failed)]
+    beats[1].deeds = [tool("edit", "a/f")]
+    #expect(mergedReadout(beats) == "3 · 2 thoughts · 1 note · 1 failed · 2 files edited")
+    #expect(mergedReadout([beats[1]]) == "1 · 1 thought · 1 file edited")
+    let edits = [tool("edit", "a"), tool("edit", "b", .failed), tool("edit", "c", .running), tool("edit", "d", .stopped)]
+    #expect(mergedReadout([Beat(id: 1, deeds: edits)]) == "4 · 1 failed · 1 file edited")
+    #expect(mergedReadout([]).isEmpty)
+    let result = findTaggedMatches(in: [.init("prompt", "a"), .init("speech", "aa", turnID: 1),
+        .init("object", "a", turnID: 1, ledgerID: 2), .init("answer", "a")], query: "a")
+    #expect(result.matches.map(\.turnID) == [nil, 1, 1, 1, nil])
+    #expect(result.turnHits == [1: 3] && result.ledgerHits == [2: 1])
 }
 
 @Test func stripShapesGapsWrapAndPen() {

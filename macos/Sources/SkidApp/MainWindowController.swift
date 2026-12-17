@@ -59,7 +59,10 @@ extension AppController {
 
     func dismissOverlay() {
         setOverlay(.none)
-        focusComposer()
+        if inContents {
+            focus = .page
+            mainWindow.makeFirstResponder(nil)
+        } else { focusComposer() }
         render()
     }
 
@@ -174,7 +177,7 @@ final class MainWindowController: NSWindow {
         }
     }
 
-    func render(restoringRootY: CGFloat? = nil) {
+    func render(restoring: RootScroll? = nil) {
         let c = controller, l = c.layout, h = l.H - 40
         root.paint(root.t.paper)
         c.fields.removeAll()
@@ -189,7 +192,7 @@ final class MainWindowController: NSWindow {
             if l.leftOpen { root.put(sessions.view, 0, 40, 272, h); sessions.render(store) }
             if l.rightOpen { root.put(manifest.view, l.W - 272, 40, 272, h); manifest.render(store) }
             root.put(column, l.L, 40, l.freeW, h)
-            renderColumn(store, l, restoringRootY: restoringRootY)
+            renderColumn(store, l, restoring: restoring)
         } else {
             connect.frame = root.bounds
             connect.render(c, l)
@@ -204,7 +207,7 @@ final class MainWindowController: NSWindow {
         }
     }
 
-    func renderColumn(_ store: SkidStore, _ l: PageShellLayout, restoringRootY: CGFloat? = nil) {
+    func renderColumn(_ store: SkidStore, _ l: PageShellLayout, restoring: RootScroll? = nil) {
         let c = controller, h = column.bounds.height
         if c.inspectedScope != nil { column.unregisterDraggedTypes() }
         else if dock.view.isHidden { column.registerForDraggedTypes([.fileURL]) }
@@ -212,7 +215,7 @@ final class MainWindowController: NSWindow {
         let dockH = dock.view.isHidden ? 0 : dock.render(store, l)
         column.put(dock.view, l.blockX - l.L, h - dockH, l.blockW, dockH)
         column.put(transcript.view, 0, 0, l.freeW, h - dockH)
-        transcript.render(store, l, restoringRootY: restoringRootY)
+        transcript.render(store, l, restoring: restoring)
         diff.view.isHidden = !c.showDiff
         if c.activeDiff.openFile != nil {
             column.put(diff.view, l.blockX - l.L, 0, l.blockW, h - dockH)
@@ -254,6 +257,7 @@ extension AppController: NSTextFieldDelegate {
     private var ring: [FocusTarget] {
         if finderQuery != nil { return [.finder] }
         var targets: [FocusTarget] = canCompose ? [.composer] : []
+        if selectedSession != nil && !showDiff && inspectedScope == nil { targets.append(.page) }
         if case .question(let prompt) = activeCard?.interaction.kind, !hasCollidingItemIDs(prompt) {
             for (i, item) in prompt.items.enumerated() {
                 targets.append(.question(itemIndex: i, optionIndex: item.options.isEmpty ? nil : 0))
@@ -287,7 +291,8 @@ extension AppController: NSTextFieldDelegate {
             if overlay != .none { dismissOverlay() }
             else if showDiff { exitDiff() }
             else if inspectedScope != nil { exitScope() }
-            else { goBack() }
+            else if inContents { exitContents() }
+            else if !setReplyRef(nil) && !mainWindow.transcript.clearCursor() { goBack() }
             return true
         }
         if event.keyCode == 48 && (flags.isEmpty || flags == .shift) {
@@ -312,11 +317,38 @@ extension AppController: NSTextFieldDelegate {
             render()
             return true
         }
-        guard !mainWindow.editing, flags.intersection([.control, .command]).isEmpty else { return false }
+        guard !mainWindow.editing else { return false }
+        let page = focus == .page && overlay == .none && !showDiff && inspectedScope == nil
+        if page && flags == .command {
+            switch event.keyCode {
+            case 126: mainWindow.transcript.jumpToTop()
+            case 123: enterContents()
+            case 124 where inContents: exitContents()
+            default: return false
+            }
+            return true
+        }
+        guard flags.intersection([.control, .command]).isEmpty else { return false }
+        if page && (flags.isEmpty || flags == .option) {
+            let option = flags == .option, transcript = mainWindow.transcript
+            switch event.keyCode {
+            case 125, 126:
+                transcript.moveCursor(event.keyCode == 125 ? 1 : -1, byTurn: option)
+                return true
+            case 123, 124:
+                guard !inContents else { return false }
+                transcript.disclose(right: event.keyCode == 124, byTurn: option)
+                return true
+            case 36 where !option:
+                transcript.activateCursor()
+                return true
+            default: break
+            }
+        }
         if case .manifest(let field) = focus, manifestFields.contains(field), manifestKey(event, field) { return true }
         if case .question = focus, questionKey(event) { return true }
         if focus == .title && (event.keyCode == 36 || event.keyCode == 49), canRunCommand(.rename) { run(.rename); return true }
-        guard focus == nil, overlay == .none, canCompose, activeBuffer.delivery != .sending,
+        guard focus == nil || (focus == .page && !inContents), overlay == .none, canCompose, activeBuffer.delivery != .sending,
               let first = event.characters?.unicodeScalars.first, !CharacterSet.controlCharacters.contains(first),
               !(0xf700...0xf8ff).contains(first.value) else { return false }
         focusComposer()

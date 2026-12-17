@@ -341,6 +341,8 @@ private extension Panel {
         let timer: CGFloat = active && ask == nil && (session?.activeTurnStartedAtUnixMs ?? 0) > 0 ? 62 : 0
         let width = w - keys - timer - 28, textH = editor.update(buffer, editable: editable, width: width)
         let chips: CGFloat = buffer.attachments.isEmpty ? 0 : 28, composeH = failed ? 44 : 22 + textH + chips
+        let reply = failed ? nil : model.activeReplyRef
+        let replyH: CGFloat = reply == nil ? 0 : 28
         var top: CGFloat = 0
         if card?.draft !== ask {
             card?.removeFromSuperview()
@@ -350,13 +352,13 @@ private extension Panel {
         updateTurnClock()
         if let card {
             frame.put(card, t.bw, t.bw, w - 2 * t.bw, card.frame.height)
-            top = card.render(model, store, clock, layout.H - 120 - composeH) + t.bw
+            top = card.render(model, store, clock, layout.H - 120 - composeH - replyH) + t.bw
         } else if case .showMoreWaiting = model.postAnswerNav, let next = model.nextWaiting {
             let title = "\(model.waitingCount) more waiting    \(next.displayTitle)   \(waitingWord(for: next.pendingCard))    ⌘J"
-            controls.button(title, 1, 1, w - 2, 32, weight: 550) { [model] _ in model.jumpWaiting() }
+            controls.button(title, 1, 1, w - 2, 32, weight: 550) { [unowned model] _ in model.jumpWaiting() }
             top = 33
         }
-        let h = top + composeH
+        let h = top + replyH + composeH
         view.put(frame, 0, 0, w, h).needsDisplay = true
         frame.put(controls, 0, 0, w, h)
         view.put(line, 0, h + 8, w, 16)
@@ -367,6 +369,19 @@ private extension Panel {
             return h + 32
         }
         if top > 0 { controls.box(0, top, w, t.bw, t.ink) }
+        if let reply {
+            let row = controls.put(Panel(), 0, top, w, replyH)
+            row.box(t.bw, t.bw, w - 2 * t.bw, replyH - t.bw, t.tint)
+            row.box(t.bw, replyH - 1, w - 2 * t.bw, 1, t.faint)
+            row.label("re", 14, 6, 20, 16, 12, 400, t.mid)
+            let text = reply.text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let label = row.label(text, 36, 6, w - 90, 16, 12)
+            label.font = TypeStyle(12, 16, italic: reply.isThought).font
+            row.button("esc", w - 44, 0, 36, replyH, size: 12, color: t.mid, enabled: !sending) { [unowned model] _ in
+                model.setReplyRef(nil)
+            }
+            top += replyH
+        }
         if chips > 0 {
             let doc = controls.horizontal(14, top + 10, width, 22)
             var x: CGFloat = 0
@@ -381,7 +396,7 @@ private extension Panel {
                 let bytes = chip.label(size, label.frame.maxX + 6, 0, 0, 22, 12, 400, t.mid)
                 bytes.sizeToFit()
                 if editable {
-                    chip.button("", bytes.frame.maxX + 4, 1, 14, 20, glyph: .cross, help: "remove attachment") { [model] _ in
+                    chip.button("", bytes.frame.maxX + 4, 1, 14, 20, glyph: .cross, help: "remove attachment") { [unowned model] _ in
                         model.activeBuffer.removeAttachment(id: file.id)
                         model.render()
                     }
@@ -401,9 +416,9 @@ private extension Panel {
             controls.box(x, y, t.bw, t.keyH, t.ink)
         }
         if timer > 0 { controls.put(clock, w - keys - timer, y + 14, timer, 16).textColor = t.mid }
-        if active { key(3, .stop, "stop the turn", model.cancellableTurn != nil, model.cancelTurn) }
-        key(2, .plus, "attach files", editable, model.chooseAttachments)
-        key(1, sending ? .dots : .send, "send", canSend, filled: sending || canSend, model.send)
+        if active { key(3, .stop, "stop the turn", model.cancellableTurn != nil) { [unowned model] in model.cancelTurn() } }
+        key(2, .plus, "attach files", editable) { [unowned model] in model.chooseAttachments() }
+        key(1, sending ? .dots : .send, "send", canSend, filled: sending || canSend) { [unowned model] in model.send() }
         if composeH > 44 { controls.box(w - keys - timer - t.bw, y, keys + timer, t.bw, t.ink) }
         return h + 32
     }
@@ -436,7 +451,7 @@ private extension Panel {
                     let diff = [staged.overrides.model, staged.overrides.effort ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
                     end -= min(w - 40, 240)
                     line.label("sends with  " + diff, end, 0, w - end - 34, 16, 12, 550, t.ink, align: .right).toolTip = diff
-                    line.button("", w - 30, 0, 16, 16, glyph: .cross, enabled: model.canEditSettings, help: "clear staged changes") { [model] _ in
+                    line.button("", w - 30, 0, 16, 16, glyph: .cross, enabled: model.canEditSettings, help: "clear staged changes") { [unowned model] _ in
                         model.sessionDrafts[id]?.stagedModel = ""
                         model.sessionDrafts[id]?.stagedEffort = ""
                         model.render()
@@ -543,7 +558,7 @@ private final class InteractionCardView: Panel {
                 let raw = card.permission.rawInputJson
                 if !["", "null", "{}", "[]"].contains(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
                     end -= 160
-                    head.button("\(expanded ? "hide" : "show") input · \(raw.utf8.count) bytes", end, 0, 160, top, size: 12, color: t.paperMid) { [unowned self] _ in
+                    head.button("\(expanded ? "hide" : "show") input · \(raw.utf8.count) bytes", end, 0, 160, top, size: 12, color: t.paperMid) { [unowned self, unowned model] _ in
                         expanded.toggle()
                         model.render()
                     }
@@ -582,7 +597,7 @@ private final class InteractionCardView: Panel {
                 func option(_ index: Int?) {
                     let choice = index.map(QuestionItemSelection.Choice.option) ?? .other
                     let selected = selection.selected.contains(choice), focus = FocusTarget.question(itemIndex: i, optionIndex: index)
-                    let row = body.button("", 0, y, index == nil ? p + 17 : w, 28, fill: selected || model.focus == focus ? t.tint : nil, enabled: !sending) { _ in
+                    let row = body.button("", 0, y, index == nil ? p + 17 : w, 28, fill: selected || model.focus == focus ? t.tint : nil, enabled: !sending) { [unowned model] _ in
                         model.choose(choice, item: item, draft: draft)
                         if index != nil || draft.answers[item.id]?.selected.contains(.other) == true { model.focus = focus }
                         model.render()
@@ -626,7 +641,7 @@ private final class InteractionCardView: Panel {
                 let label = (index < 4 ? "⌘\(index + 1)   " : "") + option.label
                 let width = max(w / CGFloat(permission.options.count), ceil(label.size(withAttributes: TypeStyle(13, 20, 550).attributes).width) + 2 * p)
                 buttons.button(label, x, 0, width, 32, weight: pressed ? 550 : 400, color: pressed ? t.paper : nil,
-                               fill: pressed ? t.ink : nil, enabled: enabled) { _ in model.answer(draft, optionIndex: index) }
+                               fill: pressed ? t.ink : nil, enabled: enabled) { [unowned model] _ in model.answer(draft, optionIndex: index) }
                 if index > 0 { buttons.box(x, 0, t.bw, 32, t.ink) }
                 x += width
             }
@@ -640,7 +655,7 @@ private final class InteractionCardView: Panel {
                 let latest = store.feed.latestOpenPlan(requestID: card.providerRequestID)
                 let width = end - 172 - (full ? 168 : 0)
                 if pending.isEmpty, let latest, !latest.isLast {
-                    buttons.button("ready · jump to plan", 52, 0, width, 32) { _ in
+                    buttons.button("ready · jump to plan", 52, 0, width, 32) { [unowned model] _ in
                         if model.showDiff { model.exitDiff() }
                         model.mainWindow.transcript.jumpToPlan(latest.id)
                     }
@@ -651,7 +666,7 @@ private final class InteractionCardView: Panel {
                 }
             }
             buttons.frame.size.width = end + (plan ? 0 : key)
-            buttons.button(plan ? "keep planning" : "dismiss", plan ? end - 120 : 0, 0, plan ? 120 : 78, 32, enabled: enabled) { _ in model.answer(draft, cancel: true) }
+            buttons.button(plan ? "keep planning" : "dismiss", plan ? end - 120 : 0, 0, plan ? 120 : 78, 32, enabled: enabled) { [unowned model] _ in model.answer(draft, cancel: true) }
             buttons.box(plan ? end - 120 : 78, 0, t.bw, 32, t.ink)
             if !collision {
                 if full {
@@ -661,7 +676,7 @@ private final class InteractionCardView: Panel {
                 }
                 let parent = plan ? chrome : buttons, x = plan ? w - key : end, y = plan ? top : 0
                 parent.button(plan ? "⌘↩   approve" : "⌘↩   answer", x, y, key, 32, weight: filled ? 550 : 400,
-                              color: filled ? t.paper : t.mid, fill: filled ? t.ink : nil, enabled: live) { _ in model.answer(draft) }
+                              color: filled ? t.paper : t.mid, fill: filled ? t.ink : nil, enabled: live) { [unowned model] _ in model.answer(draft) }
                 parent.box(x, y, t.bw, 32, t.ink)
             }
         }
