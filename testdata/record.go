@@ -108,6 +108,7 @@ func (r *recording) codex() func() {
 	stop := r.start("app-server", "--listen", "stdio://", "-c", "mcp_servers.jarvis-memory.enabled=false")
 	r.call("1", "initialize", obj{"clientInfo": obj{"name": "skid", "version": "1"}, "capabilities": obj{"experimentalApi": true, "optOutNotificationMethods": []string{"turn/diff/updated", "item/fileChange/outputDelta", "item/fileChange/patchUpdated"}}})
 	r.send(obj{"method": "initialized"})
+	r.call("2", "account/read", obj{"refreshToken": false})
 	return stop
 }
 
@@ -126,7 +127,6 @@ func (r *recording) probe() {
 	case "codex":
 		for _, scenario := range []string{"models", "quota"} {
 			stop := r.codex()
-			r.call("2", "account/read", obj{"refreshToken": false})
 			if scenario == "models" {
 				r.call("3", "model/list", obj{"includeHidden": false, "limit": 100})
 			} else {
@@ -161,9 +161,9 @@ func (r *recording) session(native string) string {
 		if native != "" {
 			method, params["threadId"], text = "thread/resume", native, follow
 		}
-		thread := r.call("2", method, params)["thread"].(obj)
+		thread := r.call("3", method, params)["thread"].(obj)
 		native = thread["id"].(string)
-		r.call("3", "turn/start", obj{"threadId": native, "model": "gpt-6.2-sol", "effort": "low", "input": []obj{{"type": "text", "text": text}}})
+		r.call("4", "turn/start", obj{"threadId": native, "model": "gpt-6.2-sol", "effort": "low", "input": []obj{{"type": "text", "text": text}}})
 		r.until(func(m obj) bool { return m["method"] == "turn/completed" })
 	case "claude":
 		args := strings.Fields("--include-partial-messages --replay-user-messages --permission-mode bypassPermissions --allow-dangerously-skip-permissions --permission-prompt-tool stdio")

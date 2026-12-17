@@ -2,7 +2,9 @@ package e2e
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,6 +30,31 @@ func TestProviderSignOut(t *testing.T) {
 		if len(p.Models) != 0 || !strings.Contains(p.UnavailableReason, "requires sign-in") {
 			t.Fatal(p)
 		}
+	}
+}
+
+func TestSubscriptionAccounts(t *testing.T) {
+	replayEnv(t)
+	for _, name := range []string{"codex", "claude"} {
+		t.Run(name, func(t *testing.T) {
+			// A profile can switch accounts after a successful catalog probe.
+			probe := configuredProfile(t, name, "fault_api_key", "fault_api_key", "")
+			if _, err := driver.ListModels(t.Context(), probe); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+				t.Fatalf("probe: %v", err)
+			}
+			s := newStack(t, []driver.Profile{profile(t, name, "fault_api_key")}, nil)
+			_, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
+				HostId: "host", ProfileKey: name, Cwd: t.TempDir(), InitialPrompt: "must not run",
+			}))
+			if connect.CodeOf(err) != connect.CodeUnauthenticated {
+				t.Fatalf("launch: %v", err)
+			}
+			for _, e := range events(t, s, "") {
+				if e.GetNativeIdBound() != nil || e.GetMessage() != nil {
+					t.Fatal(e)
+				}
+			}
+		})
 	}
 }
 
@@ -91,6 +118,29 @@ func completedTurn(t *testing.T, s *stack, id, turn string) []*pb.SessionEvent {
 		})
 	})
 	return history
+}
+
+// Pin the single expected error by sequence so later history checks still
+// reject failures on other turns, including turns whose id is reused on wake.
+func cancellation(t *testing.T, events []*pb.SessionEvent, turn, reason string) int64 {
+	t.Helper()
+	var seq int64
+	for _, e := range events {
+		if e.TurnId != turn {
+			continue
+		}
+		if strings.Contains(e.GetError().GetMessage(), reason) {
+			seq = e.Seq
+		}
+		if e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started {
+			if seq == 0 {
+				t.Fatalf("turn %s completed without %q", turn, reason)
+			}
+			return seq
+		}
+	}
+	t.Fatal("missing turn completion")
+	return 0
 }
 
 func TestProviderInteractions(t *testing.T) {
@@ -273,7 +323,9 @@ func TestProviderInteractions(t *testing.T) {
 			}
 			if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
 				a := e.GetMessage().GetAttachments()
-				return len(a) == 2 && a[0].Filename == "picture.png" && a[0].SizeBytes == 5 && a[1].Filename == "notes.txt" && a[1].SizeBytes == 5
+				return len(a) == 2 && a[0].Filename == "picture.png" && a[0].SizeBytes == 5 && a[0].MimeType == "image/png" &&
+					a[0].Sha256 == fmt.Sprintf("%x", sha256.Sum256([]byte("image"))) && a[1].Filename == "notes.txt" && a[1].SizeBytes == 5 &&
+					a[1].MimeType == "text/plain" && a[1].Sha256 == fmt.Sprintf("%x", sha256.Sum256([]byte("notes")))
 			}) {
 				t.Fatal("missing attachment metadata")
 			}
@@ -327,7 +379,9 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 			_, err := s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: first}))
 			check(t, err)
 			history := completedTurn(t, s, id, first)
+			var cancelled int64
 			if name == "codex" {
+				cancelled = cancellation(t, history, first, "interrupted")
 				var scoped []*pb.SessionEvent
 				for _, e := range history {
 					if e.ScopeId == "" {
@@ -350,7 +404,7 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 					t.Fatal(row)
 				}
 				for _, e := range history {
-					if (e.ScopeId == "" && e.GetMessage().GetText() == "foreign") || e.GetTitleUpdated().GetTitle() == "foreign" || e.GetError() != nil {
+					if (e.ScopeId == "" && e.GetMessage().GetText() == "foreign") || e.GetTitleUpdated().GetTitle() == "foreign" || (e.GetError() != nil && e.Seq != cancelled) {
 						t.Fatal(e)
 					}
 				}
@@ -531,6 +585,7 @@ func TestRecordedProviders(t *testing.T) {
 			}) {
 				t.Fatal("missing completed echo", history)
 			}
+			var cancelled int64
 			if tc.name != "codex" {
 				model := ""
 				if tc.name == "claude" {
@@ -540,7 +595,7 @@ func TestRecordedProviders(t *testing.T) {
 				_, err = s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: next}))
 				check(t, err)
 				if tc.name == "agy" {
-					completedTurn(t, s, id, next)
+					cancelled = cancellation(t, completedTurn(t, s, id, next), next, "cancelled")
 				}
 			}
 			_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
@@ -555,7 +610,7 @@ func TestRecordedProviders(t *testing.T) {
 			}
 			var seq int64
 			for _, e := range history {
-				if e.GetError() != nil || e.GetMessage().GetPartial() {
+				if (e.GetError() != nil && e.Seq != cancelled) || e.GetMessage().GetPartial() {
 					t.Fatal(e)
 				}
 				if e.WorkerSeq > 0 {

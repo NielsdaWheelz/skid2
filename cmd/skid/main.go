@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -24,8 +25,10 @@ import (
 	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
 	"github.com/NielsdaWheelz/skid2/internal/hub"
+	"github.com/NielsdaWheelz/skid2/internal/memexport"
 	"github.com/NielsdaWheelz/skid2/internal/server"
 	"github.com/NielsdaWheelz/skid2/internal/store"
+	"github.com/NielsdaWheelz/skid2/internal/strictjson"
 	"github.com/NielsdaWheelz/skid2/internal/worker"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/prototext"
@@ -35,10 +38,9 @@ import (
 type profileConfig struct{ Key, Label, Provider, Home, Binary string }
 type settings struct {
 	server.Config
-	DB, Unix, Listen, Hub string
-	Host                  string `json:"host_id"`
-	CacheDir              string `json:"cache_dir"`
-	Profiles              json.RawMessage
+	DB, Unix, Listen, MemoryIngestSocket string
+	Hub, Host, CacheDir                  string
+	Profiles                             json.RawMessage
 }
 
 func hubURL(socket, target string) (string, error) {
@@ -61,10 +63,14 @@ func endpoint(url string) (*http.Client, string) {
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: transport}, url
 }
 
-func bindSocket(path string) (net.Listener, error) {
+const jarvisSocket = "/run/skid/jarvis/sock"
+
+func bindSocket(path string, shared bool) (net.Listener, error) {
 	parent := filepath.Dir(path)
-	if err := os.MkdirAll(parent, 0700); err != nil {
-		return nil, err
+	if !shared {
+		if err := os.MkdirAll(parent, 0700); err != nil {
+			return nil, err
+		}
 	}
 	dir, err := os.Open(parent)
 	if err != nil {
@@ -73,6 +79,17 @@ func bindSocket(path string) (net.Listener, error) {
 	defer func() { _ = dir.Close() }()
 	if err = syscall.Flock(int(dir.Fd()), syscall.LOCK_EX); err != nil {
 		return nil, err
+	}
+	mask := 0177
+	var dirSt syscall.Stat_t
+	if shared {
+		if err := syscall.Fstat(int(dir.Fd()), &dirSt); err != nil {
+			return nil, err
+		}
+		if dirSt.Mode&syscall.S_ISGID == 0 || dirSt.Gid == uint32(os.Getegid()) {
+			return nil, fmt.Errorf("%s must be setgid with a distinct client group", parent)
+		}
+		mask = 0117
 	}
 	if info, err := os.Lstat(path); err == nil && info.Mode().Type() == os.ModeSocket {
 		if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
@@ -83,9 +100,21 @@ func bindSocket(path string) (net.Listener, error) {
 			}
 		}
 	}
-	mask := syscall.Umask(0177)
-	defer syscall.Umask(mask)
-	return net.Listen("unix", path)
+	old := syscall.Umask(mask)
+	ln, err := net.Listen("unix", path)
+	syscall.Umask(old)
+	if err != nil || !shared {
+		return ln, err
+	}
+	var st syscall.Stat_t
+	if err = syscall.Stat(path, &st); err == nil && st.Gid != dirSt.Gid {
+		err = fmt.Errorf("%s did not inherit the client group", path)
+	}
+	if err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	return ln, nil
 }
 
 func serve(ctx context.Context, c settings) error {
@@ -95,21 +124,37 @@ func serve(ctx context.Context, c settings) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	h := hub.New(st)
-	ln, err := bindSocket(c.Unix)
-	if err != nil {
-		return err
+	var listeners []net.Listener
+	if c.Unix != "" {
+		ln, err := bindSocket(c.Unix, false)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = ln.Close() }()
+		listeners = append(listeners, ln)
 	}
-	defer func() { _ = ln.Close() }()
-	listeners := []net.Listener{ln}
+	var jarvis net.Listener
 	if c.Listen != "" {
+		jarvis, err = bindSocket(jarvisSocket, true)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = jarvis.Close() }()
 		tcp, err := net.Listen("tcp", c.Listen)
 		if err != nil {
 			return err
 		}
+		defer func() { _ = tcp.Close() }()
 		listeners = append(listeners, tcp)
 	}
-	return server.Serve(ctx, h, c.Config, listeners...)
+	if c.MemoryIngestSocket != "" {
+		exportCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if err := memexport.Start(exportCtx, st, server.UnixTransport(c.MemoryIngestSocket)); err != nil {
+			return err
+		}
+	}
+	return server.Serve(ctx, hub.New(st), c.Config, jarvis, listeners...)
 }
 
 func parseProfiles(in []profileConfig) ([]driver.Profile, error) {
@@ -220,7 +265,11 @@ func run(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			return json.Unmarshal(data, &cfg)
+			return strictjson.Object(bytes.NewReader(data), map[string]any{
+				"db": &cfg.DB, "unix": &cfg.Unix, "listen": &cfg.Listen, "memory_ingest_socket": &cfg.MemoryIngestSocket,
+				"allowed_logins": &cfg.AllowedLogins, "tailscale_socket": &cfg.TailscaleSocket, "tls_domain": &cfg.TLSDomain,
+				"hub": &cfg.Hub, "host_id": &cfg.Host, "cache_dir": &cfg.CacheDir, "profiles": &cfg.Profiles,
+			})
 		})
 	case "events":
 		f.Int64Var(&after, "after", 0, "after sequence")
@@ -258,8 +307,12 @@ func run(ctx context.Context, args []string) error {
 	if command != "hub" && cfg.Unix == "" && target == "" {
 		target = strings.TrimSpace(os.Getenv("SKID_HUB_URL"))
 	}
-	needsSocket := cfg.Unix == "" && (target == "" || command == "hub")
-	if needsSocket || (command == "hub" && cfg.DB == "") || (command == "worker" && cfg.CacheDir == "") {
+	if command == "hub" && cfg.Listen != "" && cfg.DB == "" {
+		return errors.New("hub with listen requires db")
+	}
+	localHub := command == "hub" && cfg.Listen == "" && (cfg.Unix == "" || cfg.DB == "")
+	localClient := command != "hub" && cfg.Unix == "" && target == ""
+	if localHub || localClient || (command == "worker" && cfg.CacheDir == "") {
 		cache, err := os.UserCacheDir()
 		if err != nil {
 			return err

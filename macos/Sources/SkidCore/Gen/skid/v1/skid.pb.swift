@@ -473,7 +473,11 @@ public nonisolated struct Skid_V1_AttachmentMeta: Sendable {
 
   public var filename: String = String()
 
+  public var mimeType: String = String()
+
   public var sizeBytes: Int64 = 0
+
+  public var sha256: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -607,6 +611,11 @@ public nonisolated struct Skid_V1_Session: @unchecked Sendable {
   public var activeScopes: [Skid_V1_ActiveScope] {
     get {_storage._activeScopes}
     set {_uniqueStorage()._activeScopes = newValue}
+  }
+
+  public var clientLaunchKey: String {
+    get {_storage._clientLaunchKey}
+    set {_uniqueStorage()._clientLaunchKey = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -1472,9 +1481,44 @@ public nonisolated struct Skid_V1_StartSessionRequest: Sendable {
 
   public var manualTitle: String = String()
 
+  public var clientLaunchKey: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+}
+
+public nonisolated struct Skid_V1_GetSessionRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var clientLaunchKey: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Skid_V1_GetSessionResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var session: Skid_V1_Session {
+    get {_session ?? Skid_V1_Session()}
+    set {_session = newValue}
+  }
+  /// Returns true if `session` has been explicitly set.
+  public var hasSession: Bool {self._session != nil}
+  /// Clears the value of `session`. Subsequent reads from it will return its default value.
+  public mutating func clearSession() {self._session = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _session: Skid_V1_Session? = nil
 }
 
 public nonisolated struct Skid_V1_StartSessionResponse: Sendable {
@@ -2339,7 +2383,7 @@ nonisolated extension Skid_V1_AttachmentUpload: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".AttachmentMeta"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}filename\0\u{4}\u{2}size_bytes\0\u{b}mime_type\0\u{b}sha256\0\u{c}\u{2}\u{1}\u{c}\u{4}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}filename\0\u{3}mime_type\0\u{3}size_bytes\0\u{1}sha256\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2348,7 +2392,9 @@ nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtob
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.filename) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.mimeType) }()
       case 3: try { try decoder.decodeSingularInt64Field(value: &self.sizeBytes) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.sha256) }()
       default: break
       }
     }
@@ -2358,15 +2404,23 @@ nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtob
     if !self.filename.isEmpty {
       try visitor.visitSingularStringField(value: self.filename, fieldNumber: 1)
     }
+    if !self.mimeType.isEmpty {
+      try visitor.visitSingularStringField(value: self.mimeType, fieldNumber: 2)
+    }
     if self.sizeBytes != 0 {
       try visitor.visitSingularInt64Field(value: self.sizeBytes, fieldNumber: 3)
+    }
+    if !self.sha256.isEmpty {
+      try visitor.visitSingularStringField(value: self.sha256, fieldNumber: 4)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_AttachmentMeta, rhs: Skid_V1_AttachmentMeta) -> Bool {
     if lhs.filename != rhs.filename {return false}
+    if lhs.mimeType != rhs.mimeType {return false}
     if lhs.sizeBytes != rhs.sizeBytes {return false}
+    if lhs.sha256 != rhs.sha256 {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -2374,7 +2428,7 @@ nonisolated extension Skid_V1_AttachmentMeta: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Session"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{3}parent_id\0\u{3}host_id\0\u{1}provider\0\u{3}profile_key\0\u{3}native_id\0\u{1}cwd\0\u{3}worktree_path\0\u{1}phase\0\u{2}\u{2}title\0\u{2}\u{2}model\0\u{1}effort\0\u{1}unread\0\u{3}read_seq\0\u{4}\u{5}created_at_unix_ms\0\u{3}updated_at_unix_ms\0\u{3}pending_interactions\0\u{3}end_reason\0\u{1}incarnation\0\u{3}active_turn_id\0\u{3}active_turn_started_at_unix_ms\0\u{3}context_used\0\u{3}context_size\0\u{3}active_scopes\0\u{b}manual_titled\0\u{c}\u{c}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}session_id\0\u{3}parent_id\0\u{3}host_id\0\u{1}provider\0\u{3}profile_key\0\u{3}native_id\0\u{1}cwd\0\u{3}worktree_path\0\u{1}phase\0\u{2}\u{2}title\0\u{2}\u{2}model\0\u{1}effort\0\u{1}unread\0\u{3}read_seq\0\u{4}\u{5}created_at_unix_ms\0\u{3}updated_at_unix_ms\0\u{3}pending_interactions\0\u{3}end_reason\0\u{1}incarnation\0\u{3}active_turn_id\0\u{3}active_turn_started_at_unix_ms\0\u{3}context_used\0\u{3}context_size\0\u{3}active_scopes\0\u{3}client_launch_key\0\u{b}manual_titled\0\u{c}\u{c}\u{1}")
 
   fileprivate class _StorageClass {
     var _sessionID: String = String()
@@ -2401,6 +2455,7 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
     var _contextUsed: Int64 = 0
     var _contextSize: Int64 = 0
     var _activeScopes: [Skid_V1_ActiveScope] = []
+    var _clientLaunchKey: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -2435,6 +2490,7 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
       _contextUsed = source._contextUsed
       _contextSize = source._contextSize
       _activeScopes = source._activeScopes
+      _clientLaunchKey = source._clientLaunchKey
     }
   }
 
@@ -2477,6 +2533,7 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
         case 28: try { try decoder.decodeSingularInt64Field(value: &_storage._contextUsed) }()
         case 29: try { try decoder.decodeSingularInt64Field(value: &_storage._contextSize) }()
         case 30: try { try decoder.decodeRepeatedMessageField(value: &_storage._activeScopes) }()
+        case 31: try { try decoder.decodeSingularStringField(value: &_storage._clientLaunchKey) }()
         default: break
         }
       }
@@ -2557,6 +2614,9 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
       if !_storage._activeScopes.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._activeScopes, fieldNumber: 30)
       }
+      if !_storage._clientLaunchKey.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._clientLaunchKey, fieldNumber: 31)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -2590,6 +2650,7 @@ nonisolated extension Skid_V1_Session: SwiftProtobuf.Message, SwiftProtobuf._Mes
         if _storage._contextUsed != rhs_storage._contextUsed {return false}
         if _storage._contextSize != rhs_storage._contextSize {return false}
         if _storage._activeScopes != rhs_storage._activeScopes {return false}
+        if _storage._clientLaunchKey != rhs_storage._clientLaunchKey {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -4410,7 +4471,7 @@ nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, Sw
 
 nonisolated extension Skid_V1_StartSessionRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".StartSessionRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{4}\u{2}host_id\0\u{3}profile_key\0\u{1}cwd\0\u{3}create_worktree\0\u{2}\u{2}model\0\u{1}effort\0\u{3}initial_prompt\0\u{1}attachments\0\u{3}parent_id\0\u{3}manual_title\0\u{b}add_dirs\0\u{b}resume_native_id\0\u{c}\u{6}\u{1}\u{c}\u{d}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{4}\u{2}host_id\0\u{3}profile_key\0\u{1}cwd\0\u{3}create_worktree\0\u{2}\u{2}model\0\u{1}effort\0\u{3}initial_prompt\0\u{1}attachments\0\u{3}parent_id\0\u{3}manual_title\0\u{4}\u{2}client_launch_key\0\u{b}add_dirs\0\u{b}resume_native_id\0\u{c}\u{6}\u{1}\u{c}\u{d}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4428,6 +4489,7 @@ nonisolated extension Skid_V1_StartSessionRequest: SwiftProtobuf.Message, SwiftP
       case 10: try { try decoder.decodeRepeatedMessageField(value: &self.attachments) }()
       case 11: try { try decoder.decodeSingularStringField(value: &self.parentID) }()
       case 12: try { try decoder.decodeSingularStringField(value: &self.manualTitle) }()
+      case 14: try { try decoder.decodeSingularStringField(value: &self.clientLaunchKey) }()
       default: break
       }
     }
@@ -4464,6 +4526,9 @@ nonisolated extension Skid_V1_StartSessionRequest: SwiftProtobuf.Message, SwiftP
     if !self.manualTitle.isEmpty {
       try visitor.visitSingularStringField(value: self.manualTitle, fieldNumber: 12)
     }
+    if !self.clientLaunchKey.isEmpty {
+      try visitor.visitSingularStringField(value: self.clientLaunchKey, fieldNumber: 14)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4478,6 +4543,71 @@ nonisolated extension Skid_V1_StartSessionRequest: SwiftProtobuf.Message, SwiftP
     if lhs.attachments != rhs.attachments {return false}
     if lhs.parentID != rhs.parentID {return false}
     if lhs.manualTitle != rhs.manualTitle {return false}
+    if lhs.clientLaunchKey != rhs.clientLaunchKey {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Skid_V1_GetSessionRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".GetSessionRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}client_launch_key\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.clientLaunchKey) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.clientLaunchKey.isEmpty {
+      try visitor.visitSingularStringField(value: self.clientLaunchKey, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Skid_V1_GetSessionRequest, rhs: Skid_V1_GetSessionRequest) -> Bool {
+    if lhs.clientLaunchKey != rhs.clientLaunchKey {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Skid_V1_GetSessionResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".GetSessionResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}session\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._session) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._session {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Skid_V1_GetSessionResponse, rhs: Skid_V1_GetSessionResponse) -> Bool {
+    if lhs._session != rhs._session {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

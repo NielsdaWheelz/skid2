@@ -16,10 +16,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -54,8 +54,29 @@ func newHTTPHub(t *testing.T, allowed []string, whoIs func(context.Context, stri
 	return srv, st
 }
 
-func serveUnixAndTCP(t *testing.T, cfg Config) string {
+func serveUnixAndTCP(t *testing.T, tlsConfig *tls.Config) string {
 	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /localapi/v0/whois", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("addr") == "unknown" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"UserProfile":{"LoginName":"me"}}`)
+	})
+	socket, err := net.Listen("unix", "tailscaled.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := &http.Server{Handler: mux}
+	go func() { _ = daemon.Serve(socket) }()
+	t.Cleanup(func() { _ = daemon.Close() })
+	cfg := Config{AllowedLogins: []string{"me"}, TailscaleSocket: "tailscaled.sock"}
+	jarvis, err := net.Listen("unix", "jarvis.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = jarvis.Close() })
 	unix, err := net.Listen("unix", "hub.sock")
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +95,10 @@ func serveUnixAndTCP(t *testing.T, cfg Config) string {
 	h := hub.New(st)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, h, cfg, unix, tcp) }()
+	if tlsConfig != nil {
+		tcp = tls.NewListener(tcp, tlsConfig)
+	}
+	go func() { done <- Serve(ctx, h, cfg, jarvis, unix, tcp) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; !errors.Is(err, context.Canceled) {
@@ -104,7 +128,7 @@ func testCertPair(t *testing.T, names ...string) ([]byte, *x509.CertPool) {
 	if !roots.AppendCertsFromPEM(pair) {
 		t.Fatal("invalid test certificate")
 	}
-	return append(pair, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...), roots
+	return append(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), pair...), roots
 }
 
 func TestTailscaleTLS(t *testing.T) {
@@ -112,31 +136,23 @@ func TestTailscaleTLS(t *testing.T) {
 	const domain, wrong = "hub.example.ts.net", "wrong.example.ts.net"
 	// Both names verify on the client, so only the server can reject the wrong SNI.
 	pair, roots := testCertPair(t, domain, wrong)
-	var fetches atomic.Int32
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /localapi/v0/cert/"+domain, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("type") != "pair" {
-			t.Errorf("unexpected cert query: %s", r.URL.RawQuery)
+	tlsConfig, reload := tailscaleTLS(domain, "hub.pem")
+	publish := func(pair []byte) {
+		t.Helper()
+		if err := os.WriteFile("new.pem", pair, 0600); err != nil {
+			t.Fatal(err)
 		}
-		fetches.Add(1)
-		_, _ = w.Write(pair)
-	})
-	mux.HandleFunc("GET /localapi/v0/whois", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("addr") == "unknown" {
-			http.NotFound(w, r)
-			return
+		if err := os.Rename("new.pem", "hub.pem"); err != nil {
+			t.Fatal(err)
 		}
-		_, _ = io.WriteString(w, `{"UserProfile":{"LoginName":"me"}}`)
-	})
-	socket, err := net.Listen("unix", "tailscaled.sock")
-	if err != nil {
+	}
+	publish(pair)
+	if err := reload(); err != nil {
 		t.Fatal(err)
 	}
-	daemon := &http.Server{Handler: mux}
-	go func() { _ = daemon.Serve(socket) }()
-	t.Cleanup(func() { _ = daemon.Close() })
-	addr := serveUnixAndTCP(t, Config{TLSDomain: " " + domain + ". ", AllowedLogins: []string{"me"}, TailscaleSocket: "tailscaled.sock"})
-	for range 2 {
+	addr := serveUnixAndTCP(t, tlsConfig)
+	snapshot := func(roots *x509.CertPool) {
+		t.Helper()
 		client := &http.Client{Transport: &http.Transport{
 			ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{ServerName: domain, RootCAs: roots},
 		}}
@@ -150,9 +166,22 @@ func TestTailscaleTLS(t *testing.T) {
 			t.Fatalf("snapshot: %s %s", res.Proto, res.Status)
 		}
 	}
-	if fetches.Load() != 1 {
-		t.Fatalf("certificate fetched %d times", fetches.Load())
+	snapshot(roots)
+	publish([]byte("incomplete"))
+	if err := reload(); err == nil {
+		t.Fatal("invalid certificate accepted")
 	}
+	snapshot(roots)
+	if err := os.Remove("hub.pem"); err != nil || reload() == nil {
+		t.Fatal("missing certificate", err)
+	}
+	snapshot(roots)
+	pair, roots = testCertPair(t, domain, wrong)
+	publish(pair)
+	if err := reload(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot(roots)
 	if conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: wrong, RootCAs: roots}); err == nil {
 		_ = conn.Close()
 		t.Fatal("TLS handshake accepted the wrong SNI")
@@ -161,15 +190,6 @@ func TestTailscaleTLS(t *testing.T) {
 	t.Cleanup(local.CloseIdleConnections)
 	if _, err := rpc.NewSkidServiceClient(local, "http://unix").GetSnapshot(t.Context(), connect.NewRequest(&pb.GetSnapshotRequest{})); err != nil {
 		t.Fatal(err)
-	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
-	tools, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: "http://unix/mcp", HTTPClient: local}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tools.Close() }()
-	if result, err := tools.CallTool(t.Context(), &mcp.CallToolParams{Name: "wait"}); err != nil || result.IsError {
-		t.Fatalf("unix subscription: %v %v", result, err)
 	}
 	if login, err := DefaultWhoIs("tailscaled.sock")(t.Context(), "unknown"); err != nil || login != "" {
 		t.Fatalf("404 whois: login=%q err=%v", login, err)
@@ -255,11 +275,11 @@ func TestBrowserHeadersRejectedEverywhere(t *testing.T) {
 	}
 }
 
-func mcpWorker(t *testing.T, ts *httptest.Server) (rpc.WorkerServiceClient, func() *pb.WorkerCommand) {
+func mcpWorker(t *testing.T, client *http.Client, base string) (rpc.WorkerServiceClient, func() *pb.WorkerCommand) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
-	worker := rpc.NewWorkerServiceClient(ts.Client(), ts.URL)
+	worker := rpc.NewWorkerServiceClient(client, base)
 	profile := &pb.ProfileInfo{Key: "p", Provider: pb.Provider_PROVIDER_CODEX}
 	stream, err := worker.OpenCommandStream(ctx, connect.NewRequest(&pb.OpenCommandStreamRequest{
 		HostId: "laptop", WorkerBootId: "boot", Profiles: []*pb.ProfileInfo{profile},
@@ -352,7 +372,7 @@ func TestAgentTools(t *testing.T) {
 	defer cancel()
 	ts, _ := newHTTPHub(t, []string{"me"}, func(context.Context, string) (string, error) { return "me", nil })
 	h := rpc.NewSkidServiceClient(ts.Client(), ts.URL)
-	worker, nextCmd := mcpWorker(t, ts)
+	worker, nextCmd := mcpWorker(t, ts.Client(), ts.URL)
 	parent, err := h.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{HostId: "laptop", ProfileKey: "p", Cwd: "/work"}))
 	if err != nil {
 		t.Fatal(err)
@@ -564,10 +584,63 @@ func TestTerminalEvidence(t *testing.T) {
 	}
 }
 
+func TestWaitChildrenSkipsLateReceiptAfterWake(t *testing.T) {
+	for _, phase := range []pb.SessionPhase{pb.SessionPhase_SESSION_PHASE_IDLE, pb.SessionPhase_SESSION_PHASE_ENDED} {
+		t.Run(phase.String(), func(t *testing.T) {
+			ctx := t.Context()
+			ts, st := newHTTPHub(t, []string{"me"}, func(context.Context, string) (string, error) { return "me", nil })
+			h := rpc.NewSkidServiceClient(ts.Client(), ts.URL)
+			worker, _ := mcpWorker(t, ts.Client(), ts.URL)
+			start, err := h.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{HostId: "laptop", ProfileKey: "p", Cwd: "/work"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := start.Msg.Session.SessionId
+			report := func(events ...*pb.SessionEvent) {
+				t.Helper()
+				res, err := worker.ReportEvents(ctx, connect.NewRequest(&pb.ReportEventsRequest{HostId: "laptop", WorkerBootId: "boot", Events: events}))
+				if err != nil || len(res.Msg.FencedSessionIds) != 0 {
+					t.Fatal(res, err)
+				}
+			}
+			exit := &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true}}
+			report(
+				&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: id}}},
+				&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: exit},
+			)
+			wake, err := h.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Text: "again"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			inc, turnID := wake.Msg.Incarnation, wake.Msg.TurnId
+			report(
+				&pb.SessionEvent{SessionId: id, Incarnation: inc, WorkerSeq: 3, TurnId: turnID, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Text: "answer B"}}},
+				&pb.SessionEvent{SessionId: id, Incarnation: inc, WorkerSeq: 4, TurnId: turnID, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{}}},
+			)
+			if phase == pb.SessionPhase_SESSION_PHASE_ENDED {
+				report(&pb.SessionEvent{SessionId: id, Incarnation: inc, WorkerSeq: 5, Payload: exit})
+			}
+			// Run A's receipt lands after B's last event, even after B's exit.
+			if err := st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
+				_, err := tx.AppendEvent(&pb.SessionEvent{SessionId: id, TurnId: "A", Payload: &pb.SessionEvent_Message{
+					Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_USER, Text: "late"},
+				}})
+				return nil, err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := NewAgent(h, "").WaitChildren(ctx, []string{id}, true, 0)
+			if err != nil || !slices.Equal(got.Done, []completion{{id, turnID, true, "answer B"}}) || len(got.Pending) != 0 {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
 func TestWaitPinsTurnAcrossResync(t *testing.T) {
 	ctx := t.Context()
 	ts, _ := newHTTPHub(t, []string{"me"}, func(context.Context, string) (string, error) { return "me", nil })
-	worker, next := mcpWorker(t, ts)
+	worker, next := mcpWorker(t, ts.Client(), ts.URL)
 	a := NewAgent(rpc.NewSkidServiceClient(ts.Client(), ts.URL), "")
 	if _, err := a.delegate(ctx, delegateInput{Host: "laptop", Cwd: "/work", Profile: "p", Prompt: "first"}); err != nil {
 		t.Fatal(err)
@@ -648,4 +721,119 @@ func TestWaitWireDeadline(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestJarvisSocket(t *testing.T) {
+	t.Chdir(t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	base := "http://" + serveUnixAndTCP(t, nil)
+	admin := rpc.NewSkidServiceClient(http.DefaultClient, base)
+	worker, _ := mcpWorker(t, http.DefaultClient, base)
+	local := &http.Client{Transport: UnixTransport("jarvis.sock")}
+	defer local.CloseIdleConnections()
+	j := rpc.NewSkidServiceClient(local, "http://unix")
+	want := func(err error, code connect.Code) {
+		t.Helper()
+		if connect.CodeOf(err) != code {
+			t.Fatalf("want %s, got %v", code, err)
+		}
+	}
+	res, err := local.Post("http://unix/mcp", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("jarvis /mcp: %s", res.Status)
+	}
+	_, err = rpc.NewWorkerServiceClient(local, "http://unix").ReportEvents(ctx, connect.NewRequest(&pb.ReportEventsRequest{}))
+	want(err, connect.CodeUnimplemented)
+	_, err = j.GetQuota(ctx, connect.NewRequest(&pb.GetQuotaRequest{}))
+	want(err, connect.CodeUnimplemented)
+	_, err = j.GetSession(ctx, connect.NewRequest(&pb.GetSessionRequest{}))
+	want(err, connect.CodeInvalidArgument)
+	lookup := connect.NewRequest(&pb.GetSessionRequest{ClientLaunchKey: "key"})
+	_, err = j.GetSession(ctx, lookup)
+	want(err, connect.CodeNotFound)
+	_, err = j.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{}))
+	want(err, connect.CodeInvalidArgument)
+	start := connect.NewRequest(&pb.StartSessionRequest{HostId: "laptop", ProfileKey: "p", Cwd: "/", InitialPrompt: "go", ClientLaunchKey: "key"})
+	human, err := admin.StartSession(ctx, start)
+	if err != nil || human.Msg.Session.ClientLaunchKey != "" {
+		t.Fatal(human, err)
+	}
+	hid := human.Msg.Session.SessionId
+	_, err = j.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{ParentId: hid, ClientLaunchKey: "key"}))
+	want(err, connect.CodeInvalidArgument)
+	launch, err := j.StartSession(ctx, start)
+	if err != nil || launch.Msg.Session.ParentId != "" || launch.Msg.Session.ClientLaunchKey != "key" {
+		t.Fatal(launch, err)
+	}
+	id := launch.Msg.Session.SessionId
+	_, err = admin.GetSession(ctx, lookup)
+	want(err, connect.CodeUnimplemented)
+	found, err := j.GetSession(ctx, lookup)
+	if err != nil || found.Msg.Session.SessionId != id {
+		t.Fatal(found, err)
+	}
+	snap, err := j.GetSnapshot(ctx, connect.NewRequest(&pb.GetSnapshotRequest{IncludeEnded: true}))
+	if err != nil || len(snap.Msg.Hosts) != 1 || snap.Msg.Hosts[0].Profiles[0].Key != "p" || len(snap.Msg.Quotas)+len(snap.Msg.Sessions) != 0 || snap.Msg.LatestSeq != 0 {
+		t.Fatal(snap, err)
+	}
+	for _, sid := range []string{"", "missing", hid} {
+		_, err = j.GetEvents(ctx, connect.NewRequest(&pb.GetEventsRequest{SessionId: sid}))
+		want(err, connect.CodeNotFound)
+	}
+	_, err = j.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: hid}))
+	want(err, connect.CodeUnimplemented)
+	_, err = j.CancelTurn(ctx, connect.NewRequest(&pb.CancelTurnRequest{SessionId: hid}))
+	want(err, connect.CodePermissionDenied)
+	_, err = j.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: hid}))
+	want(err, connect.CodePermissionDenied)
+	_, err = admin.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{HostId: "laptop", ProfileKey: "p", Cwd: "/", ParentId: id}))
+	want(err, connect.CodeNotFound)
+	_, err = NewAgent(admin, id).delegate(ctx, delegateInput{Profile: "p", Prompt: "child"})
+	want(err, connect.CodeNotFound)
+	_, err = admin.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Text: "deny"}))
+	want(err, connect.CodePermissionDenied)
+	_, err = admin.AnswerInteraction(ctx, connect.NewRequest(&pb.AnswerInteractionRequest{SessionId: id, Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}}}))
+	want(err, connect.CodePermissionDenied)
+	_, err = admin.MarkRead(ctx, connect.NewRequest(&pb.MarkReadRequest{SessionId: id, ThroughSeq: 1}))
+	want(err, connect.CodePermissionDenied)
+	_, err = admin.RenameSession(ctx, connect.NewRequest(&pb.RenameSessionRequest{SessionId: id, ManualTitle: "deny"}))
+	want(err, connect.CodePermissionDenied)
+	_, err = admin.CancelTurn(ctx, connect.NewRequest(&pb.CancelTurnRequest{SessionId: id}))
+	want(err, connect.CodePermissionDenied)
+	_, err = admin.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
+	want(err, connect.CodePermissionDenied)
+	m := &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_USER, Text: "spoof"}
+	ev := &pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_Message{Message: m}}
+	report := connect.NewRequest(&pb.ReportEventsRequest{HostId: "laptop", WorkerBootId: "boot", Events: []*pb.SessionEvent{ev}})
+	for _, partial := range []bool{true, false} {
+		m.Partial = partial
+		_, err = worker.ReportEvents(ctx, report)
+		want(err, connect.CodePermissionDenied)
+	}
+	// Native subagent user messages remain visible in scoped history.
+	ev.ScopeId = "native"
+	if _, err = worker.ReportEvents(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := j.GetEvents(ctx, connect.NewRequest(&pb.GetEventsRequest{SessionId: id}))
+	if err != nil || len(rows.Msg.Events) != 2 || rows.Msg.Events[1].ScopeId != "native" || rows.Msg.Events[1].GetMessage().Role != pb.MessageRole_MESSAGE_ROLE_USER {
+		t.Fatal(rows, err)
+	}
+	// Exercise the real worker handler's read ceiling without writing a giant ledger row.
+	ev.ScopeId = ""
+	m.Partial, m.Role, m.Text = true, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, strings.Repeat("a", 17<<20)
+	if _, err = worker.ReportEvents(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.CancelTurn(ctx, connect.NewRequest(&pb.CancelTurnRequest{SessionId: id})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: id})); err != nil {
+		t.Fatal(err)
+	}
 }

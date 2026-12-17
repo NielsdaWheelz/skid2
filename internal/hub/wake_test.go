@@ -104,7 +104,11 @@ func TestWakeFencesDelayedStartExitAndStop(t *testing.T) {
 					t.Fatal(fenced, err)
 				}
 			}
-			if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || s.Incarnation != second || s.Model != "" || p.latestSeq() != second {
+			rows, _, err := h.st.Read(ctx).ListEvents(id, second, 0, 2)
+			if err != nil || (failed && len(rows) != 0) || (!failed && (len(rows) != 1 || rows[0].Incarnation != first || rows[0].GetMessage().GetText() != "late")) {
+				t.Fatal(rows, err)
+			}
+			if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || s.Incarnation != second || s.Model != "" {
 				t.Fatal("late start, cleanup or event mutated successor", s)
 			}
 			p.ack(cmd, done)
@@ -234,7 +238,11 @@ func TestWakeFencesOldInputAndInteractions(t *testing.T) {
 	codeIs(t, <-answered, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
 	_, err := call(h.AnswerInteraction, ctx, answer)
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING)
-	if s := p.session(id); pending(s, current) == nil || s.Model != "" || p.latestSeq() != seq {
+	rows, _, err := h.st.Read(ctx).ListEvents(id, seq, 0, 2)
+	if err != nil || len(rows) != 1 || rows[0].Incarnation != inc || rows[0].GetMessage().GetText() != "old input" {
+		t.Fatal(rows, err)
+	}
+	if s := p.session(id); pending(s, current) == nil || s.Model != "" {
 		t.Fatal("stale input or answer changed successor", s)
 	}
 }

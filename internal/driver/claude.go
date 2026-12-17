@@ -7,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"os/user"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +23,107 @@ import (
 )
 
 const claudeHomeEnv = "CLAUDE_CONFIG_DIR"
+
+const (
+	claudeAuth      = "ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID CLAUDE_CODE_OAUTH_TOKEN"
+	claudeProviders = "CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_GOOGLE_CLOUD"
+)
+
+func claudeSubscriber(settings object) bool {
+	if helper := settings["apiKeyHelper"]; helper != nil && helper != "" {
+		return false
+	}
+	env := obj(settings["env"])
+	if _, ok := settings["env"]; ok && env == nil {
+		return false
+	}
+	switch env["ANTHROPIC_BASE_URL"] {
+	case nil, "", "https://api.anthropic.com", "https://api.anthropic.com/":
+	default:
+		return false
+	}
+	for _, key := range strings.Fields(claudeAuth) {
+		if value := env[key]; value != nil && value != "" {
+			return false
+		}
+	}
+	for _, key := range strings.Fields(claudeProviders) {
+		switch strings.ToLower(fmt.Sprint(env[key])) {
+		case "1", "true", "yes", "on":
+			return false
+		}
+	}
+	if raw, ok := env["ANTHROPIC_CUSTOM_HEADERS"]; ok {
+		headers, ok := raw.(string)
+		if !ok {
+			return false
+		}
+		for _, line := range strings.FieldsFunc(headers, func(r rune) bool { return strings.ContainsRune("\n\r\v\f\x1c\x1d\x1e\u0085\u2028\u2029", r) }) {
+			name, _, _ := strings.Cut(line, ":")
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "authorization", "x-api-key", "host", "anthropic-organization-id":
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Managed preferences can be binary plists. We cannot verify their route as JSON.
+func checkClaudePreferences(dir, username string) error {
+	const domain = "com.anthropic.claudecode.plist"
+	for _, path := range []string{filepath.Join(dir, domain), filepath.Join(dir, username, domain)} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "cannot verify subscription funding in " + path}
+		}
+	}
+	return nil
+}
+
+func claudeSettings(c StartConfig) error {
+	home, err := ResolveHome(pb.Provider_PROVIDER_CLAUDE, c.Profile.Home)
+	if err != nil {
+		return err
+	}
+	cwd, err := filepath.EvalSymlinks(c.CWD)
+	if err != nil {
+		return err
+	}
+	admin := "/etc/claude-code"
+	if runtime.GOOS == "darwin" {
+		admin = "/Library/Application Support/ClaudeCode"
+		owner, err := user.Current()
+		if err != nil {
+			return err
+		}
+		if err := checkClaudePreferences("/Library/Managed Preferences", owner.Username); err != nil {
+			return err
+		}
+	}
+	project := filepath.Join(cwd, ".claude")
+	paths := []string{
+		filepath.Join(home, "settings.json"), filepath.Join(home, "settings.local.json"),
+		filepath.Join(project, "settings.json"), filepath.Join(project, "settings.local.json"),
+		filepath.Join(home, "remote-settings.json"), filepath.Join(home, "state/hybrid-settings.json"),
+		filepath.Join(admin, "managed-settings.json"), filepath.Join(admin, "managed-mcp.json"),
+	}
+	dir := filepath.Join(admin, "managed-settings.d")
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasSuffix(name, ".json") && !strings.HasPrefix(name, ".") {
+			paths = append(paths, filepath.Join(dir, name))
+		}
+	}
+	for _, path := range paths {
+		if err := checkSettings(path, claudeSubscriber); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func claudeControl(id, subtype string, body object) object {
 	body["subtype"] = subtype
@@ -35,15 +140,42 @@ type claudeRun struct {
 	contextUsed, contextSize             int64
 }
 
-func claudeStart(ctx context.Context, c StartConfig, argv []string) (*claudeRun, error) {
+func claudeInit(ctx context.Context, c StartConfig, argv []string) (*claudeRun, object, error) {
+	if err := claudeSettings(c); err != nil {
+		return nil, nil, err
+	}
 	r := &claudeRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort,
 		tools: make(map[string][2]string), toolToTask: make(map[string]string)}
 	base := strings.Fields("--print --input-format stream-json --output-format stream-json --verbose")
 	err := r.spawn(ctx, c, "claude", claudeHomeEnv, append(base, argv...), nil, []string{"CLAUDECODE"}, r.frame, claudeControl, nil, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return r, nil
+	init, err := r.call(ctx, "initialize", object{}, func(init object) error {
+		acct := obj(init["account"])
+		// Stock subscription logins report the plan's display name and omit both sources.
+		plan := strings.TrimPrefix(strings.ToLower(str(acct["subscriptionType"])), "claude ")
+		key, hasKey := acct["apiKeySource"]
+		raw, hasToken := acct["tokenSource"]
+		token, isString := raw.(string)
+		token = strings.TrimSpace(token)
+		if (hasToken && !isString) || token == "none" || (token == "" && strings.TrimSpace(str(acct["email"])) == "") {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "claude requires sign-in"}
+		}
+		if acct["apiProvider"] != "firstParty" || (hasKey && key != "none") ||
+			!slices.Contains([]string{"pro", "max", "team", "ultra"}, plan) {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "claude requires a subscription"}
+		}
+		if c.NativeID != "" { // probes have no session
+			return r.bind(c.NativeID)
+		}
+		return nil
+	})
+	if err != nil {
+		r.stop()
+		return nil, nil, err
+	}
+	return r, init, nil
 }
 
 func claudeOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
@@ -63,12 +195,8 @@ func claudeOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 			argv = append(argv, opt[0], opt[1])
 		}
 	}
-	r, err := claudeStart(ctx, c, argv)
+	r, _, err := claudeInit(ctx, c, argv)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := r.call(ctx, "initialize", object{}, func(object) error { return r.bind(c.NativeID) }); err != nil {
-		r.stop()
 		return nil, err
 	}
 	return r, nil
@@ -254,6 +382,8 @@ func (r *claudeRun) frame(m object) {
 		result, subtype, problems := str(m["result"]), str(m["subtype"]), arr(m["errors"])
 		if m["is_error"] == true || (subtype != "" && subtype != "success") || len(problems) > 0 {
 			r.fail(errors.New(strings.TrimSpace(subtype + " " + result + " " + fmt.Sprintln(problems...))))
+		} else if reason := str(m["terminal_reason"]); reason != "" && reason != "completed" {
+			r.fail(errors.New("claude turn ended with " + reason))
 		} else if result != "" && result != r.lastText {
 			r.message(r.active, "", item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
 		}
@@ -352,22 +482,7 @@ func (r *claudeRun) askTool(id any, req object) {
 }
 
 func claudeProbe(ctx context.Context, p Profile) (*claudeRun, object, error) {
-	r, err := claudeStart(ctx, p.probeConfig(), []string{"--no-session-persistence"})
-	if err != nil {
-		return nil, nil, err
-	}
-	init, err := r.call(ctx, "initialize", object{})
-	if err == nil {
-		acct := obj(init["account"])
-		if acct["tokenSource"] == "none" || (str(acct["tokenSource"]) == "" && str(acct["email"]) == "") {
-			err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "claude requires sign-in"}
-		}
-	}
-	if err != nil {
-		r.stop()
-		return nil, nil, err
-	}
-	return r, init, nil
+	return claudeInit(ctx, p.probeConfig(), []string{"--no-session-persistence"})
 }
 
 func claudeModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {

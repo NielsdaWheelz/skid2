@@ -1,9 +1,12 @@
 package driver
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -338,7 +341,7 @@ func TestAgySubagents(t *testing.T) {
 	}
 	r.scan(strings.NewReader(launch), r.frame)
 	r.finishPrompt("parent", "cancelled", nil)
-	if e := takeEvents(t, r.stdioProc, 3); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED {
+	if e := takeEvents(t, r.stdioProc, 4); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED || e[2].GetError() == nil || e[3].GetTurnLifecycle() == nil {
 		t.Fatal(e)
 	}
 	r.active = "parent"
@@ -424,5 +427,201 @@ func TestCodexSubagents(t *testing.T) {
 		e[3].GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS ||
 		r.active != "parent" || r.lastCompleted != parent || len(r.scopes) != 1 {
 		t.Fatal(e, r.active, r.lastCompleted, r.scopes)
+	}
+}
+
+func TestProviderFaultWireSize(t *testing.T) {
+	r := &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}
+	// The opening quote puts 界 across the cap. Each < expands to six bytes.
+	prefix := strings.Repeat("a", (64<<10)-2)
+	fault := jsonText(prefix + "界" + strings.Repeat("<", 7<<20))
+	r.fail(errors.New(fault))
+	q := &pb.ReportEventsRequest{HostId: "host", WorkerBootId: "boot", Events: r.NextEvents()}
+	got := q.Events[0].GetError().GetMessage()
+	if got != `"`+prefix || proto.Size(q) >= 36<<20 {
+		t.Fatalf("fault message %d bytes, report %d bytes", len(got), proto.Size(q))
+	}
+}
+
+func TestOversizedInteraction(t *testing.T) {
+	// A short enough frame can expand past the event budget when a value
+	// doubles as the option label or a question doubles as its own ID.
+	text := strings.Repeat("a", 8<<20)
+	for _, tc := range []struct {
+		method string
+		params object
+		cancel string
+	}{
+		{"mcpServer/elicitation/request", object{"requestedSchema": object{
+			"properties": object{"q": object{"enum": []any{text}}},
+		}}, `{"action":"cancel"}`},
+		{"item/tool/requestUserInput", object{"questions": []any{object{"question": text}}}, `{"answers":{}}`},
+	} {
+		var out bytes.Buffer
+		r := &codexRun{stdioProc: &stdioProc{
+			life: t.Context(), stdin: json.NewEncoder(&out), writes: make(chan struct{}, 1),
+			events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]pendingReq),
+		}}
+		r.frame(object{"id": "q", "method": tc.method, "params": tc.params})
+		r.work.Wait()
+		events := r.NextEvents()
+		if len(r.pending) != 0 || len(events) != 1 || events[0].GetError() == nil || !strings.Contains(out.String(), tc.cancel) {
+			t.Fatalf("%s: pending=%d events=%d reply=%s", tc.method, len(r.pending), len(events), out.String())
+		}
+	}
+}
+
+func TestAgyChunkWireSize(t *testing.T) {
+	r := &agyRun{stdioProc: &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}}
+	a, b := strings.Repeat("a", 17<<20), strings.Repeat("b", 15<<20)
+	for _, text := range []string{a, b, "界"} {
+		r.frame(object{"method": "session/update", "params": object{"update": object{
+			"sessionUpdate": "agent_message_chunk", "content": object{"text": text},
+		}}})
+	}
+	r.flush()
+	events := r.NextEvents()
+	if len(events) != 5 {
+		t.Fatalf("got %d partial and durable events", len(events))
+	}
+	for i, want := range []struct {
+		text, item string
+		seq        int64
+	}{{a, "1", 0}, {b, "1", 0}, {a + b, "1", 1}, {"界", "2", 0}, {"界", "2", 2}} {
+		e := events[i]
+		m := e.GetMessage()
+		q := &pb.ReportEventsRequest{HostId: "host", WorkerBootId: "boot", Events: []*pb.SessionEvent{e}}
+		if e.ItemId != want.item || e.WorkerSeq != want.seq || m.GetPartial() != (want.seq == 0) ||
+			m.GetRole() != pb.MessageRole_MESSAGE_ROLE_ASSISTANT || m.Text != want.text || proto.Size(q) >= 36<<20 {
+			t.Fatalf("invalid assistant event %d", i)
+		}
+	}
+}
+
+func requireFundingRefusal(t *testing.T, p Profile) {
+	t.Helper()
+	ctx := t.Context()
+	h, err := Open(ctx, StartConfig{Profile: p, CWD: p.Home})
+	if h != nil {
+		_ = h.Close(ctx)
+	}
+	if ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+		t.Fatalf("launch: %v", err)
+	}
+	if _, err := ListModels(ctx, p); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+		t.Fatalf("probe: %v", err)
+	}
+}
+
+func TestAgyFunding(t *testing.T) {
+	p := Profile{Provider: pb.Provider_PROVIDER_AGY, Home: t.TempDir(), Binary: "/missing/agy"}
+	for _, name := range []string{"antigravity-cli/settings.json", "config/config.json"} {
+		path := filepath.Join(p.Home, ".gemini", name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, invalid := range []string{
+			`{`, `null`, `{"modelProvider":"external"}`, `{"gcp":{"project":"other"}}`, `{"useG1Credits":true}`,
+			`{"userSettings":{"useAiCredits":true}}`, `{"userSettings":{"use_ai_credits":true}}`,
+			`{"user_settings":{"useAiCredits":true}}`, `{"user_settings":{"use_ai_credits":true}}`,
+			`{"userSettings":{"use_ai_credits":"false"}}`, `{"userSettings":[]}`,
+		} {
+			t.Log(name, invalid)
+			if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
+				t.Fatal(err)
+			}
+			requireFundingRefusal(t, p)
+		}
+		if err := os.WriteFile(path, []byte(`{"gcp":{},"modelProvider":"","useG1Credits":false,"userSettings":{"use_ai_credits":false}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := agySettings(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaudeSymlinkedProject(t *testing.T) {
+	home, project := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(project, ".claude"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, "link")
+	if err := os.Symlink(filepath.Join(project, ".claude"), link); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(project, ".claude", "settings.local.json")
+	if err := os.WriteFile(path, []byte(`{"apiKeyHelper":"helper"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := StartConfig{Profile: Profile{Provider: pb.Provider_PROVIDER_CLAUDE, Home: home}, CWD: link + "/.."}
+	if err := claudeSettings(c); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+		t.Fatalf("missed effective project settings: %v", err)
+	}
+}
+
+func TestClaudeManagedPreferences(t *testing.T) {
+	for _, scope := range []string{"", "alice"} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, scope, "com.anthropic.claudecode.plist")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("bplist00"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkClaudePreferences(dir, "alice"); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+			t.Fatalf("missed %s: %v", path, err)
+		}
+	}
+}
+
+func TestClaudeFunding(t *testing.T) {
+	for _, path := range []string{"settings.json", "settings.local.json", ".claude/settings.json", ".claude/settings.local.json", "remote-settings.json"} {
+		t.Run(path, func(t *testing.T) {
+			p := Profile{Provider: pb.Provider_PROVIDER_CLAUDE, Home: t.TempDir(), Binary: "/missing/claude"}
+			t.Setenv("TMPDIR", p.Home) // probes start in os.TempDir()
+			file := filepath.Join(p.Home, path)
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte(`{"env":{"ANTHROPIC_CUSTOM_HEADERS":"a: b\nX-Api-Key: secret"}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			requireFundingRefusal(t, p)
+		})
+	}
+	for _, env := range []object{
+		{"ANTHROPIC_API_KEY": "key"}, {"ANTHROPIC_PROFILE": "work"}, {"CLAUDE_CODE_USE_MANTLE": "YeS"},
+		{"CLAUDE_CODE_USE_VERTEX": true}, {"ANTHROPIC_BASE_URL": "https://other"},
+		{"ANTHROPIC_CUSTOM_HEADERS": "X-Other: ok\r\n Authorization : secret"},
+		{"ANTHROPIC_CUSTOM_HEADERS": "host: other"}, {"ANTHROPIC_CUSTOM_HEADERS": "Anthropic-Organization-Id: org"},
+	} {
+		if claudeSubscriber(object{"env": env}) {
+			t.Fatal(env)
+		}
+	}
+	if claudeSubscriber(object{"apiKeyHelper": "helper"}) || !claudeSubscriber(object{"env": object{
+		"ANTHROPIC_CUSTOM_HEADERS": "other: host", "ANTHROPIC_BASE_URL": "https://api.anthropic.com/", "CLAUDE_CODE_USE_VERTEX": "false",
+	}}) {
+		t.Fatal("incorrect claude route")
+	}
+}
+
+func TestAbortedTurns(t *testing.T) {
+	for _, reason := range []string{"interrupted", "failed", "aborted_streaming", "aborted_tools", "api_error", "max_tokens", "max_turn_requests", "refusal"} {
+		r := &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}
+		switch reason {
+		case "max_tokens", "max_turn_requests", "refusal":
+			(&agyRun{stdioProc: r}).finishPrompt("turn", reason, nil)
+		case "interrupted", "failed":
+			(&codexRun{stdioProc: r}).frame(object{"method": "turn/completed", "params": object{"turn": object{"id": "turn", "status": reason}}})
+		default:
+			(&claudeRun{stdioProc: r}).frame(object{"type": "result", "subtype": "success", "is_error": false, "result": "incomplete", "terminal_reason": reason})
+		}
+		events := r.NextEvents()
+		if len(events) != 2 || events[0].GetError() == nil || events[1].GetTurnLifecycle() == nil || events[1].GetTurnLifecycle().Started {
+			t.Fatal(reason, events)
+		}
 	}
 }

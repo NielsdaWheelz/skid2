@@ -379,21 +379,28 @@ func TestPartialWhileWriterBusy(t *testing.T) {
 }
 
 func TestExitBeforeStartReceipt(t *testing.T) {
-	for _, fails := range []bool{false, true} {
-		t.Run(fmt.Sprint(fails), func(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		exitOK, refused bool
+	}{
+		{"ended", true, false},
+		{"failed", false, false},
+		{"refused", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			h, ctx := newTestHub(t), t.Context()
 			p, _ := registerHost(t, h, "a", "1")
 			done := make(chan error, 1)
 			go func() {
 				r, err := call(h.StartSession, ctx, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/", InitialPrompt: "fast"})
-				if !fails && err == nil && (r.Session.EndReason != "exit 0" || r.TurnId != "turn") {
+				if !tc.refused && err == nil && (r.Session.EndReason != "early exit" || r.TurnId != "turn") {
 					err = fmt.Errorf("unexpected start result: %v", r)
 				}
 				done <- err
 			}()
 			cmd := next(t, p.commands)
 			id := cmd.GetStartRun().SessionId
-			exit := exitEvent(id, true, "exit 0")
+			exit := exitEvent(id, tc.exitOK, "early exit")
 			exit.WorkerSeq = 2
 			msg := message(&pb.Session{SessionId: id}, "turn", &pb.MessageEvent{Text: "done", Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT})
 			msg.WorkerSeq = 1
@@ -402,19 +409,27 @@ func TestExitBeforeStartReceipt(t *testing.T) {
 				t.Fatal(r, err)
 			}
 			receipt := &pb.ReportCommandResultRequest{CommandId: cmd.CommandId, Result: &pb.ReportCommandResultRequest_TurnId{TurnId: "turn"}}
-			if fails {
+			if tc.refused {
 				receipt.ErrorCode = pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
 			}
 			p.result(receipt)
 			err = <-done
-			if fails {
+			if tc.refused {
 				codeIs(t, err, receipt.ErrorCode)
 			} else {
 				check(t, err)
 			}
 			history, err := call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: id})
-			if err != nil || len(history.Events) != 2 || history.Events[1].GetSessionExited().GetReason() != "exit 0" {
+			if err != nil || len(history.Events) < 2 || history.Events[1].GetSessionExited().GetReason() != "early exit" {
 				t.Fatal(history, err)
+			}
+			if tc.refused {
+				if len(history.Events) != 2 {
+					t.Fatal("refused input recorded", history)
+				}
+			} else if len(history.Events) != 3 || history.Events[2].Incarnation != 0 || history.Events[2].TurnId != "turn" ||
+				history.Events[2].GetMessage().GetRole() != pb.MessageRole_MESSAGE_ROLE_USER || history.Events[2].GetMessage().Text != "fast" {
+				t.Fatal("missing accepted input", history)
 			}
 		})
 	}
@@ -1140,5 +1155,75 @@ func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 	}
 	if s := (<-sub).GetSessionUpsert(); s == nil || s.Model != "m" || s.Effort != "" {
 		t.Fatal(s)
+	}
+}
+
+func TestRecoverLaunchAfterCancellation(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, drop := registerHost(t, h, "a", "1")
+	j := Jarvis{Hub: h}
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := call(j.StartSession, request, &pb.StartSessionRequest{
+			HostId: "a", ProfileKey: "test", Cwd: "/", InitialPrompt: "run", ClientLaunchKey: "key",
+		})
+		done <- err
+	}()
+	cmd := next(t, p.commands)
+	id := cmd.GetStartRun().SessionId
+	cancel()
+	replay := func(phase pb.SessionPhase) {
+		t.Helper()
+		// The key alone must win over a missing host and an invalid cwd.
+		r, err := call(j.StartSession, ctx, &pb.StartSessionRequest{ClientLaunchKey: "key"})
+		if err != nil || r.Session.SessionId != id || r.Session.ClientLaunchKey != "key" || r.Session.ParentId != "" || r.Session.Phase != phase {
+			t.Fatal(r, err)
+		}
+	}
+	replay(pb.SessionPhase_SESSION_PHASE_STARTING)
+	p.ack(cmd, done)
+	replay(pb.SessionPhase_SESSION_PHASE_IDLE)
+	rows, err := call(j.GetEvents, ctx, &pb.GetEventsRequest{SessionId: id})
+	if err != nil || len(rows.Events) != 1 || rows.Events[0].GetMessage().GetText() != "run" {
+		t.Fatal(rows, err)
+	}
+	exit := exitEvent(id, false, "failed")
+	exit.WorkerSeq = 1
+	p.event(exit)
+	drop()
+	replay(pb.SessionPhase_SESSION_PHASE_FAILED)
+}
+
+func TestSettledReceiptWins(t *testing.T) {
+	h := new(Hub)
+	done, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, test := range []struct{ worker, caller context.Context }{{done, t.Context()}, {t.Context(), done}} {
+		w := &receipt{node: &host{ctx: test.worker}, result: make(chan *pb.ReportCommandResultRequest, 1)}
+		want := &pb.ReportCommandResultRequest{Result: &pb.ReportCommandResultRequest_TurnId{TurnId: "accepted"}}
+		for range 32 { // select can choose either ready channel
+			w.result <- want
+			if got, err := h.wait(test.caller, w, time.Second); err != nil || got != want {
+				t.Fatalf("lost settled receipt: %v, %v", got, err)
+			}
+		}
+	}
+}
+
+func TestClosingBeforeReceipt(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, _ := registerHost(t, h, "a", "1")
+	id := p.start("", "empty")
+	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "accepted", Model: "late"})
+	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id}); err != nil {
+		t.Fatal(err)
+	}
+	p.ack(cmd, done)
+	s := p.session(id)
+	rows, _, err := h.st.Read(ctx).ListEvents(id, 0, 0, 2)
+	if err != nil || s.Phase != pb.SessionPhase_SESSION_PHASE_CLOSING || s.Model != "" || len(rows) != 1 || rows[0].GetMessage().GetText() != "accepted" {
+		t.Fatal(s, rows, err)
 	}
 }

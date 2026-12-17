@@ -4,6 +4,7 @@ package hub
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -145,6 +146,22 @@ func (h *Hub) writeSession(ctx context.Context, id string, fn func(*change, *pb.
 			return err
 		}
 		return fn(c, s)
+	})
+}
+
+func checkOwner(s *pb.Session, jarvis bool) error {
+	if (s.ClientLaunchKey != "") != jarvis {
+		return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session owner mismatch")
+	}
+	return nil
+}
+
+func (h *Hub) writeOwned(ctx context.Context, id string, jarvis bool, fn func(*change) error) error {
+	return h.writeSession(ctx, id, func(c *change, s *pb.Session) error {
+		if err := checkOwner(s, jarvis); err != nil {
+			return err
+		}
+		return fn(c)
 	})
 }
 
@@ -349,9 +366,16 @@ func readSnapshot(r store.Reader, q *pb.GetSnapshotRequest, s *pb.GetSnapshotRes
 // Called under h.mu.
 func (h *Hub) inventory(s *pb.GetSnapshotResponse) {
 	s.Quotas = h.quotas
+	s.Hosts = h.hostInfo()
+}
+
+// Called under h.mu. Published host records are immutable.
+func (h *Hub) hostInfo() []*pb.HostInfo {
+	hosts := make([]*pb.HostInfo, 0, len(h.hosts))
 	for _, n := range h.hosts {
-		s.Hosts = append(s.Hosts, n.info)
+		hosts = append(hosts, n.info)
 	}
+	return hosts
 }
 
 // Commit order covers both ledger reads and subscription registration.
@@ -464,7 +488,7 @@ func (h *Hub) GetEvents(ctx context.Context, req *connect.Request[pb.GetEventsRe
 
 func (h *Hub) MarkRead(ctx context.Context, req *connect.Request[pb.MarkReadRequest]) (*connect.Response[pb.MarkReadResponse], error) {
 	q := req.Msg
-	err := h.write(ctx, func(c *change) error {
+	err := h.writeOwned(ctx, q.SessionId, false, func(c *change) error {
 		seq, unread, err := c.Tx.MarkRead(q.SessionId, q.ThroughSeq)
 		c.emit(&update{Update: &pb.SubscribeEventsResponse_ReadUpdated{ReadUpdated: &pb.ReadCursorUpdate{SessionId: q.SessionId, ReadSeq: seq, Unread: unread}}})
 		return err
@@ -533,6 +557,11 @@ func (h *Hub) ReportEvents(ctx context.Context, req *connect.Request[pb.ReportEv
 	q, out := req.Msg, new(pb.ReportEventsResponse)
 	if len(q.Events) == 0 {
 		return connect.NewResponse(out), h.node(q.HostId).authenticate(q.WorkerBootId)
+	}
+	for _, e := range q.Events {
+		if e.GetScopeId() == "" && e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_USER {
+			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "only the hub records root user input")
+		}
 	}
 	for events := q.Events; len(events) > 0; {
 		partial := events[0].GetMessage().GetPartial()
@@ -634,10 +663,13 @@ func (h *Hub) ReportCommandResult(ctx context.Context, req *connect.Request[pb.R
 }
 
 // Only a receipt from the stream that received the command may settle it.
-func (h *Hub) sendAndWait(ctx context.Context, id string, cmd *pb.WorkerCommand) (*pb.ReportCommandResultRequest, error) {
+func (h *Hub) sendAndWait(ctx context.Context, id string, cmd *pb.WorkerCommand, jarvis bool) (*pb.ReportCommandResultRequest, error) {
 	s, err := h.st.Read(ctx).GetSession(id)
-	if cmd.GetReadDiff() == nil {
-		s, err = store.OpenOnly(s, err)
+	if err == nil && cmd.GetReadDiff() == nil {
+		if err := checkOwner(s, jarvis); err != nil {
+			return nil, err
+		}
+		s, err = store.OpenOnly(s, nil)
 	}
 	if err != nil {
 		return nil, mapped(err)
@@ -688,13 +720,21 @@ func (h *Hub) wait(ctx context.Context, w *receipt, timeout time.Duration) (*pb.
 	defer h.waiters.Delete(w.key)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var err error
 	select {
 	case res := <-w.result:
 		return res, resultError(res)
 	case <-w.node.ctx.Done():
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, w.node.id)
+		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, w.node.id)
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		err = ctx.Err()
+	}
+	// A receipt may already be buffered when both cases become ready.
+	select {
+	case res := <-w.result:
+		return res, resultError(res)
+	default:
+		return nil, err
 	}
 }
 
@@ -706,12 +746,18 @@ func prompt(text string, files []*pb.AttachmentUpload) (*pb.MessageEvent, error)
 			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid attachments")
 		}
 		total += len(f.Data)
-		m.Attachments = append(m.Attachments, &pb.AttachmentMeta{Filename: f.Filename, SizeBytes: int64(len(f.Data))})
+		m.Attachments = append(m.Attachments, &pb.AttachmentMeta{
+			Filename: f.Filename, MimeType: f.MimeType, SizeBytes: int64(len(f.Data)), Sha256: fmt.Sprintf("%x", sha256.Sum256(f.Data)),
+		})
 	}
 	return m, nil
 }
 func (h *Hub) StartSession(ctx context.Context, req *connect.Request[pb.StartSessionRequest]) (*connect.Response[pb.StartSessionResponse], error) {
-	q := req.Msg
+	req.Msg.ClientLaunchKey = ""
+	return h.startSession(ctx, req.Msg)
+}
+
+func (h *Hub) startSession(ctx context.Context, q *pb.StartSessionRequest) (*connect.Response[pb.StartSessionResponse], error) {
 	if q.ManualTitle != sanitizeTitle(q.ManualTitle) {
 		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
 	}
@@ -788,16 +834,27 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 	id := input.SessionId
 	var w *receipt
 	var inc int64
+	var existing *pb.Session
 	starting := create != nil
 	timeout := 12 * time.Second
 	err = h.write(ctx, func(c *change) error {
 		var s *pb.Session
 		if create != nil {
+			if create.ClientLaunchKey != "" {
+				var err error
+				existing, err = c.SessionByLaunchKey(create.ClientLaunchKey)
+				if err != store.ErrNotFound {
+					return err
+				}
+			}
 			s = &pb.Session{SessionId: id, HostId: create.HostId, ProfileKey: create.ProfileKey}
 		} else {
 			var err error
 			s, err = c.GetSession(id)
 			if err != nil {
+				return err
+			}
+			if err := checkOwner(s, false); err != nil {
 				return err
 			}
 			inc = s.Incarnation
@@ -827,7 +884,7 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 			}
 			create = &pb.StartSessionRequest{
 				HostId: create.HostId, ProfileKey: create.ProfileKey, Cwd: cwd, CreateWorktree: create.CreateWorktree,
-				Model: create.Model, Effort: create.Effort, ParentId: create.ParentId, ManualTitle: create.ManualTitle,
+				Model: create.Model, Effort: create.Effort, ParentId: create.ParentId, ManualTitle: create.ManualTitle, ClientLaunchKey: create.ClientLaunchKey,
 			}
 			s.Cwd = cwd
 		}
@@ -846,18 +903,27 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 	if err != nil {
 		return nil, 0, mapped(err)
 	}
+	if existing != nil {
+		return &pb.StartSessionResponse{Session: existing}, existing.Incarnation, nil
+	}
+	// The durable launch key lets Jarvis recover even if its HTTP request dies.
+	if create.GetClientLaunchKey() != "" {
+		ctx = context.WithoutCancel(ctx)
+	}
 	res, err := h.wait(ctx, w, timeout)
 	out := &pb.StartSessionResponse{TurnId: res.GetTurnId()}
 	if err == nil {
 		err = mapped(h.writeSession(context.WithoutCancel(ctx), id, func(c *change, s *pb.Session) error {
 			out.Session = s
-			if s.Incarnation != inc || s.Phase >= pb.SessionPhase_SESSION_PHASE_CLOSING {
-				return nil
-			}
 			if !starting || m.Text != "" || len(m.Attachments) != 0 {
-				if _, err := c.appendEvent(s, message(s, out.TurnId, m)); err != nil {
+				ev := message(s, out.TurnId, m)
+				ev.Incarnation = inc
+				if _, err := c.appendEvent(s, ev); err != nil {
 					return err
 				}
+			}
+			if s.Incarnation != inc || s.Phase >= pb.SessionPhase_SESSION_PHASE_CLOSING {
+				return nil
 			}
 			changed, err := c.UpdateModelEffort(id, input.Model, input.Effort)
 			if err != nil {
@@ -921,7 +987,7 @@ func (h *Hub) AnswerInteraction(ctx context.Context, req *connect.Request[pb.Ans
 	}
 	defer h.answers.Delete(key)
 	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_AnswerInteraction{AnswerInteraction: &pb.AnswerInteractionCommand{SessionId: q.SessionId, ProviderRequestId: q.ProviderRequestId, Answer: q.Answer}}}
-	_, err := h.sendAndWait(ctx, q.SessionId, cmd)
+	_, err := h.sendAndWait(ctx, q.SessionId, cmd, false)
 	return connect.NewResponse(&pb.AnswerInteractionResponse{}), err
 }
 
@@ -944,7 +1010,7 @@ func (h *Hub) RenameSession(ctx context.Context, req *connect.Request[pb.RenameS
 		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
 	}
 	out := new(pb.RenameSessionResponse)
-	err := h.write(ctx, func(c *change) error {
+	err := h.writeOwned(ctx, q.SessionId, false, func(c *change) error {
 		s, err := c.SetManualTitle(q.SessionId, q.ManualTitle)
 		if err != nil {
 			return err
@@ -956,15 +1022,21 @@ func (h *Hub) RenameSession(ctx context.Context, req *connect.Request[pb.RenameS
 	return connect.NewResponse(out), mapped(err)
 }
 func (h *Hub) CancelTurn(ctx context.Context, req *connect.Request[pb.CancelTurnRequest]) (*connect.Response[pb.CancelTurnResponse], error) {
-	q := req.Msg
+	return h.cancelTurn(ctx, req.Msg, false)
+}
+
+func (h *Hub) cancelTurn(ctx context.Context, q *pb.CancelTurnRequest, jarvis bool) (*connect.Response[pb.CancelTurnResponse], error) {
 	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_CancelTurn{CancelTurn: &pb.CancelTurnCommand{SessionId: q.SessionId, TurnId: q.TurnId}}}
-	_, err := h.sendAndWait(ctx, q.SessionId, cmd)
+	_, err := h.sendAndWait(ctx, q.SessionId, cmd, jarvis)
 	return connect.NewResponse(&pb.CancelTurnResponse{}), err
 }
 func (h *Hub) CloseSession(ctx context.Context, req *connect.Request[pb.CloseSessionRequest]) (*connect.Response[pb.CloseSessionResponse], error) {
-	q := req.Msg
+	return h.closeSession(ctx, req.Msg, false)
+}
+
+func (h *Hub) closeSession(ctx context.Context, q *pb.CloseSessionRequest, jarvis bool) (*connect.Response[pb.CloseSessionResponse], error) {
 	out := new(pb.CloseSessionResponse)
-	err := h.write(ctx, func(c *change) error {
+	err := h.writeOwned(ctx, q.SessionId, jarvis, func(c *change) error {
 		ids, err := c.FenceSubtreeClosing(q.SessionId, q.IncludeChildren)
 		if err != nil {
 			return err
@@ -985,7 +1057,7 @@ func (h *Hub) CloseSession(ctx context.Context, req *connect.Request[pb.CloseSes
 }
 func (h *Hub) GetDiff(ctx context.Context, req *connect.Request[pb.GetDiffRequest]) (*connect.Response[pb.GetDiffResponse], error) {
 	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadDiff{ReadDiff: &pb.ReadDiffCommand{Path: req.Msg.Path, FilesOnly: req.Msg.FilesOnly}}}
-	res, err := h.sendAndWait(ctx, req.Msg.SessionId, cmd)
+	res, err := h.sendAndWait(ctx, req.Msg.SessionId, cmd, false)
 	return connect.NewResponse(&pb.GetDiffResponse{Diff: res.GetDiff()}), err
 }
 

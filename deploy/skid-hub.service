@@ -1,0 +1,20 @@
+[Unit]
+Description=Skid session hub
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+User=skid
+Group=skid
+SupplementaryGroups=skid-ingest tailscale-certs
+StateDirectory=skid
+StateDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/run/skid/jarvis
+# install the binary as root:root 0755 and the configuration as root:skid 0640.
+ExecStart=/usr/local/bin/skid2 hub --config /etc/skid/hub.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

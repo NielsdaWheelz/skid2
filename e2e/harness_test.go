@@ -80,7 +80,7 @@ func serveStack(t *testing.T, profiles []driver.Profile, hook func(http.Handler)
 	check(t, err)
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- server.Serve(ctx, h, cfg, append(extra, ln)...) }()
+	go func() { done <- server.Serve(ctx, h, cfg, nil, append(extra, ln)...) }()
 	t.Cleanup(func() {
 		stop()
 		if err := <-done; !errors.Is(err, context.Canceled) {
@@ -183,7 +183,10 @@ type spawn struct {
 	Env  map[string]string `json:"env"`
 }
 
-const scrubbed = "SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY"
+const scrubbed = "SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY " +
+	"AGY_ADC_AUTH GOOGLE_APPLICATION_CREDENTIALS GOOGLE_GENAI_USE_VERTEXAI GOOGLE_GENAI_USE_ENTERPRISE GOOGLE_GEMINI_BASE_URL " +
+	"ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX " +
+	"CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_GOOGLE_CLOUD ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS"
 
 func replayEnv(t *testing.T) {
 	t.Helper()

@@ -17,7 +17,7 @@ clients: skid cli · jarvis/nexus & agent mcp · swift (macos / ios)
                            │ auth: Tailscale Serve / LocalClient.WhoIs
                            ▼
                skid hub (dev-server)
-       1 SQLite WAL DB (4 tables) · event log · mcp · quota scheduling
+       1 SQLite WAL DB · event log · optional memory export · mcp · quota scheduling
                            │
                            │ 1 outbound command stream + unary reports per host
          ┌─────────────────┼─────────────────┐

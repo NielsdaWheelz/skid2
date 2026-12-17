@@ -25,6 +25,7 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
+	"github.com/NielsdaWheelz/skid2/internal/hub"
 	"github.com/NielsdaWheelz/skid2/internal/server"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -729,7 +730,7 @@ func TestQuotaFailover(t *testing.T) {
 	h := openHub(t)
 	mux := http.NewServeMux()
 	mux.Handle(rpc.NewWorkerServiceHandler(h))
-	mux.Handle(rpc.NewSkidServiceHandler(h))
+	mux.Handle(rpc.NewSkidServiceHandler(hub.Admin{Hub: h}))
 	s := frontStack(t, mux)
 	s.addWorker(t, "host", []driver.Profile{first})
 	s.addWorker(t, "secondary", []driver.Profile{second})

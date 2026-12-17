@@ -1,0 +1,7 @@
+{
+  "db": "file:/var/lib/skid/hub.sqlite?mode=rw",
+  "listen": "dev-server.tail6340bd.ts.net:8444",
+  "tls_domain": "dev-server.tail6340bd.ts.net",
+  "allowed_logins": ["NielsdaWheelz@github"],
+  "memory_ingest_socket": "/run/memory/skid-ingest/sock"
+}

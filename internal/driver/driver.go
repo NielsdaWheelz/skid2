@@ -23,8 +23,10 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 type Profile struct {
@@ -153,11 +155,27 @@ func ListModels(ctx context.Context, p Profile) (models []*pb.ModelInfo, err err
 	return models, err
 }
 
+func checkSettings(path string, allowed func(object) bool) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var settings object
+	if !utf8.Valid(data) || json.Unmarshal(data, &settings) != nil || settings == nil || !allowed(settings) {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "cannot verify subscription funding in " + path}
+	}
+	return nil
+}
+
 func command(ctx context.Context, c StartConfig, binary, homeKey string, argv, env, unset []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, cmp.Or(c.Profile.Binary, binary), argv...)
 	cmd.Dir = c.CWD
-	unset = append(unset, strings.Fields("SKID_SESSION_ID SKID_HUB_URL SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY "+
-		"ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY")...)
+	unset = append(unset, strings.Fields("SKID_SESSION_ID SKID_HUB_URL SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_FOUNDRY_API_KEY "+
+		"AGY_ADC_AUTH GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_APPLICATION_CREDENTIALS GOOGLE_GENAI_USE_VERTEXAI GOOGLE_GENAI_USE_ENTERPRISE GOOGLE_GEMINI_BASE_URL "+
+		claudeAuth+" "+claudeProviders+" ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS")...)
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(s string) bool { key, _, _ := strings.Cut(s, "="); return slices.Contains(unset, key) })
 	cmd.Env = append(cmd.Env, env...)
 	if c.Profile.Home != "" {
@@ -174,12 +192,18 @@ func command(ctx context.Context, c StartConfig, binary, homeKey string, argv, e
 
 type object = map[string]any
 
-func obj(v any) object            { m, _ := v.(map[string]any); return m }
-func arr(v any) []any             { a, _ := v.([]any); return a }
-func str(v any) string            { s, _ := v.(string); return s }
-func num(v any) float64           { f, _ := strconv.ParseFloat(fmt.Sprint(v), 64); return f }
-func jsonText(v any) string       { b, _ := json.Marshal(v); return string(b) }
-func truncate16K(s string) string { return strings.ToValidUTF8(s[:min(len(s), 16<<10)], "") }
+func obj(v any) object      { m, _ := v.(map[string]any); return m }
+func arr(v any) []any       { a, _ := v.([]any); return a }
+func str(v any) string      { s, _ := v.(string); return s }
+func num(v any) float64     { f, _ := strconv.ParseFloat(fmt.Sprint(v), 64); return f }
+func jsonText(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+func truncateUTF8(s string, limit int) string {
+	if len(s) > limit {
+		s = strings.Clone(s[:limit]) // Don't retain a large provider frame in the event queue.
+	}
+	return strings.ToValidUTF8(s, "")
+}
 
 func inputBlocks(msg TurnInput, imageBlock func(StagedAttachment) object) []object {
 	var blocks []object
@@ -367,7 +391,8 @@ func (r *stdioProc) tool(turn, scope, item, name, summary string, status pb.Tool
 }
 
 func (r *stdioProc) fail(err error) {
-	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Code: ErrorCode(err), Message: err.Error()}}})
+	event := &pb.ErrorEvent{Code: ErrorCode(err), Message: truncateUTF8(err.Error(), 64<<10)}
+	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_Error{Error: event}})
 }
 
 func (r *stdioProc) writeFrame(ctx context.Context, frame object, prepare ...func() (object, error)) error {
@@ -460,9 +485,11 @@ func rpcCall(id, method string, params object) object {
 	return object{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
 }
 
+const maxFrameBytes = 32 << 20
+
 func (r *stdioProc) scan(out io.Reader, onFrame func(object)) {
 	s := bufio.NewScanner(out)
-	s.Buffer(make([]byte, 64<<10), 32<<20) // replayed image inputs can exceed the initial buffer
+	s.Buffer(make([]byte, 64<<10), maxFrameBytes) // replayed image inputs can exceed the initial buffer
 	var err error
 	for s.Scan() {
 		line := bytes.TrimSpace(s.Bytes())
@@ -513,6 +540,13 @@ func answerFrame(cancel object, encode answerFunc, wrap func(object) object) ans
 func (r *stdioProc) ask(id any, i *pb.Interaction, respond answerFunc) {
 	key := fmt.Sprintf("%d:%d", r.incarnation, r.counter.Add(1))
 	i.ProviderRequestId, i.SessionId, i.CreatedAtUnixMs = key, r.sessionID, time.Now().UnixMilli()
+	// Reserve room for SessionEvent framing before registering a durable request.
+	if proto.Size(i)+len(r.sessionID)+len(r.active)+64 > 16<<20 {
+		frame, _ := respond(&pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}})
+		r.reply(frame)
+		r.fail(errors.New("provider interaction exceeds 16 MiB"))
+		return
+	}
 	r.pending[key] = pendingReq{jsonText(id), respond}
 	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
 }
@@ -554,7 +588,7 @@ type permissionChoice struct {
 }
 
 func permission(p *pb.PermissionPrompt, choices []permissionChoice, cancel object, wrap func(object) object) (*pb.Interaction, answerFunc) {
-	p.RawInputJson = truncate16K(p.RawInputJson)
+	p.RawInputJson = truncateUTF8(p.RawInputJson, 16<<10)
 	permissionLabels := map[pb.PermissionOptionKind]string{
 		pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ONCE: "allow once", pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS: "always allow",
 		pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE: "deny once", pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS: "always deny",

@@ -1,6 +1,6 @@
 {"cli_version":"2.1.347 (Claude Code)","ignore_term":false,"note":"session_full with rejected model, then partially applied model and effort change before resync and interrupt","provenance":"fault","provider":"claude","scenario":"fault_rejected_switch"}
 {"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
-{"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{},"subtype":"success"},"type":"control_response"}}
+{"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{"account":{"apiProvider":"firstParty","email":"user@example.invalid","organization":"redacted","subscriptionType":null}},"subtype":"success"},"type":"control_response"}}
 {"in":{"type":"control_request","request_id":"2","request":{"subtype":"set_model","model":"missing"}}}
 {"out":{"type":"control_response","response":{"request_id":"2","subtype":"error","error":"unknown model"}}}
 {"in":{"type":"control_request","request_id":"3","request":{"subtype":"set_model","model":"second"}}}

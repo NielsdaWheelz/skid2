@@ -64,7 +64,47 @@ type agyRun struct {
 	model, effort string
 }
 
+func agySubscriber(settings object) bool {
+	if provider := settings["modelProvider"]; provider != nil && provider != "" {
+		return false
+	}
+	if gcp := settings["gcp"]; gcp != nil && (obj(gcp) == nil || len(obj(gcp)) != 0) {
+		return false
+	}
+	if credits, ok := settings["useG1Credits"]; ok && credits != false {
+		return false
+	}
+	for _, key := range []string{"userSettings", "user_settings"} {
+		section := obj(settings[key])
+		if settings[key] != nil && section == nil {
+			return false
+		}
+		for _, name := range []string{"useAiCredits", "use_ai_credits"} {
+			if credits, ok := section[name]; ok && credits != false {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func agySettings(p Profile) error {
+	home, err := ResolveHome(pb.Provider_PROVIDER_AGY, p.Home)
+	if err != nil {
+		return err
+	}
+	for _, path := range []string{"antigravity-cli/settings.json", "config/config.json"} {
+		if err := checkSettings(filepath.Join(home, ".gemini", path), agySubscriber); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func agyOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
+	if err := agySettings(c.Profile); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	r := &agyRun{stdioProc: new(stdioProc), opening: true, model: c.Model, effort: c.Effort,
@@ -242,7 +282,7 @@ func (r *agyRun) frame(m object) {
 			if kind == "agent_thought_chunk" {
 				role = pb.MessageRole_MESSAGE_ROLE_THOUGHT
 			}
-			if r.text.Len() == 0 || role != r.role {
+			if r.text.Len() == 0 || role != r.role || r.text.Len()+len(text) > maxFrameBytes {
 				r.flush()
 				r.item, r.role = strconv.FormatUint(r.counter.Add(1), 10), role
 			}
@@ -375,9 +415,6 @@ func (r *agyRun) startPrompt(ctx context.Context, p agyPrompt) error {
 	r.work.Go(func() {
 		reply, err := wait(context.Background()) // read closes after the last reply.
 		stop := str(reply["stopReason"])
-		if err == nil && (stop == "" || stop == "refusal") {
-			err = fmt.Errorf("agy prompt ended with stopReason %q", stop)
-		}
 		r.promptMu.Lock()
 		defer r.promptMu.Unlock()
 		r.finishPrompt(p.id, stop, err)
@@ -392,12 +429,14 @@ func (r *agyRun) startPrompt(ctx context.Context, p agyPrompt) error {
 
 func (r *agyRun) finishPrompt(id, stop string, err error) {
 	status := pb.ScopeStatus_SCOPE_STATUS_COMPLETED
+	if err == nil && stop != "end_turn" {
+		err = fmt.Errorf("agy prompt ended with stopReason %q", stop)
+	}
 	if err != nil {
 		status = pb.ScopeStatus_SCOPE_STATUS_FAILED
-	} else if stop == "cancelled" {
-		status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
-	}
-	if status != pb.ScopeStatus_SCOPE_STATUS_COMPLETED {
+		if stop == "cancelled" {
+			status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
+		}
 		r.queue = nil
 	}
 	r.mu.Lock()
@@ -416,6 +455,9 @@ func (r *agyRun) finishPrompt(id, stop string, err error) {
 }
 
 func agyOutput(ctx context.Context, p Profile, args ...string) ([]byte, error) {
+	if err := agySettings(p); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	cmd := command(ctx, p.probeConfig(), "agy", agyHomeEnv, args, []string{"AGY_CLI_DISABLE_AUTO_UPDATE=true", "BROWSER=/usr/bin/false"}, nil)

@@ -2,25 +2,27 @@
 {"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated","item/fileChange/outputDelta","item/fileChange/patchUpdated"]},"clientInfo":{"name":"skid","version":"1"}}}}
 {"out":{"id":"1","result":{"codexHome":"/profile/.codex-work","platformFamily":"unix","platformOs":"macos","userAgent":"skid/0.177.3 (Mac OS 27.0.1; arm64) dumb (skid; 1)"}}}
 {"in":{"method":"initialized"}}
-{"in":{"id":"2","jsonrpc":"2.0","method":"thread/start","params":{"approvalPolicy":"never","cwd":"$var:CWD","sandbox":"danger-full-access","model":"first"}}}
-{"out":{"id":"2","result":{"thread":{"id":"thread"}}}}
-{"in":{"jsonrpc":"2.0","id":"3","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"reject"}],"model":"missing"}}}
-{"out":{"id":"3","error":{"code":-1,"message":"missing model"}}}
-{"in":{"jsonrpc":"2.0","id":"4","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"recover"}],"model":"first","effort":"low"}}}
-{"out":{"id":"4","result":{"turn":{"id":"one"}}}}
+{"in":{"id":"2","jsonrpc":"2.0","method":"account/read","params":{"refreshToken":false}}}
+{"out":{"id":"2","result":{"account":{"email":"user@example.invalid","planType":"promax","type":"chatgpt","workspaceName":null},"requiresOpenaiAuth":true,"userId":"redacted","workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"id-2"}}}}
+{"in":{"id":"3","jsonrpc":"2.0","method":"thread/start","params":{"approvalPolicy":"never","cwd":"$var:CWD","sandbox":"danger-full-access","model":"first"}}}
+{"out":{"id":"3","result":{"thread":{"id":"thread"}}}}
+{"in":{"jsonrpc":"2.0","id":"4","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"reject"}],"model":"missing"}}}
+{"out":{"id":"4","error":{"code":-1,"message":"missing model"}}}
+{"in":{"jsonrpc":"2.0","id":"5","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"recover"}],"model":"first","effort":"low"}}}
+{"out":{"id":"5","result":{"turn":{"id":"one"}}}}
 {"out":{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"one"}}}}
 {"out":{"method":"turn/started","params":{"threadId":"foreign","turn":{"id":"subagent"}}}}
 {"out":{"method":"item/completed","params":{"threadId":"foreign","turnId":"subagent","item":{"id":"msg","type":"agentMessage","text":"foreign"}}}}
-{"in":{"jsonrpc":"2.0","id":"5","method":"turn/steer","params":{"threadId":"thread","expectedTurnId":"one","input":[{"type":"text","text":"follow"}]}}}
-{"out":{"id":"5","result":{"turnId":"one"}}}
-{"in":{"jsonrpc":"2.0","id":"6","method":"turn/interrupt","params":{"threadId":"thread","turnId":"one"}}}
-{"out":{"id":"6","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"6","method":"turn/steer","params":{"threadId":"thread","expectedTurnId":"one","input":[{"type":"text","text":"follow"}]}}}
+{"out":{"id":"6","result":{"turnId":"one"}}}
+{"in":{"jsonrpc":"2.0","id":"7","method":"turn/interrupt","params":{"threadId":"thread","turnId":"one"}}}
+{"out":{"id":"7","result":{}}}
 {"out":{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"one","status":"interrupted"}}}}
-{"in":{"jsonrpc":"2.0","id":"7","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"switch"}],"model":"second","effort":"high"}}}
+{"in":{"jsonrpc":"2.0","id":"8","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"switch"}],"model":"second","effort":"high"}}}
 {"out":{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"two"}}}}
 {"out":{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"two"}}}}
-{"out":{"id":"7","result":{"turn":{"id":"two"}}}}
-{"in":{"jsonrpc":"2.0","id":"8","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"clear"}],"model":"second"}}}
-{"out":{"id":"8","result":{"turn":{"id":"three"}}}}
+{"out":{"id":"8","result":{"turn":{"id":"two"}}}}
+{"in":{"jsonrpc":"2.0","id":"9","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"clear"}],"model":"second"}}}
+{"out":{"id":"9","result":{"turn":{"id":"three"}}}}
 {"out":{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"three"}}}}
 {"out":{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"three"}}}}

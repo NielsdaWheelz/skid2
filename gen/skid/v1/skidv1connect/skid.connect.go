@@ -43,6 +43,8 @@ const (
 	// SkidServiceStartSessionProcedure is the fully-qualified name of the SkidService's StartSession
 	// RPC.
 	SkidServiceStartSessionProcedure = "/skid.v1.SkidService/StartSession"
+	// SkidServiceGetSessionProcedure is the fully-qualified name of the SkidService's GetSession RPC.
+	SkidServiceGetSessionProcedure = "/skid.v1.SkidService/GetSession"
 	// SkidServiceSendMessageProcedure is the fully-qualified name of the SkidService's SendMessage RPC.
 	SkidServiceSendMessageProcedure = "/skid.v1.SkidService/SendMessage"
 	// SkidServiceAnswerInteractionProcedure is the fully-qualified name of the SkidService's
@@ -83,6 +85,7 @@ type SkidServiceClient interface {
 	GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error)
 	SubscribeEvents(context.Context, *connect.Request[v1.SubscribeEventsRequest]) (*connect.ServerStreamForClient[v1.SubscribeEventsResponse], error)
 	StartSession(context.Context, *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error)
+	GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error)
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error)
 	RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error)
@@ -121,6 +124,12 @@ func NewSkidServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			httpClient,
 			baseURL+SkidServiceStartSessionProcedure,
 			connect.WithSchema(skidServiceMethods.ByName("StartSession")),
+			connect.WithClientOptions(opts...),
+		),
+		getSession: connect.NewClient[v1.GetSessionRequest, v1.GetSessionResponse](
+			httpClient,
+			baseURL+SkidServiceGetSessionProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("GetSession")),
 			connect.WithClientOptions(opts...),
 		),
 		sendMessage: connect.NewClient[v1.SendMessageRequest, v1.SendMessageResponse](
@@ -185,6 +194,7 @@ type skidServiceClient struct {
 	getSnapshot       *connect.Client[v1.GetSnapshotRequest, v1.GetSnapshotResponse]
 	subscribeEvents   *connect.Client[v1.SubscribeEventsRequest, v1.SubscribeEventsResponse]
 	startSession      *connect.Client[v1.StartSessionRequest, v1.StartSessionResponse]
+	getSession        *connect.Client[v1.GetSessionRequest, v1.GetSessionResponse]
 	sendMessage       *connect.Client[v1.SendMessageRequest, v1.SendMessageResponse]
 	answerInteraction *connect.Client[v1.AnswerInteractionRequest, v1.AnswerInteractionResponse]
 	renameSession     *connect.Client[v1.RenameSessionRequest, v1.RenameSessionResponse]
@@ -209,6 +219,11 @@ func (c *skidServiceClient) SubscribeEvents(ctx context.Context, req *connect.Re
 // StartSession calls skid.v1.SkidService.StartSession.
 func (c *skidServiceClient) StartSession(ctx context.Context, req *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error) {
 	return c.startSession.CallUnary(ctx, req)
+}
+
+// GetSession calls skid.v1.SkidService.GetSession.
+func (c *skidServiceClient) GetSession(ctx context.Context, req *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error) {
+	return c.getSession.CallUnary(ctx, req)
 }
 
 // SendMessage calls skid.v1.SkidService.SendMessage.
@@ -261,6 +276,7 @@ type SkidServiceHandler interface {
 	GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error)
 	SubscribeEvents(context.Context, *connect.Request[v1.SubscribeEventsRequest], *connect.ServerStream[v1.SubscribeEventsResponse]) error
 	StartSession(context.Context, *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error)
+	GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error)
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error)
 	RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error)
@@ -295,6 +311,12 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 		SkidServiceStartSessionProcedure,
 		svc.StartSession,
 		connect.WithSchema(skidServiceMethods.ByName("StartSession")),
+		connect.WithHandlerOptions(opts...),
+	)
+	skidServiceGetSessionHandler := connect.NewUnaryHandler(
+		SkidServiceGetSessionProcedure,
+		svc.GetSession,
+		connect.WithSchema(skidServiceMethods.ByName("GetSession")),
 		connect.WithHandlerOptions(opts...),
 	)
 	skidServiceSendMessageHandler := connect.NewUnaryHandler(
@@ -359,6 +381,8 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 			skidServiceSubscribeEventsHandler.ServeHTTP(w, r)
 		case SkidServiceStartSessionProcedure:
 			skidServiceStartSessionHandler.ServeHTTP(w, r)
+		case SkidServiceGetSessionProcedure:
+			skidServiceGetSessionHandler.ServeHTTP(w, r)
 		case SkidServiceSendMessageProcedure:
 			skidServiceSendMessageHandler.ServeHTTP(w, r)
 		case SkidServiceAnswerInteractionProcedure:
@@ -396,6 +420,10 @@ func (UnimplementedSkidServiceHandler) SubscribeEvents(context.Context, *connect
 
 func (UnimplementedSkidServiceHandler) StartSession(context.Context, *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.StartSession is not implemented"))
+}
+
+func (UnimplementedSkidServiceHandler) GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetSession is not implemented"))
 }
 
 func (UnimplementedSkidServiceHandler) SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {

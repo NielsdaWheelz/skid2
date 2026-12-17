@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -143,4 +144,76 @@ func TestStdioEOFEdgeCases(t *testing.T) {
 			t.Fatalf("missing response: %s", w.buf.String())
 		}
 	})
+}
+
+func TestHubConfig(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	defer syscall.Umask(syscall.Umask(0077))
+	for extra, want := range map[string]string{
+		`"database":"oops"`:                  `unknown field "database"`,
+		`"DB":""`:                            `unknown field "DB"`,
+		`"MEMORY_INGEST_SOCKET":""`:          `unknown field "MEMORY_INGEST_SOCKET"`,
+		`"memory_ingest_socket":""`:          `duplicate field "memory_ingest_socket"`,
+		`"db":"","d\u0062":""`:               `duplicate field "db"`,
+		`"tls_domain":""} {`:                 "unexpected trailing",
+		`"db":"file:missing.sqlite?mode=rw"`: "unable to open database",
+	} {
+		config := `{"listen":"127.0.0.1:0","memory_ingest_socket":"ingest.sock",` + extra + `}`
+		if err := os.WriteFile("hub.json", []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(t.Context(), []string{"hub", "--config", "hub.json"}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: got %v, want %s", extra, err, want)
+		}
+	}
+}
+
+func TestSharedSocket(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const path = "shared/sock"
+	if _, err := bindSocket(path, true); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing shared directory: %v", err)
+	}
+	if err := os.Mkdir("shared", 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod("shared", os.ModeSetgid|0750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bindSocket(path, true); err == nil {
+		t.Fatal("accepted primary group")
+	}
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gid := range groups {
+		if gid == os.Getegid() {
+			continue
+		}
+		if err := os.Chown("shared", -1, gid); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod("shared", 0750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bindSocket(path, true); err == nil {
+			t.Fatal("accepted directory without setgid")
+		}
+		if err := os.Chmod("shared", os.ModeSetgid|0750); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := bindSocket(path, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		var st syscall.Stat_t
+		if err := syscall.Stat(path, &st); err != nil || st.Gid != uint32(gid) || st.Mode&0777 != 0660 {
+			t.Fatalf("socket gid=%d mode=%o err=%v", st.Gid, st.Mode, err)
+		}
+		break
+	}
 }

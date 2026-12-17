@@ -95,15 +95,15 @@ func initialize(db *sql.DB) error {
 	var version, objects int
 	var valid bool
 	err := db.QueryRow(`SELECT user_version, count(name),
-		count(*) FILTER (WHERE type='table')=4 AND
+		count(*) FILTER (WHERE type='table' AND name != 'memory_export')=4 AND
 		count(*) FILTER (WHERE strict AND name IN ('sessions','events','pending_interactions',
-			iif(user_version=2,'active_scopes','pending_reports')))=4
+			iif(user_version>=2,'active_scopes','pending_reports')))=4
 		FROM pragma_user_version LEFT JOIN pragma_table_list ON schema='main' AND name NOT GLOB 'sqlite_*'`).Scan(&version, &objects, &valid)
 	if err != nil {
 		return err
 	}
 	fresh := version == 0 && objects == 0
-	if version < 0 || version > 2 || (!fresh && !valid) {
+	if version < 0 || version > 3 || (!fresh && !valid) {
 		return errors.New("incompatible skid database")
 	}
 	if !fresh {
@@ -118,16 +118,19 @@ func initialize(db *sql.DB) error {
 			probe += `SELECT active_turn_started_ms,attention_seq,context_used,context_size FROM sessions LIMIT 0;
 				SELECT id,host_id,lifecycle,created_at_ms,snapshot FROM session_snapshots LIMIT 0;`
 		}
-		if version == 2 {
+		if version >= 2 {
 			probe += "SELECT session_id,scope_id,opening_seq FROM active_scopes LIMIT 0;"
 		} else {
 			probe += "SELECT id,to_session_id,body_text FROM pending_reports LIMIT 0;"
+		}
+		if version == 3 {
+			probe += "SELECT parent_id,client_launch_key FROM session_snapshots LIMIT 0;"
 		}
 		if _, err := db.Exec(probe); err != nil {
 			return err
 		}
 	}
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 2 {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 3 {
 		return err
 	}
 	tx, err := db.Begin() // _txlock=immediate
@@ -137,23 +140,24 @@ func initialize(db *sql.DB) error {
 	defer func() { _ = tx.Rollback() }()
 	ddl := schema
 	if !fresh {
+		ddl = "DROP VIEW IF EXISTS session_snapshots;"
 		if version == 0 {
-			if _, err := tx.Exec(upgradeV0); err != nil {
-				return err
-			}
+			ddl += upgradeV0
 		}
 		tables, rest, _ := strings.Cut(schema, "-- migrate: restore events")
-		projections, stamp, _ := strings.Cut(rest, "-- migrate: backfill child attention")
-		ddl = `DROP TRIGGER IF EXISTS clear_finished_requests;
+		projections, snapshots, _ := strings.Cut(rest, "-- migrate: launch keys")
+		if version < 2 {
+			ddl += `DROP TRIGGER IF EXISTS clear_finished_requests;
 			DROP TABLE pending_reports;
-			DROP VIEW IF EXISTS session_snapshots;
 			ALTER TABLE events RENAME TO old_events;` + tables + `
 			INSERT INTO events SELECT seq,session_id,worker_seq,turn_id,kind,event_json,ts_ms FROM old_events;
 			DROP TABLE old_events;` + projections + `
 			UPDATE sessions SET attention_seq = coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id AND (
 				(kind IN ('interaction_opened','error') AND coalesce(event_json->>'$.scopeId','')='')
 				OR (kind='session_exited' AND NOT coalesce(event_json->>'$.sessionExited.ok',0)))),0)
-			WHERE parent_id IS NOT NULL;` + stamp
+			WHERE parent_id IS NOT NULL;`
+		}
+		ddl += "ALTER TABLE sessions ADD COLUMN client_launch_key TEXT;" + snapshots
 	}
 	if _, err := tx.Exec(ddl); err != nil {
 		return err
@@ -310,6 +314,19 @@ func (r Reader) GetSession(id string) (*pb.Session, error) {
 	return decodeSession(r.q.QueryRowContext(r.ctx, sessionSelect+"id=?", id))
 }
 
+func (r Reader) SessionByLaunchKey(key string) (*pb.Session, error) {
+	return decodeSession(r.q.QueryRowContext(r.ctx, sessionSelect+"client_launch_key=?", key))
+}
+
+func (r Reader) HumanRoot(id string) (*pb.Session, error) {
+	return decodeSession(r.q.QueryRowContext(r.ctx, sessionSelect+"id=? AND client_launch_key IS NULL AND parent_id IS NULL", id))
+}
+
+func (r Reader) RequireJarvis(id string) error {
+	_, err := value[int](r.q.QueryRowContext(r.ctx, "SELECT 1 FROM sessions WHERE id=? AND client_launch_key IS NOT NULL", id))
+	return err
+}
+
 func OpenOnly(s *pb.Session, err error) (*pb.Session, error) {
 	switch s.GetPhase() {
 	case pb.SessionPhase_SESSION_PHASE_CLOSING:
@@ -357,7 +374,7 @@ func (r Reader) ListNonTerminalByHost(host string) ([]*pb.Session, error) {
 // A wake may pass through dormant ancestors, but never a closing subtree.
 func (r Reader) checkTree(parent string, wake bool) error {
 	open, err := value[bool](r.q.QueryRowContext(r.ctx, `WITH RECURSIVE ancestors(id,parent_id,lifecycle) AS (
-		SELECT id,parent_id,lifecycle FROM sessions WHERE id=?1 UNION ALL
+		SELECT id,parent_id,lifecycle FROM sessions WHERE id=?1 AND client_launch_key IS NULL UNION ALL
 		SELECT s.id,s.parent_id,s.lifecycle FROM sessions s JOIN ancestors a ON s.id=a.parent_id)
 	SELECT (?2 OR `+live+`) AND NOT EXISTS (SELECT 1 FROM ancestors WHERE lifecycle='closing')
 	FROM ancestors WHERE id=?1`, parent, wake))
@@ -374,10 +391,10 @@ func (t *Tx) CreateSession(id string, q *pb.StartSessionRequest, provider pb.Pro
 		}
 	}
 	return t.exec(`INSERT INTO sessions(id,parent_id,host_id,provider,profile_key,cwd,
-		lifecycle,auto_title,manual_title,model,effort,created_at_ms,updated_at_ms)
-		VALUES (?1,nullif(?2,''),?3,?4,?5,?6,'starting',?7,?8,?9,?10,`+now+","+now+")",
+		lifecycle,auto_title,manual_title,model,effort,client_launch_key,created_at_ms,updated_at_ms)
+		VALUES (?1,nullif(?2,''),?3,?4,?5,?6,'starting',?7,?8,?9,?10,nullif(?11,''),`+now+","+now+")",
 		id, q.ParentId, q.HostId, strings.ToLower(strings.TrimPrefix(provider.String(), "PROVIDER_")), q.ProfileKey, q.Cwd,
-		autoTitle, q.ManualTitle, q.Model, q.Effort)
+		autoTitle, q.ManualTitle, q.Model, q.Effort, q.ClientLaunchKey)
 }
 
 // ReopenSession consumes a snapshot from this transaction and returns the worker's sequence base.
@@ -479,8 +496,9 @@ func (t *Tx) AppendEvent(e *pb.SessionEvent) (bool, error) {
 	field := payload.WhichOneof(payload.Descriptor().Oneofs().ByName("payload"))
 	err = t.q.QueryRowContext(t.ctx, `INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms)
 		SELECT id,nullif(?2,0),iif(?2=0 AND ?4='interaction_resolved',active_turn,?3),?4,?5,?6 FROM sessions
-		WHERE id=?1 AND ((?4 IN ('session_exited','native_id_bound','worktree_bound') AND `+live+`) OR (`+openPhase+`)) RETURNING seq,turn_id`,
-		e.SessionId, e.WorkerSeq, e.TurnId, string(field.Name()), string(data), e.TsUnixMs).Scan(&e.Seq, &e.TurnId)
+		WHERE id=?1 AND (?7 OR (?4 IN ('session_exited','native_id_bound','worktree_bound') AND `+live+`) OR (`+openPhase+`)) RETURNING seq,turn_id`,
+		e.SessionId, e.WorkerSeq, e.TurnId, string(field.Name()), string(data), e.TsUnixMs,
+		e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_USER).Scan(&e.Seq, &e.TurnId)
 	if err == sql.ErrNoRows {
 		err = ErrInvalidState
 	}
@@ -522,4 +540,14 @@ func (t *Tx) DeleteInteraction(id, request string) error {
 		return err
 	}
 	return t.exec("UPDATE sessions SET updated_at_ms="+now+" WHERE id=?", id)
+}
+
+// The cutover creates and seeds memory_export. Opening a hub must never reset it.
+func (s *Store) MemoryThrough(ctx context.Context) (int64, error) {
+	return value[int64](s.db.QueryRowContext(ctx, "SELECT through_seq FROM memory_export WHERE id=1"))
+}
+
+func (s *Store) AdvanceMemory(ctx context.Context, seq int64) error {
+	_, err := value[int](s.db.QueryRowContext(ctx, "UPDATE memory_export SET through_seq=? WHERE id=1 RETURNING 1", seq))
+	return err
 }

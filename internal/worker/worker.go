@@ -328,15 +328,22 @@ func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo,
 
 // Durable events keep their sequence numbers across reconnects.
 func (w *worker) deliver(ctx context.Context, r *session, events []*pb.SessionEvent) {
-	q := connect.NewRequest(&pb.ReportEventsRequest{HostId: w.host, WorkerBootId: w.boot, Events: events})
-	durable := slices.ContainsFunc(events, func(e *pb.SessionEvent) bool { return !e.GetMessage().GetPartial() })
-	post(ctx, durable, func(attempt context.Context) error {
-		reply, err := w.client.ReportEvents(attempt, q)
-		if err == nil && slices.Contains(reply.Msg.FencedSessionIds, events[0].SessionId) {
-			r.cancel()
+	for len(events) > 0 {
+		q := &pb.ReportEventsRequest{HostId: w.host, WorkerBootId: w.boot, Events: events[:min(64, len(events))]}
+		// A single provider frame can exceed the batch budget. Send it intact.
+		for len(q.Events) > 1 && proto.Size(q) > 16<<20 {
+			q.Events = q.Events[:len(q.Events)-1]
 		}
-		return err
-	})
+		durable := slices.ContainsFunc(q.Events, func(e *pb.SessionEvent) bool { return !e.GetMessage().GetPartial() })
+		post(ctx, durable, func(attempt context.Context) error {
+			reply, err := w.client.ReportEvents(attempt, connect.NewRequest(q))
+			if err == nil && slices.Contains(reply.Msg.FencedSessionIds, q.Events[0].SessionId) {
+				r.cancel()
+			}
+			return err
+		})
+		events = events[len(q.Events):]
+	}
 }
 
 func (w *worker) report(ctx context.Context, res *pb.ReportCommandResultRequest, err error) {
@@ -580,9 +587,7 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	w.wg.Go(func() {
 		defer close(loopDone)
 		for batch := r.h.NextEvents(); batch != nil; batch = r.h.NextEvents() {
-			for part := range slices.Chunk(batch, 64) {
-				w.deliver(ctx, r, part)
-			}
+			w.deliver(ctx, r, batch)
 		}
 	})
 	for job := cmd; ; {

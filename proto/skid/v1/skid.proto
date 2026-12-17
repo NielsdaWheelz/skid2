@@ -14,6 +14,7 @@ service SkidService {
   rpc SubscribeEvents(SubscribeEventsRequest) returns (stream SubscribeEventsResponse);
 
   rpc StartSession(StartSessionRequest) returns (StartSessionResponse);
+  rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
   rpc AnswerInteraction(AnswerInteractionRequest) returns (AnswerInteractionResponse);
   rpc RenameSession(RenameSessionRequest) returns (RenameSessionResponse);
@@ -141,9 +142,9 @@ message AttachmentUpload {
 // Persisted / history attachment metadata (zero raw bytes or host paths on wire).
 message AttachmentMeta {
   string filename = 1;
-  reserved 2, 4;
-  reserved "mime_type", "sha256";
+  string mime_type = 2;
   int64 size_bytes = 3;
+  string sha256 = 4;
 }
 
 // ============================================================================
@@ -177,6 +178,7 @@ message Session {
   int64 context_used = 28;
   int64 context_size = 29;
   repeated ActiveScope active_scopes = 30;
+  string client_launch_key = 31;
 }
 
 message ActiveScope {
@@ -440,6 +442,15 @@ message StartSessionRequest {
   string manual_title = 12;
   reserved 13;
   reserved "resume_native_id";
+  string client_launch_key = 14;
+}
+
+message GetSessionRequest {
+  string client_launch_key = 1;
+}
+
+message GetSessionResponse {
+  Session session = 1;
 }
 
 message StartSessionResponse {

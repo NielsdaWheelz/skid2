@@ -255,7 +255,7 @@ func TestPublicationOrderAndRollback(t *testing.T) {
 	}
 }
 
-func TestUpgradeV1ToV2(t *testing.T) {
+func TestUpgradeToV3(t *testing.T) {
 	seed := func(t *testing.T, ddl string) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "old.db")
@@ -266,8 +266,14 @@ func TestUpgradeV1ToV2(t *testing.T) {
 		check(t, db.Close())
 		return path
 	}
+	v2 := schema + `
+	DROP VIEW session_snapshots;
+	DROP INDEX uq_sessions_launch_key;
+	ALTER TABLE sessions DROP COLUMN client_launch_key;
+	CREATE VIEW session_snapshots AS SELECT id,host_id,lifecycle,created_at_ms,'{}' AS snapshot FROM sessions;
+	PRAGMA user_version=2;`
 	// Restore the old kind constraint, queue, cleanup trigger and snapshot shape.
-	v1 := strings.Replace(schema, ", 'scope_lifecycle'", "", 1) + `
+	v1 := strings.Replace(v2, ", 'scope_lifecycle'", "", 1) + `
 	DROP VIEW session_snapshots;
 	DROP TRIGGER clear_finished_requests;
 	DROP TRIGGER apply_scope;
@@ -300,10 +306,11 @@ func TestUpgradeV1ToV2(t *testing.T) {
 		"missing v1 column": v1 + "ALTER TABLE pending_reports DROP COLUMN body_text;",
 		"foreign v2":        "CREATE TABLE foreign_data(x); PRAGMA user_version=2",
 		"v1 as v2":          v1 + "PRAGMA user_version=2;",
-		"missing v2 column": schema + "ALTER TABLE active_scopes RENAME COLUMN opening_seq TO other;",
+		"missing v2 column": v2 + "ALTER TABLE active_scopes RENAME COLUMN opening_seq TO other;",
+		"v2 as v3":          v2 + "PRAGMA user_version=3;",
 		"missing view":      schema + "DROP VIEW session_snapshots;",
 		"extra table":       schema + "CREATE TABLE foreign_data(x);",
-		"future":            schema + "PRAGMA user_version=3;",
+		"future":            schema + "PRAGMA user_version=4;",
 		"negative":          schema + "PRAGMA user_version=-1;",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -332,7 +339,60 @@ func TestUpgradeV1ToV2(t *testing.T) {
 		check(t, err)
 		return rows
 	}
-	path := seed(t, v1+`
+	// Cutover seeds the cursor after migration. The next service start opens
+	// the existing database in mode=rw, with a fifth table and a live ledger.
+	restart := func(db *Store, path, id string) *Store {
+		t.Helper()
+		ctx := t.Context()
+		last, err := db.Read(ctx).LatestSeq()
+		check(t, err)
+		_, err = db.db.Exec(`CREATE TABLE memory_export(id INTEGER PRIMARY KEY, through_seq INTEGER NOT NULL) STRICT;
+			INSERT INTO memory_export SELECT 1,coalesce(max(seq),0) FROM events;`)
+		check(t, err)
+		check(t, db.Close())
+		db = database(t, "file:"+path+"?mode=rw")
+		through, err := db.MemoryThrough(ctx)
+		check(t, err)
+		equal(t, through, last)
+		write(t, db, func(tx *Tx) {
+			_, err := tx.AppendEvent(event(id, 0))
+			check(t, err)
+		})
+		rows, more, err := db.Read(ctx).ListEvents("", through, 0, 1)
+		check(t, err)
+		equal(t, more, false)
+		equal(t, len(rows), 1)
+		equal(t, rows[0].Seq, last+1)
+		equal(t, rows[0].GetMessage().Text, "hello")
+		return db
+	}
+	path := seed(t, v2+`
+	INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,created_at_ms,updated_at_ms)
+	VALUES ('old','h','codex','p','/','active',1,1);
+	INSERT INTO events(session_id,kind,event_json,ts_ms) VALUES
+	('old','scope_lifecycle','{"sessionId":"old","scopeId":"running","scopeLifecycle":{"status":"SCOPE_STATUS_RUNNING"}}',1);`)
+	db := database(t, path)
+	version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
+	check(t, err)
+	equal(t, version, 3)
+	write(t, db, func(tx *Tx) {
+		create(t, tx, "human", "")
+		q := &pb.StartSessionRequest{ClientLaunchKey: "action", HostId: "h", ProfileKey: "p", Cwd: "/"}
+		check(t, tx.CreateSession("j", q, pb.Provider_PROVIDER_CODEX, ""))
+		wantError(t, tx.CreateSession("duplicate", q, pb.Provider_PROVIDER_CODEX, ""), ErrConflict)
+	})
+	db = restart(db, path, "old")
+	j, err := db.Read(t.Context()).SessionByLaunchKey("action")
+	check(t, err)
+	equal(t, j.SessionId, "j")
+	equal(t, j.ClientLaunchKey, "action")
+	preserved, err := db.Read(t.Context()).HumanRoot("old")
+	check(t, err)
+	equal(t, preserved.ActiveScopes[0].ScopeId, "running")
+	equal(t, preserved.ClientLaunchKey, "")
+	wantError(t, db.Read(t.Context()).RequireJarvis("human"), ErrNotFound)
+
+	path = seed(t, v1+`
 	INSERT INTO sessions(id,parent_id,host_id,provider,profile_key,cwd,lifecycle,read_seq,created_at_ms,updated_at_ms)
 	VALUES ('root',NULL,'h','codex','p','/','active',0,1,1), ('child','root','h','codex','p','/','ended',7,2,2);
 	INSERT INTO pending_reports VALUES(1,'root','obsolete');
@@ -346,13 +406,13 @@ func TestUpgradeV1ToV2(t *testing.T) {
 	check(t, err)
 	before := ledger(old)
 	check(t, old.Close())
-	db := database(t, path)
+	db = database(t, path)
 	equal(t, ledger(db.db), before)
-	var version, violations, retired, attention int
+	var violations, retired, attention int
 	check(t, db.db.QueryRow(`SELECT user_version,(SELECT count(*) FROM pragma_foreign_key_check),
 		(SELECT count(*) FROM sqlite_schema WHERE name IN ('pending_reports','idx_pending_reports_target')),
 		(SELECT attention_seq FROM sessions WHERE id='child') FROM pragma_user_version`).Scan(&version, &violations, &retired, &attention))
-	equal(t, version, 2)
+	equal(t, version, 3)
 	equal(t, violations+retired, 0)
 	equal(t, attention, 7)
 	r := db.Read(t.Context())
@@ -382,8 +442,7 @@ func TestUpgradeV1ToV2(t *testing.T) {
 		check(t, err)
 		equal(t, child.Unread, false)
 	})
-	check(t, db.Close())
-	s, err := database(t, path).Read(t.Context()).GetSession("root")
+	s, err := restart(db, path, "root").Read(t.Context()).GetSession("root")
 	check(t, err)
 	equal(t, s.ActiveScopes[0].ScopeId, "s")
 
@@ -419,19 +478,21 @@ func TestUpgradeV1ToV2(t *testing.T) {
 	('failed','','session_exited','{"sessionExited":{}}',8),
 	('ended','','tool_call','{"itemId":"tool","toolCall":{"detailJson":"{}","status":"TOOL_CALL_STATUS_PENDING"}}',9),
 	('ended','','usage_updated','{"usageUpdated":{"inputTokens":"12","outputTokens":"1","cachedTokens":"7"}}',10),
-	('ended','','message','{"message":{"attachments":[{"filename":"a","mimeType":"text/plain","sha256":"old","sizeBytes":"3"}]}}',11),
+	('ended','','message','{"sessionId":"ended","message":{"role":"MESSAGE_ROLE_USER","attachments":[{"filename":"a","mimeType":"text/plain","sha256":"old","sizeBytes":"3"}]}}',11),
 	('ended','','session_exited','{"sessionExited":{}}',12),
 	('kept','','usage_updated','{"usageUpdated":{"contextUsed":"15","contextSize":"80"}}',13),
 	('kept','','session_exited','{"sessionExited":{}}',14),
 	('woken','','usage_updated','{"usageUpdated":{"contextUsed":"10","contextSize":"50"}}',15),
 	('woken','','session_exited','{"sessionExited":{}}',16),
-	('woken','','usage_updated','{"usageUpdated":{"contextUsed":"27","contextSize":"120"}}',17);`
+	('woken','','usage_updated','{"usageUpdated":{"contextUsed":"27","contextSize":"120"}}',17);
+	INSERT INTO events(session_id,turn_id,item_id,kind,event_json,ts_ms) VALUES
+	('live','turn','call','interaction_opened','{"sessionId":"live","itemId":"call","interactionOpened":{"sessionId":"live","providerRequestId":"q","permission":{"toolCallId":"call"}}}',18);`
 	path = seed(t, v0+history)
 	old, err = sql.Open("sqlite", path)
 	check(t, err)
 	before = ledger(old)
 	// A dangling parent survives the ledger copy. The final foreign key check
-	// must roll back both upgrades, including the v0 column changes.
+	// must roll back all upgrades, including the v0 column changes.
 	_, err = old.Exec("UPDATE sessions SET parent_id='missing' WHERE id='woken'")
 	check(t, err)
 	if st, err := Open(path); err == nil {
@@ -452,13 +513,14 @@ func TestUpgradeV1ToV2(t *testing.T) {
 	equal(t, ledger(db.db), before)
 	version, err = value[int](db.db.QueryRow("PRAGMA user_version"))
 	check(t, err)
-	equal(t, version, 2)
+	equal(t, version, 3)
 	r = db.Read(t.Context())
 	live, err := r.GetSession("live")
 	check(t, err)
 	equal(t, live.Incarnation, int64(3))
 	equal(t, live.ActiveTurnId, "turn")
 	equal(t, live.ActiveTurnStartedAtUnixMs, int64(44))
+	equal(t, live.PendingInteractions[0].GetPermission().ToolCallId, "call")
 	equal(t, live.Unread, true)
 	woken, err := r.GetSession("woken")
 	check(t, err)
@@ -475,12 +537,19 @@ func TestUpgradeV1ToV2(t *testing.T) {
 	events, more, err := r.ListEvents("", 0, 0, 20)
 	check(t, err)
 	equal(t, more, false)
-	equal(t, len(events), 17)
+	equal(t, len(events), 18)
 	equal(t, events[4].GetMessage().Role, pb.MessageRole_MESSAGE_ROLE_UNSPECIFIED)
 	equal(t, events[8].ItemId, "tool")
 	equal(t, events[8].GetToolCall().Status, pb.ToolCallStatus_TOOL_CALL_STATUS_UNSPECIFIED)
 	equal(t, events[9].GetUsageUpdated().ContextUsed, int64(0))
-	equal(t, events[10].GetMessage().Attachments[0].Filename, "a")
+	att := events[10].GetMessage().Attachments[0]
+	equal(t, att.Filename, "a")
+	equal(t, att.MimeType, "text/plain")
+	equal(t, att.Sha256, "old")
+	equal(t, events[17].ItemId, "call")
+	equal(t, events[17].GetInteractionOpened().GetPermission().ToolCallId, "call")
+	db = restart(db, path, "live")
+	r = db.Read(t.Context())
 	write(t, db, func(tx *Tx) {
 		e := &pb.SessionEvent{SessionId: "live", WorkerSeq: 1, TurnId: "turn", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{}}}
 		_, err := tx.AppendEvent(e)

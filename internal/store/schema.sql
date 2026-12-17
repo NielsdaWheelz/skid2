@@ -2,6 +2,7 @@ PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS sessions (
     id                 TEXT PRIMARY KEY CHECK(id != ''), -- uuidv7, stable conversation id
+    client_launch_key  TEXT,
     parent_id          TEXT REFERENCES sessions(id) ON DELETE SET NULL
                        CHECK(parent_id IS NULL OR (parent_id != '' AND parent_id != id)),
     host_id            TEXT NOT NULL CHECK(host_id != ''),
@@ -137,10 +138,14 @@ BEGIN
     DELETE FROM active_scopes WHERE session_id = NEW.id;
 END;
 
+-- migrate: launch keys
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sessions_launch_key ON sessions(client_launch_key);
+
 -- The lifecycle fence, current turn and blocking requests determine the public phase.
 CREATE VIEW IF NOT EXISTS session_snapshots AS
-SELECT id, host_id, lifecycle, created_at_ms, json_object(
+SELECT id, parent_id, host_id, client_launch_key, lifecycle, created_at_ms, json_object(
     'sessionId',id,'parentId',parent_id,'hostId',host_id,'provider','PROVIDER_'||upper(provider),
+    'clientLaunchKey',coalesce(client_launch_key, ''),
     'profileKey',profile_key,'nativeId',native_id,'cwd',cwd,'worktreePath',worktree_path,
     'phase','SESSION_PHASE_'||upper(phase),'title',coalesce(nullif(manual_title,''),auto_title),
     'model',model,'effort',effort,
@@ -166,5 +171,4 @@ FROM (
     FROM sessions
 ) AS state;
 
--- migrate: backfill child attention
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;

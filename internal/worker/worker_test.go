@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -281,6 +282,8 @@ func (record capture) RoundTrip(r *http.Request) (*http.Response, error) {
 	case skidv1connect.WorkerServiceOpenCommandStreamProcedure:
 		msg, data = new(pb.OpenCommandStreamRequest), data[5:]
 		res.Header.Set("Content-Type", "application/connect+proto")
+	case skidv1connect.WorkerServiceReportEventsProcedure:
+		msg = new(pb.ReportEventsRequest)
 	case skidv1connect.WorkerServiceUpdateProfilesProcedure:
 		msg = new(pb.UpdateProfilesRequest)
 	}
@@ -634,5 +637,29 @@ func TestUnpublishedWorktreeCleanup(t *testing.T) {
 			}
 			w.wg.Wait()
 		})
+	}
+}
+
+func TestReportEventsWireSize(t *testing.T) {
+	// Two 8 MiB texts exceed the budget once framed. A larger frame travels alone.
+	var events []*pb.SessionEvent
+	for i, size := range []int{8 << 20, 8 << 20, 17 << 20, 1, 1} {
+		m := &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Text: strings.Repeat("a", size)}
+		events = append(events, &pb.SessionEvent{SessionId: "s", WorkerSeq: int64(i + 1), Payload: &pb.SessionEvent_Message{Message: m}})
+	}
+	var batches []int
+	w := workerAt(t, func(msg proto.Message, _ *http.Response) error {
+		q := msg.(*pb.ReportEventsRequest)
+		n := len(q.Events)
+		if !proto.Equal(q, &pb.ReportEventsRequest{HostId: "host", Events: events[:n]}) {
+			t.Fatalf("report changed event at seq %d", events[0].WorkerSeq)
+		}
+		batches = append(batches, n)
+		events = events[n:]
+		return nil
+	})
+	w.deliver(t.Context(), &session{}, events)
+	if !slices.Equal(batches, []int{1, 1, 1, 2}) {
+		t.Fatal(batches)
 	}
 }

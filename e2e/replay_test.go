@@ -75,6 +75,10 @@ func transcript(path string) []object {
 func expand(v, actual any, vars object) any {
 	switch x := v.(type) {
 	case object:
+		// Recorded Claude accounts redact the plan. Restore a public example in memory only.
+		if plan, redacted := x["subscriptionType"]; redacted && plan == nil && x["apiProvider"] == "firstParty" {
+			x["subscriptionType"] = "Claude Pro"
+		}
 		m, _ := actual.(object)
 		for k, a := range x {
 			x[k] = expand(a, m[k], vars)

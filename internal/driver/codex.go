@@ -34,6 +34,13 @@ func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
 	if err == nil {
 		err = r.writeFrame(ctx, object{"method": "initialized"})
 	}
+	if err == nil {
+		var login object
+		login, err = r.call(ctx, "account/read", object{"refreshToken": false})
+		if err == nil && obj(login["account"])["type"] != "chatgpt" {
+			err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "codex requires sign-in with a ChatGPT account"}
+		}
+	}
 	if err != nil {
 		r.stop()
 		return nil, err
@@ -160,8 +167,8 @@ func (r *codexRun) frame(m object) {
 	switch method {
 	case "turn/started", "turn/completed":
 		t := obj(p["turn"])
-		if t["status"] == "failed" {
-			r.fail(errors.New(str(obj(t["error"])["message"])))
+		if status := str(t["status"]); status == "failed" || status == "interrupted" {
+			r.fail(errors.New(cmp.Or(str(obj(t["error"])["message"]), "codex turn "+status)))
 		}
 		started := method == "turn/started"
 		id := str(t["id"])
@@ -326,24 +333,8 @@ func codexToolName(kind string, fields object) string {
 	return cmp.Or(codexTools[kind], normalizeToolName(cmp.Or(str(fields["tool"]), str(fields["name"]), kind)))
 }
 
-func codexProbe(ctx context.Context, p Profile) (*codexRun, error) {
-	r, err := codexStart(ctx, p.probeConfig())
-	if err != nil {
-		return nil, err
-	}
-	login, err := r.call(ctx, "account/read", object{"refreshToken": false})
-	if err == nil && login["account"] == nil {
-		err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "codex requires sign-in"}
-	}
-	if err != nil {
-		r.stop()
-		return nil, err
-	}
-	return r, nil
-}
-
 func codexModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
-	r, err := codexProbe(ctx, p)
+	r, err := codexStart(ctx, p.probeConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +381,7 @@ func parseCodexModels(rows []any) []*pb.ModelInfo {
 }
 
 func codexQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
-	r, err := codexProbe(ctx, p)
+	r, err := codexStart(ctx, p.probeConfig())
 	if err != nil {
 		return nil, err
 	}
