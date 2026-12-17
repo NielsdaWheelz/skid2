@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
+	"github.com/NielsdaWheelz/skid2/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -215,5 +220,69 @@ func TestSharedSocket(t *testing.T) {
 			t.Fatalf("socket gid=%d mode=%o err=%v", st.Gid, st.Mode, err)
 		}
 		break
+	}
+}
+
+func TestMemexportReplay(t *testing.T) {
+	t.Chdir(t.TempDir())
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("SKID_HUB_URL", "https://ignored")
+	cache, err := os.UserCacheDir()
+	check(err)
+	path := filepath.Join(cache, "skid", "hub.sqlite")
+	check(os.WriteFile("hub.json", []byte(`{"unix":"hub.sock","memory_ingest_socket":"ingest.sock"}`), 0600))
+	st, err := store.Open(path)
+	check(err)
+	defer func() { check(st.Close()) }()
+	db, err := sql.Open("sqlite", path)
+	check(err)
+	_, err = db.Exec(`CREATE TABLE memory_export(id INTEGER PRIMARY KEY, through_seq INTEGER NOT NULL) STRICT;
+		INSERT INTO memory_export VALUES(1,0);`)
+	check(err)
+	check(db.Close())
+	check(st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
+		if err := tx.CreateSession("a", &pb.StartSessionRequest{HostId: "h", ProfileKey: "p", Cwd: "/"}, pb.Provider_PROVIDER_CODEX, ""); err != nil {
+			return nil, err
+		}
+		_, err := tx.AppendEvent(&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_USER, Text: "hello"}}})
+		return nil, err
+	}))
+	check(st.QuarantineMemory(ctx, 1, 422, "bad"))
+	ln, err := net.Listen("unix", "ingest.sock")
+	check(err)
+	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Contains(body, []byte(`"text":"hello"`)) {
+			t.Error(string(body), err)
+		}
+		_, _ = io.WriteString(w, `{"events":[{"event_id":"1/text/0","parts":1}]}`)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { check(srv.Shutdown(context.Background())) }()
+	check(run(ctx, []string{"memexport", "replay", "1", "--config", "hub.json"}))
+	if _, err := st.Read(ctx).QuarantinedMemory(1); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal(err)
+	}
+}
+
+func TestReplayMissingIngestSocket(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile("hub.json", []byte(`{"db":"never-open.sqlite"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := run(t.Context(), []string{"memexport", "replay", "1", "--config", "hub.json"})
+	if err == nil || !strings.Contains(err.Error(), "memory_ingest_socket") {
+		t.Errorf("unexpected error %v", err)
+	}
+	if _, err := os.Stat("never-open.sqlite"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("opened db before validating socket")
 	}
 }

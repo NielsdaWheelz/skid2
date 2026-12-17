@@ -596,3 +596,45 @@ func TestReadTxSnapshot(t *testing.T) {
 	check(t, err)
 	equal(t, a.Unread, true)
 }
+
+func TestQuarantineMemory(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "hub.sqlite")
+	s := database(t, path)
+	_, err := s.db.Exec(`CREATE TABLE memory_export(id INTEGER PRIMARY KEY, through_seq INTEGER NOT NULL) STRICT;
+		INSERT INTO memory_export VALUES(1,0);`)
+	check(t, err)
+	check(t, s.Close())
+	s = database(t, path)
+	write(t, s, func(tx *Tx) {
+		create(t, tx, "a", "")
+		check(t, tx.exec(`INSERT INTO events(session_id,kind,event_json,ts_ms) VALUES ('a','message','{}',1)`))
+	})
+	check(t, s.QuarantineMemory(ctx, 1, 413, "large"))
+	var columns string
+	check(t, s.db.QueryRow("SELECT group_concat(name ORDER BY name) FROM pragma_table_info('memory_export_quarantine')").Scan(&columns))
+	equal(t, columns, "body,seq,status")
+	check(t, s.Close())
+	s = database(t, path)
+	n, err := s.MemoryThrough(ctx)
+	check(t, err)
+	equal(t, n, int64(1))
+	row, err := s.Read(ctx).QuarantinedMemory(1)
+	check(t, err)
+	equal(t, row.SessionId, "a")
+	check(t, s.QuarantineMemory(ctx, 1, 422, "bad"))
+	_, err = s.db.Exec(`CREATE TRIGGER fail_advance BEFORE UPDATE ON memory_export BEGIN SELECT RAISE(ABORT,'fail'); END`)
+	check(t, err)
+	if s.QuarantineMemory(ctx, 2, 409, "conflict") == nil {
+		t.Fatal("advanced despite trigger")
+	}
+	n, err = s.MemoryThrough(ctx)
+	check(t, err)
+	equal(t, n, int64(1))
+	var count, status int
+	var body string
+	check(t, s.db.QueryRow("SELECT count(*),status,body FROM memory_export_quarantine").Scan(&count, &status, &body))
+	equal(t, count, 1)
+	equal(t, status, 422)
+	equal(t, body, "bad")
+}

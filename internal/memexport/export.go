@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -24,9 +25,10 @@ type exporter struct {
 }
 
 type batch struct {
-	Stream       string       `json:"stream"`
-	Conversation conversation `json:"conversation"`
-	Events       []item       `json:"events"`
+	ProjectionVersion int          `json:"projection_version"`
+	Stream            string       `json:"stream"`
+	Conversation      conversation `json:"conversation"`
+	Events            []item       `json:"events"`
 }
 
 func Start(ctx context.Context, st *store.Store, transport *http.Transport) error {
@@ -43,11 +45,9 @@ func (x *exporter) run(ctx context.Context) {
 	delay := time.Second
 	for ctx.Err() == nil {
 		more, err := x.page(ctx)
-		if status, ok := err.(rejection); ok {
-			slog.Error("memory export halted", "seq", status.seq, "session_id", status.session, "status", status.code)
-			return
-		}
-		if err == nil {
+		if err != nil {
+			slog.Error("memory export failed", "through_seq", x.through, "error", err, "retry_in", delay)
+		} else {
 			delay = time.Second
 			if more {
 				continue
@@ -101,55 +101,40 @@ func (x *exporter) page(ctx context.Context) (bool, error) {
 	return more, x.advance(ctx, last)
 }
 
-func (x *exporter) sendRun(ctx context.Context, s *pb.Session, events []*pb.SessionEvent) error {
-	b := batch{"session/" + s.SessionId, source(s), []item{}}
+func newBatch(s *pb.Session) batch {
+	return batch{2, "session/" + s.SessionId, source(s), []item{}}
+}
+
+// fit returns the largest prefix that fits one request, including its envelope.
+func (b batch) fit() int {
+	items := b.Events
+	b.Events = items[:0]
 	header, _ := json.Marshal(b)
 	// Each item pays for a comma except the first.
-	budget := (14 << 20) - len(header) + 1
-	remaining := budget
+	remaining := (14 << 20) - len(header) + 1
+	for i, v := range items {
+		remaining -= len(v.RawMessage) + 1
+		if i == 64 || remaining < 0 {
+			return i
+		}
+	}
+	return len(items)
+}
+
+func (x *exporter) sendRun(ctx context.Context, s *pb.Session, events []*pb.SessionEvent) error {
+	b := newBatch(s)
 	for _, e := range events {
-		row := project(e)
-		if len(row) == 0 {
-			continue
-		}
-		size := 0
-		for _, v := range row {
-			size += len(v.RawMessage) + 1
-		}
-		if len(b.Events) > 0 && (len(b.Events)+len(row) > 64 || size > remaining) {
+		n := len(b.Events)
+		b.Events = append(b.Events, project(e)...)
+		// Keep rows whole at commit boundaries, even when one needs several POSTs.
+		if n > 0 && b.fit() < len(b.Events) {
+			rest := b.Events[n:]
+			b.Events = b.Events[:n]
 			if err := x.commit(ctx, b); err != nil {
 				return err
 			}
-			b.Events = nil
-			remaining = budget
+			b.Events = rest
 		}
-		if size <= budget {
-			b.Events = append(b.Events, row...)
-			remaining -= size
-			continue
-		}
-		// An oversized row is isolated. Until its last receipt, replay starts
-		// at the first sub-event even if earlier chunks succeeded.
-		if err := x.advance(ctx, e.Seq-1); err != nil {
-			return err
-		}
-		for _, v := range row {
-			cost := len(v.RawMessage) + 1
-			if cost > remaining {
-				if err := x.post(ctx, b); err != nil {
-					return err
-				}
-				b.Events = nil
-				remaining = budget
-			}
-			b.Events = append(b.Events, v)
-			remaining -= cost
-		}
-		if err := x.commit(ctx, b); err != nil {
-			return err
-		}
-		b.Events = nil
-		remaining = budget
 	}
 	if len(b.Events) > 0 {
 		return x.commit(ctx, b)
@@ -158,24 +143,29 @@ func (x *exporter) sendRun(ctx context.Context, s *pb.Session, events []*pb.Sess
 }
 
 type rejection struct {
-	seq     int64
-	session string
-	code    int
+	code int
+	body string
 }
 
 func (r rejection) Error() string { return http.StatusText(r.code) }
 
 func (x *exporter) commit(ctx context.Context, b batch) error {
-	// Skip only the ineligible prefix, including gaps between isolated rows.
-	if err := x.advance(ctx, b.Events[0].seq-1); err != nil {
+	first, last := b.Events[0].row, b.Events[len(b.Events)-1].row
+	if err := x.advance(ctx, first.Seq-1); err != nil {
 		return err
 	}
-	err := x.post(ctx, b)
-	last := b.Events[len(b.Events)-1].seq
-	if _, rejected := err.(rejection); rejected && b.Events[0].seq != last {
+	err := b.send(ctx, x.transport)
+	if err == nil {
+		return x.advance(ctx, last.Seq)
+	}
+	rejected, ok := err.(rejection)
+	if !ok {
+		return err
+	}
+	if first != last {
 		for rest := b.Events; len(rest) > 0; {
 			n := 1
-			for n < len(rest) && rest[n].seq == rest[0].seq {
+			for n < len(rest) && rest[n].row == rest[0].row {
 				n++
 			}
 			b.Events, rest = rest[:n], rest[n:]
@@ -185,13 +175,59 @@ func (x *exporter) commit(ctx context.Context, b batch) error {
 		}
 		return nil
 	}
+	gap := event{ID: fmt.Sprintf("%d/gap", first.Seq), Role: "host", Kind: "gap",
+		OccurredAt: occurredAt(first), Attributes: map[string]any{"reason": "unreadable"}}
+	raw, _ := json.Marshal(gap)
+	b.Events = []item{{raw, first, gap.ID}}
+	if err := b.send(ctx, x.transport); err != nil {
+		return err
+	}
+	if err := x.st.QuarantineMemory(ctx, first.Seq, rejected.code, rejected.body); err != nil {
+		return err
+	}
+	x.through = first.Seq
+	return nil
+}
+
+// Replay sends only the quarantined row. It never changes the live cursor.
+func Replay(ctx context.Context, st *store.Store, transport *http.Transport, seq int64) error {
+	r := st.Read(ctx)
+	e, err := r.QuarantinedMemory(seq)
 	if err != nil {
 		return err
 	}
-	return x.advance(ctx, last)
+	s, err := r.HumanRoot(e.SessionId)
+	if err != nil {
+		return err
+	}
+	b := newBatch(s)
+	b.Events = project(e)
+	if err := b.send(ctx, transport); err != nil {
+		return err
+	}
+	return st.ClearMemoryQuarantine(ctx, seq)
 }
 
-func (x *exporter) post(ctx context.Context, b batch) error {
+// A split row succeeds only after every request has receipts.
+func (b batch) send(ctx context.Context, transport *http.Transport) error {
+	for {
+		n := b.fit()
+		if n == 0 {
+			return errors.New("no memory event fits the request")
+		}
+		rest := b.Events[n:]
+		b.Events = b.Events[:n]
+		if err := b.post(ctx, transport); err != nil {
+			return err
+		}
+		if len(rest) == 0 {
+			return nil
+		}
+		b.Events = rest
+	}
+}
+
+func (b batch) post(ctx context.Context, transport *http.Transport) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	body, err := json.Marshal(b)
@@ -203,13 +239,18 @@ func (x *exporter) post(ctx context.Context, b batch) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, err := x.transport.RoundTrip(req)
+	res, err := transport.RoundTrip(req)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
-	if res.StatusCode >= 400 && res.StatusCode < 500 {
-		return rejection{b.Events[0].seq, b.Stream[len("session/"):], res.StatusCode}
+	switch res.StatusCode {
+	case http.StatusUnprocessableEntity, http.StatusConflict, http.StatusRequestEntityTooLarge:
+		clipped, err := io.ReadAll(io.LimitReader(res.Body, 1024))
+		if err != nil {
+			return err
+		}
+		return rejection{res.StatusCode, string(clipped)}
 	}
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("memory ingest status %d", res.StatusCode)

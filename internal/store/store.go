@@ -95,7 +95,7 @@ func initialize(db *sql.DB) error {
 	var version, objects int
 	var valid bool
 	err := db.QueryRow(`SELECT user_version, count(name),
-		count(*) FILTER (WHERE type='table' AND name != 'memory_export')=4 AND
+		count(*) FILTER (WHERE type='table' AND name NOT IN ('memory_export','memory_export_quarantine'))=4 AND
 		count(*) FILTER (WHERE strict AND name IN ('sessions','events','pending_interactions',
 			iif(user_version>=2,'active_scopes','pending_reports')))=4
 		FROM pragma_user_version LEFT JOIN pragma_table_list ON schema='main' AND name NOT GLOB 'sqlite_*'`).Scan(&version, &objects, &valid)
@@ -505,9 +505,20 @@ func (t *Tx) AppendEvent(e *pb.SessionEvent) (bool, error) {
 	return err == nil, normalize(err)
 }
 
+const eventSelect = `SELECT json_set(event_json,'$.seq',seq,'$.sessionId',session_id,'$.turnId',turn_id) FROM events `
+
+func decodeEvent(row scanner) (*pb.SessionEvent, error) {
+	b, err := value[[]byte](row)
+	if err != nil {
+		return nil, err
+	}
+	e := new(pb.SessionEvent)
+	return e, (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(b, e)
+}
+
 // Both page directions return chronological rows. An empty session filter reads the global log.
 func (r Reader) ListEvents(sessionID string, afterSeq, beforeSeq int64, limit uint32) ([]*pb.SessionEvent, bool, error) {
-	query := `SELECT json_set(event_json,'$.seq',seq,'$.turnId',turn_id) FROM events WHERE seq>?`
+	query := eventSelect + "WHERE seq>?"
 	args := []any{afterSeq}
 	if sessionID != "" {
 		query += " AND session_id=?"
@@ -519,14 +530,7 @@ func (r Reader) ListEvents(sessionID string, afterSeq, beforeSeq int64, limit ui
 		order += " DESC"
 		args = append(args, beforeSeq)
 	}
-	events, err := list(r, func(row scanner) (*pb.SessionEvent, error) {
-		b, err := value[[]byte](row)
-		if err != nil {
-			return nil, err
-		}
-		e := new(pb.SessionEvent)
-		return e, (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(b, e)
-	}, query+order+" LIMIT ?", append(args, int64(limit)+1)...)
+	events, err := list(r, decodeEvent, query+order+" LIMIT ?", append(args, int64(limit)+1)...)
 	more := int64(len(events)) > int64(limit)
 	events = events[:min(int64(len(events)), int64(limit))]
 	if beforeSeq > 0 {
@@ -549,5 +553,30 @@ func (s *Store) MemoryThrough(ctx context.Context) (int64, error) {
 
 func (s *Store) AdvanceMemory(ctx context.Context, seq int64) error {
 	_, err := value[int](s.db.QueryRowContext(ctx, "UPDATE memory_export SET through_seq=? WHERE id=1 RETURNING 1", seq))
+	return err
+}
+
+func (s *Store) QuarantineMemory(ctx context.Context, seq int64, status int, body string) error {
+	return s.WriteTx(ctx, func(tx *Tx) (func(), error) {
+		if err := tx.exec(`CREATE TABLE IF NOT EXISTS memory_export_quarantine (
+			seq INTEGER PRIMARY KEY, status INTEGER NOT NULL, body TEXT NOT NULL
+		) STRICT`); err != nil {
+			return nil, err
+		}
+		if err := tx.exec(`INSERT OR REPLACE INTO memory_export_quarantine(seq,status,body)
+			VALUES(?,?,?)`, seq, status, body); err != nil {
+			return nil, err
+		}
+		return nil, tx.change("UPDATE memory_export SET through_seq=? WHERE id=1", seq)
+	})
+}
+
+func (r Reader) QuarantinedMemory(seq int64) (*pb.SessionEvent, error) {
+	return decodeEvent(r.q.QueryRowContext(r.ctx, eventSelect+
+		`JOIN memory_export_quarantine USING(seq) WHERE seq=?`, seq))
+}
+
+func (s *Store) ClearMemoryQuarantine(ctx context.Context, seq int64) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM memory_export_quarantine WHERE seq=?", seq)
 	return err
 }

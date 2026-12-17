@@ -82,6 +82,7 @@ const user = pb.MessageRole_MESSAGE_ROLE_USER
 const assistant = pb.MessageRole_MESSAGE_ROLE_ASSISTANT
 
 type packet struct {
+	Version      int          `json:"projection_version"`
 	Stream       string       `json:"stream"`
 	Conversation conversation `json:"conversation"`
 	Events       []event      `json:"events"`
@@ -104,6 +105,9 @@ func listen(t *testing.T, handle func(http.ResponseWriter, packet) bool) func() 
 		if err := dec.Decode(&p); err != nil || len(p.Events) < 1 || len(p.Events) > 64 {
 			t.Errorf("invalid packet: %v (%d events)", err, len(p.Events))
 			return
+		}
+		if p.Version != 2 {
+			t.Errorf("projection version %d", p.Version)
 		}
 		if !handle(w, p) {
 			return
@@ -155,7 +159,7 @@ func TestExportDialogue(t *testing.T) {
 	if c.Provider != "antigravity" || c.NativeID != "" || c.Host != "h�"+strings.Repeat("界", 84) || c.Profile != "p�"+strings.Repeat("x", 252) {
 		t.Fatal(c)
 	}
-	if ev[0].ID != "3/text" || ev[0].Kind != "text" || ev[0].Text != "hi�" || ev[0].Role != "user" || ev[0].TurnID != "" || ev[0].OccurredAt != "1970-01-01T00:00:01.234Z" || ev[3].Role != "assistant" || ev[3].TurnID != "t�"+strings.Repeat("界", 84) {
+	if ev[0].ID != "3/text/0" || ev[0].Kind != "text" || ev[0].Text != "hi�" || ev[0].Role != "user" || ev[0].TurnID != "" || ev[0].OccurredAt != "1970-01-01T00:00:01.234Z" || ev[3].Role != "assistant" || ev[3].TurnID != "t�"+strings.Repeat("界", 84) {
 		t.Fatal(ev)
 	}
 	a := ev[1]
@@ -169,16 +173,11 @@ func TestExportDialogue(t *testing.T) {
 	}
 }
 
-func TestRenderedLabelBudget(t *testing.T) {
-	// The renderer leaves 173 bytes after the section, provider, JSON framing and host.
-	host := strings.Repeat("&", 256)
-	for char, count := range map[string]int{
-		"&": 34, "<": 43, ">": 43, `"`: 86, `\`: 86, "'": 173, "\ufffe": 28, "\uffff": 28, "界": 57,
-	} {
-		c := source(&pb.Session{Provider: pb.Provider_PROVIDER_AGY, HostId: host, ProfileKey: strings.Repeat(char, 256)})
-		if c.Provider != "antigravity" || c.Host != host || c.Profile != strings.Repeat(char, count) {
-			t.Fatalf("unexpected labels for %q: %+v", char, c)
-		}
+func TestIndependentLabelBounds(t *testing.T) {
+	host, profile := strings.Repeat("&", 256), strings.Repeat("<", 256)
+	c := source(&pb.Session{HostId: host, ProfileKey: profile})
+	if c.Host != host || c.Profile != profile {
+		t.Fatal(c)
 	}
 }
 
@@ -227,7 +226,7 @@ func TestLargeRowReplay(t *testing.T) {
 		check(t, err)
 		stop()
 		cursor(t, x, 2)
-		if len(attempts) < 5 || attempts[0][0].ID != attempts[2][0].ID || attempts[len(attempts)-1][0].ID != "2/text" {
+		if len(attempts) < 5 || attempts[0][0].ID != attempts[2][0].ID || attempts[len(attempts)-1][0].ID != "2/text/0" {
 			t.Fatal("invalid replay", len(attempts))
 		}
 		var got strings.Builder
@@ -298,17 +297,17 @@ func TestOutageAndLostReceipt(t *testing.T) {
 	retry(syscall.ECONNREFUSED)
 	check(t, os.Remove("ingest.sock"))
 	invalid := []string{
-		`{"events":[{"event_id":"2/text","parts":0}]}`,
+		`{"events":[{"event_id":"2/text/0","parts":0}]}`,
 		`{"events":[{"event_id":"wrong","parts":1}]}`,
 		`{"events":[]}`,
-		`{"events":[{"event_id":"2/text","parts":1},{"event_id":"2/text","parts":1}]}`,
-		`{"EVENTS":[{"event_id":"2/text","parts":1}]}`,
-		`{"events":[{"event_id":"wrong","EVENT_ID":"2/text","parts":1}]}`,
-		`{"events":[{"event_id":"2/text","parts":0,"PARTS":1}]}`,
-		`{"events":[],"events":[{"event_id":"2/text","parts":1}]}`,
-		`{"events":[{"event_id":"wrong","event_id":"2/text","parts":1}]}`,
-		`{"events":[{"event_id":"2/text","parts":0,"par\u0074s":1}]}`,
-		`{"events":[{"event_id":"2/text","parts":1}]} {}`,
+		`{"events":[{"event_id":"2/text/0","parts":1},{"event_id":"2/text/0","parts":1}]}`,
+		`{"EVENTS":[{"event_id":"2/text/0","parts":1}]}`,
+		`{"events":[{"event_id":"wrong","EVENT_ID":"2/text/0","parts":1}]}`,
+		`{"events":[{"event_id":"2/text/0","parts":0,"PARTS":1}]}`,
+		`{"events":[],"events":[{"event_id":"2/text/0","parts":1}]}`,
+		`{"events":[{"event_id":"wrong","event_id":"2/text/0","parts":1}]}`,
+		`{"events":[{"event_id":"2/text/0","parts":0,"par\u0074s":1}]}`,
+		`{"events":[{"event_id":"2/text/0","parts":1}]} {}`,
 	}
 	var calls []string
 	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
@@ -336,7 +335,7 @@ func TestOutageAndLostReceipt(t *testing.T) {
 	check(t, err)
 	stop()
 	cursor(t, x, 4)
-	if len(calls) != failures+3 || !slices.Equal(calls[failures:], []string{"session/a/2/text", "session/b/3/text", "session/a/4/text"}) {
+	if len(calls) != failures+3 || !slices.Equal(calls[failures:], []string{"session/a/2/text/0", "session/b/3/text/0", "session/a/4/text/0"}) {
 		t.Fatal(calls)
 	}
 	for _, call := range calls[:failures] {
@@ -346,27 +345,299 @@ func TestOutageAndLostReceipt(t *testing.T) {
 	}
 }
 
+func TestSecretBeforeChunking(t *testing.T) {
+	prefix := strings.Repeat("a", (7<<20)-10) + " "
+	suffix := " " + strings.Repeat("b", 512)
+	for secret, want := range map[string]string{
+		"sk-0123456789abcdef":        "[secret omitted]",
+		`"sk-ABCDEFGHIJKLMNO\u0050"`: `"[secret omitted]"`,
+	} {
+		e := msg("a", prefix+secret+suffix, assistant)
+		e.Seq = 1
+		items := project(e)
+		if len(items) < 2 {
+			t.Fatal("expected split")
+		}
+		var got strings.Builder
+		var total float64
+		for i, it := range items {
+			var v event
+			check(t, json.Unmarshal(it.RawMessage, &v))
+			n, ok := v.Attributes["secret_omissions"].(float64)
+			total += n
+			if v.ID != fmt.Sprintf("1/text/%d", i) || ok != (i == 0) {
+				t.Errorf("chunk %s: %v", v.ID, v.Attributes)
+			}
+			got.WriteString(v.Text)
+		}
+		if got.String() != prefix+want+suffix || total != 1 {
+			t.Errorf("incorrect redaction for %q, omissions %v", secret, total)
+		}
+	}
+}
+
+func TestEscapedSecrets(t *testing.T) {
+	for raw, want := range map[string]string{
+		"-----BEGıN PRIVATE KEY-----opaque-----END PRIVATE KEY-----":            "[secret omitted]",
+		"-----BEGİN PRİVATE KEY-----opaque-----END PRİVATE KEY-----":            "[secret omitted]",
+		`"-----\u0042EGIN PRIVATE KEY-----","body","-----END PRIVATE KEY-----"`: `"[secret omitted]"`,
+		`"1\/\/0ABCDEFGHIJKLMNOP" "\u0061"`:                                     `"[secret omitted]" "\u0061"`,
+	} {
+		if got, n := redact(raw); got != want || n != 1 {
+			t.Errorf("%q => %q (%d)", raw, got, n)
+		}
+	}
+}
+
+func TestPEMRequiresMatchingEnd(t *testing.T) {
+	const text = "-----BEGIN PRIVATE KEY-----\nfirst\n-----END PRİVATE KEY-----\nstill secret\n-----END PRIVATE KEY-----\npublic"
+	if got, n := redact(text); got != "[secret omitted]\npublic" || n != 1 {
+		t.Fatalf("premature PEM termination: %q (%d)", got, n)
+	}
+}
+
+func TestTruncatedTurnSecret(t *testing.T) {
+	e := msg("a", "hello", user)
+	e.TurnId = strings.Repeat("a", 235) + " AKIA0123456789ABCDEFXYZ"
+	var v event
+	check(t, json.Unmarshal(project(e)[0].RawMessage, &v))
+	if v.TurnID != "" {
+		t.Fatal("truncation manufactured an aws key")
+	}
+}
+
+func TestSecretPolicyAndFields(t *testing.T) {
+	const key = "0123456789abcdef"
+	secrets := []string{
+		"sk-" + key, "sk_live_" + key, "rk_live_" + key,
+		"ghp_" + key, "gho_" + key, "ghu_" + key, "ghs_" + key, "ghr_" + key,
+		"github_pat_" + key, "glpat-" + key,
+		"xoxb-" + key, "xoxa-" + key, "xoxp-" + key, "xoxr-" + key, "xoxs-" + key,
+		"AIza____" + key, "ya29." + key, "1//0" + key, "eyJ01234.01234567." + key,
+		"AKIA0123456789ABCDEF", "ASIA0123456789ABCDEF", "jmem_" + key,
+		"-----BEGIN RSA PRIVATE KEY-----\nopaque\n-----end rsa private key-----",
+		"-----BEGIN PRIVATE KEY-----\r\nProc-Type: secret\r\nDEK-Info: secret\r\n\r\n" + key + "\r\nAA==",
+	}
+	const plain = "sk-short ask-0123456789abcdef -eyJ01234.01234567.0123456789abcdef"
+	e := msg("a", strings.Join(secrets, "\n")+"\n"+plain, user,
+		&pb.AttachmentMeta{Filename: "f", Sha256: "\t", SizeBytes: -2},
+		&pb.AttachmentMeta{Sha256: "a\x00" + strings.Repeat("b", 300)})
+	e.TurnId = strings.Repeat("x", 245) + " " + secrets[0]
+	items := project(e)
+	var ev [3]event
+	for i, it := range items {
+		check(t, json.Unmarshal(it.RawMessage, &ev[i]))
+		if ev[i].TurnID != "" {
+			t.Error("secret turn id retained")
+		}
+	}
+	if ev[0].Text != strings.Repeat("[secret omitted]\n", len(secrets))+plain || ev[0].Attributes["secret_omissions"] != float64(len(secrets)) {
+		t.Error(ev[0])
+	}
+	if _, ok := ev[1].Attributes["sha256"]; ok || ev[1].Attributes["byte_size"] != float64(0) || ev[1].Text != "f (application/octet-stream, 0B)" || ev[2].Attributes["sha256"] != "a�"+strings.Repeat("b", 252) {
+		t.Fatal(ev[1:])
+	}
+}
+
+func manyFiles() *pb.SessionEvent {
+	files := make([]*pb.AttachmentMeta, 70)
+	for i := range files {
+		files[i] = attachment("f", "", "data")
+	}
+	return msg("a", "", user, files...)
+}
+
+func TestManyAttachments(t *testing.T) {
+	x := ledger(t, manyFiles())
+	var sizes []int
+	i := 0
+	stop := listen(t, func(_ http.ResponseWriter, p packet) bool {
+		sizes = append(sizes, len(p.Events))
+		for _, v := range p.Events {
+			if v.ID != fmt.Sprintf("1/att/%d", i) {
+				t.Error(v.ID)
+			}
+			i++
+		}
+		if n, err := x.st.MemoryThrough(t.Context()); err != nil || n != 0 {
+			t.Error(n, err)
+		}
+		return true
+	})
+	_, err := x.page(t.Context())
+	stop()
+	check(t, err)
+	cursor(t, x, 1)
+	if !slices.Equal(sizes, []int{64, 6}) {
+		t.Fatal(sizes)
+	}
+}
+
 func TestIsolateRejectedRow(t *testing.T) {
-	for _, status := range []int{400, 403, 409, 413, 422} {
-		x := ledger(t, msg("a", "ok", user), msg("a", "skip", pb.MessageRole_MESSAGE_ROLE_THOUGHT), msg("a", "bad", user, attachment("file", "", "")), msg("a", "later", assistant))
-		var calls []int
+	for _, status := range []int{422, 409, 413} {
+		x := ledger(t, msg("a", "ok", user), msg("a", "skip", pb.MessageRole_MESSAGE_ROLE_THOUGHT),
+			msg("a", "bad", user, attachment("file", "", "")), msg("a", "later", assistant), msg("b", "last", user))
+		var calls []string
 		stop := listen(t, func(w http.ResponseWriter, p packet) bool {
-			calls = append(calls, len(p.Events))
-			for _, v := range p.Events {
-				if v.ID == "3/att/0" {
-					http.Error(w, "private rejection", status)
+			v := p.Events[0]
+			calls = append(calls, v.ID)
+			if v.Kind == "gap" {
+				if len(p.Events) != 1 || p.Stream != "session/a" || v.Role != "host" || v.Text != "" || len(v.Attributes) != 1 || v.Attributes["reason"] != "unreadable" {
+					t.Error(p)
+				}
+				if n, err := x.st.MemoryThrough(t.Context()); err != nil || n != 2 {
+					t.Error(n, err)
+				}
+			}
+			for _, e := range p.Events {
+				if e.ID == "3/att/0" {
+					http.Error(w, strings.Repeat("x", 1200), status)
 					return false
 				}
 			}
 			return true
 		})
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		x.run(ctx)
-		cancel()
+		_, err := x.page(t.Context())
 		stop()
-		cursor(t, x, 2)
-		if !slices.Equal(calls, []int{4, 1, 2}) {
+		check(t, err)
+		cursor(t, x, 5)
+		if !slices.Equal(calls, []string{"1/text/0", "1/text/0", "3/text/0", "3/gap", "4/text/0", "5/text/0"}) {
 			t.Fatal(status, calls)
 		}
+		db, err := sql.Open("sqlite", "hub.sqlite")
+		check(t, err)
+		var body string
+		var code int
+		check(t, db.QueryRow("SELECT status,body FROM memory_export_quarantine WHERE seq=3").Scan(&code, &body))
+		check(t, db.Close())
+		row, err := x.st.Read(t.Context()).QuarantinedMemory(3)
+		check(t, err)
+		if row.SessionId != "a" || code != status || body != strings.Repeat("x", 1024) {
+			t.Fatal(row.SessionId, code, len(body))
+		}
+	}
+}
+
+func TestSplitRejectionAndGapReceipt(t *testing.T) {
+	for _, reject := range []string{"1/att/0", "1/att/64"} {
+		x := ledger(t, manyFiles(), msg("b", "later", user))
+		var calls []string
+		gaps := 0
+		stop := listen(t, func(w http.ResponseWriter, p packet) bool {
+			id := p.Events[0].ID
+			calls = append(calls, id)
+			switch id {
+			case reject:
+				w.WriteHeader(413)
+				return false
+			case "1/gap":
+				gaps++
+				if gaps == 1 {
+					w.WriteHeader(422)
+					return false
+				}
+				if gaps == 2 {
+					_, _ = fmt.Fprint(w, `{"events":[]}`)
+					return false
+				}
+			}
+			return true
+		})
+		for range 2 {
+			if _, err := x.page(t.Context()); err == nil {
+				t.Fatal("accepted failed gap")
+			}
+			cursor(t, x, 0)
+		}
+		_, err := x.page(t.Context())
+		stop()
+		check(t, err)
+		cursor(t, x, 2)
+		attempt := []string{"1/att/0", "1/gap"}
+		if reject == "1/att/64" {
+			attempt = []string{"1/att/0", "1/att/64", "1/gap"}
+		}
+		if !slices.Equal(calls, append(slices.Repeat(attempt, 3), "2/text/0")) {
+			t.Fatal(calls)
+		}
+	}
+}
+
+func TestRunBackoff(t *testing.T) {
+	x := ledger(t, msg("a", "one", user), msg("a", "two", user))
+	var times []time.Time
+	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
+		if len(p.Events) != 2 || p.Events[0].ID != "1/text/0" {
+			t.Error(p)
+		}
+		times = append(times, time.Now())
+		if len(times) <= 3 {
+			w.WriteHeader([]int{403, 429, 500}[len(times)-1])
+			return false
+		}
+		return true
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Go(func() { x.run(ctx) })
+	for ctx.Err() == nil {
+		n, err := x.st.MemoryThrough(t.Context())
+		check(t, err)
+		if n == 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	wg.Wait()
+	stop()
+	cursor(t, x, 2)
+	if len(times) != 4 {
+		t.Fatal(times)
+	}
+	for i, d := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		if times[i+1].Sub(times[i]) < d {
+			t.Fatal(times)
+		}
+	}
+}
+
+func TestReplay(t *testing.T) {
+	x := ledger(t, manyFiles(), msg("b", "later", user))
+	ctx := t.Context()
+	check(t, x.st.QuarantineMemory(ctx, 1, 422, "bad"))
+	check(t, x.st.AdvanceMemory(ctx, 2))
+	var calls []string
+	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
+		calls = append(calls, p.Events[0].ID)
+		if len(calls) == 2 {
+			w.WriteHeader(409)
+			return false
+		}
+		return true
+	})
+	replay := func(seq int64) error { return Replay(ctx, x.st, x.transport, seq) }
+	if replay(2) == nil || replay(1) == nil {
+		t.Fatal("accepted nonquarantined or rejected replay")
+	}
+	check(t, replay(1))
+	if replay(1) == nil {
+		t.Fatal("replayed cleared quarantine")
+	}
+	stop()
+	cursor(t, x, 2)
+	if !slices.Equal(calls, []string{"1/att/0", "1/att/64", "1/att/0", "1/att/64"}) {
+		t.Fatal(calls)
+	}
+}
+
+func TestSecretBoundaries(t *testing.T) {
+	const key = "0123456789abcdef"
+	const jwt = "eyJ01234.sk-" + key + "." + key
+	const plain = "界sk-" + key + " AKIA0123456789ABCDEF界 x1//0" + key + " "
+	text, n := redact(plain + "-" + jwt + " 界1//0" + key + " 界" + jwt)
+	if text != plain+"-eyJ01234.[secret omitted]."+key+" 界[secret omitted] 界[secret omitted]" || n != 3 {
+		t.Fatal(text, n)
 	}
 }
