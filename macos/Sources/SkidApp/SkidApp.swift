@@ -66,14 +66,7 @@ struct SessionComposer {
     @ObservationIgnored private var runTask: Task<Void, Never>?
     @ObservationIgnored private var localEventMonitor: Any?
     let notifications = NotificationController()
-    #if DEBUG
-    let localMachineID: String = {
-        let id = platformUUID()
-        return DebugFixtures.current != nil && id.isEmpty ? "fixture-macbook" : id
-    }()
-    #else
     let localMachineID = platformUUID()
-    #endif
     let editors = EditorApp.discover()
     let terminalAppURL = terminalURL()
     @ObservationIgnored @AppStorage("defaultEditorBundleID") var defaultEditorBundleID = ""
@@ -107,7 +100,7 @@ struct SessionComposer {
     var previewID: String? { if case .finder(_, let id) = overlay { id } else { nil } }
     var finderQuery: String? { if case .finder(let query, _) = overlay { query } else { nil } }
     var showDiff: Bool { activeDiff.openFile != nil && previewID == nil }
-    var markReadEligible: Bool { isMainWindowKey && activeDiff.openFile == nil && previewID == nil }
+    var isTranscriptVisible: Bool { isMainWindowKey && activeDiff.openFile == nil && previewID == nil }
     var waitingCount: Int { store?.waitingCount ?? 0 }
     var activeCard: InteractionDraft? { selectedSession?.pendingCard.flatMap { interactions[interactionKey($0)] } }
     var draftTitle: String {
@@ -115,19 +108,8 @@ struct SessionComposer {
         return words.isEmpty ? "new session" : words
     }
 
-    #if DEBUG
-    func loadFixture(_ fixture: DebugFixtures) {
-        hubURL = ""
-        (store, interactions) = fixture.makeStore(localMachineID)
-        activeDiff = fixture.populate(self)
-    }
-    #endif
-
     func applicationWillFinishLaunching(_ notification: Notification) { NSApp.setActivationPolicy(.regular) }
     func applicationDidFinishLaunching(_ notification: Notification) {
-        #if DEBUG
-        if let fixture = DebugFixtures.current { loadFixture(fixture) }
-        #endif
         notifications.start(model: self)
         for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
                      NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSWindow.willCloseNotification,
@@ -203,21 +185,20 @@ struct SessionComposer {
         let closing = notification.name == NSWindow.willCloseNotification && notification.object as? NSWindow === window
         let key = NSApp.isActive && window?.isKeyWindow == true && window?.isVisible == true && window?.isMiniaturized == false && !closing
         if key != isMainWindowKey {
-            updateMarkReadVisibility { isMainWindowKey = key }
+            updateTranscriptVisibility { isMainWindowKey = key }
             if !key { disarmClose() }
         }
     }
 
-    private func updateMarkReadVisibility(_ change: () -> Void) {
-        let visible = markReadEligible
+    private func updateTranscriptVisibility(_ change: () -> Void) {
+        let visible = isTranscriptVisible
         change()
-        if visible && !markReadEligible { store?.recordDisplayedTail() }
-        if !visible && markReadEligible { store?.captureUnreadBoundary() }
+        if !visible && isTranscriptVisible { store?.onTranscriptBecameVisible() }
     }
 
     func setOverlay(_ mode: OverlayMode) {
         if mode != .none { pendingStartedID = nil }
-        updateMarkReadVisibility { overlay = mode }
+        updateTranscriptVisibility { overlay = mode }
     }
 
     @objc func disarmClose() {
@@ -227,6 +208,7 @@ struct SessionComposer {
     private func onEvent(_ event: SkidStoreEvent) {
         guard let store else { return }
         switch event {
+        case .stateChanged: break
         case .notice(let notice):
             notifications.post(notice)
             guard notice.sessionID == store.selectedSessionID else { return }
@@ -238,10 +220,9 @@ struct SessionComposer {
             if host.online, selectedSession?.hostID.utf8.elementsEqual(host.hostID.utf8) == true { activeDiff.invalidate() }
             normalizeFocus()
         case .sessionsChanged(let old, let snapshot):
-            if snapshot && markReadEligible { store.recordDisplayedTail() }
             let session = selectedSession
             if old.map({ RawUTF8($0.effectiveDir) }) != session.map({ RawUTF8($0.effectiveDir) }) {
-                updateMarkReadVisibility { activeDiff.reset() }
+                updateTranscriptVisibility { activeDiff.reset() }
                 if case .find = overlay { setOverlay(.none) }
             } else if snapshot { activeDiff.invalidate() }
 
@@ -254,7 +235,7 @@ struct SessionComposer {
             }
             if replaced || (postAnswerNav == .showMoreWaiting && waitingCount == 0) { postAnswerNav = .none }
             if case .question = focus, let previous = old?.pendingCard,
-               session?.pendingCard.map({ isSameInteraction(previous, $0) }) != true {
+               session?.pendingCard.map(interactionKey) != interactionKey(previous) {
                 focusComposer()
             }
             var pending: Set<String> = []
@@ -262,7 +243,7 @@ struct SessionComposer {
                 for card in s.pendingInteractions {
                     let key = interactionKey(card)
                     pending.insert(key)
-                    if interactions[key].map({ isSameInteraction($0.interaction, card) }) != true {
+                    if interactions[key] == nil {
                         interactions[key] = InteractionDraft(interaction: card)
                         if s.sessionID == store.selectedSessionID { postAnswerNav = .none }
                     }
@@ -305,7 +286,7 @@ struct SessionComposer {
         returnOrigin = origin
         if id != nil { draftManifestForced = false }
         else if !wasRightOpen { draftManifestForced = true }
-        updateMarkReadVisibility {
+        updateTranscriptVisibility {
             overlay = .none
             if id != store.selectedSessionID {
                 pinnedInLiveList = false
@@ -351,7 +332,7 @@ struct SessionComposer {
     func openDiff(_ path: RawUTF8) {
         guard activeDiff.openFile?.path != path else { return }
         commitRename()
-        updateMarkReadVisibility {
+        updateTranscriptVisibility {
             overlay = .none
             activeDiff.openFile = (path, .loading)
             activeDiff.generation &+= 1
@@ -360,7 +341,7 @@ struct SessionComposer {
     }
 
     func exitDiff() {
-        updateMarkReadVisibility { activeDiff.reset() }
+        updateTranscriptVisibility { activeDiff.reset() }
         focusComposer()
     }
 
@@ -448,7 +429,7 @@ extension AppModel {
                 $0.attachments = files
                 let (model, effort) = staged.overrides
                 $0.model = model
-                if !effort.isEmpty { $0.effort = effort }
+                if let effort { $0.effort = effort }
             }
             activeBuffer.delivery = .sending
             Task {
@@ -543,7 +524,7 @@ extension AppModel {
                 _ = try await store.client.answerInteraction(request)
                 guard self.store === store, postAnswerNav == .armed(draft) else { return }
                 postAnswerNav = .none
-                guard selectedSession?.pendingInteractions.contains(where: { !isSameInteraction($0, card) }) != true else { return }
+                guard selectedSession?.pendingInteractions.contains(where: { interactionKey($0) != interactionKey(card) }) != true else { return }
                 if store.sessions.values.contains(where: { $0.sessionID != card.sessionID && $0.pendingCard != nil }) {
                     postAnswerNav = .showMoreWaiting
                 } else if returnOrigin != nil && overlay == .none { goBack() }
@@ -583,8 +564,7 @@ extension AppModel {
 
     var cancellableTurn: String? {
         guard let s = selectedSession, s.hasActiveTurn, hostOnline, store?.connection == .connected else { return nil }
-        if let id = store?.openTurn?.turnID, !id.isEmpty { return id }
-        return s.provider == .claude ? "" : nil
+        return !s.activeTurnID.isEmpty || s.provider == .claude ? s.activeTurnID : nil
     }
 
     func cancelTurn() { if let turn = cancellableTurn { control(.cancel(turn)) } }
@@ -612,9 +592,7 @@ extension AppModel {
     }
 }
 
-#if !DEBUG
 @main
-#endif
 struct SkidApp: App {
     @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(AppModel.self) private var model
@@ -623,9 +601,6 @@ struct SkidApp: App {
         Window("Skid", id: "main") {
             WindowShell().environment(model)
                 .preferredColorScheme(themeChoice == .system ? nil : themeChoice == .dark ? .dark : .light)
-                #if DEBUG
-                .onAppear { if let window = model.mainWindow { DebugFixtures.current?.configure(window) } }
-                #endif
                 .onAppear { model.notifications.openMainWindow = { [openWindow] in openWindow(id: "main") } }
         }
         .defaultSize(width: 1240, height: 780)

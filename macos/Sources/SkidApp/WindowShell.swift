@@ -263,17 +263,10 @@ struct WindowShell: View {
     @Environment(\.colorScheme) private var scheme
     @ViewState private var dragTarget = DragTarget.none
 
-    private var markReadSeq: Int64? {
-        guard model.markReadEligible, let store = model.store, store.connection == .connected,
-              store.history == .complete, store.selectedSession?.unread == true else { return nil }
-        return store.selectedEvents.last?.seq
-    }
-
     var body: some View {
         let t = PageTheme(scheme)
         GeometryReader { geo in
             let layout = model.layout(in: geo.size)
-            let markReadSeq = self.markReadSeq
             let diffTaskID = diffTaskID(layout)
             ZStack(alignment: .topLeading) {
                 if let store = model.store {
@@ -298,7 +291,6 @@ struct WindowShell: View {
                     }
                 if let store = model.store { StripView(store: store, layout: layout) }
             }
-            .task(id: markReadSeq) { if let markReadSeq { await markRead(markReadSeq) } }
             .task(id: diffTaskID) { if let diffTaskID { await model.loadDiff(diffTaskID) } }
             .onChange(of: geo.size.width) { old, width in
                 if (old < 1092 && width >= 1092) || (old >= 820 && width < 820) { model.narrowPane = .auto }
@@ -321,20 +313,6 @@ struct WindowShell: View {
         let diff = model.activeDiff
         if case .loaded = diff.openFile?.load { return nil }
         return diff.openFile != nil || layout.rightOpen ? diff.generation : nil
-    }
-
-    private func markRead(_ seq: Int64) async {
-        var delay = Duration.milliseconds(500)
-        while !Task.isCancelled, markReadSeq == seq, let store = model.store, let sessionID = store.selectedSessionID {
-            do {
-                _ = try await store.client.markRead(.with { $0.sessionID = sessionID; $0.throughSeq = seq })
-                return
-            } catch SkidError.refusal { return }
-            catch {
-                try? await Task.sleep(for: delay)
-                delay = min(delay * 2, .seconds(5))
-            }
-        }
     }
 
     private func centre(_ store: SkidStore, _ layout: PageShellLayout) -> some View {
@@ -828,7 +806,7 @@ private struct StripView: View {
     private func summary(_ s: Skid_V1_Session) -> String {
         let dir = s.effectiveDir.split(separator: "/").last.map { "…/" + $0 } ?? ""
         var parts = [s.hostID, dir, [s.model, s.effort].filter { !$0.isEmpty }.joined(separator: " ")]
-        if let label = store.latestUsage?.contextLabel { parts.append(label) }
+        if let label = s.contextLabel { parts.append(label) }
         if store.connection == .connected && model.hostOnline, case .loaded(let meta) = model.activeDiff.listing,
            meta.isGitRepo && !meta.truncated && !meta.hasUntrackedDirs && !meta.files.isEmpty {
             parts.append(meta.files.count == 1 ? "1 file" : "\(meta.files.count) files")

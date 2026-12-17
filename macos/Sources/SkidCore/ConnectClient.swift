@@ -1,5 +1,6 @@
 import Foundation
 import SwiftProtobuf
+import Synchronization
 
 public enum SkidError: LocalizedError, Sendable, Equatable {
     case refusal(Skid_V1_RefusalCode, String)
@@ -121,11 +122,11 @@ public final class SkidClient: Sendable {
         }
 
         final class Reader {
-            let client: SkidClient
+            private let client: SkidClient
             let task: URLSessionDataTask
+            private let delegate: ChunkDelegate
             private var chunks: AsyncThrowingStream<Data, Error>.Iterator
             private var framer = ConnectEnvelopeFramer()
-            private var opening: Task<Void, Never>?
 
             init(_ subscription: Subscription) throws {
                 client = subscription.client
@@ -133,9 +134,9 @@ public final class SkidClient: Sendable {
                 task = client.session.dataTask(with: request)
                 let (stream, output) = AsyncThrowingStream<Data, Error>.makeStream()
                 chunks = stream.makeAsyncIterator()
-                let delegate = ChunkDelegate(output, snapshot: subscription.request.hasSnapshot, duration: client.openingTimeout)
-                opening = delegate.timeout
+                delegate = ChunkDelegate(output, duration: client.openingTimeout)
                 task.delegate = delegate
+                if subscription.request.hasSnapshot { delegate.armTimeout() }
             }
 
             private func nextEnvelope() async throws -> ConnectEnvelope? {
@@ -153,19 +154,21 @@ public final class SkidClient: Sendable {
                 }
                 switch envelope {
                 case .message(let data):
-                    opening?.cancel()
-                    opening = nil
+                    defer { delegate.cancelTimeout() }
                     return try Skid_V1_SubscribeEventsResponse(serializedBytes: data)
                 case .endStream(let data):
-                    _ = try await nextEnvelope() // Only EOF is legal after EndStream; watchdog stays armed until EOF.
-                    opening?.cancel()
-                    opening = nil
+                    delegate.armTimeout()
+                    defer { delegate.cancelTimeout() }
+                    _ = try await nextEnvelope() // Only EOF is legal after EndStream.
                     try checkEndStream(data)
                     return nil
                 }
             }
 
-            deinit { task.cancel() }
+            deinit {
+                delegate.cancelTimeout()
+                task.cancel()
+            }
         }
     }
 }
@@ -174,20 +177,28 @@ public final class SkidClient: Sendable {
 private final class ChunkDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let output: AsyncThrowingStream<Data, Error>.Continuation
     private let duration: Duration
-    private(set) var timeout: Task<Void, Never>?
+    private let timeout = Mutex<Task<Void, Never>?>(nil)
     private var failure: (status: Int, body: Data)?
 
-    init(_ output: AsyncThrowingStream<Data, Error>.Continuation, snapshot: Bool, duration: Duration) {
+    init(_ output: AsyncThrowingStream<Data, Error>.Continuation, duration: Duration) {
         self.output = output
         self.duration = duration
-        super.init()
-        if snapshot { startTimeout() }
     }
 
-    private func startTimeout() {
-        timeout = Task { [duration, output] in
-            do { try await Task.sleep(for: duration) } catch { return }
-            output.finish(throwing: URLError(.timedOut))
+    func armTimeout() {
+        timeout.withLock { current in
+            guard current == nil else { return }
+            current = Task { [duration, output] in
+                do { try await Task.sleep(for: duration) } catch { return }
+                output.finish(throwing: URLError(.timedOut))
+            }
+        }
+    }
+
+    func cancelTimeout() {
+        timeout.withLock { current in
+            current?.cancel()
+            current = nil
         }
     }
 
@@ -196,7 +207,7 @@ private final class ChunkDelegate: NSObject, URLSessionDataDelegate, @unchecked 
         do {
             if let status = try errorStatus(response, expecting: "application/connect+proto") {
                 // A live-only subscription can wait indefinitely for an event, but not for an error body.
-                if timeout == nil { startTimeout() }
+                armTimeout()
                 failure = (status, Data())
             }
             completionHandler(.allow)
@@ -221,7 +232,7 @@ private final class ChunkDelegate: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        timeout?.cancel()
+        cancelTimeout()
         if let error { output.finish(throwing: error) }
         else if let failure { output.finish(throwing: httpError(failure.status, failure.body)) }
         else { output.finish() }

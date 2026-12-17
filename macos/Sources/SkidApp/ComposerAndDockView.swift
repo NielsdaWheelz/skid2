@@ -399,8 +399,8 @@ struct ComposerAndDockView: View {
             }.padding(.leading, t.p14).padding(.trailing, 14).padding(.top, 10).padding(.bottom, t.p11)
             HStack(spacing: 0) {
                 if session?.hasActiveTurn == true {
-                    if model.activeCard == nil, let turn = store.openTurn {
-                        TurnClock(since: turn.tsUnixMs).foregroundStyle(t.mid).padding(.horizontal, 10)
+                    if model.activeCard == nil, let since = session?.activeTurnStartedAtUnixMs, since > 0 {
+                        TurnClock(since: since).foregroundStyle(t.mid).padding(.horizontal, 10)
                     }
                     key(.stop, "stop the turn", enabled: model.cancellableTurn != nil, action: model.cancelTurn)
                 }
@@ -447,9 +447,8 @@ struct ComposerAndDockView: View {
                         }
                         Text(verbatim: reason).type(12, 16).help(reason)
                         Spacer(minLength: 0)
-                        if let session, let staged = model.staged, staged.hasChanges {
-                            let diff = [staged.model.utf8.elementsEqual(session.model.utf8) ? "" : staged.model,
-                                        staged.effort.utf8.elementsEqual(session.effort.utf8) ? "" : staged.effort]
+                        if let session, let staged = model.staged, staged.hasUserChanges {
+                            let diff = [staged.overrides.model, staged.overrides.effort ?? ""]
                                 .filter { !$0.isEmpty }.joined(separator: " · ")
                             Text("sends with").type(12, 16)
                             Text(verbatim: diff).type(12, 16, 550).foregroundStyle(t.ink)
@@ -797,8 +796,8 @@ private struct DockCard: View {
     @ViewBuilder private func plan(_ prompt: Skid_V1_PlanExitPrompt) -> some View {
         let items = store.feed.items
         let latest = items.last { item in
-            guard case .plan(let opening, "plan") = item.content else { return false }
-            return isSameInteraction(opening, card)
+            guard case .plan(let requestID, "plan") = item.content else { return false }
+            return requestID == card.providerRequestID
         }
         if let pending { Text(pending).type(12, 16).foregroundStyle(t.mid) }
         else if let latest {

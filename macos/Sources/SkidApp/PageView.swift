@@ -161,7 +161,7 @@ struct PreviewPageView: View {
                 ScrollView {
                     Transcript(items: previewFeed.items, session: store.sessions[sessionID], layout: layout,
                                store: nil, divider: nil, find: nil, workRunExpanded: .constant([:]),
-                               expandedClamps: .constant([]), proxy: nil, isNearBottom: .constant(true))
+                               expandedClamps: .constant([]), proxy: nil)
                         .frame(minHeight: viewport.size.height, alignment: .bottom)
                 }.defaultScrollAnchor(.bottom)
             }
@@ -188,64 +188,60 @@ struct PageView: View {
     @ViewState private var workRunExpanded: [Int64: Bool] = [:]
     @ViewState private var expandedClamps: Set<String> = []
     @ViewState private var isNearBottom = true
-    @ViewState private var lastSeenTailSeq: Int64?
+
+    @ViewState private var scrolledToDivider = false
+
+    private var searching: Bool { if case .find = model.overlay { true } else { false } }
+    private var pendingDivider: Bool { !scrolledToDivider && store.unreadDividerIndex != nil }
+    private var readKey: MarkReadKey {
+        store.markReadKey(isTranscriptVisible: model.isTranscriptVisible, isNearBottom: isNearBottom,
+                          pendingScrollToDivider: pendingDivider)
+    }
 
     private struct Tail: Equatable {
-        let height, viewport: CGFloat
-        let near, paused: Bool
-        let seq: Int64?
-        let unread: Int64?
+        let height, viewport, visibleBottom: CGFloat
+        let isNearBottom, paused, pendingDivider: Bool
+
+        init(height: CGFloat, viewport: CGFloat, visibleBottom: CGFloat, paused: Bool, pendingDivider: Bool) {
+            self.height = height
+            self.viewport = viewport
+            self.visibleBottom = visibleBottom
+            isNearBottom = height - visibleBottom <= 24
+            self.paused = paused
+            self.pendingDivider = pendingDivider
+        }
     }
 
-    private var visible: Bool { !model.showDiff && model.previewID == nil }
-    private var searching: Bool { if case .find = model.overlay { true } else { false } }
-
-    private func advance() {
-        lastSeenTailSeq = advanceTailWatermark(seen: lastSeenTailSeq, tailSeq: store.selectedEvents.last?.seq,
-                                             isVisible: visible, isNearBottom: isNearBottom, historyComplete: store.history == .complete)
-    }
-
-    private func jump() {
-        isNearBottom = true
-        proxy.scrollTo("tail", anchor: .bottom)
-        advance()
-    }
+    private func jump() { proxy.scrollTo("tail", anchor: .bottom) }
 
     var body: some View {
-        let items = store.feed.items
-        let divider = store.selectedInitialReadSeq.flatMap { boundary in items.firstIndex { $0.id > boundary } }
+        let divider = store.unreadDividerIndex
         let find = model.transcriptFind
-        let paused = !visible || searching
-        let tail = store.selectedEvents.last?.seq ?? (store.history == .complete ? 0 : nil)
-        // Keep an existing visit divider through reconnect. A reverse walk with
-        // an unread floor can still lower a new divider until its last page.
-        let unread: Int64? = switch store.history {
-        case .complete, .loading(_, nil), .incomplete(nil): divider.map { items[$0].id }
-        default: nil
-        }
+        let paused = !model.isTranscriptVisible || searching
+        let pending = !scrolledToDivider && divider != nil
+        let key = readKey
         GeometryReader { viewport in
             ScrollView {
-                Transcript(items: items, session: model.selectedSession, layout: layout,
+                Transcript(items: store.feed.items, session: model.selectedSession, layout: layout,
                            store: store, divider: divider, find: find, workRunExpanded: $workRunExpanded,
-                           expandedClamps: $expandedClamps, proxy: proxy, isNearBottom: $isNearBottom)
+                           expandedClamps: $expandedClamps, proxy: proxy)
                     .frame(minHeight: viewport.size.height, alignment: .bottom)
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.top, for: .sizeChanges)
             .onScrollGeometryChange(for: Tail.self) { g in
                 Tail(height: g.contentSize.height, viewport: g.containerSize.height,
-                     near: g.contentSize.height - g.visibleRect.maxY <= 24, paused: paused,
-                     seq: tail, unread: unread)
+                     visibleBottom: g.visibleRect.maxY, paused: paused, pendingDivider: pending)
             } action: { old, new in
-                guard !new.paused else { return }
-                let grew = new.height > old.height || new.viewport < old.viewport
-                if !old.paused, old.unread == nil || lastSeenTailSeq == nil, new.unread != nil,
-                   new.height > new.viewport, isNearBottom {
-                    proxy.scrollTo("unread-divider", anchor: UnitPoint(x: 0.5, y: 1 / 3))
-                } else if !old.paused && grew && isNearBottom {
-                    proxy.scrollTo("tail", anchor: .bottom)
-                } else { isNearBottom = new.near }
-                advance()
+                if !new.paused && new.pendingDivider {
+                    isNearBottom = new.height <= new.viewport
+                    if !isNearBottom { proxy.scrollTo("unread-divider", anchor: UnitPoint(x: 0.5, y: 1 / 3)) }
+                    scrolledToDivider = true
+                } else if !new.paused && !old.paused && old.isNearBottom && (new.height > old.height || new.viewport < old.viewport) {
+                    jump()
+                } else if !(old.pendingDivider && !new.pendingDivider && new.height > new.viewport && new.visibleBottom == old.visibleBottom) {
+                    isNearBottom = new.isNearBottom
+                }
             }
             .onChange(of: find?.current) { _, target in
                 if let target { proxy.scrollTo(target.item, anchor: .center) }
@@ -253,9 +249,10 @@ struct PageView: View {
             .onReceive(NotificationCenter.default.publisher(for: .jumpToTail)) { _ in
                 if !paused { jump() }
             }
+            .task(id: key) { if key.eligible { await markRead(key) } }
             .overlay(alignment: .bottomTrailing) {
-                if !isNearBottom, let seen = lastSeenTailSeq {
-                    let count = items.count { $0.id > seen }
+                if !isNearBottom {
+                    let count = store.unreadBelowCount
                     if count > 0 {
                         MouseDownControl(ground: t.tint, action: { _ in jump() }) {
                             HStack(spacing: 8) {
@@ -266,6 +263,20 @@ struct PageView: View {
                             .padding(.trailing, layout.freeW - layout.blockW - layout.blockX + layout.L)
                     }
                 }
+            }
+        }
+    }
+
+    private func markRead(_ key: MarkReadKey) async {
+        var delay = Duration.milliseconds(500)
+        while !Task.isCancelled, readKey == key, let id = store.selectedSessionID, let tail = store.selectedEvents.last?.seq {
+            do {
+                _ = try await store.client.markRead(.with { $0.sessionID = id; $0.throughSeq = tail })
+                return
+            } catch SkidError.refusal { return }
+            catch {
+                try? await Task.sleep(for: delay)
+                delay = min(delay * 2, .seconds(5))
             }
         }
     }
@@ -281,11 +292,9 @@ private struct Transcript: View {
     @Binding var workRunExpanded: [Int64: Bool]
     @Binding var expandedClamps: Set<String>
     let proxy: ScrollViewProxy?
-    @Binding var isNearBottom: Bool
     @Environment(\.pageTheme) private var t
     @Environment(AppModel.self) private var model
 
-    private var permission: Bool { if case .permission = session?.pendingCard?.kind { true } else { false } }
 
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 0) {
@@ -299,8 +308,7 @@ private struct Transcript: View {
                 rows(divider..<items.endIndex)
             }
             if let store {
-                LiveTailView(store: store, last: items.last, permission: permission,
-                             workRunExpanded: $workRunExpanded, isNearBottom: $isNearBottom)
+                LiveTailView(store: store, last: items.last, workRunExpanded: $workRunExpanded)
                 Color.clear.frame(height: 12).id("tail")
             } else { Color.clear.frame(height: 12) }
         }
@@ -392,13 +400,15 @@ private struct Transcript: View {
             markdown(item)
         case .work(let run):
             let tail = item.id == items.last?.id
-            let waiting = tail && permission && (run.isLive || session?.hasActiveTurn == true)
+            let waiting = run.entries.contains { entry in
+                if case .step(let step) = entry { step.isWaiting(in: session?.pendingInteractions ?? []) } else { false }
+            }
             let count = run.stepCount
             let counts = run.toolCounts.map { "\($0.name) \($0.count)" }
             let summary = count == 0 ? "thinking" : (["\(count) \(count == 1 ? "step" : "steps")"] + counts).joined(separator: " · ")
             let status = waiting ? "waiting for you" : run.isLive ? "running" : run.isStopped ? "stopped" : formatElapsed(seconds: run.elapsedSeconds!)
             let open = find?.matchedRunIDs.contains(run.id) == true || (workRunExpanded[run.id] ?? (waiting || run.isLive))
-            WorkBand(summary: summary, status: status, failed: run.failedCount, open: open, isNearBottom: $isNearBottom,
+            WorkBand(summary: summary, status: status, failed: run.failedCount, open: open,
                      toggle: { workRunExpanded[run.id] = !open }) {
                 ForEach(run.entries) { entry in
                     ledger(entry)
@@ -521,6 +531,7 @@ private struct Transcript: View {
                     .foregroundStyle(t.ink).frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 6) {
                     switch step.state {
+                    case .running where step.isWaiting(in: session?.pendingInteractions ?? []): Text("allow?").type(12, 16)
                     case .running: UnderscoreMark().padding(.top, 12)
                     case .completed:
                         Glyph(.tick).foregroundStyle(t.ink)
@@ -683,17 +694,13 @@ private struct WorkBand<Ledger: View>: View {
     let summary, status: String
     let failed: Int
     let open: Bool
-    @Binding var isNearBottom: Bool
     let toggle: () -> Void
     @ViewBuilder let ledger: () -> Ledger
     @Environment(\.pageTheme) private var t
 
     var body: some View {
         VStack(spacing: 0) {
-            MouseDownControl(ground: t.tint, action: { _ in
-                isNearBottom = false
-                toggle()
-            }) {
+            MouseDownControl(ground: t.tint, action: { _ in toggle() }) {
                 HStack(spacing: 6) {
                     Text(summary).type(12, 16, pnum: true)
                     if failed > 0 && !open { BadTag("\(failed) failed") }
@@ -727,9 +734,7 @@ private struct LiveThought: View {
 private struct LiveTailView: View {
     let store: SkidStore
     let last: FeedItem?
-    let permission: Bool
     @Binding var workRunExpanded: [Int64: Bool]
-    @Binding var isNearBottom: Bool
 
     var body: some View {
         let gap: CGFloat = last == nil ? 0 : last?.isUser == true ? 20 : 12
@@ -737,8 +742,7 @@ private struct LiveTailView: View {
         if thinking {
             let key = -(last?.id ?? 0)
             let open = workRunExpanded[key] ?? true
-            WorkBand(summary: "thinking", status: permission ? "waiting for you" : "running", failed: 0, open: open,
-                     isNearBottom: $isNearBottom, toggle: { workRunExpanded[key] = !open }) {
+            WorkBand(summary: "thinking", status: "running", failed: 0, open: open, toggle: { workRunExpanded[key] = !open }) {
                 LiveThought(store: store)
             }.padding(.top, gap)
         }

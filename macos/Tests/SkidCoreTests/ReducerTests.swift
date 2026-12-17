@@ -152,30 +152,10 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     try #require(rows.map(\.id) == [1, 3, 4])
     guard case .plan(let old, "approved") = rows[0].content,
           case .plan(let current, "plan") = rows[1].content else { Issue.record(); return }
-    #expect(!isSameInteraction(old, second) && isSameInteraction(current, second))
+    #expect(old == first.providerRequestID && current == second.providerRequestID)
     #expect(rows[1].blocks == [.heading("**hit** [hit](https://hidden)"), .listItem(depth: 0, marker: "–", text: "silent"),
                                .code(language: "go", text: "hit", lineCount: 1)])
     #expect(rows[2].blocks == rows[1].blocks)
-}
-
-@Test func visibleTailIgnoresBackfillAndHiddenLiveReplies() throws {
-    func advance(_ seen: Int64?, _ tail: Int64?, visible: Bool = true, near: Bool = false, complete: Bool = false) -> Int64? {
-        advanceTailWatermark(seen: seen, tailSeq: tail, isVisible: visible, isNearBottom: near, historyComplete: complete)
-    }
-    #expect(advance(nil, nil) == nil && advance(nil, nil, complete: true) == 0)
-    #expect(advance(nil, 10, visible: false) == nil)
-    let tail = [event(10, .turnLifecycle(.init()))]
-    #expect(buildFeed(orderedEvents: tail).items.isEmpty)
-    let seen = try #require(advance(nil, tail.last?.seq))
-    #expect(seen == 10)
-    let events = [event(1, .turnLifecycle(.with { $0.started = true }))] + tail + [
-        event(11, .message(.with { $0.role = .assistant; $0.text = "live" })),
-    ]
-    let feed = buildFeed(orderedEvents: events)
-    #expect(feed.items.map(\.id) == [10, 11] && feed.items.count { $0.id > seen } == 1)
-    #expect(advance(seen, 11, visible: false, near: true) == seen)
-    #expect(advance(seen, 11, complete: true) == seen)
-    #expect(advance(seen, 11, near: true) == 11)
 }
 
 @Test func recallOnlySentWords() {
@@ -211,5 +191,61 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     let profile = Skid_V1_ProfileInfo.with { $0.models = [.with { $0.id = "m"; $0.efforts = ["low"] }] }
     let result = resolveStagedOverride(in: profile, currentModel: "m", currentEffort: "high",
                                        stagedModel: "", stagedEffort: "", canChangeSettings: true)
-    #expect(result.effort == "high" && !result.hasChanges && result.overrides.model.isEmpty && result.overrides.effort.isEmpty)
+    #expect(result.effort == "high" && !result.hasUserChanges && result.overrides.model.isEmpty && result.overrides.effort == nil)
+}
+
+@Test func waitingToolRequiresExactNonemptyID() throws {
+    let feed = buildFeed(orderedEvents: [
+        event(1, .toolCall(.with { $0.status = .inProgress })),
+        event(2, .toolCall(.with { $0.status = .inProgress }), item: "first"),
+        event(3, .toolCall(.with { $0.status = .inProgress }), item: "second"),
+        event(4, .toolCall(.with { $0.status = .completed }), item: "done"),
+    ])
+    guard case .work(let run) = feed.items.first?.content else { Issue.record(); return }
+    let steps = run.entries.compactMap { if case .step(let step) = $0 { step } else { nil as ToolStep? } }
+    #expect(steps.map(\.itemID) == [nil, RawUTF8("first"), RawUTF8("second"), RawUTF8("done")])
+    let empty = Skid_V1_Interaction.with { $0.permission = .init() }
+    #expect(steps.filter { $0.isWaiting(in: [empty]) }.isEmpty)
+    let first = Skid_V1_Interaction.with { $0.permission.toolCallID = "first" }
+    let second = Skid_V1_Interaction.with { $0.permission.toolCallID = "second" }
+    let done = Skid_V1_Interaction.with { $0.permission.toolCallID = "done" }
+    // Completed steps never match, while multiple concurrent running tools can each match their own permission.
+    #expect(steps.filter { $0.isWaiting(in: [first, second, done]) }.map(\.id) == [2, 3])
+}
+
+@Test func incrementalFeedReusesParsedMessageAndPlanBlocks() {
+    let events = [
+        event(2, .message(.with { $0.role = .assistant; $0.text = "# history\n\n- one" })),
+        event(3, .interactionOpened(.with { $0.providerRequestID = "p"; $0.planExit.planMarkdown = "# plan" })),
+    ]
+    let previous = buildFeed(orderedEvents: events)
+    let resolution = event(4, .interactionResolved(.with { $0.providerRequestID = "p"; $0.disposition = .accepted }))
+    let tool = event(5, .toolCall(.with { $0.status = .inProgress }), item: "tool")
+    let current = buildFeed(orderedEvents: events + [resolution, tool], reusing: previous)
+    #expect(current.items.map(\.id) == [2, 3, 5])
+    for (old, new) in zip(previous.items, current.items) {
+        #expect(!old.blocks.isEmpty && old.blocks == new.blocks)
+        let sharesStorage = old.blocks.withUnsafeBufferPointer { oldBuffer in
+            new.blocks.withUnsafeBufferPointer { $0.baseAddress == oldBuffer.baseAddress }
+        }
+        #expect(sharesStorage)
+    }
+    guard case .plan("p", "approved") = current.items[1].content else { Issue.record(); return }
+}
+
+@Test func defaultModelAndRetiredEffortDoNotStageManifestChanges() {
+    let profile = Skid_V1_ProfileInfo.with {
+        $0.models = [.with { $0.id = "other" }, .with { $0.id = "default-model"; $0.isDefault = true }]
+    }
+    func resolve(_ effort: String, canChange: Bool) -> StagedOverride {
+        resolveStagedOverride(in: profile, currentModel: "", currentEffort: effort,
+                              stagedModel: "", stagedEffort: "", canChangeSettings: canChange)
+    }
+    let locked = resolve("high", canChange: false)
+    #expect(locked.model == "default-model" && locked.effort == "high" && locked.overrides.effort == nil)
+    let staged = resolve("high", canChange: true)
+    #expect(staged.model == "default-model" && staged.effort == "")
+    #expect(staged.overrides.model == "" && staged.overrides.effort == "")
+    #expect(!staged.hasUserChanges && !staged.hasModelChange && !staged.hasEffortChange)
+    #expect(resolve("", canChange: true).overrides.effort == nil)
 }

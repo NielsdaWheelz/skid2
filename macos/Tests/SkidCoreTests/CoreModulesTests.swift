@@ -3,14 +3,11 @@ import Foundation
 import Testing
 
 struct ThemeTests {
-    @Test func cssTokensAndContrast() {
+    @Test func cssTokens() {
         // Frozen tokens-*.css values survive removal of the design directory.
         let palettes: [(ThemePalette, String, Bool)] = [
             (.light,    "#ffffff #141414 #0f6b30 #b3261e #515151 #c2c2c2", false),
             (.dark,     "#000000 #e8e8e8 #3ddc6f #ff5f56 #acacac #3c3c3c", true),
-            (.phosphor, "#020a05 #8fe8a4 #39ff6a #ffb000 #6aae7b #27442e", true),
-            (.neon,     "#0c0420 #c7f6ff #05ffa1 #ff6f9c #96b7c5 #3d435a", true),
-            (.navy,     "#f5f5f5 #141c6b #0c5f2a #a3201a #4e548f #babdd1", false),
         ]
         for (p, css, dark) in palettes {
             let t = ThemeTokens(p)
@@ -21,12 +18,9 @@ struct ThemeTests {
             #expect(t.isDark == dark)
             #expect([t.faint, t.tint, t.tint2, t.hueTint] == (dark ? [0.30, 0.10, 0.18, 0.22] : [0.22, 0.09, 0.16, 0.13]))
             #expect(t.tint2Side == (dark ? 0.089 : 0.077))
-            let geometry = [t.bw, t.p14, t.p10, t.p11, t.keyH, t.snap]
-            #expect(geometry == (dark ? [1, 13, 9, 10, 43, 0] : [1.5, 12.5, 8.5, 9.5, 42.5, 0.5]))
-            #expect(t.verifyContrast())
+            let geometry = [t.bw, t.p14, t.p11, t.keyH, t.snap]
+            #expect(geometry == (dark ? [1, 13, 10, 43, 0] : [1.5, 12.5, 9.5, 42.5, 0.5]))
         }
-        let p = ThemePalette.light
-        #expect(!ThemeTokens(.init(paper: p.paper, ink: p.ink, good: p.good, bad: p.paper)).verifyContrast())
     }
 }
 
@@ -418,24 +412,24 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
     }
     for result in [resolve("", ""), resolve("old", ""), resolve("", "high"), resolve("", "retired"),
                    resolve("retired", "low"), resolve("new", "low", unlocked: false), resolve("", "low", unlocked: false)] {
-        #expect(result.model == "old" && result.effort == "high" && !result.hasChanges)
-        #expect(result.overrides.model == "" && result.overrides.effort == "")
+        #expect(result.model == "old" && result.effort == "high" && !result.hasUserChanges)
+        #expect(result.overrides.model == "" && result.overrides.effort == nil)
     }
     let retired = resolve("", "", current: "retired")
-    #expect(retired.effort == "retired" && !retired.hasChanges)
+    #expect(retired.effort == "retired" && !retired.hasUserChanges)
     for (model, effort, expected) in [("new", "", "high"), ("new", "low", "low"), ("new", "gone", "low"), ("bare", "high", "")] {
         let changed = resolve(model, effort)
-        #expect(changed.hasChanges && changed.model == model && changed.effort == expected)
+        #expect(changed.hasUserChanges && changed.model == model && changed.effort == expected)
         #expect(changed.overrides.model == model && changed.overrides.effort == expected)
     }
     for model in ["", "old"] {
         let effort = resolve(model, "low")
-        #expect(effort.hasChanges && effort.model == "old" && effort.effort == "low")
+        #expect(effort.hasUserChanges && effort.model == "old" && effort.effort == "low")
         #expect(effort.overrides.model.isEmpty && effort.overrides.effort == "low")
     }
     let missing = resolveStagedOverride(in: nil, currentModel: "old", currentEffort: "retired",
                                         stagedModel: "new", stagedEffort: "low", canChangeSettings: true)
-    #expect(!missing.hasChanges && missing.effort == "retired")
+    #expect(!missing.hasUserChanges && missing.effort == "retired")
 }
 
 @Test func stagingUsesWireBytes() {
@@ -446,10 +440,10 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
         resolveStagedOverride(in: profile, currentModel: current, currentEffort: level,
                               stagedModel: model, stagedEffort: effort, canChangeSettings: true)
     }
-    #expect(!stage(nfd, "low", current: "other").hasChanges)
-    #expect(!stage("", nfc, current: nfd).hasChanges)
-    #expect(!stage("", nfd).hasChanges)
-    #expect(RawUTF8(stage("", nfc, level: nfd).overrides.effort) == RawUTF8(nfc))
+    #expect(!stage(nfd, "low", current: "other").hasUserChanges)
+    #expect(!stage("", nfc, current: nfd).hasUserChanges)
+    #expect(!stage("", nfd).hasUserChanges)
+    #expect(stage("", nfc, level: nfd).overrides.effort.map(RawUTF8.init) == RawUTF8(nfc))
     let changed = stage(nfc, nfd, current: nfd)
     #expect(RawUTF8(changed.overrides.model) == RawUTF8(nfc))
     #expect(changed.overrides.effort == "low")
@@ -556,27 +550,18 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
 }
 
 @Test func interactionWireIdentity() {
-    func cards(_ id: String) -> [Skid_V1_Interaction] {
-        [.with { $0.sessionID = "a"; $0.providerRequestID = id },
-         .with { $0.planExit.planMarkdown = id }, .with { $0.permission.rawInputJson = id },
-         .with { $0.permission.options = [.with { $0.optionID = id }] },
-         .with { $0.question.items = [.with { $0.id = id }] },
-         .with { $0.question.items = [.with { $0.options = [.with { $0.value = id }] }] }]
-    }
-    for (a, b) in zip(cards(nfc), cards(nfd)) {
-        #expect(a == b)
-        #expect(isSameInteraction(a, a))
-        #expect(!isSameInteraction(a, b))
-    }
-    let a = cards(nfc)[0]
-    #expect(interactionKey(a) == "interaction:a:w6k=")
-    #expect(interactionKey(a) != interactionKey(cards(nfd)[0]))
+    let a = Skid_V1_Interaction.with { $0.sessionID = "a"; $0.providerRequestID = "req-1"; $0.question = .init() }
+    #expect(interactionKey(a) == "interaction:a:req-1")
     var b = a
     b.sessionID = "b"
+    #expect(interactionKey(b) == "interaction:b:req-1")
+    b = a
+    b.providerRequestID = "req-2"
     #expect(interactionKey(a) != interactionKey(b))
     b = a
     b.createdAtUnixMs = 7
-    #expect(interactionKey(a) == interactionKey(b) && !isSameInteraction(a, b))
+    b.question.message = "different payload"
+    #expect(interactionKey(a) == interactionKey(b))
 }
 
 @Test @MainActor func questionAssemblyAndOpeningIsolation() throws {
@@ -666,7 +651,14 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
 private final class OpeningProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+    override func stopLoading() {
+        if let url = request.url {
+            NotificationCenter.default.post(name: Self.stopped(url), object: nil)
+        }
+    }
+
+    static func stopped(_ url: URL) -> Notification.Name { Notification.Name(url.absoluteString) }
+    static func sent(_ url: URL) -> Notification.Name { Notification.Name("sent:" + url.absoluteString) }
 
     override func startLoading() {
         let url = request.url!
@@ -675,8 +667,12 @@ private final class OpeningProtocol: URLProtocol, @unchecked Sendable {
                                        headerFields: ["Content-Type": "application/connect+proto"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         if mode == "headers" { return }
-        if mode == "end-stall" {
-            client?.urlProtocol(self, didLoad: Data([2, 0, 0, 0, 2, 123, 125]))
+        if mode == "end-stall" || mode == "live-end-stall" || mode == "snapshot-end-stall" || mode == "trailing" {
+            var body = mode == "snapshot-end-stall" ? Data([0, 0, 0, 0, 2, 66, 0]) : Data()
+            body.append(contentsOf: [2, 0, 0, 0, 2, 123, 125])
+            if mode == "trailing" { body.append(0) }
+            client?.urlProtocol(self, didLoad: body)
+            NotificationCenter.default.post(name: Self.sent(url), object: nil)
             return
         }
         if mode == "opened" {
@@ -691,21 +687,62 @@ private final class OpeningProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: ["headers", "partial", "end-stall", "error", "live-error", "opened"])
+@Test(.timeLimit(.minutes(1)), arguments: ["headers", "partial", "end-stall", "live-end-stall", "snapshot-end-stall", "error", "live-error", "opened"])
 func openingWatchdog(_ mode: String) async throws {
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [OpeningProtocol.self]
     let client = SkidClient(baseURL: URL(string: "https://test.invalid/\(mode)")!,
                             configuration: config, openingTimeout: .milliseconds(500))
     var request = Skid_V1_SubscribeEventsRequest()
-    if mode != "live-error" { request.snapshot = .init() }
+    if !mode.hasPrefix("live-") { request.snapshot = .init() }
     var iterator = client.subscribeEvents(request).makeAsyncIterator()
     if mode == "opened" {
         #expect(try await iterator.next() != nil)
         #expect(try await iterator.next() == nil)
     } else {
+        if mode == "snapshot-end-stall" { #expect(try await iterator.next()?.update == .snapshot(.init())) }
         await #expect(throws: URLError(.timedOut)) { try await iterator.next() }
+        #expect(try await iterator.next() == nil)
     }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: ["live-end-stall", "snapshot-end-stall", "trailing"])
+func endStreamReleasesTransport(_ mode: String) async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [OpeningProtocol.self]
+    let base = URL(string: "https://test.invalid/\(mode)/\(UUID())")!
+    let url = base.appending(path: "skid.v1.SkidService/SubscribeEvents")
+    let client = SkidClient(baseURL: base, configuration: config, openingTimeout: .seconds(15))
+    let center = NotificationCenter.default
+    let (sent, signalSent) = AsyncStream<Void>.makeStream()
+    let (stopped, signalStopped) = AsyncStream<Void>.makeStream()
+    let sentObserver = center.addObserver(forName: OpeningProtocol.sent(url), object: nil, queue: nil) { _ in
+        signalSent.finish()
+    }
+    let stopObserver = center.addObserver(forName: OpeningProtocol.stopped(url), object: nil, queue: nil) { _ in
+        signalStopped.finish()
+    }
+    defer {
+        center.removeObserver(sentObserver)
+        center.removeObserver(stopObserver)
+    }
+
+    let subscription = client.subscribeEvents(.with { if mode == "snapshot-end-stall" { $0.snapshot = .init() } })
+    var frames = subscription.makeAsyncIterator()
+    if mode == "snapshot-end-stall" { #expect(try await frames.next()?.update == .snapshot(.init())) }
+    let consumer = Task { try await frames.next() }
+    defer { consumer.cancel() }
+    var sending = sent.makeAsyncIterator()
+    _ = await sending.next()
+    if mode == "trailing" {
+        await #expect(throws: SkidError.protocolError("trailing bytes after EndStream")) { try await consumer.value }
+    } else {
+        consumer.cancel()
+        #expect(try await consumer.value == nil)
+    }
+    var stopping = stopped.makeAsyncIterator()
+    _ = await stopping.next()
+    try Task.checkCancellation()
 }
 
 @Test func connectSplitAndCoalescedFrames() throws {

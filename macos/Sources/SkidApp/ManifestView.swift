@@ -2,7 +2,7 @@ import AppKit
 import SkidCore
 import SwiftUI
 
-extension Skid_V1_UsageUpdatedEvent {
+extension Skid_V1_Session {
     var contextLabel: String? {
         guard contextSize > 0 else { return nil }
         let style = IntegerFormatStyle<Int64>.number.notation(.compactName)
@@ -358,13 +358,15 @@ struct ManifestView: View {
 
     @ViewBuilder private var settings: some View {
         let current = model.chosenModel, level = model.level, levels = model.levels
-        let modelChanged = session.map { !$0.model.utf8.elementsEqual(current.utf8) } ?? false
-        let effortChanged = session.map { !$0.effort.utf8.elementsEqual(level.utf8) } ?? false
+        let staged = model.staged
+        let modelChanged = staged?.hasModelChange == true
+        let effortChanged = staged?.hasEffortChange == true
+        let modelLabel = current.isEmpty ? (session?.isOpen == true ? "default" : "no models") : current
         let editable = model.canEditSettings
         let scale = editable && !levels.isEmpty
         ManifestRow(label: "model", field: .model, isEditable: editable, staged: modelChanged) {
             picker(.model, enabled: editable) {
-                Text(verbatim: current.isEmpty ? "no models" : current).type(12, 18, mono: true)
+                Text(verbatim: modelLabel).type(12, 18, mono: true)
                     .foregroundStyle(current.isEmpty ? t.mid : t.ink).help(current)
                 if let session, session.canSendMessage && !session.canChangeSettings {
                     Text("fixed until idle").type(13, 18).foregroundStyle(t.mid).fixedSize()
@@ -398,10 +400,10 @@ struct ManifestView: View {
 
     @ViewBuilder private var details: some View {
         ManifestRow(label: "context") {
-            if let usage = store.latestUsage, let label = usage.contextLabel {
+            if let session, let label = session.contextLabel {
                 Text(verbatim: label).type(13, 18)
                 Spacer(minLength: 0)
-                let ratio = min(1, max(0, Double(usage.contextUsed) / Double(usage.contextSize)))
+                let ratio = min(1, max(0, Double(session.contextUsed) / Double(session.contextSize)))
                 Rectangle().fill(t.mid).frame(width: (60 * ratio).rounded(), height: 6)
                     .frame(width: 60, alignment: .leading).background(t.faint)
             } else { Text("—").type(13, 18).foregroundStyle(t.mid) }

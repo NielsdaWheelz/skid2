@@ -134,17 +134,23 @@ public enum DraftValidation: Hashable, Sendable {
 
 public struct StagedOverride: Sendable {
     public let model, effort: String
-    public let overrides: (model: String, effort: String)
-    public var hasChanges: Bool { !overrides.model.isEmpty || !overrides.effort.isEmpty }
+    public let overrides: (model: String, effort: String?)
+    public var hasModelChange: Bool { !overrides.model.isEmpty }
+    public var hasEffortChange: Bool { overrides.effort?.isEmpty == false }
+    public var hasUserChanges: Bool { hasModelChange || hasEffortChange }
 }
 
 public func resolveStagedOverride(in profile: Skid_V1_ProfileInfo?, currentModel: String, currentEffort: String,
                                   stagedModel: String, stagedEffort: String, canChangeSettings: Bool) -> StagedOverride {
-    let unchanged = StagedOverride(model: currentModel, effort: currentEffort, overrides: ("", ""))
+    let currentModel = currentModel.isEmpty ? profile?.defaultModel?.id ?? "" : currentModel
+    let unchanged = StagedOverride(model: currentModel, effort: currentEffort, overrides: ("", nil))
     guard canChangeSettings else { return unchanged }
     let changingModel = !stagedModel.isEmpty && !stagedModel.utf8.elementsEqual(currentModel.utf8)
     let model = changingModel ? stagedModel : currentModel
     guard let target = profile?.model(model) else { return unchanged }
+    if target.efforts.isEmpty {
+        return StagedOverride(model: model, effort: "", overrides: (changingModel ? model : "", currentEffort.isEmpty ? nil : ""))
+    }
     if changingModel {
         let requested = stagedEffort.isEmpty ? currentEffort : stagedEffort
         let level = target.preferredEffort(keeping: requested)
@@ -177,12 +183,7 @@ public struct RecallCursor: Equatable, Sendable {
 }
 
 public func interactionKey(_ card: Skid_V1_Interaction) -> String {
-    "interaction:\(card.sessionID):\(Data(card.providerRequestID.utf8).base64EncodedString())"
-}
-
-public func isSameInteraction(_ a: Skid_V1_Interaction, _ b: Skid_V1_Interaction) -> Bool {
-    guard let lhs = try? a.serializedData(), let rhs = try? b.serializedData() else { return false }
-    return lhs == rhs
+    "interaction:\(card.sessionID):\(card.providerRequestID)"
 }
 
 public struct QuestionItemSelection: Equatable, Sendable {

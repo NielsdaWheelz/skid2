@@ -21,18 +21,21 @@ public struct ChildReportRef: Sendable {
     }
 }
 
-public func advanceTailWatermark(seen: Int64?, tailSeq: Int64?, isVisible: Bool, isNearBottom: Bool, historyComplete: Bool) -> Int64? {
-    guard isVisible, seen == nil || isNearBottom else { return seen }
-    return tailSeq ?? (historyComplete ? 0 : seen)
-}
-
 public struct ToolStep: Identifiable, Sendable {
     public enum State: Sendable { case running, completed, failed, stopped }
     public let id, startedAtMs: Int64
+    public let itemID: RawUTF8?
     public fileprivate(set) var toolName = "", summary = ""
     public fileprivate(set) var state: State = .running
     public fileprivate(set) var finishedAtMs: Int64?
     public var elapsedSeconds: Int? { finishedAtMs.map { Int(max(0, $0 - startedAtMs) / 1000) } }
+
+    public func isWaiting(in pending: [Skid_V1_Interaction]) -> Bool {
+        guard state == .running, let itemID else { return false }
+        return pending.contains {
+            if case .permission(let prompt) = $0.kind { RawUTF8(prompt.toolCallID) == itemID } else { false }
+        }
+    }
 
     fileprivate mutating func update(_ tool: Skid_V1_ToolCallEvent, at time: Int64) {
         if toolName.isEmpty { toolName = tool.toolName }
@@ -68,13 +71,14 @@ public struct WorkRun: Identifiable, Sendable {
     public var stepCount: Int { toolCounts.reduce(0) { $0 + $1.count } }
 
     // A tool can finish after another run or a message. Resolve each entry once, in opening order.
-    fileprivate mutating func resolve(_ steps: [Int64: ToolStep], stoppedAt: Int64?) {
+    fileprivate mutating func resolve(_ steps: [RawUTF8: ToolStep], stoppedAt: Int64?) {
         var positions: [String: Int] = [:]
         var end = finishedAtMs ?? startedAtMs
         var running = false
         if case .thought = entries.last { running = finishedAtMs == nil }
         for i in entries.indices {
-            guard var step = steps[entries[i].id] else { continue }
+            guard case .step(var step) = entries[i] else { continue }
+            if let key = step.itemID, let updated = steps[key] { step = updated }
             if step.state == .running, let stoppedAt {
                 step.state = .stopped
                 step.finishedAtMs = stoppedAt
@@ -101,37 +105,50 @@ public struct Receipt: Sendable {
 public struct FeedItem: Identifiable, Sendable {
     public enum Content: Sendable {
         case message(Skid_V1_MessageEvent), work(WorkRun), childReport(ChildReportRef)
-        case plan(opening: Skid_V1_Interaction, status: String)
+        case plan(requestID: String, status: String)
         case receipt(Receipt), error(String), exit(Skid_V1_SessionExitedEvent, atMs: Int64), turnFooter
     }
     public let id: Int64
     public fileprivate(set) var content: Content
     public fileprivate(set) var blocks: [PageBlock] = []
     public fileprivate(set) var elapsedSeconds: Int?
+
+    public var isAttention: Bool {
+        switch content {
+        case .plan, .childReport, .error, .exit: true
+        case .message(let message): message.role == .assistant || message.role == .childReport
+        default: false
+        }
+    }
 }
 
 // Stable until the next rebuild, so find can reuse parsed spans across keystrokes.
 public final class FeedProjection: Sendable {
     public let items: [FeedItem]
-    public let openTurn: Skid_V1_SessionEvent?
     public let prompts: [(seq: Int64, text: String)]
 
-    init(items: [FeedItem] = [], openTurn: Skid_V1_SessionEvent? = nil, prompts: [(Int64, String)] = []) {
+    init(items: [FeedItem] = [], prompts: [(Int64, String)] = []) {
         self.items = items
-        self.openTurn = openTurn
         self.prompts = prompts
     }
 }
 
-public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent]) -> FeedProjection {
+public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent], reusing previous: FeedProjection? = nil) -> FeedProjection {
     var items: [FeedItem] = []
-    var openTurn: Skid_V1_SessionEvent?
+    var turnStart: (id: String, seq: Int64, time: Int64)?
     var prompts: [(Int64, String)] = []
-    var firstToolSeq: [RawUTF8: Int64] = [:]
-    var steps: [Int64: ToolStep] = [:]
+    var steps: [RawUTF8: ToolStep] = [:]
     var turnIndex = 0
     var opened: [RawUTF8: (card: Skid_V1_Interaction, planIndex: Int?)] = [:]
     var run: WorkRun?
+    let previousItems = previous?.items ?? []
+    var cursor = previousItems.startIndex
+
+    func blocks(at seq: Int64, markdown: String) -> [PageBlock] {
+        while cursor < previousItems.endIndex, previousItems[cursor].id < seq { cursor += 1 }
+        if cursor < previousItems.endIndex, previousItems[cursor].id == seq { return previousItems[cursor].blocks }
+        return parsePageBlocks(markdown)
+    }
 
     func flush(at time: Int64?) {
         if var work = run {
@@ -150,7 +167,6 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent]) -> FeedProje
             }
         }
         turnIndex = items.count
-        firstToolSeq.removeAll()
         steps.removeAll()
     }
 
@@ -158,15 +174,14 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent]) -> FeedProje
         let seq = event.seq, time = event.tsUnixMs
         switch event.payload {
         case .toolCall(let tool):
-            let key = RawUTF8(event.itemID)
-            if !event.itemID.isEmpty, let first = firstToolSeq[key] {
-                steps[first]?.update(tool, at: time)
+            let key = event.itemID.isEmpty ? nil : RawUTF8(event.itemID)
+            if let key, steps[key] != nil {
+                steps[key]?.update(tool, at: time)
                 continue
             }
-            if !event.itemID.isEmpty { firstToolSeq[key] = seq }
-            var step = ToolStep(id: seq, startedAtMs: time)
+            var step = ToolStep(id: seq, startedAtMs: time, itemID: key)
             step.update(tool, at: time)
-            steps[seq] = step
+            if let key { steps[key] = step }
             if run == nil { run = WorkRun(id: seq, startedAtMs: time) }
             run?.entries.append(.step(step))
         case .message(let message) where message.role == .thought:
@@ -178,15 +193,16 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent]) -> FeedProje
                 items.append(.init(id: seq, content: .childReport(ref)))
             } else {
                 if message.role == .user, !message.text.isEmpty { prompts.append((seq, message.text)) }
-                let blocks = message.role == .assistant ? parsePageBlocks(message.text) : []
-                items.append(.init(id: seq, content: .message(message), blocks: blocks))
+                items.append(.init(id: seq, content: .message(message),
+                                   blocks: message.role == .assistant ? blocks(at: seq, markdown: message.text) : []))
             }
         case .interactionOpened(let card):
             var index: Int?
             if case .planExit(let plan) = card.kind, !plan.planMarkdown.isEmpty {
                 flush(at: time)
                 index = items.count
-                items.append(.init(id: seq, content: .plan(opening: card, status: "plan"), blocks: parsePageBlocks(plan.planMarkdown)))
+                items.append(.init(id: seq, content: .plan(requestID: card.providerRequestID, status: "plan"),
+                                   blocks: blocks(at: seq, markdown: plan.planMarkdown)))
             }
             opened[RawUTF8(card.providerRequestID)] = (card, index)
         case .interactionResolved(let resolution):
@@ -203,7 +219,7 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent]) -> FeedProje
             default: continue
             }
             if let card, let index = opening?.planIndex {
-                items[index].content = .plan(opening: card, status: status)
+                items[index].content = .plan(requestID: card.providerRequestID, status: status)
             } else {
                 flush(at: time)
                 let question = card?.question
@@ -212,16 +228,16 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent]) -> FeedProje
                 items.append(.init(id: seq, content: .receipt(receipt)))
             }
         case .turnLifecycle(let turn):
-            if !turn.started, let start = openTurn, start.turnID != event.turnID { continue }
+            if !turn.started, let start = turnStart, !start.id.utf8.elementsEqual(event.turnID.utf8) { continue }
             finishWork(at: time)
-            if turn.started { openTurn = event }
-            else if let start = openTurn {
-                let seconds = Int(max(0, time - start.tsUnixMs) / 1000)
+            if turn.started { turnStart = (event.turnID, seq, time) }
+            else if let start = turnStart {
+                let seconds = Int(max(0, time - start.time) / 1000)
                 if let last = items.indices.last, items[last].id > start.seq,
                    case .message(let message) = items[last].content, message.role == .assistant {
                     items[last].elapsedSeconds = seconds
                 } else { items.append(.init(id: seq, content: .turnFooter, elapsedSeconds: seconds)) }
-                openTurn = nil
+                turnStart = nil
             }
         case .error(let error):
             flush(at: time)
@@ -229,11 +245,11 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent]) -> FeedProje
         case .sessionExited(let exit):
             finishWork(at: time)
             opened.removeAll()
-            openTurn = nil
+            turnStart = nil
             items.append(.init(id: seq, content: .exit(exit, atMs: time)))
         default: break
         }
     }
     finishWork(at: nil)
-    return FeedProjection(items: items, openTurn: openTurn, prompts: prompts)
+    return FeedProjection(items: items, prompts: prompts)
 }

@@ -9,9 +9,6 @@ private extension SRGBColor {
 struct PageTheme: Equatable {
     let tokens: ThemeTokens
     init(_ scheme: ColorScheme) {
-        #if DEBUG
-        if let fixture = DebugFixtures.current { tokens = ThemeTokens(fixture.palette); return }
-        #endif
         tokens = ThemeTokens(scheme == .dark ? .dark : .light)
     }
     var paper: Color { tokens.palette.paper.color }
