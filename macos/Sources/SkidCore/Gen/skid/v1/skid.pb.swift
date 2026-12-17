@@ -709,6 +709,8 @@ public nonisolated struct Skid_V1_PermissionPrompt: Sendable {
 
   public var options: [Skid_V1_PermissionOption] = []
 
+  public var toolCallID: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1394,11 +1396,21 @@ public nonisolated struct Skid_V1_SendMessageRequest: Sendable {
 
   public var model: String = String()
 
-  public var effort: String = String()
+  /// absent inherits, empty clears
+  public var effort: String {
+    get {_effort ?? String()}
+    set {_effort = newValue}
+  }
+  /// Returns true if `effort` has been explicitly set.
+  public var hasEffort: Bool {self._effort != nil}
+  /// Clears the value of `effort`. Subsequent reads from it will return its default value.
+  public mutating func clearEffort() {self._effort = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _effort: String? = nil
 }
 
 public nonisolated struct Skid_V1_SendMessageResponse: Sendable {
@@ -1901,11 +1913,21 @@ public nonisolated struct Skid_V1_SendInputCommand: Sendable {
 
   public var model: String = String()
 
-  public var effort: String = String()
+  /// absent inherits, empty clears
+  public var effort: String {
+    get {_effort ?? String()}
+    set {_effort = newValue}
+  }
+  /// Returns true if `effort` has been explicitly set.
+  public var hasEffort: Bool {self._effort != nil}
+  /// Clears the value of `effort`. Subsequent reads from it will return its default value.
+  public mutating func clearEffort() {self._effort = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _effort: String? = nil
 }
 
 public nonisolated struct Skid_V1_CancelTurnCommand: Sendable {
@@ -2736,7 +2758,7 @@ nonisolated extension Skid_V1_PermissionOption: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension Skid_V1_PermissionPrompt: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".PermissionPrompt"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}tool_name\0\u{1}summary\0\u{3}raw_input_json\0\u{1}options\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}tool_name\0\u{1}summary\0\u{3}raw_input_json\0\u{1}options\0\u{3}tool_call_id\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2748,6 +2770,7 @@ nonisolated extension Skid_V1_PermissionPrompt: SwiftProtobuf.Message, SwiftProt
       case 2: try { try decoder.decodeSingularStringField(value: &self.summary) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.rawInputJson) }()
       case 4: try { try decoder.decodeRepeatedMessageField(value: &self.options) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.toolCallID) }()
       default: break
       }
     }
@@ -2766,6 +2789,9 @@ nonisolated extension Skid_V1_PermissionPrompt: SwiftProtobuf.Message, SwiftProt
     if !self.options.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.options, fieldNumber: 4)
     }
+    if !self.toolCallID.isEmpty {
+      try visitor.visitSingularStringField(value: self.toolCallID, fieldNumber: 5)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -2774,6 +2800,7 @@ nonisolated extension Skid_V1_PermissionPrompt: SwiftProtobuf.Message, SwiftProt
     if lhs.summary != rhs.summary {return false}
     if lhs.rawInputJson != rhs.rawInputJson {return false}
     if lhs.options != rhs.options {return false}
+    if lhs.toolCallID != rhs.toolCallID {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4223,13 +4250,17 @@ nonisolated extension Skid_V1_SendMessageRequest: SwiftProtobuf.Message, SwiftPr
       case 2: try { try decoder.decodeSingularStringField(value: &self.text) }()
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.attachments) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.model) }()
-      case 5: try { try decoder.decodeSingularStringField(value: &self.effort) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self._effort) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.sessionID.isEmpty {
       try visitor.visitSingularStringField(value: self.sessionID, fieldNumber: 1)
     }
@@ -4242,9 +4273,9 @@ nonisolated extension Skid_V1_SendMessageRequest: SwiftProtobuf.Message, SwiftPr
     if !self.model.isEmpty {
       try visitor.visitSingularStringField(value: self.model, fieldNumber: 4)
     }
-    if !self.effort.isEmpty {
-      try visitor.visitSingularStringField(value: self.effort, fieldNumber: 5)
-    }
+    try { if let v = self._effort {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 5)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4253,7 +4284,7 @@ nonisolated extension Skid_V1_SendMessageRequest: SwiftProtobuf.Message, SwiftPr
     if lhs.text != rhs.text {return false}
     if lhs.attachments != rhs.attachments {return false}
     if lhs.model != rhs.model {return false}
-    if lhs.effort != rhs.effort {return false}
+    if lhs._effort != rhs._effort {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5337,13 +5368,17 @@ nonisolated extension Skid_V1_SendInputCommand: SwiftProtobuf.Message, SwiftProt
       case 2: try { try decoder.decodeSingularStringField(value: &self.text) }()
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.attachments) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.model) }()
-      case 5: try { try decoder.decodeSingularStringField(value: &self.effort) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self._effort) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.sessionID.isEmpty {
       try visitor.visitSingularStringField(value: self.sessionID, fieldNumber: 1)
     }
@@ -5356,9 +5391,9 @@ nonisolated extension Skid_V1_SendInputCommand: SwiftProtobuf.Message, SwiftProt
     if !self.model.isEmpty {
       try visitor.visitSingularStringField(value: self.model, fieldNumber: 4)
     }
-    if !self.effort.isEmpty {
-      try visitor.visitSingularStringField(value: self.effort, fieldNumber: 5)
-    }
+    try { if let v = self._effort {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 5)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -5367,7 +5402,7 @@ nonisolated extension Skid_V1_SendInputCommand: SwiftProtobuf.Message, SwiftProt
     if lhs.text != rhs.text {return false}
     if lhs.attachments != rhs.attachments {return false}
     if lhs.model != rhs.model {return false}
-    if lhs.effort != rhs.effort {return false}
+    if lhs._effort != rhs._effort {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

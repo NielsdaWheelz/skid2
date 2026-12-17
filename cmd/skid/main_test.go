@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
+	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -43,6 +47,38 @@ func TestReadRegularRejectsFIFO(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("blocked opening FIFO")
+	}
+}
+
+func TestSendEffortPresence(t *testing.T) {
+	seen := make(chan *pb.SendMessageRequest, 1)
+	handler := connect.NewUnaryHandler(rpc.SkidServiceSendMessageProcedure,
+		func(_ context.Context, req *connect.Request[pb.SendMessageRequest]) (*connect.Response[pb.SendMessageResponse], error) {
+			seen <- req.Msg
+			return connect.NewResponse(&pb.SendMessageResponse{TurnId: "turn"}), nil
+		})
+	server := httptest.NewUnstartedServer(handler)
+	server.Config.Protocols = new(http.Protocols)
+	server.Config.Protocols.SetUnencryptedHTTP2(true)
+	server.Start()
+	defer server.Close()
+	for _, tc := range []struct {
+		flags []string
+		want  *string
+	}{
+		{},
+		{[]string{"--effort="}, new("")},
+		{[]string{"--effort", "high"}, new("high")},
+	} {
+		args := append([]string{"--hub", server.URL, "send", "session"}, tc.flags...)
+		if err := run(t.Context(), append(args, "hello")); err != nil {
+			t.Fatal(err)
+		}
+		q := <-seen
+		if q.SessionId != "session" || q.Text != "hello" || (q.Effort == nil) != (tc.want == nil) ||
+			tc.want != nil && q.GetEffort() != *tc.want {
+			t.Fatal(q, tc.flags)
+		}
 	}
 }
 

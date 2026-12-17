@@ -72,3 +72,16 @@ func swiftWire() async throws {
         return try await iterator.next()
     }
 }
+
+@Test
+func sendEffortPresence() throws {
+    let request = Skid_V1_SendMessageRequest.with { $0.model = "model" }
+    let inherited = try Skid_V1_SendMessageRequest(serializedBytes: request.serializedData())
+    #expect(!inherited.hasEffort)
+    var clear = request
+    clear.effort = ""
+    let decoded = try Skid_V1_SendMessageRequest(serializedBytes: clear.serializedData())
+    #expect(decoded.hasEffort)
+    #expect(decoded.effort == "")
+    #expect(decoded.model == "model")
+}

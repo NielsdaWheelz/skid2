@@ -234,7 +234,7 @@ func TestHubWorkerOverHTTP(t *testing.T) {
 		t.Fatal(start, err)
 	}
 	id := start.GetSession().GetSessionId()
-	msg, err := call(h.SendMessage, ctx, &pb.SendMessageRequest{SessionId: id, Text: "second prompt", Model: "next", Effort: "high"})
+	msg, err := call(h.SendMessage, ctx, &pb.SendMessageRequest{SessionId: id, Text: "second prompt", Model: "next", Effort: new("high")})
 	if err != nil || msg.GetTurnId() != "turn" {
 		t.Fatal(msg, err)
 	}
@@ -1263,12 +1263,23 @@ func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 		WHEN NEW.model=OLD.model AND NEW.effort=OLD.effort BEGIN SELECT raise(ABORT,'redundant update'); END`); err != nil {
 		t.Fatal(err)
 	}
-	p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "change", Model: "m", Effort: "high"}))
+	p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "change", Model: "m", Effort: new("high")}))
 	if len(sub) != 2 || (<-sub).GetEvent() == nil || (<-sub).GetSessionUpsert().GetEffort() != "high" {
 		t.Fatal("missing override upsert")
 	}
 	p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "same", Model: "m"}))
 	if len(sub) != 1 || (<-sub).GetEvent() == nil {
 		t.Fatal("unchanged override dirtied session")
+	}
+	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "clear", Effort: new("")})
+	if input := cmd.GetSendInput(); input == nil || input.Effort == nil || *input.Effort != "" {
+		t.Fatal(cmd)
+	}
+	p.ack(cmd, done)
+	if len(sub) != 2 || (<-sub).GetEvent() == nil {
+		t.Fatal("explicit clear did not dirty session")
+	}
+	if s := (<-sub).GetSessionUpsert(); s == nil || s.Model != "m" || s.Effort != "" {
+		t.Fatal(s)
 	}
 }

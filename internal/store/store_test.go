@@ -100,6 +100,34 @@ func TestPoolAndRestart(t *testing.T) {
 	}
 }
 
+func TestUpdateModelEffort(t *testing.T) {
+	write(t, database(t, ":memory:"), func(tx *Tx) {
+		create(t, tx, "a", "")
+		for _, c := range []struct {
+			model                 string
+			effort                *string
+			wantModel, wantEffort string
+			changed               bool
+		}{
+			{"root", new("high"), "root", "high", true},
+			{"", nil, "root", "high", false},
+			{"root", new(""), "root", "", true},
+			{"root", new(""), "root", "", false},
+			{"", new("high"), "root", "high", true},
+			{"next", nil, "next", "", true},
+			{"final", new("low"), "final", "low", true},
+		} {
+			changed, err := tx.UpdateModelEffort("a", c.model, c.effort)
+			check(t, err)
+			equal(t, changed, c.changed)
+			got, err := tx.GetSession("a")
+			check(t, err)
+			equal(t, got.Model, c.wantModel)
+			equal(t, got.Effort, c.wantEffort)
+		}
+	})
+}
+
 func TestSessionTree(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "root", "")

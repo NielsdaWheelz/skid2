@@ -24,8 +24,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/google/uuid"
-
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 )
 
@@ -48,8 +46,9 @@ type StagedAttachment struct {
 }
 
 type TurnInput struct {
-	Text, Model, Effort string
-	Attachments         []StagedAttachment
+	Text, Model string
+	Effort      *string
+	Attachments []StagedAttachment
 }
 
 // NextEvents waits for an ordered batch. A nil batch signals end of stream.
@@ -69,23 +68,24 @@ func (p Profile) Validate() error {
 	return nil
 }
 
-func implementation[T any](b pb.Provider, codex, claude, agy T) T {
-	return [...]T{pb.Provider_PROVIDER_CODEX: codex, pb.Provider_PROVIDER_CLAUDE: claude, pb.Provider_PROVIDER_AGY: agy}[b]
-}
-
-func homeEnv(provider pb.Provider) string {
-	return implementation(provider, "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME")
-}
-
 // ResolveHome uses the validated provider's environment unless configured explicitly.
 func ResolveHome(provider pb.Provider, configured string) (string, error) {
-	home := cmp.Or(configured, os.Getenv(homeEnv(provider)))
+	var key, dir string
+	switch provider {
+	case pb.Provider_PROVIDER_CODEX:
+		key, dir = codexHomeEnv, ".codex"
+	case pb.Provider_PROVIDER_CLAUDE:
+		key, dir = claudeHomeEnv, ".claude"
+	case pb.Provider_PROVIDER_AGY:
+		key = agyHomeEnv
+	}
+	home := cmp.Or(configured, os.Getenv(key))
 	if home == "" {
 		base, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		home = filepath.Join(base, implementation(provider, ".codex", ".claude", ""))
+		home = filepath.Join(base, dir)
 	}
 	return filepath.Abs(home)
 }
@@ -105,21 +105,21 @@ func ErrorCode(err error) pb.RefusalCode {
 	return pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
 }
 
-func Open(ctx context.Context, c StartConfig) (RunHandle, error) { return spawn(ctx, c, true) }
-
-func (p Profile) probeConfig() StartConfig { return StartConfig{Profile: p, CWD: os.TempDir()} }
-
-func withProbe[T any](read func(context.Context, *run) (T, error)) func(context.Context, Profile) (T, error) {
-	return func(ctx context.Context, p Profile) (data T, err error) {
-		handle, err := spawn(ctx, p.probeConfig(), false)
-		if err != nil {
-			return data, err
-		}
-		r := handle.(*run)
-		defer r.stop()
-		return read(ctx, r)
+func Open(ctx context.Context, c StartConfig) (RunHandle, error) {
+	if err := c.Profile.Validate(); err != nil {
+		return nil, err
+	}
+	switch c.Profile.Provider {
+	case pb.Provider_PROVIDER_CODEX:
+		return codexOpen(ctx, c)
+	case pb.Provider_PROVIDER_CLAUDE:
+		return claudeOpen(ctx, c)
+	default:
+		return agyOpen(ctx, c)
 	}
 }
+
+func (p Profile) probeConfig() StartConfig { return StartConfig{Profile: p, CWD: os.TempDir()} }
 
 func addEffort(m *pb.ModelInfo, effort string) {
 	if effort != "" && !slices.Contains(m.Efforts, effort) {
@@ -128,76 +128,32 @@ func addEffort(m *pb.ModelInfo, effort string) {
 }
 
 // ListModels discovers a profile's advertised choices without opening a conversation.
-func ListModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
-	if err := p.Validate(); err != nil {
+func ListModels(ctx context.Context, p Profile) (models []*pb.ModelInfo, err error) {
+	if err = p.Validate(); err != nil {
 		return nil, err
 	}
-	models, err := implementation(p.Provider, withProbe(codexModels), withProbe(claudeModels), agyModels)(ctx, p)
+	switch p.Provider {
+	case pb.Provider_PROVIDER_CODEX:
+		models, err = codexModels(ctx, p)
+	case pb.Provider_PROVIDER_CLAUDE:
+		models, err = claudeModels(ctx, p)
+	default:
+		models, err = agyModels(ctx, p)
+	}
 	if err == nil && len(models) == 0 {
 		return nil, errors.New("provider returned no models")
 	}
 	return models, err
 }
 
-func (r *run) SendTurn(ctx context.Context, m TurnInput) (string, error) {
-	b := r.Profile.Provider
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	r.mu.Lock()
-	active, model, effort := r.active, r.Model, r.Effort
-	r.mu.Unlock()
-	if b != pb.Provider_PROVIDER_CLAUDE && active != "" && ((m.Model != "" && m.Model != model) || (m.Effort != "" && m.Effort != effort)) {
-		name := implementation(b, "codex", "claude", "agy")
-		return "", &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "cannot change model or effort during an active " + name + " turn"}
-	}
-	return implementation(b, codexSend, claudeSend, agySend)(ctx, r, m, inputBlocks(m, b), active)
-}
-
-func (r *run) Cancel(ctx context.Context, id string) error {
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	r.mu.Lock()
-	active := r.active
-	r.mu.Unlock()
-	switch r.Profile.Provider {
-	case pb.Provider_PROVIDER_CODEX:
-		if active == "" || (id != "" && id != active) {
-			return nil
-		}
-		_, err := r.call(ctx, "turn/interrupt", object{"threadId": r.NativeID, "turnId": active}, nil)
-		return err
-	case pb.Provider_PROVIDER_CLAUDE:
-		return r.writeFrame(ctx, claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{}))
-	default: // agy
-		if id != "" && active != id {
-			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy turn is no longer active"}
-		}
-		return r.writeFrame(ctx, object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": r.NativeID}})
-	}
-}
-
-func (r *run) Close(ctx context.Context) error {
-	if r.Profile.Provider == pb.Provider_PROVIDER_AGY {
-		r.closing.Store(true)
-		closeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-		_, _ = r.call(closeCtx, "session/close", object{"sessionId": r.NativeID}, nil)
-		cancel()
-	}
-	r.stop()
-	return nil
-}
-
-func command(ctx context.Context, c StartConfig, args ...string) *exec.Cmd {
-	b := c.Profile.Provider
-	cmd := exec.CommandContext(ctx, cmp.Or(c.Profile.Binary, implementation(b, "codex", "claude", "agy")), args...)
+func command(ctx context.Context, c StartConfig, binary, homeKey string, argv, env, unset []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, cmp.Or(c.Profile.Binary, binary), argv...)
 	cmd.Dir = c.CWD
-	unset := strings.Fields("SKID_SESSION_ID SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY " +
-		"ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY " + implementation(b, "", "CLAUDECODE", ""))
+	unset = append(unset, strings.Fields("SKID_SESSION_ID SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY "+
+		"ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY")...)
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(s string) bool { key, _, _ := strings.Cut(s, "="); return slices.Contains(unset, key) })
-	if b == pb.Provider_PROVIDER_AGY {
-		cmd.Env = append(cmd.Env, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "BROWSER=/usr/bin/false")
-	}
-	for key, value := range map[string]string{homeEnv(b): c.Profile.Home, "SKID_SESSION_ID": c.SessionID} {
+	cmd.Env = append(cmd.Env, env...)
+	for key, value := range map[string]string{homeKey: c.Profile.Home, "SKID_SESSION_ID": c.SessionID} {
 		if value != "" {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
@@ -217,115 +173,85 @@ func num(v any) float64           { f, _ := strconv.ParseFloat(fmt.Sprint(v), 64
 func jsonText(v any) string       { b, _ := json.Marshal(v); return string(b) }
 func truncate16K(s string) string { return strings.ToValidUTF8(s[:min(len(s), 16<<10)], "") }
 
-func inputBlocks(msg TurnInput, provider pb.Provider) []object {
+func inputBlocks(msg TurnInput, imageBlock func(StagedAttachment) object) []object {
 	var blocks []object
 	if msg.Text != "" || len(msg.Attachments) == 0 {
 		blocks = append(blocks, object{"type": "text", "text": msg.Text})
 	}
 	for _, a := range msg.Attachments {
-		block := object{"type": "text", "text": "[attached file: " + a.HostPath + "]"}
-		image := slices.Contains([]string{"image/png", "image/jpeg", "image/gif", "image/webp"}, a.MimeType)
-		switch {
-		case image && provider == pb.Provider_PROVIDER_CODEX:
-			block = object{"type": "localImage", "path": a.HostPath}
-		case image && len(a.Data) <= 4<<20:
-			data := base64.StdEncoding.EncodeToString(a.Data)
-			block = object{"type": "image", "mimeType": a.MimeType, "data": data}
-			if provider == pb.Provider_PROVIDER_CLAUDE {
-				block = object{"type": "image", "source": object{"type": "base64", "media_type": a.MimeType, "data": data}}
-			}
+		var block object
+		if slices.Contains([]string{"image/png", "image/jpeg", "image/gif", "image/webp"}, a.MimeType) {
+			block = imageBlock(a)
+		}
+		if block == nil {
+			block = object{"type": "text", "text": "[attached file: " + a.HostPath + "]"}
 		}
 		blocks = append(blocks, block)
 	}
 	return blocks
 }
 
-type answerFunc func(*pb.InteractionAnswer) (object, error)
-
-type run struct {
-	StartConfig
-	// promptMu orders prompt writes, cancellation and advancement independently of scan.
-	promptMu sync.Mutex
-	work     sync.WaitGroup
-	queue    []agyPrompt
-	options  map[string]*agyOption
-	closing  atomic.Bool
-	text     strings.Builder
-	role     pb.MessageRole
-	item     string
-
-	tools      map[string][2]string
-	queued     []string // pb.Provider_PROVIDER_CLAUDE user UUIDs awaiting a model turn.
-	lastText   string
-	desync     bool
-	done, read chan struct{}
-	life       context.Context
-	halt       context.CancelFunc
-
-	counter atomic.Uint64
-	stdin   *json.Encoder
-	writes  chan struct{}
-	calls   sync.Map // request id to reply handler
-	// mu orders notifications, asynchronous replies, answers and their events.
-	mu                    sync.Mutex
-	active, lastCompleted string
-	opening               bool
-	earlyTitle            *string
-	pending               map[string]answerFunc
-	seq                   int64
-	events                chan []*pb.SessionEvent
+func inlineImage(a StagedAttachment, build func(string) object) object {
+	if len(a.Data) > 4<<20 {
+		return nil
+	}
+	return build(base64.StdEncoding.EncodeToString(a.Data))
 }
 
-func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) {
-	b := c.Profile.Provider
-	if err := cmp.Or(ctx.Err(), c.Profile.Validate()); err != nil {
-		return nil, err
+func resolveModelEffort(curModel, curEffort, inModel string, inEffort *string) (model, effort string) {
+	model = cmp.Or(inModel, curModel)
+	if inEffort != nil {
+		return model, *inEffort
 	}
-	var argv []string
-	switch b {
-	case pb.Provider_PROVIDER_CODEX:
-		argv = []string{"app-server", "--listen", "stdio://"}
-	case pb.Provider_PROVIDER_CLAUDE:
-		argv = strings.Fields("--print --input-format stream-json --output-format stream-json --verbose")
-		if !session {
-			argv = append(argv, "--no-session-persistence")
-			break
-		}
-		identityFlag := "--resume=" + c.NativeID
-		if c.NativeID == "" {
-			c.NativeID = uuid.NewString()
-			identityFlag = "--session-id=" + c.NativeID
-		}
-		argv = append(argv, "--include-partial-messages", "--replay-user-messages", "--permission-mode", "bypassPermissions",
-			"--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio", identityFlag)
-		for _, opt := range [][2]string{{"--model", c.Model}, {"--effort", c.Effort}} {
-			if opt[1] != "" {
-				argv = append(argv, opt[0], opt[1])
-			}
-		}
-	default: // agy
-		argv = strings.Fields("acp --stdio --dangerously-skip-permissions --include-default-customizations=false")
-		if c.Profile.Home != "" {
-			argv = append(argv, "--gemini-dir", filepath.Join(c.Profile.Home, ".gemini"), "--app-data-dir", "antigravity-cli")
-		}
+	if model == curModel {
+		effort = curEffort
+	}
+	return model, effort
+}
+
+type answerFunc func(*pb.InteractionAnswer) (object, error)
+
+type pendingReq struct {
+	raw     string
+	respond answerFunc
+}
+
+type stdioProc struct {
+	sessionID, nativeID string
+	incarnation         int64
+	life                context.Context
+	halt                context.CancelFunc
+	done, read          chan struct{}
+	stdin               *json.Encoder
+	writes              chan struct{}
+	work                sync.WaitGroup
+	// promptMu orders prompt writes, cancellation and advancement independently of scan.
+	promptMu sync.Mutex
+	counter  atomic.Uint64
+	calls    sync.Map // request id to reply handler
+	// mu orders notifications, asynchronous replies, answers and their events.
+	mu       sync.Mutex
+	active   string
+	pending  map[string]pendingReq
+	seq      int64
+	events   chan []*pb.SessionEvent
+	wrapCall func(string, string, object) object
+}
+
+func (r *stdioProc) spawn(ctx context.Context, c StartConfig, binary, homeKey string, argv, env, unset []string,
+	onFrame func(object), wrapCall func(string, string, object) object, stdoutTap, stderrTap io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	life, halt := context.WithCancel(context.Background())
-	cmd := command(life, c, argv...)
-	r := &run{StartConfig: c, seq: c.BaseWorkerSeq, opening: true, life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}),
-		events: make(chan []*pb.SessionEvent, 1), writes: make(chan struct{}, 1), pending: make(map[string]answerFunc), tools: make(map[string][2]string)}
+	cmd := command(life, c, binary, homeKey, argv, env, unset)
+	*r = stdioProc{sessionID: c.SessionID, nativeID: c.NativeID, incarnation: c.Incarnation, seq: c.BaseWorkerSeq,
+		life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}), writes: make(chan struct{}, 1),
+		events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]pendingReq), wrapCall: wrapCall}
 	out, feed := io.Pipe()
-	cmd.Stdout = feed
-	if b == pb.Provider_PROVIDER_AGY {
-		var cancel context.CancelCauseFunc
-		ctx, cancel = context.WithCancelCause(ctx)
-		defer cancel(nil)
-		cmd.Stdout = io.MultiWriter(&loginSniffer{ctx, cancel, "\n"}, feed)
-		cmd.Stderr = &loginSniffer{ctx, cancel, "\n"}
-		r.Model, r.Effort = "", "" // ACP advertises which settings are already in effect.
-		r.options = map[string]*agyOption{
-			"model":         {applied: &r.Model, configReady: make(chan struct{})},
-			"thought_level": {applied: &r.Effort, configReady: make(chan struct{})},
-		}
+	cmd.Stdout, cmd.Stderr = feed, stderrTap
+	if stdoutTap != nil {
+		cmd.Stdout = io.MultiWriter(stdoutTap, feed)
 	}
 	in, err := cmd.StdinPipe()
 	if err == nil {
@@ -342,7 +268,7 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 	}
 	if err != nil {
 		halt()
-		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, err.Error()}
 	}
 	pid := cmd.Process.Pid
 	r.stdin = json.NewEncoder(in)
@@ -350,7 +276,7 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: c.CWD}}})
 	}
 
-	go func() { r.scan(out); _ = out.Close(); close(r.read) }()
+	go func() { r.scan(out, onFrame); _ = out.Close(); close(r.read) }()
 	go func() {
 		_ = cmd.Wait()
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
@@ -373,43 +299,20 @@ func spawn(ctx context.Context, c StartConfig, session bool) (RunHandle, error) 
 		close(r.done)
 		r.mu.Unlock()
 	}()
-	switch b {
-	case pb.Provider_PROVIDER_AGY:
-		caps := object{"elicitation": object{"form": object{}}}
-		_, err = r.call(ctx, "initialize", object{"protocolVersion": 1, "clientCapabilities": caps}, nil)
-	case pb.Provider_PROVIDER_CODEX:
-		optOut := []string{"turn/diff/updated", "item/fileChange/outputDelta", "item/fileChange/patchUpdated"}
-		init := object{"clientInfo": object{"name": "skid", "version": "1"}, "capabilities": object{"experimentalApi": true, "optOutNotificationMethods": optOut}}
-		if _, err = r.call(ctx, "initialize", init, nil); err == nil {
-			err = r.writeFrame(ctx, object{"method": "initialized"})
-		}
-		if err == nil && !session {
-			var login object
-			if login, err = r.call(ctx, "account/read", object{"refreshToken": false}, nil); err == nil && login["account"] == nil {
-				err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "codex requires sign-in"}
-			}
-		}
-	}
-	if err == nil && session {
-		err = implementation(b, codexOpen, claudeOpen, agyOpen)(ctx, r, c)
-	}
-	if err != nil || context.Cause(ctx) != nil {
-		r.stop()
-		return nil, cmp.Or(context.Cause(ctx), err)
-	}
-	return r, nil
+	return nil
 }
 
-func (r *run) stop()                          { r.halt(); <-r.done }
-func (r *run) Done() <-chan struct{}          { return r.done }
-func (r *run) NextEvents() []*pb.SessionEvent { return <-r.events }
+func (r *stdioProc) stop()                          { r.halt(); <-r.done }
+func (r *stdioProc) Close(context.Context) error    { r.stop(); return nil }
+func (r *stdioProc) Done() <-chan struct{}          { return r.done }
+func (r *stdioProc) NextEvents() []*pb.SessionEvent { return <-r.events }
 
-func (r *run) emit(e *pb.SessionEvent) {
+func (r *stdioProc) emit(e *pb.SessionEvent) {
 	if !e.GetMessage().GetPartial() {
 		r.seq++
 		e.WorkerSeq = r.seq
 	}
-	e.SessionId, e.Incarnation, e.TsUnixMs = r.SessionID, r.Incarnation, time.Now().UnixMilli()
+	e.SessionId, e.Incarnation, e.TsUnixMs = r.sessionID, r.incarnation, time.Now().UnixMilli()
 	// The slot holds every event since the last read. Producers own mu, so
 	// taking its contents guarantees space to put the extended batch back.
 	var batch []*pb.SessionEvent
@@ -420,41 +323,38 @@ func (r *run) emit(e *pb.SessionEvent) {
 	r.events <- append(batch, e)
 }
 
-func (r *run) bind(id string) error {
-	if id == "" || (r.NativeID != "" && r.NativeID != id) || (r.Profile.Provider == pb.Provider_PROVIDER_AGY && filepath.Base(id) != id) {
+func (r *stdioProc) bind(id string) error {
+	if id == "" || (r.nativeID != "" && r.nativeID != id) {
 		return fmt.Errorf("invalid native session id %q", id)
 	}
-	r.NativeID = id
+	r.nativeID = id
 	r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: id}}})
 	return nil
 }
 
-func (r *run) turn(id string, started bool) {
+func (r *stdioProc) turn(id string, started bool) {
 	if started {
 		r.active = id
-	} else {
-		r.lastCompleted = id
-		if r.active == id {
-			r.active = ""
-		}
+	} else if r.active == id {
+		r.active = ""
 	}
 	r.emit(&pb.SessionEvent{TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: started}}})
 }
 
-func (r *run) message(turn, item, text string, role pb.MessageRole, partial bool) {
+func (r *stdioProc) message(turn, item, text string, role pb.MessageRole, partial bool) {
 	r.emit(&pb.SessionEvent{TurnId: turn, ItemId: item, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: text, Role: role, Partial: partial}}})
 }
 
-func (r *run) tool(turn, item, name, summary string, status pb.ToolCallStatus) {
+func (r *stdioProc) tool(turn, item, name, summary string, status pb.ToolCallStatus) {
 	event := &pb.ToolCallEvent{ToolName: name, Summary: summary, Status: status}
 	r.emit(&pb.SessionEvent{TurnId: turn, ItemId: item, Payload: &pb.SessionEvent_ToolCall{ToolCall: event}})
 }
 
-func (r *run) fail(err error) {
+func (r *stdioProc) fail(err error) {
 	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Code: ErrorCode(err), Message: err.Error()}}})
 }
 
-func (r *run) writeFrame(ctx context.Context, frame object, prepare ...func() (object, error)) error {
+func (r *stdioProc) writeFrame(ctx context.Context, frame object, prepare ...func() (object, error)) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -480,15 +380,19 @@ func (r *run) writeFrame(ctx context.Context, frame object, prepare ...func() (o
 	return err
 }
 
-func (r *run) reply(frame object) { go func() { _ = r.writeFrame(r.life, frame) }() }
+func (r *stdioProc) reply(frame object) { r.work.Go(func() { _ = r.writeFrame(r.life, frame) }) }
 
-// written is used by session/prompt, whose write and reply have different lifetimes.
-func (r *run) call(ctx context.Context, method string, params object, written chan<- error, after ...func(object) error) (object, error) {
-	id := strconv.FormatUint(r.counter.Add(1), 10)
-	frame := object{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
-	if r.Profile.Provider == pb.Provider_PROVIDER_CLAUDE {
-		frame = claudeControl(id, method, params)
+func (r *stdioProc) call(ctx context.Context, method string, params object, after ...func(object) error) (object, error) {
+	wait, err := r.startCall(ctx, method, params, after...)
+	if err != nil {
+		return nil, err
 	}
+	return wait(ctx)
+}
+
+// Register before writing. Agy releases the caller after the write and waits on run life.
+func (r *stdioProc) startCall(ctx context.Context, method string, params object, after ...func(object) error) (func(context.Context) (object, error), error) {
+	id := strconv.FormatUint(r.counter.Add(1), 10)
 	ready, fault := make(chan struct{}), error(io.EOF)
 	var result object
 	r.calls.Store(id, func(m object, err error) {
@@ -498,25 +402,49 @@ func (r *run) call(ctx context.Context, method string, params object, written ch
 		}
 		close(ready)
 	})
-	defer r.calls.Delete(id)
-	err := r.writeFrame(ctx, frame)
-	if written != nil {
-		written <- err
-		ctx = context.WithoutCancel(ctx)
-	}
-	if err != nil {
+	if err := r.writeFrame(ctx, r.wrapCall(id, method, params)); err != nil {
+		r.calls.Delete(id)
 		return nil, err
 	}
-	select {
-	case <-ready:
-	case <-r.read:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	return result, fault
+	return func(ctx context.Context) (object, error) {
+		defer r.calls.Delete(id)
+		select {
+		case <-ready:
+		case <-r.read:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return result, fault
+	}, nil
 }
 
-func (r *run) scan(out io.Reader) {
+func (r *stdioProc) resolveCall(id any, body object, err error) {
+	if cb, ok := r.calls.LoadAndDelete(fmt.Sprint(id)); ok {
+		cb.(func(object, error))(body, err)
+	}
+}
+
+func (r *stdioProc) resolveRPC(m object, unauthCode float64) bool {
+	if m["id"] == nil || m["method"] != nil {
+		return false
+	}
+	var err error
+	if fault := m["error"]; fault != nil {
+		code := pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
+		if unauthCode != 0 && num(obj(fault)["code"]) == unauthCode {
+			code = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED
+		}
+		err = &RefusalError{code, jsonText(fault)}
+	}
+	r.resolveCall(m["id"], obj(m["result"]), err)
+	return true
+}
+
+func rpcCall(id, method string, params object) object {
+	return object{"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+}
+
+func (r *stdioProc) scan(out io.Reader, onFrame func(object)) {
 	s := bufio.NewScanner(out)
 	s.Buffer(make([]byte, 64<<10), 32<<20) // replayed image inputs can exceed the initial buffer
 	var err error
@@ -531,7 +459,9 @@ func (r *run) scan(out io.Reader) {
 		if err = d.Decode(&m); err != nil {
 			break
 		}
-		r.dispatch(m)
+		r.mu.Lock()
+		onFrame(m)
+		r.mu.Unlock()
 	}
 	if err := errors.Join(err, s.Err()); err != nil {
 		r.mu.Lock()
@@ -541,81 +471,62 @@ func (r *run) scan(out io.Reader) {
 	}
 }
 
-func (r *run) dispatch(m object) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	id, body, fault := m["id"], obj(m["result"]), m["error"]
-	if m["type"] == "control_response" {
-		res := obj(m["response"])
-		id, body = res["request_id"], obj(res["response"])
-		if res["subtype"] == "error" {
-			fault = res["error"]
-		}
-	} else if id == nil || m["method"] != nil {
-		implementation(r.Profile.Provider, codexFrame, claudeFrame, agyFrame)(r, m)
-		return
-	}
-	if cb, ok := r.calls.LoadAndDelete(fmt.Sprint(id)); ok {
-		var err error
-		if fault != nil {
-			code := pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
-			if r.Profile.Provider == pb.Provider_PROVIDER_AGY && num(obj(fault)["code"]) == -32000 {
-				code = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED
-			}
-			err = &RefusalError{code, jsonText(fault)}
-		}
-		cb.(func(object, error))(body, err)
-	}
-}
-
-func (r *run) unsupported(m object) {
+func (r *stdioProc) unsupported(m object) {
 	if m["id"] != nil {
 		r.reply(object{"jsonrpc": "2.0", "id": m["id"], "error": object{"code": -32601, "message": "unsupported method: " + str(m["method"])}})
 	}
 }
 
-func (r *run) requestKey(id any) string {
-	return fmt.Sprintf("%d:%s", r.Incarnation, jsonText(id))
+func rpcResult(id any) func(object) object {
+	return func(body object) object { return object{"jsonrpc": "2.0", "id": id, "result": body} }
 }
 
-func (r *run) ask(id any, i *pb.Interaction, cancel object, encode answerFunc) {
-	key := r.requestKey(id)
-	i.ProviderRequestId, i.SessionId, i.CreatedAtUnixMs = key, r.SessionID, time.Now().UnixMilli()
-	r.pending[key] = func(a *pb.InteractionAnswer) (object, error) {
-		response := cancel
-		if !a.GetCancel() {
-			var err error
-			if response, err = encode(a); err != nil {
-				return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, err.Error()}
-			}
+func answerFrame(cancel object, encode answerFunc, wrap func(object) object) answerFunc {
+	return func(a *pb.InteractionAnswer) (object, error) {
+		if a.GetCancel() {
+			return wrap(cancel), nil
 		}
-		delete(r.pending, key)
-		if r.Profile.Provider == pb.Provider_PROVIDER_CLAUDE {
-			return object{"type": "control_response", "response": object{"subtype": "success", "request_id": id, "response": response}}, nil
+		body, err := encode(a)
+		if err != nil {
+			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, err.Error()}
 		}
-		return object{"jsonrpc": "2.0", "id": id, "result": response}, nil
+		return wrap(body), nil
 	}
+}
+
+func (r *stdioProc) ask(id any, i *pb.Interaction, respond answerFunc) {
+	key := fmt.Sprintf("%d:%d", r.incarnation, r.counter.Add(1))
+	i.ProviderRequestId, i.SessionId, i.CreatedAtUnixMs = key, r.sessionID, time.Now().UnixMilli()
+	r.pending[key] = pendingReq{jsonText(id), respond}
 	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
 }
 
-func (r *run) resolved(raw any, d pb.InteractionDisposition) {
-	id := r.requestKey(raw)
-	if r.pending[id] == nil {
+func (r *stdioProc) resolved(raw any, d pb.InteractionDisposition) {
+	if raw == nil {
 		return
 	}
-	delete(r.pending, id)
-	e := &pb.InteractionResolvedEvent{ProviderRequestId: id, Disposition: d}
-	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: e}})
+	encoded := jsonText(raw)
+	for id, p := range r.pending {
+		if p.raw == encoded {
+			delete(r.pending, id)
+			e := &pb.InteractionResolvedEvent{ProviderRequestId: id, Disposition: d}
+			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: e}})
+		}
+	}
 }
 
-func (r *run) Answer(ctx context.Context, id string, a *pb.InteractionAnswer) error {
+func (r *stdioProc) Answer(ctx context.Context, id string, a *pb.InteractionAnswer) error {
 	// Claim the request only when its reply owns stdin. A provider may announce
 	// resolution as soon as it reads the reply, before the write itself returns.
 	return r.writeFrame(ctx, nil, func() (object, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if respond := r.pending[id]; respond != nil {
-			return respond(a)
+		if p, ok := r.pending[id]; ok {
+			frame, err := p.respond(a)
+			if err == nil {
+				delete(r.pending, id)
+			}
+			return frame, err
 		}
 		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING, "interaction is no longer pending"}
 	})
@@ -626,7 +537,7 @@ type permissionChoice struct {
 	reply           object
 }
 
-func (r *run) permission(id any, p *pb.PermissionPrompt, choices []permissionChoice, cancel object) {
+func permission(p *pb.PermissionPrompt, choices []permissionChoice, cancel object, wrap func(object) object) (*pb.Interaction, answerFunc) {
 	p.RawInputJson = truncate16K(p.RawInputJson)
 	permissionLabels := map[pb.PermissionOptionKind]string{
 		pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ONCE: "allow once", pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS: "always allow",
@@ -644,14 +555,14 @@ func (r *run) permission(id any, p *pb.PermissionPrompt, choices []permissionCho
 		p.Options = append(p.Options, &pb.PermissionOption{OptionId: c.id, Label: label, OptionKind: cmp.Or(raw, pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE)})
 	}
 	i := &pb.Interaction{IsBlocking: true, Kind: &pb.Interaction_Permission{Permission: p}}
-	r.ask(id, i, cancel, func(a *pb.InteractionAnswer) (object, error) {
+	return i, answerFrame(cancel, func(a *pb.InteractionAnswer) (object, error) {
 		for _, c := range choices {
 			if c.id == a.GetPermissionOptionId() {
 				return c.reply, nil
 			}
 		}
 		return nil, fmt.Errorf("unknown permission option %q", a.GetPermissionOptionId())
-	})
+	}, wrap)
 }
 
 func questionOption(o object) *pb.QuestionOption {
@@ -674,11 +585,10 @@ func questionItems(questions []any) *pb.QuestionPrompt {
 	return p
 }
 
-func (r *run) form(id any, schema object, message string) {
+func form(id any, schema object, message string, agyCompanion bool) (*pb.Interaction, answerFunc) {
 	prompt := &pb.QuestionPrompt{Message: message}
 	props := obj(schema["properties"])
-	agy := r.Profile.Provider == pb.Provider_PROVIDER_AGY
-	companion := func(key string) bool { return agy && obj(props[key+"_other"])["type"] == "string" }
+	companion := func(key string) bool { return agyCompanion && obj(props[key+"_other"])["type"] == "string" }
 	items := map[string]*pb.QuestionItem{}
 	for _, key := range slices.Sorted(maps.Keys(props)) {
 		if base, ok := strings.CutSuffix(key, "_other"); ok && props[base] != nil && companion(base) {
@@ -703,7 +613,7 @@ func (r *run) form(id any, schema object, message string) {
 		prompt.Items = append(prompt.Items, item)
 	}
 	i := &pb.Interaction{IsBlocking: true, Kind: &pb.Interaction_Question{Question: prompt}}
-	r.ask(id, i, object{"action": "cancel"}, func(a *pb.InteractionAnswer) (object, error) {
+	return i, answerFrame(object{"action": "cancel"}, func(a *pb.InteractionAnswer) (object, error) {
 		if schema == nil || a.GetQuestionAnswers() == nil {
 			return nil, errors.New("expected a form and its answers")
 		}
@@ -740,7 +650,7 @@ func (r *run) form(id any, schema object, message string) {
 			}
 		}
 		return object{"action": "accept", "content": content}, nil
-	})
+	}, rpcResult(id))
 }
 
 func ReadQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
@@ -748,7 +658,16 @@ func ReadQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 		return nil, err
 	}
 	b := p.Provider
-	q, err := implementation(b, withProbe(codexQuota), withProbe(claudeQuota), agyQuota)(ctx, p)
+	var q *pb.ProfileQuota
+	var err error
+	switch b {
+	case pb.Provider_PROVIDER_CODEX:
+		q, err = codexQuota(ctx, p)
+	case pb.Provider_PROVIDER_CLAUDE:
+		q, err = claudeQuota(ctx, p)
+	default:
+		q, err = agyQuota(ctx, p)
+	}
 	if q == nil {
 		q = new(pb.ProfileQuota)
 	}
@@ -761,4 +680,77 @@ func limitQuota(q *pb.ProfileQuota, remaining float64, refill int64) {
 	if q.RemainingPercent == nil || remaining < *q.RemainingPercent {
 		q.RemainingPercent, q.RefillAtUnixMs = &remaining, max(0, refill)
 	}
+}
+
+func normalizeToolName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if strings.HasPrefix(name, "mcp__") {
+		return "mcp"
+	}
+	switch name {
+	case "shell", "run", "execute", "terminal", "run_command", "exec_command":
+		return "bash"
+	case "read_file", "view_file", "imageview":
+		return "read"
+	case "write", "write_file", "apply_patch", "replace", "multiedit":
+		return "edit"
+	case "grep_search", "search":
+		return "grep"
+	case "find", "find_by_name":
+		return "glob"
+	case "fetch", "webfetch", "websearch", "search_web", "read_url_content":
+		return "web"
+	case "task", "spawn_agent":
+		return "agent"
+	case "permissions":
+		return "perms"
+	}
+	fields := strings.Fields(name)
+	if len(fields) == 0 {
+		return "tool"
+	}
+	return strings.ToValidUTF8(fields[0][:min(len(fields[0]), 32)], "")
+}
+
+func summarizeInput(input object) string {
+	s := strings.Join(strings.Fields(inputSummary(input)), " ")
+	return strings.ToValidUTF8(s[:min(len(s), 160)], "")
+}
+
+func inputSummary(input object) string {
+	if len(input) == 0 {
+		return ""
+	}
+	for _, key := range []string{"command", "cmd", "file_path", "path", "pattern", "query", "url"} {
+		if s := str(input[key]); strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	switch changes := input["changes"].(type) {
+	case []any:
+		var paths []string
+		for _, change := range changes {
+			if path := cmp.Or(str(change), inputSummary(obj(change))); path != "" {
+				paths = append(paths, path)
+			}
+		}
+		if len(paths) > 0 {
+			return strings.Join(paths, ", ")
+		}
+	case map[string]any:
+		if len(changes) > 0 {
+			return strings.Join(slices.Sorted(maps.Keys(changes)), ", ")
+		}
+	}
+	for _, key := range []string{"rawInput", "input", "arguments"} {
+		if s := inputSummary(obj(input[key])); s != "" {
+			return s
+		}
+	}
+	for _, key := range []string{"title", "description", "reason", "prompt"} {
+		if s := str(input[key]); strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
 }

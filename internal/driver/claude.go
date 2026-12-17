@@ -9,6 +9,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,14 +18,54 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 )
 
+const claudeHomeEnv = "CLAUDE_CONFIG_DIR"
+
 func claudeControl(id, subtype string, body object) object {
 	body["subtype"] = subtype
 	return object{"type": "control_request", "request_id": id, "request": body}
 }
 
-func claudeOpen(ctx context.Context, r *run, c StartConfig) error {
-	_, err := r.call(ctx, "initialize", object{}, nil, func(object) error { return r.bind(c.NativeID) })
-	return err
+type claudeRun struct {
+	*stdioProc
+	tools                                map[string][2]string
+	queued                               []string
+	lastText, model, effort, activeModel string
+	desync                               bool
+	contextUsed, contextSize             int64
+}
+
+func claudeStart(ctx context.Context, c StartConfig, argv []string) (*claudeRun, error) {
+	r := &claudeRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort, tools: make(map[string][2]string)}
+	base := strings.Fields("--print --input-format stream-json --output-format stream-json --verbose")
+	err := r.spawn(ctx, c, "claude", claudeHomeEnv, append(base, argv...), nil, []string{"CLAUDECODE"}, r.frame, claudeControl, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func claudeOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
+	identity := "--resume=" + c.NativeID
+	if c.NativeID == "" {
+		c.NativeID = uuid.NewString()
+		identity = "--session-id=" + c.NativeID
+	}
+	argv := []string{"--include-partial-messages", "--replay-user-messages", "--permission-mode", "bypassPermissions",
+		"--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio", identity}
+	for _, opt := range [][2]string{{"--model", c.Model}, {"--effort", c.Effort}} {
+		if opt[1] != "" {
+			argv = append(argv, opt[0], opt[1])
+		}
+	}
+	r, err := claudeStart(ctx, c, argv)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := r.call(ctx, "initialize", object{}, func(object) error { return r.bind(c.NativeID) }); err != nil {
+		r.stop()
+		return nil, err
+	}
+	return r, nil
 }
 
 func nullable(s string) any {
@@ -34,23 +75,30 @@ func nullable(s string) any {
 	return s
 }
 
-func claudeSend(ctx context.Context, r *run, m TurnInput, blocks []object, _ string) (string, error) {
-	model, effort := cmp.Or(m.Model, r.Model), m.Effort
-	if model == r.Model {
-		effort = cmp.Or(effort, r.Effort)
-	}
-	if model != r.Model || r.desync {
-		if _, err := r.call(ctx, "set_model", object{"model": nullable(model)}, nil); err != nil {
+func (r *claudeRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
+	r.promptMu.Lock()
+	defer r.promptMu.Unlock()
+	model, effort := resolveModelEffort(r.model, r.effort, m.Model, m.Effort)
+	if model != r.model || r.desync {
+		if _, err := r.call(ctx, "set_model", object{"model": nullable(model)}, func(object) error {
+			r.contextSize = 0
+			return nil
+		}); err != nil {
 			return "", err
 		}
 		r.desync = true
 	}
-	if r.desync || effort != r.Effort {
-		if _, err := r.call(ctx, "apply_flag_settings", object{"settings": object{"effortLevel": nullable(effort)}}, nil); err != nil {
+	if r.desync || effort != r.effort {
+		if _, err := r.call(ctx, "apply_flag_settings", object{"settings": object{"effortLevel": nullable(effort)}}); err != nil {
 			return "", err
 		}
 		r.desync = true
 	}
+	blocks := inputBlocks(m, func(a StagedAttachment) object {
+		return inlineImage(a, func(data string) object {
+			return object{"type": "image", "source": object{"type": "base64", "media_type": a.MimeType, "data": data}}
+		})
+	})
 	id := uuid.NewString()
 	r.mu.Lock()
 	r.queued = append(r.queued, id)
@@ -62,21 +110,27 @@ func claudeSend(ctx context.Context, r *run, m TurnInput, blocks []object, _ str
 		r.mu.Unlock()
 		return "", err
 	}
-	r.Model, r.Effort, r.desync = model, effort, false
+	r.model, r.effort, r.desync = model, effort, false
 	return id, nil
 }
 
-func claudeToolSummary(input object) string {
-	for _, key := range []string{"command", "file_path", "path", "pattern", "query", "url", "description", "prompt"} {
-		if s := strings.Join(strings.Fields(str(input[key])), " "); s != "" {
-			return strings.ToValidUTF8(s[:min(len(s), 160)], "")
-		}
-	}
-	return ""
+func (r *claudeRun) Cancel(ctx context.Context, _ string) error {
+	r.promptMu.Lock()
+	defer r.promptMu.Unlock()
+	return r.writeFrame(ctx, claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{}))
 }
 
-func claudeFrame(r *run, m object) {
-	kind, item, reqID := str(m["type"]), str(m["uuid"]), str(m["request_id"])
+func (r *claudeRun) frame(m object) {
+	kind, item, reqID := str(m["type"]), str(m["uuid"]), m["request_id"]
+	if kind == "control_response" {
+		res := obj(m["response"])
+		var err error
+		if res["subtype"] == "error" {
+			err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, jsonText(res["error"])}
+		}
+		r.resolveCall(res["request_id"], obj(res["response"]), err)
+		return
+	}
 	req := obj(m["request"])
 	output := slices.Contains([]string{"assistant", "user", "stream_event", "result"}, kind)
 	if output && (m["isReplay"] == true || str(m["parent_tool_use_id"]) != "" || str(m["agent_id"]) != "") {
@@ -91,8 +145,8 @@ func claudeFrame(r *run, m object) {
 	case "control_cancel_request":
 		r.resolved(reqID, pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
 	case "system":
-		if id := str(m["session_id"]); m["subtype"] == "init" && r.NativeID != "" && id != "" && id != r.NativeID {
-			r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.NativeID))
+		if id := str(m["session_id"]); m["subtype"] == "init" && r.nativeID != "" && id != "" && id != r.nativeID {
+			r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.nativeID))
 			r.halt()
 		}
 		if title, ok := m["title"].(string); ok && m["subtype"] == "session_title_changed" {
@@ -100,13 +154,17 @@ func claudeFrame(r *run, m object) {
 		}
 	case "control_request":
 		if permission {
-			claudeAsk(r, reqID, req)
+			r.askTool(reqID, req)
 		} else {
 			msg := fmt.Sprintf("unsupported control request %q", str(req["subtype"]))
 			r.reply(object{"type": "control_response", "response": object{"subtype": "error", "request_id": reqID, "error": msg}})
 		}
 	case "assistant", "user", "stream_event":
-		blocks := arr(obj(m["message"])["content"])
+		msg := obj(m["message"])
+		if kind == "assistant" {
+			r.assistantUsage(msg)
+		}
+		blocks := arr(msg["content"])
 		partial := kind == "stream_event"
 		if partial {
 			blocks = []any{obj(m["event"])["delta"]}
@@ -124,8 +182,8 @@ func claudeFrame(r *run, m object) {
 			case "thinking":
 				r.message(r.active, item, str(b["thinking"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, partial)
 			case "tool_use":
-				id, name := str(b["id"]), str(b["name"])
-				summary := claudeToolSummary(obj(b["input"]))
+				id, name := str(b["id"]), normalizeToolName(str(b["name"]))
+				summary := summarizeInput(b)
 				r.tools[id] = [2]string{name, summary}
 				r.tool(r.active, id, name, summary, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			case "tool_result":
@@ -135,13 +193,14 @@ func claudeFrame(r *run, m object) {
 					status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 				}
 				t := r.tools[id]
-				r.tool(r.active, id, t[0], t[1], status)
+				r.tool(r.active, id, cmp.Or(t[0], "tool"), t[1], status)
 			}
 		}
 		if !partial && len(texts) > 0 {
 			r.lastText = strings.Join(texts, "\n")
 		}
 	case "result":
+		r.resultUsage(obj(m["modelUsage"]))
 		result, subtype, problems := str(m["result"]), str(m["subtype"]), arr(m["errors"])
 		if m["is_error"] == true || (subtype != "" && subtype != "success") || len(problems) > 0 {
 			r.fail(errors.New(strings.TrimSpace(subtype + " " + result + " " + fmt.Sprintln(problems...))))
@@ -159,9 +218,49 @@ func claudeFrame(r *run, m object) {
 	}
 }
 
-func claudeAsk(r *run, id string, req object) {
+func (r *claudeRun) assistantUsage(msg object) {
+	model, usage := str(msg["model"]), obj(msg["usage"])
+	used := int64(num(usage["input_tokens"]) + num(usage["cache_read_input_tokens"]) + num(usage["cache_creation_input_tokens"]))
+	if model == "<synthetic>" || used <= 0 {
+		return
+	}
+	if model != "" && model != r.activeModel {
+		r.activeModel, r.contextSize = model, 0
+	}
+	r.contextUsed = used
+	if r.contextSize > 0 {
+		r.emitUsage()
+	}
+}
+
+func (r *claudeRun) resultUsage(models object) {
+	window, ok := models[r.activeModel]
+	if !ok && len(models) == 1 {
+		for _, value := range models {
+			window = value
+		}
+	}
+	if size := int64(num(obj(window)["contextWindow"])); size > 0 {
+		r.contextSize = size
+	}
+	if r.contextUsed > 0 && r.contextSize > 0 {
+		r.emitUsage()
+	}
+	r.contextUsed = 0
+}
+
+func (r *claudeRun) emitUsage() {
+	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{
+		UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: r.contextUsed, ContextSize: r.contextSize},
+	}})
+}
+
+func (r *claudeRun) askTool(id any, req object) {
 	input, tool := object{}, str(req["tool_name"])
 	maps.Copy(input, obj(req["input"]))
+	wrap := func(body object) object {
+		return object{"type": "control_response", "response": object{"subtype": "success", "request_id": id, "response": body}}
+	}
 	i := &pb.Interaction{IsBlocking: true}
 	deny := object{"behavior": "deny", "message": "user declined"}
 	allow := object{"behavior": "allow", "updatedInput": input}
@@ -171,7 +270,8 @@ func claudeAsk(r *run, id string, req object) {
 	case "ExitPlanMode":
 		i.Kind = &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{PlanMarkdown: str(input["plan"])}}
 	default:
-		p := &pb.PermissionPrompt{ToolName: tool, Summary: str(req["description"]), RawInputJson: jsonText(input)}
+		p := &pb.PermissionPrompt{ToolName: normalizeToolName(tool), Summary: summarizeInput(req),
+			RawInputJson: jsonText(input), ToolCallId: str(req["tool_use_id"])}
 		choices := []permissionChoice{{"allow_once", "allow once", "allow_once", allow}}
 		if suggestions := arr(req["permission_suggestions"]); len(suggestions) > 0 {
 			always := maps.Clone(allow)
@@ -179,10 +279,11 @@ func claudeAsk(r *run, id string, req object) {
 			choices = append(choices, permissionChoice{"allow_always", "allow always", "allow_always", always})
 		}
 		choices = append(choices, permissionChoice{"reject_once", "reject once", "reject_once", deny})
-		r.permission(id, p, choices, deny)
+		i, respond := permission(p, choices, deny, wrap)
+		r.ask(id, i, respond)
 		return
 	}
-	r.ask(id, i, deny, func(a *pb.InteractionAnswer) (object, error) {
+	r.ask(id, i, answerFrame(deny, func(a *pb.InteractionAnswer) (object, error) {
 		plan, hasPlan := a.GetKind().(*pb.InteractionAnswer_ApprovePlan)
 		switch {
 		case i.GetQuestion() != nil && a.GetQuestionAnswers() != nil:
@@ -203,26 +304,34 @@ func claudeAsk(r *run, id string, req object) {
 			return allow, nil
 		}
 		return nil, errors.New("invalid claude interaction answer")
-	})
+	}, wrap))
 }
 
-func claudeInit(ctx context.Context, r *run) (object, error) {
-	init, err := r.call(ctx, "initialize", object{}, nil)
+func claudeProbe(ctx context.Context, p Profile) (*claudeRun, object, error) {
+	r, err := claudeStart(ctx, p.probeConfig(), []string{"--no-session-persistence"})
+	if err != nil {
+		return nil, nil, err
+	}
+	init, err := r.call(ctx, "initialize", object{})
+	if err == nil {
+		acct := obj(init["account"])
+		if acct["tokenSource"] == "none" || (str(acct["tokenSource"]) == "" && str(acct["email"]) == "") {
+			err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "claude requires sign-in"}
+		}
+	}
+	if err != nil {
+		r.stop()
+		return nil, nil, err
+	}
+	return r, init, nil
+}
+
+func claudeModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
+	r, init, err := claudeProbe(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	acct := obj(init["account"])
-	if acct["tokenSource"] == "none" || (str(acct["tokenSource"]) == "" && str(acct["email"]) == "") {
-		return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "claude requires sign-in"}
-	}
-	return init, nil
-}
-
-func claudeModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
-	init, err := claudeInit(ctx, r)
-	if err != nil {
-		return nil, err
-	}
+	defer r.stop()
 	rows := arr(init["models"])
 	recommended := ""
 	seen := map[string]bool{"": true, "default": true}
@@ -259,11 +368,13 @@ var (
 	strictRFC3339 = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
 )
 
-func claudeQuota(ctx context.Context, r *run) (*pb.ProfileQuota, error) {
-	if _, err := claudeInit(ctx, r); err != nil {
+func claudeQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
+	r, _, err := claudeProbe(ctx, p)
+	if err != nil {
 		return nil, err
 	}
-	reply, err := r.call(ctx, "get_usage", object{"skip_behaviors": true}, nil)
+	defer r.stop()
+	reply, err := r.call(ctx, "get_usage", object{"skip_behaviors": true})
 	if err != nil {
 		return nil, err
 	}

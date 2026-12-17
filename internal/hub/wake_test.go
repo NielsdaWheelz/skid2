@@ -127,7 +127,7 @@ func TestWakePreflightAndSettings(t *testing.T) {
 	id, _ := p.start(ctx, "settings")
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: "/tree"}}})
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "thread"}}})
-	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "set", Model: "good", Effort: "high"})
+	cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "set", Model: "good", Effort: new("high")})
 	p.ack(cmd, done)
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 3, TurnId: "t", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 4, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: 24, ContextSize: 100}}})
@@ -148,7 +148,7 @@ func TestWakePreflightAndSettings(t *testing.T) {
 		}
 	}
 	reject(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-	q.Text, q.Model, q.Effort = "retry", "bad", "low"
+	q.Text, q.Model, q.Effort = "retry", "bad", new("low")
 	drop()
 	reject(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE)
 	for _, profile := range []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CLAUDE}, {Key: "test", Provider: before.Provider, UnavailableReason: "missing"}} {
@@ -180,6 +180,18 @@ func TestWakePreflightAndSettings(t *testing.T) {
 	p.ack(cmd, done)
 	exit = exitEvent(id, true, "done")
 	exit.Incarnation, exit.WorkerSeq = s.Incarnation, 6
+	p.event(exit)
+	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Text: "clear", Model: "good", Effort: new("")})
+	if run := cmd.GetStartRun(); run == nil || run.Model != "good" || run.Effort != "" || p.session(id).Effort != "high" {
+		t.Fatal(cmd)
+	}
+	p.ack(cmd, done)
+	if s := p.session(id); s.Model != "good" || s.Effort != "" {
+		t.Fatal("explicit wake clear was lost", s)
+	}
+	p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "restore", Effort: new("high")}))
+	exit = exitEvent(id, true, "done")
+	exit.Incarnation, exit.WorkerSeq = p.session(id).Incarnation, 7
 	p.event(exit)
 	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Text: "switch", Model: "next"})
 	if run := cmd.GetStartRun(); run == nil || run.Model != "next" || run.Effort != "" || p.session(id).Model != "good" {

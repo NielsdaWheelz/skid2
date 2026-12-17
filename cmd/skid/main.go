@@ -294,7 +294,11 @@ func run(ctx context.Context, args []string) error {
 			Model: s["model"], Effort: s["effort"], ManualTitle: s["title"], ParentId: s["parent"], InitialPrompt: tail, Attachments: files}
 		r, err = c.StartSession(ctx, connect.NewRequest(q))
 	case "send":
-		r, err = c.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Model: s["model"], Effort: s["effort"], Text: tail, Attachments: files}))
+		q := &pb.SendMessageRequest{SessionId: id, Model: s["model"], Text: tail, Attachments: files}
+		if effort, ok := s["effort"]; ok {
+			q.Effort = &effort
+		}
+		r, err = c.SendMessage(ctx, connect.NewRequest(q))
 	case "events":
 		var before int64
 		if raw, ok := s["before"]; ok {

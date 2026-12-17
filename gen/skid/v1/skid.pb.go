@@ -1242,6 +1242,7 @@ type PermissionPrompt struct {
 	Summary       string                 `protobuf:"bytes,2,opt,name=summary,proto3" json:"summary,omitempty"`
 	RawInputJson  string                 `protobuf:"bytes,3,opt,name=raw_input_json,json=rawInputJson,proto3" json:"raw_input_json,omitempty"` // display copy truncated to 16 KiB at driver edge
 	Options       []*PermissionOption    `protobuf:"bytes,4,rep,name=options,proto3" json:"options,omitempty"`
+	ToolCallId    string                 `protobuf:"bytes,5,opt,name=tool_call_id,json=toolCallId,proto3" json:"tool_call_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1302,6 +1303,13 @@ func (x *PermissionPrompt) GetOptions() []*PermissionOption {
 		return x.Options
 	}
 	return nil
+}
+
+func (x *PermissionPrompt) GetToolCallId() string {
+	if x != nil {
+		return x.ToolCallId
+	}
+	return ""
 }
 
 type QuestionItem struct {
@@ -3253,7 +3261,7 @@ type SendMessageRequest struct {
 	Text          string                 `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`
 	Attachments   []*AttachmentUpload    `protobuf:"bytes,3,rep,name=attachments,proto3" json:"attachments,omitempty"`
 	Model         string                 `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
-	Effort        string                 `protobuf:"bytes,5,opt,name=effort,proto3" json:"effort,omitempty"`
+	Effort        *string                `protobuf:"bytes,5,opt,name=effort,proto3,oneof" json:"effort,omitempty"` // absent inherits, empty clears
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3317,8 +3325,8 @@ func (x *SendMessageRequest) GetModel() string {
 }
 
 func (x *SendMessageRequest) GetEffort() string {
-	if x != nil {
-		return x.Effort
+	if x != nil && x.Effort != nil {
+		return *x.Effort
 	}
 	return ""
 }
@@ -4879,7 +4887,7 @@ type SendInputCommand struct {
 	Text          string                 `protobuf:"bytes,2,opt,name=text,proto3" json:"text,omitempty"`
 	Attachments   []*AttachmentUpload    `protobuf:"bytes,3,rep,name=attachments,proto3" json:"attachments,omitempty"`
 	Model         string                 `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
-	Effort        string                 `protobuf:"bytes,5,opt,name=effort,proto3" json:"effort,omitempty"`
+	Effort        *string                `protobuf:"bytes,5,opt,name=effort,proto3,oneof" json:"effort,omitempty"` // absent inherits, empty clears
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4943,8 +4951,8 @@ func (x *SendInputCommand) GetModel() string {
 }
 
 func (x *SendInputCommand) GetEffort() string {
-	if x != nil {
-		return x.Effort
+	if x != nil && x.Effort != nil {
+		return *x.Effort
 	}
 	return ""
 }
@@ -5574,12 +5582,14 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\toption_id\x18\x01 \x01(\tR\boptionId\x12\x14\n" +
 	"\x05label\x18\x02 \x01(\tR\x05label\x12>\n" +
 	"\voption_kind\x18\x03 \x01(\x0e2\x1d.skid.v1.PermissionOptionKindR\n" +
-	"optionKind\"\xa4\x01\n" +
+	"optionKind\"\xc6\x01\n" +
 	"\x10PermissionPrompt\x12\x1b\n" +
 	"\ttool_name\x18\x01 \x01(\tR\btoolName\x12\x18\n" +
 	"\asummary\x18\x02 \x01(\tR\asummary\x12$\n" +
 	"\x0eraw_input_json\x18\x03 \x01(\tR\frawInputJson\x123\n" +
-	"\aoptions\x18\x04 \x03(\v2\x19.skid.v1.PermissionOptionR\aoptions\"\xdd\x01\n" +
+	"\aoptions\x18\x04 \x03(\v2\x19.skid.v1.PermissionOptionR\aoptions\x12 \n" +
+	"\ftool_call_id\x18\x05 \x01(\tR\n" +
+	"toolCallId\"\xdd\x01\n" +
 	"\fQuestionItem\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06header\x18\x02 \x01(\tR\x06header\x12\x16\n" +
@@ -5724,14 +5734,15 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\fmanual_title\x18\f \x01(\tR\vmanualTitleJ\x04\b\x06\x10\aJ\x04\b\r\x10\x0eR\badd_dirsR\x10resume_native_id\"[\n" +
 	"\x14StartSessionResponse\x12*\n" +
 	"\asession\x18\x01 \x01(\v2\x10.skid.v1.SessionR\asession\x12\x17\n" +
-	"\aturn_id\x18\x02 \x01(\tR\x06turnId\"\xb2\x01\n" +
+	"\aturn_id\x18\x02 \x01(\tR\x06turnId\"\xc2\x01\n" +
 	"\x12SendMessageRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12;\n" +
 	"\vattachments\x18\x03 \x03(\v2\x19.skid.v1.AttachmentUploadR\vattachments\x12\x14\n" +
-	"\x05model\x18\x04 \x01(\tR\x05model\x12\x16\n" +
-	"\x06effort\x18\x05 \x01(\tR\x06effort\".\n" +
+	"\x05model\x18\x04 \x01(\tR\x05model\x12\x1b\n" +
+	"\x06effort\x18\x05 \x01(\tH\x00R\x06effort\x88\x01\x01B\t\n" +
+	"\a_effort\".\n" +
 	"\x13SendMessageResponse\x12\x17\n" +
 	"\aturn_id\x18\x01 \x01(\tR\x06turnId\"\x9d\x01\n" +
 	"\x18AnswerInteractionRequest\x12\x1d\n" +
@@ -5846,14 +5857,15 @@ const file_skid_v1_skid_proto_rawDesc = "" +
 	"\vattachments\x18\n" +
 	" \x03(\v2\x19.skid.v1.AttachmentUploadR\vattachments\x12 \n" +
 	"\vincarnation\x18\v \x01(\x03R\vincarnation\x12&\n" +
-	"\x0fbase_worker_seq\x18\f \x01(\x03R\rbaseWorkerSeqJ\x04\b\x05\x10\x06R\badd_dirs\"\xb0\x01\n" +
+	"\x0fbase_worker_seq\x18\f \x01(\x03R\rbaseWorkerSeqJ\x04\b\x05\x10\x06R\badd_dirs\"\xc0\x01\n" +
 	"\x10SendInputCommand\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12;\n" +
 	"\vattachments\x18\x03 \x03(\v2\x19.skid.v1.AttachmentUploadR\vattachments\x12\x14\n" +
-	"\x05model\x18\x04 \x01(\tR\x05model\x12\x16\n" +
-	"\x06effort\x18\x05 \x01(\tR\x06effort\"K\n" +
+	"\x05model\x18\x04 \x01(\tR\x05model\x12\x1b\n" +
+	"\x06effort\x18\x05 \x01(\tH\x00R\x06effort\x88\x01\x01B\t\n" +
+	"\a_effort\"K\n" +
 	"\x11CancelTurnCommand\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x17\n" +
@@ -6216,6 +6228,7 @@ func file_skid_v1_skid_proto_init() {
 		(*SubscribeEventsResponse_ResyncRequired)(nil),
 		(*SubscribeEventsResponse_Snapshot)(nil),
 	}
+	file_skid_v1_skid_proto_msgTypes[37].OneofWrappers = []any{}
 	file_skid_v1_skid_proto_msgTypes[62].OneofWrappers = []any{
 		(*WorkerCommand_StartRun)(nil),
 		(*WorkerCommand_SendInput)(nil),
@@ -6225,6 +6238,7 @@ func file_skid_v1_skid_proto_init() {
 		(*WorkerCommand_ReadDiff)(nil),
 		(*WorkerCommand_ReadQuota)(nil),
 	}
+	file_skid_v1_skid_proto_msgTypes[64].OneofWrappers = []any{}
 	file_skid_v1_skid_proto_msgTypes[72].OneofWrappers = []any{
 		(*ReportCommandResultRequest_TurnId)(nil),
 		(*ReportCommandResultRequest_Diff)(nil),

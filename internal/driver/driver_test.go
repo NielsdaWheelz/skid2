@@ -2,7 +2,6 @@ package driver
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -77,7 +76,7 @@ func question(m map[string][]string) *pb.InteractionAnswer {
 	}
 	return &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: &pb.QuestionAnswerMap{Answers: answers}}}
 }
-func permission(id string) *pb.InteractionAnswer {
+func choosePermission(id string) *pb.InteractionAnswer {
 	return &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_PermissionOptionId{PermissionOptionId: id}}
 }
 
@@ -136,7 +135,7 @@ ask("q","AskUserQuestion",original)
 assert answer("q") == {"behavior":"allow","updatedInput":dict(original,answers={"choose":"one, other"})}
 suggestions = [{"type":"addRules","destination":"session"}]
 for choice in ["allow_once","allow_always","reject_once"]:
-    ask(choice,"Bash",{"command":"λ"*17000},permission_suggestions=suggestions)
+    ask(choice,"Bash",{"command":"λ"*17000},tool_use_id="u",permission_suggestions=suggestions)
     reply = answer(choice)
     assert reply["behavior"] == ("allow" if choice.startswith("allow") else "deny")
     assert reply.get("updatedPermissions") == (suggestions if choice == "allow_always" else None)
@@ -146,6 +145,10 @@ ask("plan","ExitPlanMode",{"plan":"draft"})
 assert answer("plan")["behavior"] == "deny"
 ask("withdrawn","Bash",{"command":"true"})
 send({"type":"control_cancel_request","request_id":"withdrawn"})
+send({"type":"control_request","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"/tmp/example"}}})
+send({"type":"control_cancel_request"})
+send({"type":"system","subtype":"session_title_changed","title":"still pending"})
+assert answer(None)["behavior"] == "allow"
 interrupt = recv()
 assert interrupt["type"] == "control_request" and interrupt["request"]["subtype"] == "interrupt"
 send({"type":"result","subtype":"success","result":"hello\nagain","usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":1,"cache_creation_input_tokens":2}})
@@ -187,55 +190,68 @@ sys.stdin.read()
 	for _, status := range []pb.ToolCallStatus{pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS, pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED} {
 		e := next()
 		call := e.GetToolCall()
-		if call.GetToolName() != "Bash" || call.GetSummary() != "echo "+strings.Repeat("λ", 77) || call.GetStatus() != status || e.ItemId != "u" {
+		if call.GetToolName() != "bash" || call.GetSummary() != "echo "+strings.Repeat("λ", 77) || call.GetStatus() != status || e.ItemId != "u" {
 			t.Fatal(e)
 		}
 	}
-	opened := func(id string) *pb.Interaction {
+	opened := func() *pb.Interaction {
 		t.Helper()
 		e := next()
 		i := e.GetInteractionOpened()
-		if i.GetProviderRequestId() != `0:"`+id+`"` || !i.GetIsBlocking() {
+		inc, counter, ok := strings.Cut(i.GetProviderRequestId(), ":")
+		if _, err := strconv.ParseUint(counter, 10, 64); err != nil || !ok || inc != "0" || !i.GetIsBlocking() {
 			t.Fatal(e)
 		}
 		return i
 	}
-	answer := func(id string, a *pb.InteractionAnswer) {
+	answer := func(i *pb.Interaction, a *pb.InteractionAnswer) {
 		t.Helper()
-		if err := h.Answer(ctx, `0:"`+id+`"`, a); err != nil {
-			t.Fatal(id, err)
+		if err := h.Answer(ctx, i.ProviderRequestId, a); err != nil {
+			t.Fatal(i, err)
 		}
 	}
-	q := opened("q").GetQuestion().GetItems()
+	i := opened()
+	q := i.GetQuestion().GetItems()
 	if len(q) != 1 || q[0].GetId() != "choose" || !q[0].GetAllowOther() || !q[0].GetMultiSelect() || q[0].GetOptions()[0].Description != "first" {
 		t.Fatal(q)
 	}
-	answer("q", question(map[string][]string{"choose": {"one", "other"}}))
+	answer(i, question(map[string][]string{"choose": {"one", "other"}}))
 	for _, choice := range []string{"allow_once", "allow_always", "reject_once"} {
-		p := opened(choice).GetPermission()
+		i := opened()
+		p := i.GetPermission()
+		if p.GetToolName() != "bash" || p.GetToolCallId() != "u" || p.GetSummary() != strings.Repeat("λ", 80) {
+			t.Fatal(p)
+		}
 		if len(p.GetRawInputJson()) > 16<<10 || len(p.GetRawInputJson()) < 16000 || strings.ToValidUTF8(p.GetRawInputJson(), "") != p.GetRawInputJson() {
 			t.Fatal("truncation")
 		}
 		if len(p.Options) != 3 || p.Options[1].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS {
 			t.Fatal(p.Options)
 		}
-		answer(choice, permission(choice))
+		answer(i, choosePermission(choice))
 	}
-	if opts := opened("no-input").GetPermission().GetOptions(); len(opts) != 2 || opts[0].OptionId != "allow_once" || opts[1].OptionId != "reject_once" {
+	i = opened()
+	if opts := i.GetPermission().GetOptions(); len(opts) != 2 || opts[0].OptionId != "allow_once" || opts[1].OptionId != "reject_once" {
 		t.Fatal(opts)
 	}
-	answer("no-input", permission("allow_once"))
-	if got := opened("plan").GetPlanExit().GetPlanMarkdown(); got != "draft" {
+	answer(i, choosePermission("allow_once"))
+	i = opened()
+	if got := i.GetPlanExit().GetPlanMarkdown(); got != "draft" {
 		t.Fatal(got)
 	}
-	answer("plan", &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: false}})
-	opened("withdrawn")
-	if d := next().GetInteractionResolved().GetDisposition(); d != pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED {
-		t.Fatal(d)
+	answer(i, &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: false}})
+	withdrawn := opened().ProviderRequestId
+	if e := next().GetInteractionResolved(); e.GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED || e.GetProviderRequestId() != withdrawn {
+		t.Fatal(e)
 	}
-	if err := h.Answer(ctx, `0:"withdrawn"`, permission("allow_once")); err == nil {
+	if err := h.Answer(ctx, withdrawn, choosePermission("allow_once")); err == nil {
 		t.Fatal("answered cancelled request")
 	}
+	i = opened()
+	if e := next(); e.GetTitleUpdated().GetTitle() != "still pending" {
+		t.Fatal(e)
+	}
+	answer(i, choosePermission("allow_once"))
 	if err := h.Cancel(ctx, id); err != nil {
 		t.Fatal(err)
 	}
@@ -265,6 +281,9 @@ for ops in [
     [],
     [{"subtype":"set_model","model":"haiku"},{"subtype":"apply_flag_settings","settings":{"effortLevel":None}}],
     [{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}],
+    [],
+    [{"subtype":"apply_flag_settings","settings":{"effortLevel":None}}],
+    [],
     [{"subtype":"set_model","model":"next"},{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}],
 ]:
     for expected in ops:
@@ -282,16 +301,17 @@ sys.stdin.read()
 	defer func() { _ = h.Close(ctx) }()
 	next := eventReader(t, h)
 	next()
-	if _, err := h.SendTurn(ctx, TurnInput{Text: "rejected", Model: "sonnet", Effort: "low"}); err == nil {
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "rejected", Model: "sonnet", Effort: new("low")}); err == nil {
 		t.Fatal("sent despite rejected model")
 	}
-	if _, err := h.SendTurn(ctx, TurnInput{Text: "half-rejected", Model: "sonnet", Effort: "low"}); err == nil {
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "half-rejected", Model: "sonnet", Effort: new("low")}); err == nil {
 		t.Fatal("sent despite rejected effort")
 	}
 	for _, m := range []TurnInput{
 		{Text: "resync-omitted"}, {Text: "steady"},
-		{Text: "switch", Model: "sonnet", Effort: "low"}, {Text: "same", Model: "sonnet"},
-		{Text: "clear", Model: "haiku"}, {Text: "set", Effort: "low"}, {Text: "keep", Model: "next", Effort: "low"},
+		{Text: "switch", Model: "sonnet", Effort: new("low")}, {Text: "same", Model: "sonnet"},
+		{Text: "clear", Model: "haiku"}, {Text: "set", Effort: new("low")}, {Text: "inherit"},
+		{Text: "explicit clear", Effort: new("")}, {Text: "stay clear"}, {Text: "keep", Model: "next", Effort: new("low")},
 	} {
 		id, err := h.SendTurn(ctx, m)
 		if err != nil {
@@ -304,6 +324,87 @@ sys.stdin.read()
 			t.Fatal(e)
 		}
 		if e := next(); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
+			t.Fatal(e)
+		}
+	}
+}
+
+func TestClaudeContextUsage(t *testing.T) {
+	p := fake(t, pb.Provider_PROVIDER_CLAUDE, `
+def control(expected):
+    req = recv()
+    assert req["request"] == expected, req
+    send({"type":"control_response","response":{"request_id":req["request_id"],"subtype":"success"}})
+def use(model, direct, read=0, create=0):
+    send({"type":"assistant","message":{"model":model,"content":[],
+          "usage":{"input_tokens":direct,"cache_read_input_tokens":read,"cache_creation_input_tokens":create}}})
+def finish(**models):
+    send({"type":"result","subtype":"success","modelUsage":{m:{"contextWindow":v} for m,v in models.items()},
+          "usage":{"input_tokens":99999}})
+def user():
+    assert recv()["type"] == "user"
+control({"subtype":"initialize"})
+user()
+use("root",2,5,10)
+use("root",3,10,11)
+finish(helper=100000,root=1000000)
+user()
+use("root",10,10,10)
+use("",15,10,10)
+use("<synthetic>",900)
+use("zero",0)
+use("root",20,10,10)
+finish(helper=100000,root=1000000)
+control({"subtype":"set_model","model":"new-alias"})
+control({"subtype":"apply_flag_settings","settings":{"effortLevel":None}})
+user()
+use("root",12)
+use("new-root",19,11,20)
+finish(root=1000000,helper=100000,**{"new-root":200000})
+user()
+use("new-root",51)
+finish(single=210000)
+user()
+finish(single=220000)
+user()
+use("auto-routed",60)
+finish(**{"new-root":220000,"auto-routed":300000})
+sys.stdin.read()
+`)
+	ctx := testCtx(t)
+	h, err := Open(ctx, StartConfig{Profile: p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = h.Close(ctx) }()
+	next := eventReader(t, h)
+	next()
+	for _, turn := range []struct {
+		model string
+		usage [][2]int64
+	}{
+		{usage: [][2]int64{{24, 1000000}}},
+		{usage: [][2]int64{{30, 1000000}, {35, 1000000}, {40, 1000000}, {40, 1000000}}},
+		{model: "new-alias", usage: [][2]int64{{50, 200000}}},
+		{usage: [][2]int64{{51, 200000}, {51, 210000}}},
+		{},
+		{usage: [][2]int64{{60, 300000}}},
+	} {
+		id, err := h.SendTurn(ctx, TurnInput{Text: "go", Model: turn.model})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := next(); !e.GetTurnLifecycle().GetStarted() || e.TurnId != id {
+			t.Fatal(e)
+		}
+		for _, want := range turn.usage {
+			e := next()
+			u := e.GetUsageUpdated()
+			if e.TurnId != id || u.GetContextUsed() != want[0] || u.GetContextSize() != want[1] {
+				t.Fatalf("usage = %v, want %v", e, want)
+			}
+		}
+		if e := next(); e.TurnId != id || e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
 			t.Fatal(e)
 		}
 	}
@@ -429,13 +530,13 @@ reply(req,{})
 req = expect("authenticate")
 assert req["params"] == {"methodId":"oauth-personal"}
 reply(req,{})
-def update(kind, **fields):
-    send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":kind,**fields}}})
+def update(update_type, **fields):
+    send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":update_type,**fields}}})
 `
 
 func TestAgyQueueAndNativeErrors(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
-import sqlite3, signal
+import signal
 req = expect("session/new")
 assert req["params"] == {"cwd":os.getcwd(), "mcpServers":[]}
 update("session_info_update",title="early")
@@ -451,6 +552,7 @@ schema = {"type":"object","properties":{
 send({"jsonrpc":"2.0","id":7,"method":"elicitation/create","params":{"sessionId":"stock","requestedSchema":schema}})
 ans = recv()
 assert ans["id"] == 7 and ans["result"] == {"action":"accept","content":{"q1_other":"ochre","sizes":[]}}
+update("tool_call",toolCallId="cmd",kind="execute",rawInput={"input":{"command":"  echo   hi  "}})
 kinds = ["allow_once","allow_always","reject_once","reject_always","unknown"]
 for i, kind in enumerate(kinds):
     options = [{"kind":k,"optionId":"opt-"+k} for k in kinds]
@@ -458,15 +560,10 @@ for i, kind in enumerate(kinds):
     if i % 2:
         options[0]["name"] = options[4]["name"] = " \t\n "
     send({"jsonrpc":"2.0","id":"p"+str(i),"method":"session/request_permission",
-          "params":{"sessionId":"stock","toolCall":{"name":"run","rawInput":{"cmd":"x"}},"options":options}})
+          "params":{"sessionId":"stock","toolCall":{"name":"run","toolCallId":"cmd","rawInput":{"input":{"command":"  echo   hi  "}}},"options":options}})
     assert recv()["result"] == {"outcome":{"outcome":"selected","optionId":"opt-"+kind}}
-cancel = expect("session/cancel")
-assert "id" not in cancel and cancel["params"] == {"sessionId":"stock"}
 update("tool_call_update",toolCallId="cmd",status="cancelled")
 update("agent_message_chunk",content={"type":"text","text":"ok"})
-db_path = os.path.join(os.environ["HOME"],".gemini/antigravity-cli/conversations/stock.db")
-with sqlite3.connect(db_path) as db:
-    db.executemany("insert into steps values (?,?)", [(6,17),(7,15)])
 reply(prompt,{"stopReason":"end_turn"})
 # Once the queued write starts, fill stdout before reading the rest of stdin.
 # A synchronous reader reply or a write under the dispatch lock wedges both pipes.
@@ -483,25 +580,16 @@ assert image["type"] == "image" and len(base64.b64decode(image["data"])) == 4*10
 extension = recv()
 assert extension["id"] == "extension" and extension["error"]["code"] == -32601
 signal.alarm(0)
-with sqlite3.connect(db_path) as db:
-    db.executemany("insert into steps values (?,?)", [(8,17),(9,132)])
-reply(prompt,{"stopReason":"end_turn"})
+send({"jsonrpc":"2.0","id":"barrier","method":"session/request_permission",
+      "params":{"sessionId":"stock","toolCall":{"kind":"read","toolCallId":"read","rawInput":{"file_path":"sample"}},
+                "options":[{"optionId":"ok","kind":"allow_once"}]}})
+assert recv()["id"] == "barrier"
+send({"id":prompt["id"],"error":{"message":"native prompt failure"}})
+fresh = expect("session/prompt")
+assert fresh["params"]["prompt"][0]["text"] == "fresh"
+reply(fresh, {"stopReason":"end_turn"})
 reply(expect("session/close"),{})
 `)
-	dir := filepath.Join(p.Home, ".gemini", "antigravity-cli", "conversations")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", filepath.Join(dir, "stock.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY,step_type INTEGER); INSERT INTO steps VALUES (5,17)"); err != nil {
-		t.Fatal(err)
-	}
-	if err = db.Close(); err != nil {
-		t.Fatal(err)
-	}
 	ctx := testCtx(t)
 	h, err := Open(ctx, StartConfig{SessionID: "test", Profile: p, CWD: p.Home})
 	if err != nil {
@@ -537,10 +625,17 @@ reply(expect("session/close"),{})
 	if err := h.Answer(ctx, req.ProviderRequestId, question(map[string][]string{"q1": {"ochre"}, "sizes": {}})); err != nil {
 		t.Fatal(err)
 	}
+	if e := next(); e.ItemId != "cmd" || e.GetToolCall().GetToolName() != "bash" || e.GetToolCall().GetSummary() != "echo hi" {
+		t.Fatal(e)
+	}
 	labels := []string{"allow once", "always allow", "deny once", "never allow", "choose"}
 	for i, k := range []string{"allow_once", "allow_always", "reject_once", "reject_always", "unknown"} {
 		req = next().GetInteractionOpened()
-		opts := req.GetPermission().GetOptions()
+		p := req.GetPermission()
+		if p.GetToolName() != "bash" || p.GetSummary() != "echo hi" || p.GetToolCallId() != "cmd" {
+			t.Fatal(p)
+		}
+		opts := p.Options
 		kind := pb.PermissionOptionKind(i + 1)
 		if k == "unknown" {
 			kind = pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE
@@ -553,14 +648,12 @@ reply(expect("session/close"),{})
 				t.Fatalf("option %d: got %q, want %q", j, opts[j].Label, label)
 			}
 		}
-		if err := h.Answer(ctx, req.ProviderRequestId, permission("opt-"+k)); err != nil {
+		if err := h.Answer(ctx, req.ProviderRequestId, choosePermission("opt-"+k)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := h.Cancel(ctx, first); err != nil {
-		t.Fatal(err)
-	}
-	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED || e.ItemId != "cmd" {
+	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED || e.ItemId != "cmd" ||
+		e.GetToolCall().GetToolName() != "bash" || e.GetToolCall().GetSummary() != "echo hi" {
 		t.Fatal(e)
 	}
 	partial := next()
@@ -571,62 +664,34 @@ reply(expect("session/close"),{})
 		t.Fatal(message)
 	}
 	if end := next(); end.GetTurnLifecycle() == nil || end.GetTurnLifecycle().Started || end.TurnId != first {
-		t.Fatalf("prior native error misattributed: %v", end)
+		t.Fatal(end)
 	}
 	if start := next(); !start.GetTurnLifecycle().GetStarted() || start.TurnId != second {
 		t.Fatal(start)
 	}
-	if failure := next(); failure.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || failure.TurnId != second {
+	barrier := next().GetInteractionOpened()
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "must drop after RPC error"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Answer(ctx, barrier.GetProviderRequestId(), choosePermission("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if failure := next(); failure.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR ||
+		!strings.Contains(failure.GetError().GetMessage(), "native prompt failure") || failure.TurnId != second {
 		t.Fatal(failure)
 	}
 	if end := next(); end.GetTurnLifecycle() == nil || end.GetTurnLifecycle().Started || end.TurnId != second {
 		t.Fatal(end)
 	}
-}
-
-func TestAgyFirstTurnNativeError(t *testing.T) {
-	for _, initial := range []string{"missing-db", "missing-steps"} {
-		t.Run(initial, func(t *testing.T) {
-			p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
-import sqlite3
-reply(expect("session/new"),{"sessionId":"stock"})
-req = expect("session/prompt")
-with sqlite3.connect(os.path.join(os.environ["HOME"],".gemini/antigravity-cli/conversations/stock.db")) as db:
-    db.execute("create table steps (idx integer, step_type integer)")
-    db.execute("insert into steps values (0,17)")
-reply(req,{"stopReason":"end_turn"})
-reply(expect("session/close"),{})
-`)
-			dir := filepath.Join(p.Home, ".gemini", "antigravity-cli", "conversations")
-			if err := os.MkdirAll(dir, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if initial == "missing-steps" {
-				if err := os.WriteFile(filepath.Join(dir, "stock.db"), nil, 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			ctx := testCtx(t)
-			h, err := Open(ctx, StartConfig{Profile: p})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = h.Close(ctx) })
-			next := eventReader(t, h)
-			if e := next(); e.GetNativeIdBound().GetNativeId() != "stock" {
-				t.Fatal(e)
-			}
-			id, err := h.SendTurn(ctx, TurnInput{Text: "go"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if e := next(); !e.GetTurnLifecycle().GetStarted() || e.TurnId != id {
-				t.Fatal(e)
-			}
-			if e := next(); e.GetError().GetCode() != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || e.TurnId != id {
-				t.Fatal(e)
-			}
-		})
+	fresh, err := h.SendTurn(ctx, TurnInput{Text: "fresh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := next(); e.TurnId != fresh || !e.GetTurnLifecycle().GetStarted() {
+		t.Fatal(e)
+	}
+	if e := next(); e.TurnId != fresh || e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
+		t.Fatal(e)
 	}
 }
 
@@ -708,8 +773,8 @@ reply(expect("session/close"),{})
 				t.Fatal(e)
 			}
 			for _, m := range []TurnInput{
-				{Text: "first", Model: "new", Effort: "low"}, {Text: "second", Model: "newer", Effort: "high"},
-				{Text: "unchanged", Model: "newer", Effort: "high"}, {Text: "clear", Model: "simple"}, {Text: "restore", Effort: "high"},
+				{Text: "first", Model: "new", Effort: new("low")}, {Text: "second", Model: "newer", Effort: new("high")},
+				{Text: "unchanged", Model: "newer", Effort: new("high")}, {Text: "clear", Model: "simple"}, {Text: "restore", Effort: new("high")},
 			} {
 				id, err := h.SendTurn(ctx, m)
 				if err != nil {
@@ -727,57 +792,169 @@ reply(expect("session/close"),{})
 }
 
 func TestAgySwitchRefusals(t *testing.T) {
-	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
+	for _, stop := range []string{"end_turn", "cancelled"} {
+		t.Run(stop, func(t *testing.T) {
+			p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 reply(expect("session/new"),{"sessionId":"stock","configOptions":[{"id":"m","category":"model","currentValue":"first"},{"id":"e","category":"thought_level","currentValue":"low"}]})
-req=expect("session/set_config_option")
-send({"jsonrpc":"2.0","id":req["id"],"error":{"code":-1,"message":"unknown model"}})
-first=expect("session/prompt")
-expect("session/cancel")
-reply(first,{"stopReason":"cancelled"})
-second=expect("session/prompt")
-assert second["params"]["prompt"][0]["text"] == "second"
+def config(key, value, fail=False):
+    req = expect("session/set_config_option")
+    assert req["params"] == {"sessionId":"stock","configId":key,"value":value}, req
+    if fail:
+        send({"id":req["id"],"error":{"message":"rejected config"}})
+    else:
+        reply(req,{})
+config("m","missing",True)
+config("m","partial")
+config("e","high",True)
+config("m","first")
+config("e","low")
+first = expect("session/prompt")
+assert first["params"]["prompt"][0]["text"] == "first"
+stop = "`+stop+`"
+if stop == "end_turn":
+    cancel = expect("session/cancel")
+    assert "id" not in cancel and cancel["params"] == {"sessionId":"stock"}
+else:
+    send({"id":"cancelled","method":"session/request_permission","params":{"toolCall":{"kind":"read"},"options":[{"optionId":"ok"}]}})
+    assert recv()["id"] == "cancelled"
+reply(first,{"stopReason":stop})
+second = expect("session/prompt")
+assert second["params"]["prompt"][0]["text"] == "fresh"
+send({"id":"done","method":"session/request_permission","params":{"toolCall":{"kind":"read"},"options":[{"optionId":"ok"}]}})
+assert recv()["id"] == "done"
 reply(second,{"stopReason":"end_turn"})
+third = expect("session/prompt")
+assert third["params"]["prompt"][0]["text"] == "inherit empty"
+reply(third,{"stopReason":"end_turn"})
+reply(expect("session/close"),{})
+`)
+			ctx := testCtx(t)
+			h, err := Open(ctx, StartConfig{Profile: p, Effort: "low"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = h.Close(ctx) }()
+			next := eventReader(t, h)
+			next()
+			for _, m := range []TurnInput{{Model: "missing"}, {Model: "partial", Effort: new("high")}} {
+				if _, err := h.SendTurn(ctx, m); err == nil {
+					t.Fatal("accepted failed switch", m)
+				}
+			}
+			send := func(m TurnInput) string {
+				t.Helper()
+				id, err := h.SendTurn(ctx, m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return id
+			}
+			turn := func(id string, started bool) {
+				t.Helper()
+				if e := next(); e.TurnId != id || e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().Started != started {
+					t.Fatal(e)
+				}
+			}
+			refuse := func(m TurnInput) {
+				t.Helper()
+				if _, err := h.SendTurn(ctx, m); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+					t.Fatalf("active switch = %v", err)
+				}
+			}
+			first := send(TurnInput{Text: "first"})
+			turn(first, true)
+			refuse(TurnInput{Model: "first"})
+			refuse(TurnInput{Model: "changed"})
+			refuse(TurnInput{Effort: new("")})
+			send(TurnInput{Text: "must drop on cancel", Effort: new("low")})
+			if stop == "end_turn" {
+				if err := h.Cancel(ctx, first); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := h.Answer(ctx, next().GetInteractionOpened().GetProviderRequestId(), choosePermission("ok")); err != nil {
+				t.Fatal(err)
+			}
+			turn(first, false)
+			second := send(TurnInput{Text: "fresh", Effort: new("")})
+			turn(second, true)
+			barrier := next().GetInteractionOpened()
+			refuse(TurnInput{Effort: new("low")})
+			third := send(TurnInput{Text: "inherit empty"})
+			if err := h.Answer(ctx, barrier.GetProviderRequestId(), choosePermission("ok")); err != nil {
+				t.Fatal(err)
+			}
+			turn(second, false)
+			turn(third, true)
+			turn(third, false)
+		})
+	}
+}
+
+func TestAgyDeferredConfigAndPermissionToolCache(t *testing.T) {
+	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
+reply(expect("session/new"),{"sessionId":"stock"})
+update("config_option_update",configOptions=[{"id":"m","category":"model","currentValue":"first"},{"id":"e","category":"thought_level","currentValue":"medium"}])
+req = expect("session/set_config_option")
+assert req["params"] == {"sessionId":"stock","configId":"e","value":"low"}, req
+reply(req,{})
+t1 = expect("session/prompt")
+send({"id":"p1","method":"session/request_permission","params":{"sessionId":"stock",
+      "toolCall":{"toolCallId":"call1","kind":"execute","rawInput":{"command":"ls -la"}},
+      "options":[{"optionId":"ok","kind":"allow_once"}]}})
+assert recv()["id"] == "p1"
+update("tool_call_update",toolCallId="call1",status="completed")
+reply(t1,{"stopReason":"end_turn"})
+req = expect("session/set_config_option")
+assert req["params"] == {"sessionId":"stock","configId":"m","value":"partial"}, req
+reply(req,{})
+req = expect("session/set_config_option")
+assert req["params"] == {"sessionId":"stock","configId":"e","value":"bad"}, req
+send({"id":req["id"],"error":{"message":"bad effort"}})
+req = expect("session/set_config_option")
+assert req["params"] == {"sessionId":"stock","configId":"m","value":"first"}, req
+reply(req,{})
+req = expect("session/set_config_option")
+assert req["params"] == {"sessionId":"stock","configId":"e","value":"low"}, req
+reply(req,{})
+t2 = expect("session/prompt")
+update("tool_call_update",toolCallId="call1",status="completed")
+reply(t2,{"stopReason":"end_turn"})
 reply(expect("session/close"),{})
 `)
 	ctx := testCtx(t)
-	h, err := Open(ctx, StartConfig{Profile: p, Model: "first", Effort: "low"})
+	h, err := Open(ctx, StartConfig{Profile: p})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = h.Close(ctx) }()
 	next := eventReader(t, h)
-	next()
-	if _, err := h.SendTurn(ctx, TurnInput{Model: "missing"}); err == nil {
-		t.Fatal("accepted unknown model")
-	}
-	first, err := h.SendTurn(ctx, TurnInput{Text: "first"})
-	if err != nil {
+	next() // native_id_bound
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "t1", Effort: new("low")}); err != nil {
 		t.Fatal(err)
 	}
-	if e := next(); e.TurnId != first || !e.GetTurnLifecycle().GetStarted() {
-		t.Fatalf("failed configuration emitted an event: %v", e)
+	next() // turn start
+	perm := next().GetInteractionOpened()
+	if perm.GetPermission().GetToolName() != "bash" || perm.GetPermission().GetSummary() != "ls -la" || perm.GetPermission().GetToolCallId() != "call1" {
+		t.Fatal(perm)
 	}
-	for _, m := range []TurnInput{{Model: "changed"}, {Effort: "high"}} {
-		_, err := h.SendTurn(ctx, m)
-		if e, ok := errors.AsType[*RefusalError](err); !ok || e.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
-			t.Fatalf("active switch = %v", err)
-		}
-	}
-	second, err := h.SendTurn(ctx, TurnInput{Text: "second", Model: "first", Effort: "low"})
-	if err != nil {
+	if err := h.Answer(ctx, perm.ProviderRequestId, choosePermission("ok")); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Cancel(ctx, first); err != nil {
+	if e := next(); e.GetToolCall().GetToolName() != "bash" || e.GetToolCall().GetSummary() != "ls -la" {
+		t.Fatal("permission metadata lost on status-only update", e)
+	}
+	next() // turn end
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "bad", Model: "partial", Effort: new("bad")}); err == nil {
+		t.Fatal("accepted partial switch")
+	}
+	if _, err := h.SendTurn(ctx, TurnInput{Text: "t2"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []struct {
-		id      string
-		started bool
-	}{{first, false}, {second, true}, {second, false}} {
-		if e := next(); e.TurnId != want.id || e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().Started != want.started {
-			t.Fatal(e)
-		}
+	next() // turn start
+	if e := next(); e.GetToolCall().GetToolName() != "tool" || e.GetToolCall().GetSummary() != "" {
+		t.Fatal("stale tool metadata survived turn boundary", e)
 	}
+	next() // turn end
 }
 
 func TestAgyQuota(t *testing.T) {
@@ -834,6 +1011,9 @@ event("item/agentMessage/delta", turnId="turn-A", itemId="msg", delta="he")
 event("item/completed", turnId="turn-A", item={"type":"agentMessage","id":"msg","text":"hello"})
 event("item/started", turnId="turn-A", item={"type":"commandExecution","id":"cmd","command":"pwd"})
 event("item/completed", turnId="turn-A", item={"type":"commandExecution","id":"cmd","command":"pwd","status":"completed","aggregatedOutput":"a"*32000})
+event("item/started", turnId="turn-A", item={"type":"fileChange","id":"edit","name":"vendor","changes":[{"path":"a.go"},{"path":"b.go"}]})
+event("item/completed", turnId="turn-A", item={"type":"fileChange","id":"edit","changes":{"input":{"description":"modified"}}})
+event("item/started", turnId="turn-A", item={"type":"mcpToolCall","id":"mcp","tool":"Bash","arguments":{"query":"q"}})
 event("thread/name/updated", threadName="new title")
 event("thread/tokenUsage/updated", turnId="turn-A", tokenUsage={"total":{"inputTokens":12,"outputTokens":7,"cachedInputTokens":3},
       "last":{"totalTokens":9},"modelContextWindow":100})
@@ -868,7 +1048,7 @@ sys.stdin.read()
 	if err := h.Cancel(ctx, ""); err != nil {
 		t.Fatalf("idle cancel = %v", err)
 	}
-	if _, err := h.SendTurn(ctx, TurnInput{Model: "invalid", Effort: "low"}); err == nil {
+	if _, err := h.SendTurn(ctx, TurnInput{Model: "invalid", Effort: new("low")}); err == nil {
 		t.Fatal("accepted invalid model")
 	}
 	input := TurnInput{Text: "read", Attachments: []StagedAttachment{
@@ -886,11 +1066,17 @@ sys.stdin.read()
 	if e := next(); e.GetMessage().GetText() != "hello" || e.WorkerSeq != 3 {
 		t.Fatal(e)
 	}
-	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS || e.ItemId != "cmd" {
+	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS || e.GetToolCall().GetToolName() != "bash" || e.ItemId != "cmd" {
 		t.Fatal(e)
 	}
-	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED || e.GetToolCall().GetSummary() != "pwd" {
+	if e := next(); e.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED || e.GetToolCall().GetToolName() != "bash" || e.GetToolCall().GetSummary() != "pwd" {
 		t.Fatal(e)
+	}
+	for _, want := range [][3]string{{"edit", "edit", "a.go, b.go"}, {"edit", "edit", "input"}, {"mcp", "mcp", "q"}} {
+		e := next()
+		if e.ItemId != want[0] || e.GetToolCall().GetToolName() != want[1] || e.GetToolCall().GetSummary() != want[2] {
+			t.Fatal(e)
+		}
 	}
 	if e := next(); e.GetTitleUpdated().GetTitle() != "new title" {
 		t.Fatal(e)
@@ -898,13 +1084,13 @@ sys.stdin.read()
 	if e := next(); e.GetUsageUpdated().GetContextUsed() != 9 || e.GetUsageUpdated().GetContextSize() != 100 {
 		t.Fatal(e)
 	}
-	for _, m := range []TurnInput{{Model: "invalid"}, {Effort: "low"}} {
+	for _, m := range []TurnInput{{Model: "invalid"}, {Effort: new("low")}, {Effort: new("")}} {
 		_, err := h.SendTurn(ctx, m)
 		if refusal, ok := errors.AsType[*RefusalError](err); !ok || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
 			t.Fatalf("active switch = %v", err)
 		}
 	}
-	if id, err := h.SendTurn(ctx, TurnInput{Text: "also this", Model: "chosen", Effort: "high"}); err != nil || id != "turn-A" {
+	if id, err := h.SendTurn(ctx, TurnInput{Text: "also this", Model: "chosen", Effort: new("high")}); err != nil || id != "turn-A" {
 		t.Fatal(id, err)
 	}
 	if err := h.Cancel(ctx, ""); err != nil {
@@ -913,7 +1099,7 @@ sys.stdin.read()
 	if e := next(); e.GetTurnLifecycle() == nil || e.GetTurnLifecycle().GetStarted() {
 		t.Fatal(e)
 	}
-	if id, err := h.SendTurn(ctx, TurnInput{Text: "again", Model: "another", Effort: "low"}); err != nil || id != "turn-B" {
+	if id, err := h.SendTurn(ctx, TurnInput{Text: "again", Model: "another", Effort: new("low")}); err != nil || id != "turn-B" {
 		t.Fatal(id, err)
 	}
 	// Neither the unread event backlog nor a late receipt may affect the next turn.
@@ -938,9 +1124,11 @@ sys.stdin.read()
 func TestCodexSwitchClearsEffort(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
 reply(expect("thread/start"), {"thread":{"id":"t"}})
-for turn in ["switch", "inherit"]:
+for turn, model, effort in [("inherit","chosen","high"), ("explicit clear","chosen",None),
+                            ("stay clear","chosen",None), ("set","chosen","high"), ("switch","simple",None)]:
     req = expect("turn/start")
-    assert req["params"]["model"] == "simple" and "effort" not in req["params"]
+    assert req["params"]["model"] == model, req
+    assert ("effort" not in req["params"]) if effort is None else (req["params"]["effort"] == effort), req
     send({"method":"turn/completed","params":{"turn":{"id":turn}}})
     reply(req, {"turn":{"id":turn}})
 sys.stdin.read()
@@ -951,7 +1139,10 @@ sys.stdin.read()
 		t.Fatal(err)
 	}
 	defer func() { _ = h.Close(ctx) }()
-	for _, input := range []TurnInput{{Text: "switch", Model: "simple"}, {Text: "inherit"}} {
+	for _, input := range []TurnInput{
+		{Text: "inherit"}, {Text: "explicit clear", Effort: new("")}, {Text: "stay clear"},
+		{Text: "set", Effort: new("high")}, {Text: "switch", Model: "simple"},
+	} {
 		if id, err := h.SendTurn(ctx, input); err != nil || id != input.Text {
 			t.Fatal(id, err)
 		}
@@ -997,14 +1188,20 @@ ask(94,"item/tool/requestUserInput",isBlocking=False,questions=[{"id":"q","heade
 assert response(94)=={"answers":{"q":{"answers":["x"]}}}
 rule={"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"deny","host":"example.test"}}}
 prefix={"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","-C","a  b",""]}}
-ask(95,"item/commandExecution/requestApproval",availableDecisions=["acceptForSession",rule,prefix],command="pwd")
+ask(95,"item/commandExecution/requestApproval",availableDecisions=["acceptForSession",rule,prefix],command="pwd",itemId="cmd")
 assert response(95)=={"decision":rule}
 send({"method":"serverRequest/resolved","params":{"threadId":"t","requestId":95}})
-ask(96,"item/permissions/requestApproval",permissions={"network":{"enabled":True}})
+ask(96,"item/permissions/requestApproval",permissions={"network":{"enabled":True}},reason="  Need network\n access  ",itemId="policy")
 assert response(96)=={"scope":"session","permissions":{"network":{"enabled":True}}}
 ask(97,"item/fileChange/requestApproval")
 send({"method":"serverRequest/resolved","params":{"threadId":"t","requestId":97}})
 send({"method":"thread/name/updated","params":{"threadId":"t","threadName":"done"}})
+for rid in [1,1,95,"95"]:
+    ask(rid,"item/fileChange/requestApproval")
+for params in [{}, {"requestId":1}, {"requestId":95}]:
+    send({"method":"serverRequest/resolved","params":params})
+assert response("95") == {"decision":"accept"}
+send({"method":"thread/name/updated","params":{"threadId":"t","threadName":"typed reply"}})
 sys.stdin.read()
 `)
 	h, err := Open(ctx, StartConfig{SessionID: "run", Profile: p, CWD: p.Home, NativeID: "t", Incarnation: 37, BaseWorkerSeq: 14})
@@ -1019,58 +1216,93 @@ sys.stdin.read()
 	if e := next(); !e.GetMessage().GetPartial() || e.Incarnation != 37 || e.WorkerSeq != 0 {
 		t.Fatal(e)
 	}
-	open := func(id string) *pb.Interaction {
+	open := func() *pb.Interaction {
 		t.Helper()
 		e := next()
-		if e.GetInteractionOpened().GetProviderRequestId() != "37:"+id || e.Incarnation != 37 {
+		i := e.GetInteractionOpened()
+		if i == nil || e.Incarnation != 37 || !strings.HasPrefix(i.ProviderRequestId, "37:") {
 			t.Fatal(e)
 		}
-		return e.GetInteractionOpened()
+		return i
 	}
-	answer := func(id string, a *pb.InteractionAnswer) {
+	answer := func(i *pb.Interaction, a *pb.InteractionAnswer) {
 		t.Helper()
-		if err := h.Answer(ctx, "37:"+id, a); err != nil {
+		if err := h.Answer(ctx, i.ProviderRequestId, a); err != nil {
 			t.Fatal(err)
 		}
 	}
-	open("91")
-	answer("91", question(nil))
-	open("92")
-	answer("92", &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}})
-	if q := open("93").GetQuestion(); len(q.GetItems()) != 1 || q.Items[0].Id != "port" {
+	answer(open(), question(nil))
+	answer(open(), &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}})
+	i := open()
+	if q := i.GetQuestion(); len(q.GetItems()) != 1 || q.Items[0].Id != "port" {
 		t.Fatal(q)
 	}
-	answer("93", question(map[string][]string{"port": {"7"}}))
-	i := open("94")
+	answer(i, question(map[string][]string{"port": {"7"}}))
+	i = open()
 	q := i.GetQuestion().GetItems()[0]
 	if i.IsBlocking || !q.Secret || !q.AllowOther || q.Prompt != "which?" || q.Options[0].Description != "desc" {
 		t.Fatal(i)
 	}
-	answer("94", question(map[string][]string{"q": {"x"}}))
-	opts := open("95").GetPermission().GetOptions()
+	answer(i, question(map[string][]string{"q": {"x"}}))
+	i = open()
+	prompt := i.GetPermission()
+	if prompt.GetToolName() != "bash" || prompt.GetSummary() != "pwd" || prompt.GetToolCallId() != "cmd" {
+		t.Fatal(prompt)
+	}
+	opts := prompt.Options
 	if len(opts) != 3 || opts[0].OptionId != "acceptForSession" || opts[0].Label != "allow for session" ||
 		opts[0].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS ||
 		opts[2].Label != `always allow git -C "a  b" ""` || opts[1].Label != "always deny example.test" ||
 		opts[1].OptionKind != pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS {
 		t.Fatal(opts)
 	}
-	for _, stale := range []string{`37:"95"`, "0:95"} {
-		if err := h.Answer(ctx, stale, permission(opts[1].OptionId)); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
-			t.Fatalf("stale answer %q: %v", stale, err)
-		}
+	stale := strings.Replace(i.ProviderRequestId, "37:", "0:", 1)
+	if err := h.Answer(ctx, stale, choosePermission(opts[1].OptionId)); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
+		t.Fatalf("stale answer %q: %v", stale, err)
 	}
-	answer("95", permission(opts[1].OptionId))
-	open("96")
-	answer("96", permission("session"))
-	open("97")
-	if e := next(); e.GetInteractionResolved().GetProviderRequestId() != "37:97" {
+	answer(i, choosePermission(opts[1].OptionId))
+	i = open()
+	if p := i.GetPermission(); p.GetToolName() != "perms" || p.GetSummary() != "Need network access" || p.GetToolCallId() != "policy" {
+		t.Fatal(p)
+	}
+	answer(i, choosePermission("session"))
+	i = open()
+	if e := next(); e.GetInteractionResolved().GetProviderRequestId() != i.ProviderRequestId {
 		t.Fatal(e)
 	}
-	var refusal *RefusalError
-	if err := h.Answer(ctx, "37:97", permission("accept")); !errors.As(err, &refusal) || refusal.Code != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
+	if err := h.Answer(ctx, i.ProviderRequestId, choosePermission("accept")); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING {
 		t.Fatal("withdrew file approval but accepted a late answer")
 	}
 	if e := next(); e.GetTitleUpdated().GetTitle() != "done" {
+		t.Fatal(e)
+	}
+	var ids []string
+	var last uint64
+	for range 4 {
+		id := open().ProviderRequestId
+		_, counter, _ := strings.Cut(id, ":")
+		n, err := strconv.ParseUint(counter, 10, 64)
+		if err != nil || n <= last {
+			t.Fatal(ids, id)
+		}
+		last = n
+		ids = append(ids, id)
+	}
+	repeated := map[string]bool{ids[0]: true, ids[1]: true}
+	for range 2 {
+		id := next().GetInteractionResolved().GetProviderRequestId()
+		if !repeated[id] {
+			t.Fatal(ids, id)
+		}
+		delete(repeated, id)
+	}
+	if id := next().GetInteractionResolved().GetProviderRequestId(); id != ids[2] {
+		t.Fatal(ids, id)
+	}
+	if err := h.Answer(ctx, ids[3], choosePermission("accept")); err != nil {
+		t.Fatal(err)
+	}
+	if e := next(); e.GetTitleUpdated().GetTitle() != "typed reply" {
 		t.Fatal(e)
 	}
 }

@@ -369,11 +369,18 @@ func (t *Tx) Activate(id string) (*pb.Session, error) {
 	return t.updateSession(id, "lifecycle='active'")
 }
 
-func (t *Tx) UpdateModelEffort(s *pb.Session, model, effort string) (bool, error) {
-	if s.Model == model && s.Effort == effort {
+func (t *Tx) UpdateModelEffort(id, model string, effort *string) (bool, error) {
+	const query = `UPDATE sessions SET
+		model=coalesce(nullif(?2,''),model),
+		effort=coalesce(?3,iif(?2 IN ('',model),effort,'')),
+		updated_at_ms=` + now + `
+	WHERE id=?1 AND ` + openPhase + `
+		AND ((?2 != '' AND ?2 != model) OR coalesce(?3,iif(?2 IN ('',model),effort,'')) != effort)
+	RETURNING 1`
+	_, err := value[int](t.q.QueryRowContext(t.ctx, query, id, model, effort))
+	if err == ErrNotFound {
 		return false, nil
 	}
-	err := t.change("UPDATE sessions SET model=?2,effort=?3,updated_at_ms="+now+" WHERE id=?1 AND "+openPhase, s.SessionId, model, effort)
 	return err == nil, err
 }
 

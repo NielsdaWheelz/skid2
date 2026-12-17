@@ -217,6 +217,7 @@ message PermissionPrompt {
   string summary = 2;
   string raw_input_json = 3; // display copy truncated to 16 KiB at driver edge
   repeated PermissionOption options = 4;
+  string tool_call_id = 5;
 }
 
 message QuestionItem {
@@ -428,7 +429,7 @@ message SendMessageRequest {
   string text = 2;
   repeated AttachmentUpload attachments = 3;
   string model = 4;
-  string effort = 5;
+  optional string effort = 5; // absent inherits, empty clears
 }
 
 message SendMessageResponse {
@@ -594,7 +595,7 @@ message SendInputCommand {
   string text = 2;
   repeated AttachmentUpload attachments = 3;
   string model = 4;
-  string effort = 5;
+  optional string effort = 5; // absent inherits, empty clears
 }
 
 message CancelTurnCommand {

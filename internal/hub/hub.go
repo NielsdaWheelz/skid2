@@ -752,7 +752,7 @@ func (h *Hub) StartSession(ctx context.Context, req *connect.Request[pb.StartSes
 	if q.ManualTitle != sanitizeTitle(q.ManualTitle) {
 		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
 	}
-	input := &pb.SendInputCommand{SessionId: uuid.Must(uuid.NewV7()).String(), Text: q.InitialPrompt, Attachments: q.Attachments, Model: q.Model, Effort: q.Effort}
+	input := &pb.SendInputCommand{SessionId: uuid.Must(uuid.NewV7()).String(), Text: q.InitialPrompt, Attachments: q.Attachments, Model: q.Model, Effort: &q.Effort}
 	out, err := h.submit(ctx, input, q)
 	return connect.NewResponse(out), err
 }
@@ -762,13 +762,6 @@ func (h *Hub) SendMessage(ctx context.Context, req *connect.Request[pb.SendMessa
 	input := &pb.SendInputCommand{SessionId: q.SessionId, Text: q.Text, Attachments: q.Attachments, Model: q.Model, Effort: q.Effort}
 	out, err := h.submit(ctx, input, nil)
 	return connect.NewResponse(&pb.SendMessageResponse{TurnId: out.GetTurnId()}), err
-}
-
-func modelEffort(s *pb.Session, input *pb.SendInputCommand) (string, string) {
-	if input.Model != "" && input.Model != s.Model {
-		return input.Model, input.Effort
-	}
-	return s.Model, cmp.Or(input.Effort, s.Effort)
 }
 
 func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.StartRunCommand, error) {
@@ -788,7 +781,10 @@ func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, cr
 	run := &pb.StartRunCommand{SessionId: s.SessionId, Incarnation: s.Incarnation, ProfileKey: s.ProfileKey, Cwd: cmp.Or(s.WorktreePath, s.Cwd),
 		CreateWorktree: create.GetCreateWorktree(), ResumeNativeId: s.NativeId, InitialPrompt: input.Text, Attachments: input.Attachments,
 	}
-	run.Model, run.Effort = modelEffort(s, input)
+	run.Model, run.Effort = cmp.Or(input.Model, s.Model), input.GetEffort()
+	if input.Effort == nil && run.Model == s.Model {
+		run.Effort = s.Effort
+	}
 	c.dirty[s.SessionId] = true
 	if create != nil {
 		title := sanitizeTitle(cmp.Or(strings.Join(strings.Fields(input.Text), " "), filepath.Base(s.Cwd)))
@@ -900,8 +896,7 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 					return err
 				}
 			}
-			model, effort := modelEffort(s, input)
-			changed, err := c.UpdateModelEffort(s, model, effort)
+			changed, err := c.UpdateModelEffort(id, input.Model, input.Effort)
 			if err != nil {
 				return err
 			}

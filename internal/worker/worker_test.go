@@ -511,12 +511,17 @@ func TestWorkerReconnectAndAttachments(t *testing.T) {
 	}
 	command(stop("run", 0), 0) // a late birth stop must leave incarnation 31 usable
 	command(stop("run", 15), 0)
-	send := &pb.WorkerCommand{CommandId: "send", Kind: &pb.WorkerCommand_SendInput{SendInput: &pb.SendInputCommand{SessionId: "run", Text: "next", Model: "other", Effort: "low"}}}
-	if res := command(send, 0); res.GetTurnId() != "turn" {
-		t.Fatal(res)
-	}
-	if m := next(t, p.sent); m.Model != "other" || m.Effort != "low" || m.Text != "next" {
-		t.Fatal(m)
+	for i, effort := range []*string{nil, new(""), new("low")} {
+		send := &pb.WorkerCommand{CommandId: fmt.Sprintf("send-%d", i), Kind: &pb.WorkerCommand_SendInput{SendInput: &pb.SendInputCommand{
+			SessionId: "run", Text: "next", Model: "other", Effort: effort,
+		}}}
+		if res := command(send, 0); res.GetTurnId() != "turn" {
+			t.Fatal(res)
+		}
+		if m := next(t, p.sent); m.Model != "other" || m.Text != "next" ||
+			(m.Effort == nil) != (effort == nil) || effort != nil && *m.Effort != *effort {
+			t.Fatal(m)
+		}
 	}
 	command(stop("gone", 0), 0)
 	command(start("gone"), 0)

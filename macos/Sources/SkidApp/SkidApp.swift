@@ -446,7 +446,9 @@ extension AppModel {
                 $0.sessionID = id
                 $0.text = buffer.text
                 $0.attachments = files
-                ($0.model, $0.effort) = staged.overrides
+                let (model, effort) = staged.overrides
+                $0.model = model
+                if !effort.isEmpty { $0.effort = effort }
             }
             activeBuffer.delivery = .sending
             Task {

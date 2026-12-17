@@ -15,7 +15,36 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 )
 
-func codexOpen(ctx context.Context, r *run, c StartConfig) error {
+const codexHomeEnv = "CODEX_HOME"
+
+type codexRun struct {
+	*stdioProc
+	lastCompleted, model, effort string
+}
+
+func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
+	r := &codexRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort}
+	if err := r.spawn(ctx, c, "codex", codexHomeEnv, []string{"app-server", "--listen", "stdio://"}, nil, nil, r.frame, rpcCall, nil, nil); err != nil {
+		return nil, err
+	}
+	optOut := []string{"turn/diff/updated", "item/fileChange/outputDelta", "item/fileChange/patchUpdated"}
+	init := object{"clientInfo": object{"name": "skid", "version": "1"}, "capabilities": object{"experimentalApi": true, "optOutNotificationMethods": optOut}}
+	_, err := r.call(ctx, "initialize", init)
+	if err == nil {
+		err = r.writeFrame(ctx, object{"method": "initialized"})
+	}
+	if err != nil {
+		r.stop()
+		return nil, err
+	}
+	return r, nil
+}
+
+func codexOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
+	r, err := codexStart(ctx, c)
+	if err != nil {
+		return nil, err
+	}
 	method, params := "thread/start", object{"cwd": c.CWD, "approvalPolicy": "never", "sandbox": "danger-full-access"}
 	if c.NativeID != "" {
 		method, params["threadId"] = "thread/resume", c.NativeID
@@ -23,25 +52,38 @@ func codexOpen(ctx context.Context, r *run, c StartConfig) error {
 	if c.Model != "" {
 		params["model"] = c.Model
 	}
-	_, err := r.call(ctx, method, params, nil, func(result object) error { return r.bind(str(obj(result["thread"])["id"])) })
-	return err
+	_, err = r.call(ctx, method, params, func(result object) error { return r.bind(str(obj(result["thread"])["id"])) })
+	if err != nil {
+		r.stop()
+		return nil, err
+	}
+	return r, nil
 }
 
-func codexSend(ctx context.Context, r *run, m TurnInput, blocks []object, active string) (string, error) {
-	params := object{"threadId": r.NativeID, "input": blocks}
+func (r *codexRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
+	r.promptMu.Lock()
+	defer r.promptMu.Unlock()
+	r.mu.Lock()
+	active := r.active
+	model, effort := resolveModelEffort(r.model, r.effort, m.Model, m.Effort)
+	changed := model != r.model || effort != r.effort
+	r.mu.Unlock()
+	if active != "" && changed {
+		return "", &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "cannot change model or effort during an active codex turn"}
+	}
+	blocks := inputBlocks(m, func(a StagedAttachment) object {
+		return object{"type": "localImage", "path": a.HostPath}
+	})
+	params := object{"threadId": r.nativeID, "input": blocks}
 	if active != "" {
 		params["expectedTurnId"] = active
-		result, err := r.call(ctx, "turn/steer", params, nil)
+		result, err := r.call(ctx, "turn/steer", params)
 		return str(result["turnId"]), err
-	}
-	model, effort := cmp.Or(m.Model, r.Model), m.Effort
-	if model == r.Model {
-		effort = cmp.Or(effort, r.Effort)
 	}
 	params["model"], params["effort"] = model, effort
 	maps.DeleteFunc(params, func(_ string, v any) bool { return v == "" })
 	// Install the turn ID before the reader observes a subsequent completion.
-	result, err := r.call(ctx, "turn/start", params, nil, func(result object) error {
+	result, err := r.call(ctx, "turn/start", params, func(result object) error {
 		id := str(obj(result["turn"])["id"])
 		if id == "" {
 			return errors.New("turn/start returned no turn id")
@@ -49,16 +91,32 @@ func codexSend(ctx context.Context, r *run, m TurnInput, blocks []object, active
 		if id != r.lastCompleted {
 			r.active = id
 		}
-		r.Model, r.Effort = model, effort
+		r.model, r.effort = model, effort
 		return nil
 	})
 	return str(obj(result["turn"])["id"]), err
 }
 
-func codexFrame(r *run, m object) {
+func (r *codexRun) Cancel(ctx context.Context, id string) error {
+	r.promptMu.Lock()
+	defer r.promptMu.Unlock()
+	r.mu.Lock()
+	active := r.active
+	r.mu.Unlock()
+	if active == "" || (id != "" && id != active) {
+		return nil
+	}
+	_, err := r.call(ctx, "turn/interrupt", object{"threadId": r.nativeID, "turnId": active})
+	return err
+}
+
+func (r *codexRun) frame(m object) {
+	if r.resolveRPC(m, 0) {
+		return
+	}
 	method, p, id := str(m["method"]), obj(m["params"]), m["id"]
 	// Native subagents have their own threads. Their turn IDs cannot steer this run.
-	if thread := str(p["threadId"]); id == nil && r.NativeID != "" && thread != "" && thread != r.NativeID && method != "serverRequest/resolved" {
+	if thread := str(p["threadId"]); id == nil && r.nativeID != "" && thread != "" && thread != r.nativeID && method != "serverRequest/resolved" {
 		return
 	}
 	turn, item := str(p["turnId"]), str(p["itemId"])
@@ -68,7 +126,12 @@ func codexFrame(r *run, m object) {
 		if t["status"] == "failed" {
 			r.fail(errors.New(str(obj(t["error"])["message"])))
 		}
-		r.turn(str(t["id"]), method == "turn/started")
+		started := method == "turn/started"
+		id := str(t["id"])
+		if !started {
+			r.lastCompleted = id
+		}
+		r.turn(id, started)
 	case "item/agentMessage/delta", "item/plan/delta":
 		r.message(turn, item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
@@ -88,14 +151,14 @@ func codexFrame(r *run, m object) {
 			r.message(turn, id, strings.Join(paragraphs, "\n"), pb.MessageRole_MESSAGE_ROLE_THOUGHT, false)
 		case slices.Contains([]string{"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
 			"webSearch", "imageView", "imageGeneration", "functionCallOutput", "sleep"}, kind):
-			name := cmp.Or(str(it["tool"]), str(it["name"]), kind)
+			name := codexToolName(kind, it)
 			status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
 			if started {
 				status = pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS
 			} else if slices.Contains([]string{"failed", "declined", "interrupted"}, str(it["status"])) || it["success"] == false || it["failure"] != nil {
 				status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 			}
-			r.tool(turn, id, name, str(it["command"]), status)
+			r.tool(turn, id, name, summarizeInput(it), status)
 		}
 	case "thread/name/updated":
 		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: str(p["threadName"])}}})
@@ -112,11 +175,12 @@ func codexFrame(r *run, m object) {
 		if emptyForm && obj(p["_meta"])["codex_approval_kind"] == "mcp_tool_call" {
 			r.reply(object{"id": id, "result": object{"action": "accept", "content": object{}}})
 		} else {
-			r.form(id, schema, strings.TrimSpace(str(p["message"])+" "+str(p["url"])))
+			i, respond := form(id, schema, strings.TrimSpace(str(p["message"])+" "+str(p["url"])), false)
+			r.ask(id, i, respond)
 		}
 	case "item/tool/requestUserInput":
 		interaction := &pb.Interaction{IsBlocking: p["isBlocking"] != false, Kind: &pb.Interaction_Question{Question: questionItems(arr(p["questions"]))}}
-		r.ask(id, interaction, object{"answers": object{}}, func(a *pb.InteractionAnswer) (object, error) {
+		r.ask(id, interaction, answerFrame(object{"answers": object{}}, func(a *pb.InteractionAnswer) (object, error) {
 			answers := object{}
 			if a.GetQuestionAnswers() == nil {
 				return nil, errors.New("expected question answers")
@@ -125,7 +189,7 @@ func codexFrame(r *run, m object) {
 				answers[key] = object{"answers": append([]string{}, ans.GetValues()...)}
 			}
 			return object{"answers": answers}, nil
-		})
+		}, rpcResult(id)))
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
 		codexApproval(r, id, method, p)
 	default:
@@ -133,18 +197,19 @@ func codexFrame(r *run, m object) {
 	}
 }
 
-func codexApproval(r *run, id any, method string, p object) {
+func codexApproval(r *codexRun, id any, method string, p object) {
 	tool := strings.Split(method, "/")[1]
-	prompt := &pb.PermissionPrompt{ToolName: tool, Summary: str(p["reason"]), RawInputJson: jsonText(p)}
+	prompt := &pb.PermissionPrompt{ToolName: codexToolName(tool, p), Summary: summarizeInput(p), RawInputJson: jsonText(p), ToolCallId: str(p["itemId"])}
 	if tool == "permissions" {
 		deny := object{"permissions": object{}, "scope": "turn"}
 		grant := p["permissions"]
-		r.permission(id, prompt, []permissionChoice{
+		i, respond := permission(prompt, []permissionChoice{
 			{"turn", "allow this turn", "allow_once", object{"permissions": grant, "scope": "turn"}},
 			{"strict", "allow with strict automatic review", "allow_once", object{"permissions": grant, "scope": "turn", "strictAutoReview": true}},
 			{"session", "allow this session", "allow_always", object{"permissions": grant, "scope": "session"}},
 			{"decline", "deny", "reject_once", deny},
-		}, deny)
+		}, deny, rpcResult(id))
+		r.ask(id, i, respond)
 		return
 	}
 	offered := arr(p["availableDecisions"])
@@ -203,15 +268,46 @@ func codexApproval(r *run, id any, method string, p object) {
 		}
 		choices = append(choices, permissionChoice{key, label, kind, object{"decision": decision}})
 	}
-	r.permission(id, prompt, choices, object{"decision": "cancel"})
+	i, respond := permission(prompt, choices, object{"decision": "cancel"}, rpcResult(id))
+	r.ask(id, i, respond)
 }
 
-func codexModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
+func codexToolName(kind string, fields object) string {
+	codexTools := map[string]string{
+		"mcpToolCall": "mcp", "fileChange": "edit", "commandExecution": "bash",
+		"webSearch": "web", "imageView": "read", "collabAgentToolCall": "agent", "permissions": "perms",
+	}
+	return cmp.Or(codexTools[kind], normalizeToolName(cmp.Or(str(fields["tool"]), str(fields["name"]), kind)))
+}
+
+func codexProbe(ctx context.Context, p Profile) (*codexRun, error) {
+	r, err := codexStart(ctx, p.probeConfig())
+	if err != nil {
+		return nil, err
+	}
+	login, err := r.call(ctx, "account/read", object{"refreshToken": false})
+	if err == nil && login["account"] == nil {
+		err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "codex requires sign-in"}
+	}
+	if err != nil {
+		r.stop()
+		return nil, err
+	}
+	return r, nil
+}
+
+func codexModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
+	r, err := codexProbe(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	defer r.stop()
+
 	var models []*pb.ModelInfo
 	seen := map[string]bool{"": true}
 	params := object{"includeHidden": false, "limit": 100}
 	for range 10 {
-		page, err := r.call(ctx, "model/list", params, nil)
+		page, err := r.call(ctx, "model/list", params)
 		if err != nil {
 			return nil, err
 		}
@@ -237,8 +333,14 @@ func codexModels(ctx context.Context, r *run) ([]*pb.ModelInfo, error) {
 	return nil, errors.New("codex model list exceeded 10 pages")
 }
 
-func codexQuota(ctx context.Context, r *run) (*pb.ProfileQuota, error) {
-	limits, err := r.call(ctx, "account/rateLimits/read", object{}, nil)
+func codexQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
+	r, err := codexProbe(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	defer r.stop()
+
+	limits, err := r.call(ctx, "account/rateLimits/read", object{})
 	if err != nil {
 		return nil, err
 	}
