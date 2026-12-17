@@ -247,22 +247,36 @@ func (r *agyRun) frame(m object) {
 				r.item, r.role = strconv.FormatUint(r.counter.Add(1), 10), role
 			}
 			r.text.WriteString(text)
-			r.message(r.active, r.item, text, role, true)
+			r.message(r.active, "", r.item, text, role, true)
 		case "tool_call", "tool_call_update":
+			id := str(u["toolCallId"])
+			var prior [2]string
+			if kind == "tool_call_update" {
+				prior = r.tools[id]
+				if prior[0] == "invoke_subagent" {
+					// Completion acknowledges launch. Only a failed launch ends the scope here.
+					if u["status"] == "failed" {
+						delete(r.tools, id)
+						r.scope(id, "", &pb.ScopeLifecycleEvent{Status: pb.ScopeStatus_SCOPE_STATUS_FAILED})
+					}
+					return
+				}
+			}
 			r.flush()
+			name, summary := agyTool(u, prior)
+			r.tools[id] = [2]string{name, summary}
+			if kind == "tool_call" && u["name"] == "invoke_subagent" {
+				input := obj(u["rawInput"])
+				r.scope(id, id, &pb.ScopeLifecycleEvent{Label: cmp.Or(str(input["Role"]), str(input["TypeName"]), "subagent"),
+					Model: str(input["Model"]), Status: pb.ScopeStatus_SCOPE_STATUS_RUNNING})
+				return
+			}
 			nameStatus := strings.ToUpper(str(u["status"]))
 			if u["status"] == "cancelled" {
 				nameStatus = "FAILED"
 			}
 			status := cmp.Or(pb.ToolCallStatus(pb.ToolCallStatus_value["TOOL_CALL_STATUS_"+nameStatus]), pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
-			id := str(u["toolCallId"])
-			var prior [2]string
-			if kind == "tool_call_update" {
-				prior = r.tools[id]
-			}
-			name, summary := agyTool(u, prior)
-			r.tools[id] = [2]string{name, summary}
-			r.tool(r.active, id, name, summary, status)
+			r.tool(r.active, "", id, name, summary, status)
 		case "usage_update":
 			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(u["used"])), ContextSize: int64(num(u["size"]))}}})
 		}
@@ -273,13 +287,13 @@ func (r *agyRun) frame(m object) {
 
 func (r *agyRun) flush() {
 	if r.text.Len() > 0 {
-		r.message(r.active, r.item, r.text.String(), r.role, false)
+		r.message(r.active, "", r.item, r.text.String(), r.role, false)
 		r.text.Reset()
 	}
 }
 
 func agyTool(u object, prior [2]string) (string, string) {
-	name := cmp.Or(str(u["name"]), str(u["kind"]), prior[0])
+	name := cmp.Or(str(u["name"]), prior[0], str(u["kind"]))
 	return normalizeToolName(name), cmp.Or(summarizeInput(u), prior[1])
 }
 
@@ -377,12 +391,23 @@ func (r *agyRun) startPrompt(ctx context.Context, p agyPrompt) error {
 }
 
 func (r *agyRun) finishPrompt(id, stop string, err error) {
-	if err != nil || stop == "cancelled" {
+	status := pb.ScopeStatus_SCOPE_STATUS_COMPLETED
+	if err != nil {
+		status = pb.ScopeStatus_SCOPE_STATUS_FAILED
+	} else if stop == "cancelled" {
+		status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
+	}
+	if status != pb.ScopeStatus_SCOPE_STATUS_COMPLETED {
 		r.queue = nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.flush()
+	for call, tool := range r.tools {
+		if tool[0] == "invoke_subagent" {
+			r.scope(call, "", &pb.ScopeLifecycleEvent{Status: status})
+		}
+	}
 	clear(r.tools)
 	if err != nil {
 		r.fail(err)

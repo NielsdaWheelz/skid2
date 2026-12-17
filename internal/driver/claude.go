@@ -28,6 +28,7 @@ func claudeControl(id, subtype string, body object) object {
 type claudeRun struct {
 	*stdioProc
 	tools                                map[string][2]string
+	toolToTask                           map[string]string
 	queued                               []string
 	lastText, model, effort, activeModel string
 	desync                               bool
@@ -35,7 +36,8 @@ type claudeRun struct {
 }
 
 func claudeStart(ctx context.Context, c StartConfig, argv []string) (*claudeRun, error) {
-	r := &claudeRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort, tools: make(map[string][2]string)}
+	r := &claudeRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort,
+		tools: make(map[string][2]string), toolToTask: make(map[string]string)}
 	base := strings.Fields("--print --input-format stream-json --output-format stream-json --verbose")
 	err := r.spawn(ctx, c, "claude", claudeHomeEnv, append(base, argv...), nil, []string{"CLAUDECODE"}, r.frame, claudeControl, nil, nil)
 	if err != nil {
@@ -110,7 +112,7 @@ func (r *claudeRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
 	err := r.writeFrame(ctx, object{"type": "user", "uuid": id, "message": object{"role": "user", "content": blocks}})
 	if err != nil {
 		r.mu.Lock()
-		r.queued = slices.DeleteFunc(r.queued, func(s string) bool { return s == id })
+		r.popQueued(id)
 		r.mu.Unlock()
 		return "", err
 	}
@@ -122,6 +124,15 @@ func (r *claudeRun) Cancel(ctx context.Context, _ string) error {
 	r.promptMu.Lock()
 	defer r.promptMu.Unlock()
 	return r.writeFrame(ctx, claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{}))
+}
+
+func (r *claudeRun) popQueued(id string) bool {
+	i := slices.Index(r.queued, id)
+	if i < 0 {
+		return false
+	}
+	r.queued = slices.Delete(r.queued, i, i+1)
+	return true
 }
 
 func (r *claudeRun) frame(m object) {
@@ -136,25 +147,57 @@ func (r *claudeRun) frame(m object) {
 		return
 	}
 	req := obj(m["request"])
+	parent := str(m["parent_tool_use_id"])
+	scope := cmp.Or(str(m["agent_id"]), r.toolToTask[parent], parent)
 	output := slices.Contains([]string{"assistant", "user", "stream_event", "result"}, kind)
-	if output && (m["isReplay"] == true || str(m["parent_tool_use_id"]) != "" || str(m["agent_id"]) != "") {
+	if output && m["isReplay"] == true {
+		// Replays acknowledge even the inputs folded into an active turn.
+		if kind == "user" && scope == "" && r.popQueued(item) && r.active == "" {
+			r.turn(item, true)
+		}
+		return
+	}
+	if scope != "" && (kind == "stream_event" || kind == "result") {
 		return
 	}
 	permission := kind == "control_request" && req["subtype"] == "can_use_tool"
-	if r.active == "" && len(r.queued) > 0 && (output || permission) {
-		r.turn(r.queued[0], true)
-		r.queued = r.queued[1:]
+	if scope == "" && r.active == "" && (output || permission) {
+		id := str(m["user_message_uuid"])
+		if !r.popQueued(id) {
+			id = uuid.NewString()
+		}
+		r.turn(id, true)
 	}
 	switch kind {
 	case "control_cancel_request":
 		r.resolved(reqID, pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
 	case "system":
-		if id := str(m["session_id"]); m["subtype"] == "init" && r.nativeID != "" && id != "" && id != r.nativeID {
-			r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.nativeID))
-			r.halt()
-		}
-		if title, ok := m["title"].(string); ok && m["subtype"] == "session_title_changed" {
-			r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: title}}})
+		task, tool := str(m["task_id"]), str(m["tool_use_id"])
+		switch m["subtype"] {
+		case "init":
+			if id := str(m["session_id"]); r.nativeID != "" && id != "" && id != r.nativeID {
+				r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.nativeID))
+				r.halt()
+			}
+		case "session_title_changed":
+			if title, ok := m["title"].(string); ok {
+				r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: title}}})
+			}
+		case "task_started":
+			if tool != "" && task != "" {
+				r.toolToTask[tool] = task
+			}
+			r.scope(task, tool, &pb.ScopeLifecycleEvent{Label: cmp.Or(str(m["description"]), str(m["subagent_type"])), Status: pb.ScopeStatus_SCOPE_STATUS_RUNNING})
+		case "task_notification":
+			status := pb.ScopeStatus_SCOPE_STATUS_FAILED
+			switch m["status"] {
+			case "stopped":
+				status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
+			case "completed":
+				status = pb.ScopeStatus_SCOPE_STATUS_COMPLETED
+			}
+			delete(r.toolToTask, tool)
+			r.scope(task, "", &pb.ScopeLifecycleEvent{Status: status})
 		}
 	case "control_request":
 		if permission {
@@ -165,7 +208,7 @@ func (r *claudeRun) frame(m object) {
 		}
 	case "assistant", "user", "stream_event":
 		msg := obj(m["message"])
-		if kind == "assistant" {
+		if kind == "assistant" && scope == "" {
 			r.assistantUsage(msg)
 		}
 		blocks := arr(msg["content"])
@@ -178,18 +221,20 @@ func (r *claudeRun) frame(m object) {
 			b := obj(v)
 			switch strings.TrimSuffix(str(b["type"]), "_delta") {
 			case "text":
+				text := str(b["text"])
 				if kind != "user" {
-					text := str(b["text"])
 					texts = append(texts, text)
-					r.message(r.active, item, text, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, partial)
+					r.message(r.active, scope, item, text, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, partial)
+				} else if scope != "" {
+					r.message(r.active, scope, item, text, pb.MessageRole_MESSAGE_ROLE_USER, false)
 				}
 			case "thinking":
-				r.message(r.active, item, str(b["thinking"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, partial)
+				r.message(r.active, scope, item, str(b["thinking"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, partial)
 			case "tool_use":
 				id, name := str(b["id"]), normalizeToolName(str(b["name"]))
 				summary := summarizeInput(b)
 				r.tools[id] = [2]string{name, summary}
-				r.tool(r.active, id, name, summary, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
+				r.tool(r.active, scope, id, name, summary, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			case "tool_result":
 				id := str(b["tool_use_id"])
 				status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
@@ -197,10 +242,11 @@ func (r *claudeRun) frame(m object) {
 					status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 				}
 				t := r.tools[id]
-				r.tool(r.active, id, cmp.Or(t[0], "tool"), t[1], status)
+				delete(r.tools, id)
+				r.tool(r.active, scope, id, cmp.Or(t[0], "tool"), t[1], status)
 			}
 		}
-		if !partial && len(texts) > 0 {
+		if scope == "" && !partial && len(texts) > 0 {
 			r.lastText = strings.Join(texts, "\n")
 		}
 	case "result":
@@ -209,16 +255,10 @@ func (r *claudeRun) frame(m object) {
 		if m["is_error"] == true || (subtype != "" && subtype != "success") || len(problems) > 0 {
 			r.fail(errors.New(strings.TrimSpace(subtype + " " + result + " " + fmt.Sprintln(problems...))))
 		} else if result != "" && result != r.lastText {
-			r.message(r.active, item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
+			r.message(r.active, "", item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
 		}
 		r.lastText = ""
-		clear(r.tools)
-		if r.active != "" {
-			r.turn(r.active, false)
-		}
-		// Claude can fold multiple user messages into the same model turn.
-		consumed := arr(m["user_message_uuids"])
-		r.queued = slices.DeleteFunc(r.queued, func(id string) bool { return slices.Contains(consumed, any(id)) })
+		r.turn(r.active, false)
 	}
 }
 

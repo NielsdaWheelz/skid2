@@ -2,8 +2,10 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -89,6 +91,113 @@ func choosePermission(id string) *pb.InteractionAnswer {
 	return &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_PermissionOptionId{PermissionOptionId: id}}
 }
 
+func takeEvents(t *testing.T, r *stdioProc, want int) []*pb.SessionEvent {
+	t.Helper()
+	var events []*pb.SessionEvent
+	select {
+	case events = <-r.events:
+	default:
+	}
+	if len(events) != want {
+		t.Fatalf("got %d events, want %d: %v", len(events), want, events)
+	}
+	return events
+}
+
+func scopedEvents(t *testing.T, r *stdioProc, id string, want int) []*pb.SessionEvent {
+	t.Helper()
+	events := takeEvents(t, r, want)
+	for _, e := range events {
+		if e.ScopeId != id || e.TurnId != r.active || e.WorkerSeq == 0 || e.GetMessage().GetPartial() {
+			t.Fatal(e)
+		}
+	}
+	return events
+}
+
+func TestClaudeBackgroundTask(t *testing.T) {
+	// claude/frames.jsonl:376,140,392,414,406. Fold a replay and finish the parent mid-tool.
+	const turn = "d0e9537c-7a7c-4b92-be12-579c7904f218"
+	const task = "a2ff657a3a5e1bfaa"
+	const tool = "toolu_01XDaiki48WdQ4YqCXKR6sRw"
+	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1)},
+		tools: make(map[string][2]string), toolToTask: make(map[string]string),
+		queued: []string{"pending", turn, "d5ec26d5-52a2-44d9-8baa-70f4e623cee0"}}
+	r.scan(strings.NewReader(`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","parent_tool_use_id":null,"uuid":"d0e9537c-7a7c-4b92-be12-579c7904f218","timestamp":"2026-12-17T00:07:34.265Z","isReplay":true}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"546f7409-1b28-43fb-8ebc-8746f1173321","parent_tool_use_id":null,"uuid":"d5ec26d5-52a2-44d9-8baa-70f4e623cee0","timestamp":"2026-12-17T00:06:33.653Z","isReplay":true}
+{"type":"system","subtype":"task_started","task_id":"a2ff657a3a5e1bfaa","run_id":"0mxqsvooa-2534d6e3","tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","description":"Run sleep probe","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the bash command `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with only `+"`"+`BG_OK`+"`"+`.","accepts_messages":true,"uuid":"464f4a55-a1d8-48c9-bbad-9fadc6addae1","session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","written_at":"2026-12-17T00:07:35.339Z"}
+{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6KkLdntBUe5termMYRD","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_01K3np1F7NqpVURePYkxqqKY","name":"Bash","input":{"command":"sleep 2 && echo BG_OK","description":"Sleep 2 seconds then echo marker"},"caller":{"type":"direct"}}],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":12904,"cache_read_input_tokens":26405,"cache_creation":{"ephemeral_5m_input_tokens":12904,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","uuid":"13b1d4a7-cc41-4d14-b346-1d02d4bcf575","timestamp":"2026-12-17T00:07:38.149Z","request_id":"req_011Ci6KkLa5WHGjDoYEPEmMH","subagent_type":"general-purpose","task_description":"Run sleep probe"}
+{"duration_api_ms":1645,"stop_reason":"end_turn","session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","total_cost_usd":0.0018504399999999999,"usage":{"input_tokens":4,"cache_creation_input_tokens":5311,"cache_read_input_tokens":71584,"output_tokens":144,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":5311,"ephemeral_5m_input_tokens":0},"inference_geo":"global","iterations":[{"input_tokens":2,"output_tokens":9,"cache_read_input_tokens":35792,"cache_creation_input_tokens":5311,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5311},"type":"message"}],"speed":"standard","fallback_credit":null},"modelUsage":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":144,"cacheReadInputTokens":71584,"cacheCreationInputTokens":5311,"webSearchRequests":0,"costUSD":0.0018504399999999999,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":5311,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"permission_denials":[],"terminal_reason":"completed","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","subagent_stats":{"spawned":1,"requested":{"background":1,"foreground":0,"unset":0},"started_in_background":1,"max_depth":1,"spawned_by_subagents":0,"completed":0,"failed":0,"killed":{"parent":0,"user":0,"system":0},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{"general-purpose":1}},"safety_stops":0,"is_error":false,"num_turns":2,"subtype":"success","api_error_status":null,"result":"LAUNCHED","ttft_ms":1089,"type":"result","duration_ms":1812,"uuid":"651bc932-5974-47fc-9e45-59ec72eb1d37","begun_message_ids":["msg_011Ci6Kk93Xvfzau7Kf8mbno","msg_011Ci6KkDb8NQeaPgXWQpvJk"],"ttft_stream_ms":745,"time_to_request_ms":162,"first_content_frame_ms":745,"user_message_uuid":"d0e9537c-7a7c-4b92-be12-579c7904f218","user_message_uuids":["d0e9537c-7a7c-4b92-be12-579c7904f218"],"request_sent_wall_ms":1797466054409,"first_request_input_tokens":35794,"first_request_cache_read_input_tokens":35792,"queued_turn_count":0,"result_index":0,"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":144,"cacheReadInputTokens":71584,"cacheCreationInputTokens":5311,"webSearchRequests":0,"costUSD":0.0018504399999999999,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":5311,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"credential_expires_at":"2027-01-14T14:26:17.179Z","written_at":"2026-12-17T00:07:36.059Z"}`), r.frame)
+	e := takeEvents(t, r.stdioProc, 5)
+	use := e[2]
+	if !e[0].GetTurnLifecycle().GetStarted() || e[0].TurnId != turn || e[1].ScopeId != task || e[1].ItemId != tool ||
+		e[1].GetScopeLifecycle().GetLabel() != "Run sleep probe" || e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
+		use.ScopeId != task || use.TurnId != turn || use.WorkerSeq == 0 || use.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS ||
+		use.GetToolCall().GetToolName() != "bash" || use.GetToolCall().GetSummary() != "sleep 2 && echo BG_OK" ||
+		e[3].GetMessage().GetText() != "LAUNCHED" || e[4].GetTurnLifecycle() == nil || e[4].TurnId != turn ||
+		r.active != "" || len(r.queued) != 1 || r.queued[0] != "pending" || r.toolToTask[tool] != task {
+		t.Fatal(e, r.queued, r.toolToTask)
+	}
+
+	// claude/frames.jsonl:416,417,419. The parent has already finished.
+	r.scan(strings.NewReader(`{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01K3np1F7NqpVURePYkxqqKY","type":"tool_result","content":"BG_OK","is_error":false}]},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","uuid":"31241535-6cfe-4648-88d1-d077073e15bf","timestamp":"2026-12-17T00:07:40.628Z","tool_result_meta":[{"id":"toolu_01K3np1F7NqpVURePYkxqqKY","permission_decision":{"decision":"accept","source":"config","reason_type":"mode"}}],"subagent_type":"general-purpose","task_description":"Run sleep probe"}
+{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6KkbYV9u2bcho2jZcGj","type":"message","role":"assistant","content":[{"type":"text","text":"BG_OK"}],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":129,"cache_read_input_tokens":39309,"cache_creation":{"ephemeral_5m_input_tokens":129,"ephemeral_1h_input_tokens":0},"output_tokens":7,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","uuid":"81c7c621-0106-4aab-93e2-8ccaaedd38ec","timestamp":"2026-12-17T00:07:41.161Z","request_id":"req_011Ci6KkbQ3oCpKzohYApHEB","subagent_type":"general-purpose","task_description":"Run sleep probe"}
+{"type":"system","subtype":"task_notification","task_id":"a2ff657a3a5e1bfaa","run_id":"0mxqsvooa-2534d6e3","tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","status":"completed","output_file":"/Users/nnandal/.gemini/antigravity-cli/brain/d4e9d311-2cf4-4129-8777-afd1c5503b56/scratch/probes/claude/provider-tmp/claude-501/-Users-nnandal--gemini-antigravity-cli-brain-d4e9d311-2cf4-4129-8777-afd1c5503b56-scratch-probes-claude/11ad11f3-f7f4-4db4-b104-0d46553e225f/tasks/a2ff657a3a5e1bfaa.output","summary":"BG_OK","summary_is_report":true,"report_message_uuids":["81c7c621-0106-4aab-93e2-8ccaaedd38ec"],"usage":{"total_tokens":39447,"tool_uses":2,"duration_ms":5860},"uuid":"51224f37-18a8-482d-b05f-68111d3db215","session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","written_at":"2026-12-17T00:07:41.197Z"}`), r.frame)
+	e = scopedEvents(t, r.stdioProc, task, 3)
+	if e[0].GetToolCall().GetToolName() != "bash" || e[0].GetToolCall().GetSummary() != "sleep 2 && echo BG_OK" ||
+		e[0].ItemId != use.ItemId || e[0].GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED || len(r.tools) != 0 ||
+		e[1].GetMessage().GetText() != "BG_OK" || e[2].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_COMPLETED || len(r.toolToTask) != 0 ||
+		r.active != "" || r.lastText != "" || r.contextUsed != 0 || r.contextSize != 1000000 {
+		t.Fatal(e, r.toolToTask, r.active, r.lastText, r.contextUsed, r.contextSize)
+	}
+
+	// claude/frames.jsonl:425,433. The task notification triggers an unsolicited continuation.
+	r.scan(strings.NewReader(`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Background prob"}},"session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","parent_tool_use_id":null,"uuid":"72d2407c-6853-4b4f-8e72-754191f228c5","api_message_id":"msg_011Ci6Kke3o72WABwpKqvf7s"}
+{"duration_api_ms":5481,"stop_reason":"end_turn","session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","total_cost_usd":0.009241290000000001,"usage":{"input_tokens":2,"cache_creation_input_tokens":10108,"cache_read_input_tokens":41103,"output_tokens":23,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":10108,"ephemeral_5m_input_tokens":0},"inference_geo":"global","iterations":[{"input_tokens":2,"output_tokens":23,"cache_read_input_tokens":41103,"cache_creation_input_tokens":10108,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":10108},"type":"message"}],"speed":"standard","fallback_credit":null},"modelUsage":{"claude-haiku-5-5":{"inputTokens":12,"outputTokens":513,"cacheReadInputTokens":185479,"cacheCreationInputTokens":47779,"webSearchRequests":0,"costUSD":0.009241290000000001,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":183,"cacheCreationEphemeral5mInputTokens":32360,"cacheCreationEphemeral1hInputTokens":15419,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"permission_denials":[],"terminal_reason":"completed","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","origin":{"kind":"task-notification","producer":"session-task","runId":"0mxqsvooa-2534d6e3"},"subagent_stats":{"spawned":1,"requested":{"background":1,"foreground":0,"unset":0},"started_in_background":1,"max_depth":1,"spawned_by_subagents":0,"completed":1,"failed":0,"killed":{"parent":0,"user":0,"system":0},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{"general-purpose":1}},"safety_stops":0,"is_error":false,"num_turns":1,"subtype":"success","api_error_status":null,"result":"Background probe finished. The subagent returned `+"`"+`BG_OK`+"`"+`.","ttft_ms":679,"type":"result","duration_ms":693,"uuid":"cc370fc5-5b95-4f20-9153-e0d3e1e53ab7","begun_message_ids":["msg_011Ci6Kke3o72WABwpKqvf7s"],"ttft_stream_ms":590,"time_to_request_ms":18,"first_content_frame_ms":590,"queued_turn_count":0,"result_index":1,"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":8,"outputTokens":369,"cacheReadInputTokens":113895,"cacheCreationInputTokens":42468,"webSearchRequests":0,"costUSD":0.007390850000000001,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":183,"cacheCreationEphemeral5mInputTokens":32360,"cacheCreationEphemeral1hInputTokens":10108,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"credential_expires_at":"2027-01-14T14:26:17.179Z","written_at":"2026-12-17T00:07:41.897Z"}`), r.frame)
+	e = takeEvents(t, r.stdioProc, 4)
+	id := e[0].TurnId
+	if !e[0].GetTurnLifecycle().GetStarted() || id == "" || id == turn || id == "pending" ||
+		!e[1].GetMessage().GetPartial() || e[1].TurnId != id || e[2].TurnId != id || e[2].GetMessage().GetPartial() ||
+		e[3].TurnId != id || e[3].GetTurnLifecycle() == nil || r.active != "" || len(r.queued) != 1 || r.queued[0] != "pending" {
+		t.Fatal(e, r.queued)
+	}
+
+	// claude/frames.jsonl:377. A matching uuid also owns the turn without a replay.
+	r.queued = append(r.queued, turn)
+	r.scan(strings.NewReader(`{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":35792,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null}},"session_id":"11ad11f3-f7f4-4db4-b104-0d46553e225f","parent_tool_use_id":null,"uuid":"e85915b5-609a-43b1-99ae-c9117b0d289b","ttft_ms":583,"thinking_display":"updates","api_message_id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","user_message_uuid":"d0e9537c-7a7c-4b92-be12-579c7904f218","user_message_uuids":["d0e9537c-7a7c-4b92-be12-579c7904f218"],"owed_rows":[]}`), r.frame)
+	if e := takeEvents(t, r.stdioProc, 1)[0]; e.TurnId != turn || !e.GetTurnLifecycle().GetStarted() || len(r.queued) != 1 || r.queued[0] != "pending" {
+		t.Fatal(e, r.queued)
+	}
+}
+
+func TestClaudeScopeIdentity(t *testing.T) {
+	// claude/frames.jsonl:341,347,350. Also exercise a missing and a distinct agent id.
+	const task = "a5ad2562a1ee80783"
+	const tool = "toolu_01JWiD6ngPV6AJJBj3YW5AxB"
+	const user = `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","agent_id":"a5ad2562a1ee80783","session_id":"078838fb-352c-4816-a646-2d7da0eb41a2","uuid":"f4343864-b2bb-417a-ba97-aab451639669","timestamp":"2026-12-17T00:07:29.447Z","subagent_type":"general-purpose","task_description":"Run sleep 30"}`
+	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), active: "root"},
+		toolToTask: make(map[string]string), lastText: "parent", contextUsed: 3, contextSize: 100}
+	r.scan(strings.NewReader(`{"type":"system","subtype":"task_started","task_id":"a5ad2562a1ee80783","run_id":"0mxqsvk44-6d6be117","tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","description":"Run sleep 30","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the bash command `+"`"+`sleep 30`+"`"+` and nothing else. When it finishes, reply with one line: \"done\".","accepts_messages":true,"uuid":"94679757-ab5a-4b30-9b6e-e7bbbfb9bd95","session_id":"078838fb-352c-4816-a646-2d7da0eb41a2","written_at":"2026-12-17T00:07:29.429Z"}`), r.frame)
+	scopedEvents(t, r.stdioProc, task, 1)
+	parentOnly := strings.Replace(user, task, "", 1)
+	r.scan(strings.NewReader(parentOnly), r.frame)
+	if e := scopedEvents(t, r.stdioProc, task, 1)[0]; e.GetMessage().GetRole() != pb.MessageRole_MESSAGE_ROLE_USER {
+		t.Fatal(e)
+	}
+	r.scan(strings.NewReader(strings.Replace(user, task, "other", 1)), r.frame)
+	scopedEvents(t, r.stdioProc, "other", 1)
+	r.scan(strings.NewReader(`{"type":"system","subtype":"task_notification","task_id":"a5ad2562a1ee80783","run_id":"0mxqsvk44-6d6be117","tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","status":"stopped","output_file":"/Users/nnandal/.gemini/antigravity-cli/brain/d4e9d311-2cf4-4129-8777-afd1c5503b56/scratch/probes/claude/provider-tmp/claude-501/-Users-nnandal--gemini-antigravity-cli-brain-d4e9d311-2cf4-4129-8777-afd1c5503b56-scratch-probes-claude/078838fb-352c-4816-a646-2d7da0eb41a2/tasks/a5ad2562a1ee80783.output","summary":"Run sleep 30","uuid":"bcac7f79-6b4d-44e6-863b-5cd63861d74e","session_id":"078838fb-352c-4816-a646-2d7da0eb41a2","written_at":"2026-12-17T00:07:29.446Z"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","agent_id":"a5ad2562a1ee80783","session_id":"078838fb-352c-4816-a646-2d7da0eb41a2","uuid":"f4343864-b2bb-417a-ba97-aab451639669","timestamp":"2026-12-17T00:07:29.447Z","subagent_type":"general-purpose","task_description":"Run sleep 30"}`), r.frame)
+	if e := scopedEvents(t, r.stdioProc, task, 2); e[0].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED {
+		t.Fatal(e)
+	}
+	r.scan(strings.NewReader(parentOnly), r.frame)
+	scopedEvents(t, r.stdioProc, tool, 1)
+	if r.active != "root" || r.lastText != "parent" || r.contextUsed != 3 || r.contextSize != 100 {
+		t.Fatal("child changed parent state")
+	}
+}
+
 func TestClaudeStream(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_CLAUDE, `
 args = sys.argv[1:]
@@ -113,13 +222,11 @@ blocks = user["message"]["content"]
 assert user["type"] == "user" and user["message"]["role"] == "user"
 assert blocks[0]["text"] == "hi" and blocks[1]["source"] == {"type":"base64","media_type":"image/png","data":"aW1hZ2U="}
 assert blocks[2]["text"].endswith("/notes.txt]") and len(blocks) == 3
+send(dict(user, isReplay=True))
+send({"type":"assistant","isReplay":True,"message":{"content":[{"type":"text","text":"stale"}]}})
 for tag in [{"isReplay":True}, {"parent_tool_use_id":"parent"}, {"agent_id":"subagent"}]:
-    for frame in [
-        {"type":"assistant","message":{"content":[{"type":"text","text":"stale"}]}},
-        {"type":"stream_event","event":{"delta":{"type":"text_delta","text":"stale"}}},
-        {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"foreign"}]}},
-        {"type":"result","subtype":"success","result":"stale"}]:
-        send(dict(frame, **tag))
+    send({"type":"stream_event","event":{"delta":{"type":"text_delta","text":"stale"}},**tag})
+    send({"type":"result","subtype":"success","result":"stale",**tag})
 send({"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"hmm"}}})
 send({"type":"assistant","message":{"content":[{"type":"text","text":"hello"},{"type":"text","text":"again"},
       {"type":"tool_use","id":"u","name":"Bash","input":{"command":"  echo\n\t"+"λ"*80, "description":"fallback"}}]}})
@@ -302,7 +409,7 @@ for ops in [
         control(expected)
     req = recv()
     assert req["type"] == "user"
-    send({"type":"result","subtype":"success","result":"ok"})
+    send({"type":"result","subtype":"success","result":"ok","user_message_uuid":req["uuid"]})
 sys.stdin.read()
 `)
 	ctx := testCtx(t)
@@ -354,7 +461,9 @@ def finish(**models):
     send({"type":"result","subtype":"success","modelUsage":{m:{"contextWindow":v} for m,v in models.items()},
           "usage":{"input_tokens":99999}})
 def user():
-    assert recv()["type"] == "user"
+    req = recv()
+    assert req["type"] == "user"
+    send(dict(req, isReplay=True))
 control({"subtype":"initialize"})
 user()
 use("root",2,5,10)
@@ -545,6 +654,66 @@ reply(req,{})
 def update(update_type, **fields):
     send({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":update_type,**fields}}})
 `
+
+func TestAgySubagent(t *testing.T) {
+	if name := normalizeToolName("invoke_subagent"); name != "invoke_subagent" {
+		t.Fatal(name)
+	}
+	// agy/frames.jsonl:53-60. The parent is still waiting after the launch acknowledgement.
+	const call = "call_13974668591308113163"
+	const launch = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0628f9f5-4461-4aac-89a7-c67f26a8b911","update":{"sessionUpdate":"tool_call","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"in_progress","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0628f9f5-4461-4aac-89a7-c67f26a8b911","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"completed","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}`
+	r := &agyRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), life: t.Context(), wrapCall: rpcCall,
+		pending: make(map[string]pendingReq), writes: make(chan struct{}, 1), stdin: json.NewEncoder(io.Discard), read: make(chan struct{})}, tools: make(map[string][2]string)}
+	r.counter.Store(4) // recorded prompt reply id is 5
+	if err := r.startPrompt(t.Context(), agyPrompt{id: "parent"}); err != nil {
+		t.Fatal(err)
+	}
+	// Insert a permission request without a name between the captured call and its acknowledgement.
+	start, ack, _ := strings.Cut(launch, "\n")
+	r.scan(strings.NewReader(start), r.frame)
+	r.scan(strings.NewReader(`{"jsonrpc":"2.0","id":6,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"`+call+`","kind":"other"},"options":[]}}`), r.frame)
+	r.scan(strings.NewReader(ack), r.frame)
+	e := takeEvents(t, r.stdioProc, 3)
+	open := e[1].GetScopeLifecycle()
+	if !e[0].GetTurnLifecycle().GetStarted() || e[1].ScopeId != call || e[1].ItemId != call || e[1].WorkerSeq == 0 ||
+		open.GetLabel() != "Quick Responder" || open.GetModel() != "flash_lite" || open.GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
+		e[2].GetInteractionOpened().GetPermission().GetToolName() != "invoke_subagent" || r.tools[call][0] != "invoke_subagent" {
+		t.Fatal(e, r.tools)
+	}
+	r.scan(strings.NewReader(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0628f9f5-4461-4aac-89a7-c67f26a8b911","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting"},"messageId":"step-3"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0628f9f5-4461-4aac-89a7-c67f26a8b911","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" for the `+"`"+`research`+"`"+` subagent to reply..."},"messageId":"step-3"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0628f9f5-4461-4aac-89a7-c67f26a8b911","update":{"sessionUpdate":"usage_update","used":10283,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":12498,"outputTokens":247,"cachedReadTokens":7506,"cachedWriteTokens":0,"thoughtTokens":176,"totalTokens":20251}}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0628f9f5-4461-4aac-89a7-c67f26a8b911","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nSUBAGENT_42"},"messageId":"step-5"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"0628f9f5-4461-4aac-89a7-c67f26a8b911","update":{"sessionUpdate":"usage_update","used":10443,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}}}}}}
+{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}},"id":5}`), r.frame)
+	close(r.read)
+	r.work.Wait()
+	e = takeEvents(t, r.stdioProc, 8)
+	if !strings.HasSuffix(e[5].GetMessage().GetText(), "SUBAGENT_42") || e[5].GetMessage().GetPartial() || e[6].ScopeId != call ||
+		e[6].TurnId != "parent" || e[6].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_COMPLETED ||
+		e[7].GetTurnLifecycle() == nil || e[7].GetTurnLifecycle().Started || len(r.tools) != 0 {
+		t.Fatal(e, r.tools)
+	}
+
+	// Vary the captured launch outcome and prompt outcome independently.
+	r.active = "parent"
+	r.scan(strings.NewReader(strings.Replace(launch, "completed", "failed", 1)), r.frame)
+	if e := scopedEvents(t, r.stdioProc, call, 2); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_FAILED || len(r.tools) != 0 {
+		t.Fatal(e, r.tools)
+	}
+	r.scan(strings.NewReader(launch), r.frame)
+	r.finishPrompt("parent", "cancelled", nil)
+	if e := takeEvents(t, r.stdioProc, 3); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED {
+		t.Fatal(e)
+	}
+	r.active = "parent"
+	r.scan(strings.NewReader(launch), r.frame)
+	r.finishPrompt("parent", "", errors.New("prompt failed"))
+	if e := takeEvents(t, r.stdioProc, 4); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_FAILED || e[2].GetError() == nil {
+		t.Fatal(e)
+	}
+}
 
 func TestAgyQueueAndNativeErrors(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
@@ -1001,6 +1170,84 @@ assert init["params"]["clientInfo"]["name"]
 reply(init, {})
 expect("initialized")
 `
+
+func TestCodexChildScopes(t *testing.T) {
+	const parent = "01a28155-b3c3-7f31-837d-a7243b6801a3"
+	r := &codexRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), active: parent}, scopes: make(map[string]struct{})}
+
+	// codex/frames.jsonl:329,331,340,355,357,365,367,368,370,372. Interrupt has no completed activity.
+	const child = "01a28155-c1c9-75f1-b1c0-0e6450b37159"
+	r.nativeID = "01a28155-b3b2-7532-896f-fd903cacbcc4"
+	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_e115cd2bba61482f80fdbc3b8af3c0aa","kind":"started","agentThreadId":"01a28155-c1c9-75f1-b1c0-0e6450b37159","agentPath":"/root/child","startedAtMs":1797466210777,"completedAtMs":null},"threadId":"01a28155-b3b2-7532-896f-fd903cacbcc4","turnId":"01a28155-b3c3-7f31-837d-a7243b6801a3","startedAtMs":1797466210777},"emittedAtMs":1797466210777}
+{"method":"item/completed","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_e115cd2bba61482f80fdbc3b8af3c0aa","kind":"started","agentThreadId":"01a28155-c1c9-75f1-b1c0-0e6450b37159","agentPath":"/root/child","startedAtMs":1797466210777,"completedAtMs":1797466210777},"threadId":"01a28155-b3b2-7532-896f-fd903cacbcc4","turnId":"01a28155-b3c3-7f31-837d-a7243b6801a3","contentTokenCount":null,"completedAtMs":1797466210777},"emittedAtMs":1797466210778}
+{"method":"turn/started","params":{"threadId":"01a28155-c1c9-75f1-b1c0-0e6450b37159","turn":{"id":"01a28155-c1d9-7151-bbdb-dac3037f8c2e","clientTurnId":null,"rootTurnId":"01a28155-b3c3-7f31-837d-a7243b6801a3","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466210,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466210783}
+{"method":"turn/completed","params":{"threadId":"01a28155-b3b2-7532-896f-fd903cacbcc4","turn":{"id":"01a28155-b3c3-7f31-837d-a7243b6801a3","clientTurnId":null,"rootTurnId":"01a28155-b3c3-7f31-837d-a7243b6801a3","items":[{"type":"agentMessage","moderation":null,"id":"msg_09f1c3c07d8709e8016b232863bbe887d0aa360dea616abe24","text":"CHILD_LAUNCHED","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466211761,"completedAtMs":1797466211824}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466207,"completedAt":1797466211,"durationMs":4657}},"emittedAtMs":1797466211833}`), r.frame)
+	e := takeEvents(t, r.stdioProc, 2)
+	open := e[0].GetScopeLifecycle()
+	if e[0].ScopeId != child || e[0].TurnId != parent || e[0].WorkerSeq == 0 || e[0].ItemId != "call_e115cd2bba61482f80fdbc3b8af3c0aa" ||
+		open.GetLabel() != "/root/child" || open.GetModel() != "gpt-6.2-sol low" || open.GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
+		e[1].GetTurnLifecycle() == nil ||
+		e[1].GetTurnLifecycle().Started || e[1].TurnId != parent || r.active != "" || r.lastCompleted != parent {
+		t.Fatal(e, r.active, r.lastCompleted)
+	}
+	r.scan(strings.NewReader(`{"method":"item/agentMessage/delta","params":{"threadId":"01a28155-c1c9-75f1-b1c0-0e6450b37159","turnId":"01a28155-c1d9-7151-bbdb-dac3037f8c2e","itemId":"msg_0ddb3f06d46c1b14016b232864684487d093ba8bf8ef632ee9","delta":"I"},"emittedAtMs":1797466212432}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","moderation":null,"id":"msg_0ddb3f06d46c1b14016b232864684487d093ba8bf8ef632ee9","text":"I’ll run `+"`"+`sleep 30`+"`"+`.","phase":"commentary","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466212432,"completedAtMs":1797466212827},"threadId":"01a28155-c1c9-75f1-b1c0-0e6450b37159","turnId":"01a28155-c1d9-7151-bbdb-dac3037f8c2e","contentTokenCount":9,"completedAtMs":1797466212827},"emittedAtMs":1797466212828}
+{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-8d2474ec-df9c-4edc-8649-ecbb8e5757a3","pluginId":null,"scriptPath":null,"command":"/bin/zsh -lc 'sleep 30'","cwd":"/Users/nnandal/.gemini/antigravity-cli/brain/d4e9d311-2cf4-4129-8777-afd1c5503b56/scratch/probes/codex","processId":"75487","source":"unifiedExecStartup","status":"inProgress","commandActions":[{"type":"unknown","command":"sleep 30"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null,"startedAtMs":1797466213402,"completedAtMs":null},"threadId":"01a28155-c1c9-75f1-b1c0-0e6450b37159","turnId":"01a28155-c1d9-7151-bbdb-dac3037f8c2e","startedAtMs":1797466213402},"emittedAtMs":1797466213403}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"01a28155-c1c9-75f1-b1c0-0e6450b37159","turnId":"01a28155-c1d9-7151-bbdb-dac3037f8c2e","tokenUsage":{"total":{"totalTokens":14934,"inputTokens":14890,"cachedInputTokens":13348,"cacheWriteInputTokens":0,"outputTokens":44,"reasoningOutputTokens":0},"last":{"totalTokens":14934,"inputTokens":14890,"cachedInputTokens":13348,"cacheWriteInputTokens":0,"outputTokens":44,"reasoningOutputTokens":0},"modelContextWindow":475000}},"emittedAtMs":1797466213406}
+{"id":"cancel-running-5","result":{}}
+{"method":"turn/completed","params":{"threadId":"01a28155-c1c9-75f1-b1c0-0e6450b37159","turn":{"id":"01a28155-c1d9-7151-bbdb-dac3037f8c2e","clientTurnId":null,"rootTurnId":"01a28155-b3c3-7f31-837d-a7243b6801a3","items":[],"itemsView":"notLoaded","status":"interrupted","error":null,"startedAt":1797466210,"completedAt":1797466213,"durationMs":2626}},"emittedAtMs":1797466213408}`), r.frame)
+	e = scopedEvents(t, r.stdioProc, child, 3)
+	if e[0].GetMessage().GetText() != "I’ll run `sleep 30`." || e[1].GetToolCall().GetToolName() != "bash" ||
+		e[1].GetToolCall().GetSummary() != "/bin/zsh -lc 'sleep 30'" || e[2].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED ||
+		len(r.scopes) != 0 || r.active != "" || r.lastCompleted != parent {
+		t.Fatal(e, r.scopes)
+	}
+
+	// codex/frames.jsonl:179,188,215,217,220,222,223. The activity ends before the child's turn.
+	const multiply = "01a28154-359e-7391-bede-e2c6d77829fd"
+	r.active, r.nativeID = "parent", "01a28154-24f2-7101-8bb3-569a99ba20cb"
+	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_808562558d114935ba1bf68a70638575","kind":"started","agentThreadId":"01a28154-359e-7391-bede-e2c6d77829fd","agentPath":"/root/multiply","startedAtMs":1797466109363,"completedAtMs":null},"threadId":"01a28154-24f2-7101-8bb3-569a99ba20cb","turnId":"01a28154-2504-7753-b6cd-b0f944e20fc3","startedAtMs":1797466109363},"emittedAtMs":1797466109363}
+{"method":"turn/started","params":{"threadId":"01a28154-359e-7391-bede-e2c6d77829fd","turn":{"id":"01a28154-35b3-7cb1-a921-a6f8b48ab693","clientTurnId":null,"rootTurnId":"01a28154-2504-7753-b6cd-b0f944e20fc3","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466109,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466109369}
+{"method":"item/agentMessage/delta","params":{"threadId":"01a28154-359e-7391-bede-e2c6d77829fd","turnId":"01a28154-35b3-7cb1-a921-a6f8b48ab693","itemId":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","delta":"42"},"emittedAtMs":1797466111438}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","moderation":null,"id":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","text":"42","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466111438,"completedAtMs":1797466111477},"threadId":"01a28154-359e-7391-bede-e2c6d77829fd","turnId":"01a28154-35b3-7cb1-a921-a6f8b48ab693","contentTokenCount":2,"completedAtMs":1797466111477},"emittedAtMs":1797466111478}
+{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"subagent-completed-01a28154-35b3-7cb1-a921-a6f8b48ab693","kind":"completed","agentThreadId":"01a28154-359e-7391-bede-e2c6d77829fd","agentPath":"/root/multiply","startedAtMs":1797466111482,"completedAtMs":null},"threadId":"01a28154-24f2-7101-8bb3-569a99ba20cb","turnId":"01a28154-2504-7753-b6cd-b0f944e20fc3","startedAtMs":1797466111482},"emittedAtMs":1797466111482}`), r.frame)
+	e = scopedEvents(t, r.stdioProc, multiply, 2)
+	if e[1].GetMessage().GetText() != "42" {
+		t.Fatal(e)
+	}
+	r.scan(strings.NewReader(`{"method":"turn/completed","params":{"threadId":"01a28154-359e-7391-bede-e2c6d77829fd","turn":{"id":"01a28154-35b3-7cb1-a921-a6f8b48ab693","clientTurnId":null,"rootTurnId":"01a28154-2504-7753-b6cd-b0f944e20fc3","items":[{"type":"agentMessage","moderation":null,"id":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","text":"42","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466111438,"completedAtMs":1797466111477}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466109,"completedAt":1797466111,"durationMs":2114}},"emittedAtMs":1797466111482}
+{"method":"item/completed","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"subagent-completed-01a28154-35b3-7cb1-a921-a6f8b48ab693","kind":"completed","agentThreadId":"01a28154-359e-7391-bede-e2c6d77829fd","agentPath":"/root/multiply","startedAtMs":1797466111482,"completedAtMs":1797466111482},"threadId":"01a28154-24f2-7101-8bb3-569a99ba20cb","turnId":"01a28154-2504-7753-b6cd-b0f944e20fc3","contentTokenCount":null,"completedAtMs":1797466111482},"emittedAtMs":1797466111482}`), r.frame)
+	if e := scopedEvents(t, r.stdioProc, multiply, 1)[0]; e.GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_COMPLETED {
+		t.Fatal(e)
+	}
+
+	// Replay codex/frames.jsonl:375,377,389 as a foreign thread. Only the root has a send receipt.
+	const foreign = "01a28155-b3b2-7532-896f-fd903cacbcc4"
+	r.scan(strings.NewReader(`{"method":"turn/started","params":{"threadId":"01a28155-b3b2-7532-896f-fd903cacbcc4","turn":{"id":"01a28155-d437-7ec3-973a-43d6616dbd46","clientTurnId":null,"rootTurnId":"01a28155-d437-7ec3-973a-43d6616dbd46","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466215,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466215486}
+{"method":"item/completed","params":{"item":{"type":"userMessage","id":"01a28155-d444-79f3-a985-000a75ab7dc7","clientId":null,"content":[{"type":"text","text":"Reply with the exact text PARENT_ALIVE.","text_elements":[]}],"startedAtMs":1797466215493,"completedAtMs":1797466215493},"threadId":"01a28155-b3b2-7532-896f-fd903cacbcc4","turnId":"01a28155-d437-7ec3-973a-43d6616dbd46","contentTokenCount":null,"completedAtMs":1797466215493},"emittedAtMs":1797466215494}
+{"method":"turn/completed","params":{"threadId":"01a28155-b3b2-7532-896f-fd903cacbcc4","turn":{"id":"01a28155-d437-7ec3-973a-43d6616dbd46","clientTurnId":null,"rootTurnId":"01a28155-d437-7ec3-973a-43d6616dbd46","items":[{"type":"agentMessage","moderation":null,"id":"msg_09f1c3c07d8709e8016b2328684cf887d0ba76b3c1e9a6ba53","text":"PARENT_ALIVE","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466216332,"completedAtMs":1797466216391}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466215,"completedAt":1797466216,"durationMs":910}},"emittedAtMs":1797466216396}`), r.frame)
+	e = scopedEvents(t, r.stdioProc, foreign, 3)
+	if e[1].GetMessage().GetRole() != pb.MessageRole_MESSAGE_ROLE_USER || e[1].GetMessage().GetText() != "Reply with the exact text PARENT_ALIVE." {
+		t.Fatal(e)
+	}
+
+	// codex/frames.jsonl:190,199,202,253,259,263. A follow-up reopens the interrupted thread.
+	const runner = "01a28154-3667-7990-bd44-156831be7b40"
+	r.nativeID = "01a28154-24f8-7d01-a6db-1415936809ae"
+	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_b6dfacdc3f9d4bb48fc89f236c6da038","kind":"started","agentThreadId":"01a28154-3667-7990-bd44-156831be7b40","agentPath":"/root/sleep_runner","startedAtMs":1797466109559,"completedAtMs":null},"threadId":"01a28154-24f8-7d01-a6db-1415936809ae","turnId":"01a28154-2508-7943-b294-73aacb0734d0","startedAtMs":1797466109559},"emittedAtMs":1797466109559}
+{"method":"turn/started","params":{"threadId":"01a28154-3667-7990-bd44-156831be7b40","turn":{"id":"01a28154-3677-72a3-a60c-84d3e80e3254","clientTurnId":null,"rootTurnId":"01a28154-2508-7943-b294-73aacb0734d0","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466109,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466109564}
+{"method":"turn/completed","params":{"threadId":"01a28154-3667-7990-bd44-156831be7b40","turn":{"id":"01a28154-3677-72a3-a60c-84d3e80e3254","clientTurnId":null,"rootTurnId":"01a28154-2508-7943-b294-73aacb0734d0","items":[],"itemsView":"notLoaded","status":"interrupted","error":null,"startedAt":1797466109,"completedAt":1797466109,"durationMs":3}},"emittedAtMs":1797466109567}
+{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"call_d55c7981fe4c4e88abd8db9778dccba9","kind":"interacted","agentThreadId":"01a28154-3667-7990-bd44-156831be7b40","agentPath":"/root/sleep_runner","startedAtMs":1797466174604,"completedAtMs":null},"threadId":"01a28154-24f8-7d01-a6db-1415936809ae","turnId":"01a28154-2508-7943-b294-73aacb0734d0","startedAtMs":1797466174604},"emittedAtMs":1797466174604}
+{"method":"turn/started","params":{"threadId":"01a28154-3667-7990-bd44-156831be7b40","turn":{"id":"01a28155-348c-7f50-a0e3-5931fc16f0bb","clientTurnId":null,"rootTurnId":"01a28154-2508-7943-b294-73aacb0734d0","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466174,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466174615}
+{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-a27d43eb-ba70-49e6-bc54-aa0248215422","pluginId":null,"scriptPath":null,"command":"/bin/zsh -lc 'sleep 30'","cwd":"/Users/nnandal/.gemini/antigravity-cli/brain/d4e9d311-2cf4-4129-8777-afd1c5503b56/scratch/probes/codex","processId":"74055","source":"unifiedExecStartup","status":"inProgress","commandActions":[{"type":"unknown","command":"sleep 30"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null,"startedAtMs":1797466176655,"completedAtMs":null},"threadId":"01a28154-3667-7990-bd44-156831be7b40","turnId":"01a28155-348c-7f50-a0e3-5931fc16f0bb","startedAtMs":1797466176655},"emittedAtMs":1797466176656}`), r.frame)
+	e = scopedEvents(t, r.stdioProc, runner, 4)
+	if e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED ||
+		e[2].GetScopeLifecycle().GetLabel() != runner || e[2].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
+		e[3].GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS ||
+		r.active != "parent" || r.lastCompleted != parent || len(r.scopes) != 1 {
+		t.Fatal(e, r.active, r.lastCompleted, r.scopes)
+	}
+}
 
 func TestCodexTurn(t *testing.T) {
 	ctx := testCtx(t)

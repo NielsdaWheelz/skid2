@@ -349,13 +349,21 @@ func (r *stdioProc) turn(id string, started bool) {
 	r.emit(&pb.SessionEvent{TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: started}}})
 }
 
-func (r *stdioProc) message(turn, item, text string, role pb.MessageRole, partial bool) {
-	r.emit(&pb.SessionEvent{TurnId: turn, ItemId: item, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: text, Role: role, Partial: partial}}})
+func (r *stdioProc) scope(id, item string, event *pb.ScopeLifecycleEvent) {
+	if id == "" {
+		return
+	}
+	r.emit(&pb.SessionEvent{TurnId: r.active, ScopeId: id, ItemId: item, Payload: &pb.SessionEvent_ScopeLifecycle{ScopeLifecycle: event}})
 }
 
-func (r *stdioProc) tool(turn, item, name, summary string, status pb.ToolCallStatus) {
+func (r *stdioProc) message(turn, scope, item, text string, role pb.MessageRole, partial bool) {
+	event := &pb.MessageEvent{Text: text, Role: role, Partial: partial}
+	r.emit(&pb.SessionEvent{TurnId: turn, ScopeId: scope, ItemId: item, Payload: &pb.SessionEvent_Message{Message: event}})
+}
+
+func (r *stdioProc) tool(turn, scope, item, name, summary string, status pb.ToolCallStatus) {
 	event := &pb.ToolCallEvent{ToolName: name, Summary: summary, Status: status}
-	r.emit(&pb.SessionEvent{TurnId: turn, ItemId: item, Payload: &pb.SessionEvent_ToolCall{ToolCall: event}})
+	r.emit(&pb.SessionEvent{TurnId: turn, ScopeId: scope, ItemId: item, Payload: &pb.SessionEvent_ToolCall{ToolCall: event}})
 }
 
 func (r *stdioProc) fail(err error) {

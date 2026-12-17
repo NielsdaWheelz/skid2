@@ -20,10 +20,11 @@ const codexHomeEnv = "CODEX_HOME"
 type codexRun struct {
 	*stdioProc
 	lastCompleted, model, effort string
+	scopes                       map[string]struct{}
 }
 
 func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
-	r := &codexRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort}
+	r := &codexRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort, scopes: make(map[string]struct{})}
 	if err := r.spawn(ctx, c, "codex", codexHomeEnv, []string{"app-server", "--listen", "stdio://"}, nil, nil, r.frame, rpcCall, nil, nil); err != nil {
 		return nil, err
 	}
@@ -114,16 +115,48 @@ func (r *codexRun) Cancel(ctx context.Context, id string) error {
 	return err
 }
 
+func (r *codexRun) openScope(child, item, label, model string) {
+	if _, open := r.scopes[child]; open || child == "" {
+		return
+	}
+	r.scopes[child] = struct{}{}
+	r.scope(child, item, &pb.ScopeLifecycleEvent{Label: label, Model: model, Status: pb.ScopeStatus_SCOPE_STATUS_RUNNING})
+}
+
 func (r *codexRun) frame(m object) {
 	if r.resolveRPC(m, 0) {
 		return
 	}
 	method, p, id := str(m["method"]), obj(m["params"]), m["id"]
-	// Native subagents have their own threads. Their turn IDs cannot steer this run.
+	turn, item, scope := str(p["turnId"]), str(p["itemId"]), ""
 	if thread := str(p["threadId"]); id == nil && r.nativeID != "" && thread != "" && thread != r.nativeID && method != "serverRequest/resolved" {
-		return
+		_, open := r.scopes[thread]
+		switch method {
+		case "turn/started":
+			r.openScope(thread, "", thread, "")
+			return
+		case "turn/completed":
+			if open {
+				delete(r.scopes, thread)
+				status := pb.ScopeStatus_SCOPE_STATUS_COMPLETED
+				switch obj(p["turn"])["status"] {
+				case "interrupted":
+					status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
+				case "failed":
+					status = pb.ScopeStatus_SCOPE_STATUS_FAILED
+				}
+				r.scope(thread, "", &pb.ScopeLifecycleEvent{Status: status})
+			}
+			return
+		case "item/started", "item/completed":
+			if !open {
+				return
+			}
+			turn, scope = r.active, thread
+		default:
+			return
+		}
 	}
-	turn, item := str(p["turnId"]), str(p["itemId"])
 	switch method {
 	case "turn/started", "turn/completed":
 		t := obj(p["turn"])
@@ -137,22 +170,31 @@ func (r *codexRun) frame(m object) {
 		}
 		r.turn(id, started)
 	case "item/agentMessage/delta", "item/plan/delta":
-		r.message(turn, item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
+		r.message(turn, "", item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
-		r.message(turn, item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, true)
+		r.message(turn, "", item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, true)
 	case "item/started", "item/completed":
 		it := obj(p["item"])
 		id, kind := str(it["id"]), str(it["type"])
 		started := method == "item/started"
 		switch {
+		case started && kind == "subAgentActivity" && it["kind"] == "started":
+			model := strings.TrimSpace(str(it["model"]) + " " + str(it["reasoningEffort"]))
+			r.openScope(str(it["agentThreadId"]), id, str(it["agentPath"]), model)
+		case !started && scope != "" && kind == "userMessage":
+			for _, part := range arr(it["content"]) {
+				if block := obj(part); block["type"] == "text" {
+					r.message(turn, scope, id, str(block["text"]), pb.MessageRole_MESSAGE_ROLE_USER, false)
+				}
+			}
 		case !started && (kind == "agentMessage" || kind == "plan"):
-			r.message(turn, id, str(it["text"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
+			r.message(turn, scope, id, str(it["text"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
 		case !started && kind == "reasoning":
 			var paragraphs []string
 			for _, part := range append(arr(it["summary"]), arr(it["content"])...) {
 				paragraphs = append(paragraphs, str(part))
 			}
-			r.message(turn, id, strings.Join(paragraphs, "\n"), pb.MessageRole_MESSAGE_ROLE_THOUGHT, false)
+			r.message(turn, scope, id, strings.Join(paragraphs, "\n"), pb.MessageRole_MESSAGE_ROLE_THOUGHT, false)
 		case slices.Contains([]string{"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
 			"webSearch", "imageView", "imageGeneration", "functionCallOutput", "sleep"}, kind):
 			name := codexToolName(kind, it)
@@ -162,7 +204,7 @@ func (r *codexRun) frame(m object) {
 			} else if slices.Contains([]string{"failed", "declined", "interrupted"}, str(it["status"])) || it["success"] == false || it["failure"] != nil {
 				status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 			}
-			r.tool(turn, id, name, summarizeInput(it), status)
+			r.tool(turn, scope, id, name, summarizeInput(it), status)
 		}
 	case "thread/name/updated":
 		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: str(p["threadName"])}}})

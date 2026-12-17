@@ -16,6 +16,10 @@ the snapshot view supplies unread, incarnation, the active turn id and start tim
 
 a running scope points to its latest opening event by session and scope id. snapshots read the label and model through that pointer. terminal scope events remove it. session exit clears all remaining scopes. scope lifecycle changes publish a session upsert. scoped messages and tool calls only enter history.
 
+native subagents emit durable scope events, messages and tool calls. only the root streams partials and owns turn state, answer text and context usage. claude opens and closes scopes on task start and notification. child output uses the agent id, then the task mapped from the parent tool, then the parent tool id. a user replay consumes its queued uuid even when folded into an active turn. idle root output or a permission request claims only a matching user message uuid. otherwise it starts a fresh turn without consuming queued input.
+
+codex opens a scope once per child thread on launch or child turn start. only child turn completion closes it. a follow-up can reopen it. agy uses the invocation id as the scope id. a completed invocation acknowledges launch. a failed launch closes early. all remaining scopes inherit the prompt outcome.
+
 pending interactions hold the provider’s unanswered requests. sqlite derives an active session’s public phase from its current turn and blocking interactions.
 
 ## commands and recovery
