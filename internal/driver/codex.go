@@ -49,6 +49,10 @@ func codexOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 	if c.NativeID != "" {
 		method, params["threadId"] = "thread/resume", c.NativeID
 	}
+	if c.SessionID != "" {
+		skid := object{"command": c.Control.Binary, "args": c.mcpArgs(), "tool_timeout_sec": 600}
+		params["config"] = object{"mcp_servers": object{"skid": skid}}
+	}
 	if c.Model != "" {
 		params["model"] = c.Model
 	}

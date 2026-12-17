@@ -379,9 +379,11 @@ func (h *Hub) GetSnapshot(ctx context.Context, req *connect.Request[pb.GetSnapsh
 }
 
 func (h *Hub) SubscribeEvents(ctx context.Context, q *connect.Request[pb.SubscribeEventsRequest], stream *connect.ServerStream[pb.SubscribeEventsResponse]) error {
-	return h.subscribeEvents(ctx, q.Msg, stream.Send)
+	return h.Subscribe(ctx, q.Msg, stream.Send)
 }
-func (h *Hub) subscribeEvents(ctx context.Context, q *pb.SubscribeEventsRequest, send func(*update) error) error {
+
+// Subscribe sends the snapshot or replay and subsequent updates until send returns an error.
+func (h *Hub) Subscribe(ctx context.Context, q *pb.SubscribeEventsRequest, send func(*pb.SubscribeEventsResponse) error) error {
 	if q.Snapshot == nil && q.AfterSeq < 0 {
 		return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "negative sequence")
 	}

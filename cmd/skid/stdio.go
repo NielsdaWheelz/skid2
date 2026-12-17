@@ -5,13 +5,14 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// The SDK cancels outstanding calls on EOF. Closing stdin still leaves stdout
-// open, so let the SDK write every reply before it sees the half-close.
+// The SDK cancels outstanding calls when Read returns EOF. Give piped
+// commands one second to drain their replies first.
 type stdioTransport struct{ mcp.Transport }
 
 func (t *stdioTransport) Connect(ctx context.Context) (mcp.Connection, error) {
@@ -47,14 +48,16 @@ func (c *stdioConn) signal() {
 	}
 }
 
-func (c *stdioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
-	msg, err := c.Connection.Read(ctx)
+func (c *stdioConn) Read(context.Context) (jsonrpc.Message, error) {
+	// The SDK detaches its reader context. Use Run's context for SIGTERM.
+	msg, err := c.Connection.Read(c.ctx)
 	if req, ok := msg.(*jsonrpc.Request); ok && req.IsCall() {
 		c.mu.Lock()
 		c.pending[req.ID] = struct{}{}
 		c.mu.Unlock()
 	}
 	if errors.Is(err, io.EOF) {
+		grace := time.After(time.Second)
 		for {
 			c.mu.Lock()
 			done := len(c.pending) == 0 || c.aborted
@@ -63,6 +66,8 @@ func (c *stdioConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 				break
 			}
 			select {
+			case <-grace:
+				return msg, err
 			case <-c.wake:
 			case <-c.ctx.Done():
 				return msg, err

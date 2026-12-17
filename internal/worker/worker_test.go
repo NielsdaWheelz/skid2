@@ -1077,7 +1077,11 @@ func TestReconnectStopsBeforeResume(t *testing.T) {
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 	w := newTestWorker(t, fakeProvider{}, srv.URL)
+	w.control = driver.ControlEndpoint{Binary: "/bin/skid", HubURL: "unix:///tmp/hub.sock"}
 	w.open = func(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+		if c.Control != w.control {
+			t.Errorf("lost control endpoint: %v", c.Control)
+		}
 		starts <- c.NativeID
 		handle, err := fakeProvider{}.Open(ctx, c)
 		if c.SessionID == "old" {

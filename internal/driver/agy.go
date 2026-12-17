@@ -96,7 +96,11 @@ func (r *agyRun) open(ctx context.Context, c StartConfig) error {
 	if _, err := r.call(ctx, "authenticate", object{"methodId": "oauth-personal"}); err != nil {
 		return err
 	}
-	method, params := "session/new", object{"cwd": c.CWD, "mcpServers": []object{}}
+	servers := []object{}
+	if c.SessionID != "" {
+		servers = append(servers, object{"name": "skid", "command": c.Control.Binary, "args": c.mcpArgs(), "env": []object{}})
+	}
+	method, params := "session/new", object{"cwd": c.CWD, "mcpServers": servers}
 	if c.NativeID != "" {
 		method, params["sessionId"] = "session/resume", c.NativeID
 	}

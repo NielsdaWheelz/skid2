@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,22 @@ func TestMain(m *testing.M) {
 		return
 	}
 	os.Exit(m.Run())
+}
+
+func TestHubURL(t *testing.T) {
+	path, err := filepath.Abs("hub.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range [][3]string{
+		{"hub.sock", "https://other", "unix://" + path},
+		{"", "unix://hub.sock", "unix://" + path},
+		{"", "https://remote/", "https://remote"},
+	} {
+		if got, err := hubURL(tc[0], tc[1]); err != nil || got != tc[2] {
+			t.Fatal(tc, got, err)
+		}
+	}
 }
 
 func TestReadRegularRejectsFIFO(t *testing.T) {
@@ -244,6 +261,11 @@ echo '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","window":"
 		t.Fatal(&all, err)
 	}
 	id := all.Sessions[0].SessionId
+	poll := command("wait", id, "-timeout", "0s", "-hub", "unix://"+socket)
+	poll.Env = append(poll.Env, "SKID_SESSION_ID=")
+	if out, err := poll.CombinedOutput(); err != nil || !bytes.Contains(out, []byte(`"session_id":"`+id+`"`)) || !bytes.Contains(out, []byte(`"ok":false`)) {
+		t.Fatalf("wait for ended root: %v %s", err, out)
+	}
 	var page pb.GetEventsResponse
 	if err := protojson.Unmarshal(run("events", id, "--before", "2", "--limit", "1"), &page); err != nil || len(page.Events) != 1 || page.Events[0].Seq != 1 {
 		t.Fatal(&page, err)
@@ -305,9 +327,10 @@ func (w *failAfterWriter) Write(p []byte) (int, error) {
 }
 func (w *failAfterWriter) Close() error { return nil }
 
+const handshake = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}` + "\n" +
+	`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"
+
 func TestStdioEOFEdgeCases(t *testing.T) {
-	const handshake = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}` + "\n" +
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"
 	runWith := func(ctx context.Context, s *mcp.Server, input string, w io.WriteCloser) error {
 		done := make(chan error, 1)
 		go func() {
@@ -386,4 +409,108 @@ func TestStdioEOFEdgeCases(t *testing.T) {
 			t.Fatalf("missing response: %s", w.buf.String())
 		}
 	})
+}
+
+func TestMCPShutdown(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle(rpc.SkidServiceGetSnapshotProcedure, connect.NewUnaryHandler(rpc.SkidServiceGetSnapshotProcedure,
+		func(context.Context, *connect.Request[pb.GetSnapshotRequest]) (*connect.Response[pb.GetSnapshotResponse], error) {
+			return connect.NewResponse(&pb.GetSnapshotResponse{}), nil
+		}))
+	mux.Handle(rpc.SkidServiceStartSessionProcedure, connect.NewUnaryHandler(rpc.SkidServiceStartSessionProcedure,
+		func(context.Context, *connect.Request[pb.StartSessionRequest]) (*connect.Response[pb.StartSessionResponse], error) {
+			return connect.NewResponse(&pb.StartSessionResponse{Session: &pb.Session{SessionId: "child"}, TurnId: "first"}), nil
+		}))
+	for _, tc := range []struct{ request, block string }{
+		{`"method":"tools/call","params":{"name":"wait","arguments":{}}`, rpc.SkidServiceSubscribeEventsProcedure},
+		{`"method":"tools/call","params":{"name":"wait","arguments":{"wait_s":0}}`, rpc.SkidServiceSubscribeEventsProcedure},
+		{`"method":"tools/call","params":{"name":"delegate","arguments":{"profile":"p","prompt":"go"}}`, rpc.SkidServiceStartSessionProcedure},
+		{`"method":"tools/call","params":{"name":"delegate","arguments":{"profile":"p","prompt":"go","wait_s":30}}`, rpc.SkidServiceSubscribeEventsProcedure},
+		{`"method":"tools/list","params":{}`, rpc.SkidServiceGetSnapshotProcedure},
+	} {
+		for _, sig := range []os.Signal{nil, syscall.SIGTERM} {
+			t.Run(tc.request, func(t *testing.T) {
+				entered := make(chan struct{})
+				handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != tc.block {
+						mux.ServeHTTP(w, r)
+						return
+					}
+					close(entered)
+					_, _ = io.Copy(io.Discard, r.Body)
+					<-r.Context().Done()
+				})
+				ts := httptest.NewUnstartedServer(handler)
+				ts.Config.Protocols = new(http.Protocols)
+				ts.Config.Protocols.SetUnencryptedHTTP2(true)
+				ts.Start()
+				defer ts.Close()
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], "mcp", "-hub", ts.URL, "-parent", "p")
+				cmd.Env = append(os.Environ(), "SKID_TEST_BINARY=1", "GORACE=atexit_sleep_ms=0")
+				in, err := cmd.StdinPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = io.WriteString(in, handshake+`{"jsonrpc":"2.0","id":2,`+tc.request+"}\n"); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-entered:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if sig == nil {
+					err = in.Close()
+				} else {
+					err = cmd.Process.Signal(sig)
+				}
+				if wait := cmd.Wait(); err != nil || wait != nil {
+					t.Errorf("shutdown %v: %v %v", sig, err, wait)
+				}
+			})
+		}
+	}
+}
+
+func TestPipedDelegate(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle(rpc.SkidServiceGetSnapshotProcedure, connect.NewUnaryHandler(rpc.SkidServiceGetSnapshotProcedure,
+		func(_ context.Context, q *connect.Request[pb.GetSnapshotRequest]) (*connect.Response[pb.GetSnapshotResponse], error) {
+			if !q.Msg.IncludeEnded && q.Msg.EndedLimit == 0 {
+				return connect.NewResponse(&pb.GetSnapshotResponse{Hosts: []*pb.HostInfo{{HostId: "catalog-only", Online: true, Profiles: []*pb.ProfileInfo{{Key: "p"}}}}}), nil
+			}
+			if !q.Msg.IncludeEnded || q.Msg.EndedLimit != math.MaxInt32 {
+				t.Error(q.Msg)
+			}
+			return connect.NewResponse(&pb.GetSnapshotResponse{Sessions: []*pb.Session{{SessionId: "p", Cwd: "/work"}}}), nil
+		}))
+	mux.Handle(rpc.SkidServiceStartSessionProcedure, connect.NewUnaryHandler(rpc.SkidServiceStartSessionProcedure,
+		func(_ context.Context, q *connect.Request[pb.StartSessionRequest]) (*connect.Response[pb.StartSessionResponse], error) {
+			if q.Msg.ParentId != "p" || q.Msg.Cwd != "/work" {
+				t.Error(q.Msg)
+			}
+			time.Sleep(600 * time.Millisecond)
+			return connect.NewResponse(&pb.StartSessionResponse{Session: &pb.Session{SessionId: "piped-child"}, TurnId: "first"}), nil
+		}))
+	ts := httptest.NewUnstartedServer(mux)
+	ts.Config.Protocols = new(http.Protocols)
+	ts.Config.Protocols.SetUnencryptedHTTP2(true)
+	ts.Start()
+	defer ts.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "mcp", "-hub", ts.URL, "-parent", "p")
+	cmd.Env = append(os.Environ(), "SKID_TEST_BINARY=1", "GORACE=atexit_sleep_ms=0")
+	cmd.Stdin = strings.NewReader(handshake + `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delegate","arguments":{"profile":"p","prompt":"hello"}}}
+`)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("piped-child")) || !bytes.Contains(out, []byte("catalog-only")) {
+		t.Fatalf("lost piped receipt: %v %s", err, out)
+	}
 }

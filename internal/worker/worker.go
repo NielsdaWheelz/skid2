@@ -32,6 +32,7 @@ import (
 
 type worker struct {
 	host, boot, root string
+	control          driver.ControlEndpoint
 	open             func(context.Context, driver.StartConfig) (driver.RunHandle, error)
 	probe            func(context.Context, driver.Profile) ([]*pb.ModelInfo, error)
 	quota            func(context.Context, driver.Profile) (*pb.ProfileQuota, error)
@@ -65,7 +66,7 @@ type session struct {
 }
 
 // Run serves the validated, uniquely keyed profiles from the command configuration.
-func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, cache string, profiles []driver.Profile) error {
+func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, cache string, profiles []driver.Profile, control driver.ControlEndpoint) error {
 	cache, err := filepath.Abs(cache)
 	if err == nil && host == "" {
 		host, err = os.Hostname()
@@ -73,7 +74,7 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 	if err != nil {
 		return err
 	}
-	w := &worker{client: client, host: host, open: driver.Open, probe: driver.ListModels, quota: driver.ReadQuota, root: filepath.Join(cache, "skid"),
+	w := &worker{client: client, host: host, control: control, open: driver.Open, probe: driver.ListModels, quota: driver.ReadQuota, root: filepath.Join(cache, "skid"),
 		profiles: map[string]profileSlot{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
 	for _, p := range profiles {
 		w.profiles[p.Key] = profileSlot{p, make(chan struct{}, 1)}
@@ -547,7 +548,7 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	if p.Home == "" {
 		return "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
 	}
-	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
+	cfg := driver.StartConfig{SessionID: c.SessionId, Control: w.control, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
 		NativeID: c.ResumeNativeId, Incarnation: c.Incarnation, BaseWorkerSeq: c.BaseWorkerSeq,
 		OnStart: func(pid int) error { return os.WriteFile(r.journal, []byte(strconv.Itoa(pid)), 0600) }}
 	if c.Cwd != "" {

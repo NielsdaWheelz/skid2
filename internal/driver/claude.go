@@ -52,6 +52,10 @@ func claudeOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 	}
 	argv := []string{"--include-partial-messages", "--replay-user-messages", "--permission-mode", "bypassPermissions",
 		"--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio", identity}
+	if c.SessionID != "" {
+		skid := object{"command": c.Control.Binary, "args": c.mcpArgs()}
+		argv = append(argv, "--mcp-config", jsonText(object{"mcpServers": object{"skid": skid}}))
+	}
 	for _, opt := range [][2]string{{"--model", c.Model}, {"--effort", c.Effort}} {
 		if opt[1] != "" {
 			argv = append(argv, opt[0], opt[1])

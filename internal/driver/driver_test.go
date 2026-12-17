@@ -16,6 +16,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func testControl() ControlEndpoint {
+	return ControlEndpoint{Binary: "/bin/skid test", HubURL: "https://hub.example"}
+}
+
 func fake(t *testing.T, provider pb.Provider, script string) Profile {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -25,6 +29,11 @@ func fake(t *testing.T, provider pb.Provider, script string) Profile {
 	path := filepath.Join(dir, "fake-provider")
 	prelude := `#!/usr/bin/env python3
 import sys, os, json
+if "SKID_SESSION_ID" not in os.environ:
+    assert "SKID_HUB_URL" not in os.environ and "--mcp-config" not in sys.argv
+def skid(parent):
+    assert os.environ["SKID_HUB_URL"] == "https://hub.example"
+    return {"command":"/bin/skid test","args":["mcp","-hub","https://hub.example","-parent",parent]}
 def recv():
     return json.loads(sys.stdin.readline())
 def send(m):
@@ -83,6 +92,8 @@ func choosePermission(id string) *pb.InteractionAnswer {
 func TestClaudeStream(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_CLAUDE, `
 args = sys.argv[1:]
+assert json.loads(args[args.index("--mcp-config")+1]) == {"mcpServers":{"skid":skid("s")}}
+assert "--strict-mcp-config" not in args
 for flag, value in [("--input-format","stream-json"), ("--output-format","stream-json"),
                     ("--permission-mode","bypassPermissions"), ("--permission-prompt-tool","stdio"),
                     ("--model","opus"), ("--effort","high")]:
@@ -156,8 +167,9 @@ sys.stdin.read()
 `)
 	p.Home = t.TempDir()
 	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("SKID_HUB_URL", "stale")
 	ctx := testCtx(t)
-	h, err := Open(ctx, StartConfig{SessionID: "s", Profile: p, CWD: p.Home, NativeID: "native",
+	h, err := Open(ctx, StartConfig{SessionID: "s", Control: testControl(), Profile: p, CWD: p.Home, NativeID: "native",
 		Model: "opus", Effort: "high"})
 	if err != nil {
 		t.Fatal(err)
@@ -538,7 +550,7 @@ func TestAgyQueueAndNativeErrors(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 import signal
 req = expect("session/new")
-assert req["params"] == {"cwd":os.getcwd(), "mcpServers":[]}
+assert req["params"] == {"cwd":os.getcwd(), "mcpServers":[dict(skid("test"),name="skid",env=[])]}
 update("session_info_update",title="early")
 send({"method":"session/update","params":{"sessionId":"stock","_meta":{"isReplay":True},
       "update":{"sessionUpdate":"session_info_update","title":"stale"}}})
@@ -591,7 +603,7 @@ reply(fresh, {"stopReason":"end_turn"})
 reply(expect("session/close"),{})
 `)
 	ctx := testCtx(t)
-	h, err := Open(ctx, StartConfig{SessionID: "test", Profile: p, CWD: p.Home})
+	h, err := Open(ctx, StartConfig{SessionID: "test", Control: testControl(), Profile: p, CWD: p.Home})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +710,7 @@ reply(expect("session/close"),{})
 func TestAgyResumeHydration(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 req = expect("session/resume")
-assert req["params"] == {"cwd":os.getcwd(),"mcpServers":[],"sessionId":"stock"}
+assert req["params"] == {"cwd":os.getcwd(),"mcpServers":[dict(skid("new"),name="skid",env=[])],"sessionId":"stock"}
 update("session_info_update",title="")
 update("session_info_update",title=None)
 reply(req,{})
@@ -708,7 +720,7 @@ update("session_info_update",title=None)
 reply(expect("session/close"),{})
 `)
 	ctx := testCtx(t)
-	h, err := Open(ctx, StartConfig{SessionID: "new", Profile: p, CWD: p.Home, NativeID: "stock"})
+	h, err := Open(ctx, StartConfig{SessionID: "new", Control: testControl(), Profile: p, CWD: p.Home, NativeID: "stock"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -729,6 +741,7 @@ func TestAgyConfigOptions(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			p := fake(t, pb.Provider_PROVIDER_AGY, agyHandshake+`
 req = expect("`+method+`")
+assert req["params"]["mcpServers"] == []
 options = [{"id":"which-model","category":"model","type":"select","currentValue":"old",
             "options":[{"value":"chosen","name":"Chosen"}]},
            {"id":"depth","category":"thought_level","type":"select","currentValue":"low",
@@ -958,6 +971,7 @@ reply(expect("session/close"),{})
 }
 
 func TestAgyQuota(t *testing.T) {
+	t.Setenv("SKID_HUB_URL", "stale")
 	t.Setenv("SKID_SESSION_ID", "parent")
 	p := fake(t, pb.Provider_PROVIDER_AGY, `
 assert "SKID_SESSION_ID" not in os.environ
@@ -993,6 +1007,7 @@ func TestCodexTurn(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
 req = expect("thread/start")
 p = req["params"]
+assert p["config"] == {"mcp_servers":{"skid":dict(skid("s"),tool_timeout_sec=600)}}
 assert os.path.samefile(p["cwd"], os.getcwd()) and p["model"] == "chosen" and p["approvalPolicy"] == "never" and p["sandbox"] == "danger-full-access"
 assert os.environ["SKID_SESSION_ID"] == "s"
 reply(req, {"thread": {"id": "thread"}})
@@ -1036,7 +1051,7 @@ assert (req["params"]["model"], req["params"]["effort"]) == ("another","low")
 reply(req, {"turn":{"id":"turn-C"}})
 sys.stdin.read()
 `)
-	h, err := Open(ctx, StartConfig{SessionID: "s", Profile: p, CWD: p.Home, Model: "chosen", Effort: "high"})
+	h, err := Open(ctx, StartConfig{SessionID: "s", Control: testControl(), Profile: p, CWD: p.Home, Model: "chosen", Effort: "high"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1123,7 +1138,9 @@ sys.stdin.read()
 
 func TestCodexSwitchClearsEffort(t *testing.T) {
 	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
-reply(expect("thread/start"), {"thread":{"id":"t"}})
+req = expect("thread/start")
+assert "config" not in req["params"]
+reply(req, {"thread":{"id":"t"}})
 for turn, model, effort in [("inherit","chosen","high"), ("explicit clear","chosen",None),
                             ("stay clear","chosen",None), ("set","chosen","high"), ("switch","simple",None)]:
     req = expect("turn/start")
@@ -1153,10 +1170,11 @@ func TestCodexResumeError(t *testing.T) {
 	ctx := testCtx(t)
 	p := fake(t, pb.Provider_PROVIDER_CODEX, codexFakeInit+`
 req=expect("thread/resume")
+assert req["params"]["config"] == {"mcp_servers":{"skid":dict(skid("new"),tool_timeout_sec=600)}}
 assert req["params"]["threadId"] == "empty" and req["params"]["approvalPolicy"] == "never"
 send({"id":req["id"],"error":{"code":-32600,"message":"thread has no turns"}})
 `)
-	if _, err := Open(ctx, StartConfig{SessionID: "new", Profile: p, CWD: p.Home, NativeID: "empty"}); err == nil || !strings.Contains(err.Error(), "-32600") {
+	if _, err := Open(ctx, StartConfig{SessionID: "new", Control: testControl(), Profile: p, CWD: p.Home, NativeID: "empty"}); err == nil || !strings.Contains(err.Error(), "-32600") {
 		t.Fatal(err)
 	}
 }
@@ -1333,6 +1351,7 @@ sys.stdin.read()
 }
 
 func TestListModels(t *testing.T) {
+	t.Setenv("SKID_HUB_URL", "stale")
 	for _, tc := range []struct {
 		provider pb.Provider
 		script   string

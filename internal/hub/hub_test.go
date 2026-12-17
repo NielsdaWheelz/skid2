@@ -365,7 +365,7 @@ func TestSubscriberOverflow(t *testing.T) {
 	defer cancel()
 	var latest int64
 	var resync *pb.ResyncRequired
-	err := h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{}, func(u *update) error {
+	err := h.Subscribe(ctx, &pb.SubscribeEventsRequest{}, func(u *update) error {
 		if u.GetHostUpdated() != nil {
 			// Fill the queue before the subscription can consume live events.
 			for i := int64(1); i <= 130; i++ {
@@ -451,7 +451,7 @@ func TestReplayToLiveWatermark(t *testing.T) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var seqs []int64
-	err := h.subscribeEvents(ctx, &pb.SubscribeEventsRequest{SessionId: id, AfterSeq: 1}, func(u *update) error {
+	err := h.Subscribe(ctx, &pb.SubscribeEventsRequest{SessionId: id, AfterSeq: 1}, func(u *update) error {
 		if u.GetHostUpdated() != nil {
 			// The watermark is fixed but replay has not read its first page.
 			p.event(message(0, true))

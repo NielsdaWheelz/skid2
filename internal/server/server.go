@@ -7,8 +7,10 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -158,7 +160,8 @@ func newHandler(h *hub.Hub, allowed []string, whoIs func(context.Context, string
 	size := connect.WithReadMaxBytes(16 << 20)
 	mux.Handle(rpc.NewSkidServiceHandler(h, size))
 	mux.Handle(rpc.NewWorkerServiceHandler(h, size))
-	tools := NewMCPServer(h)
+	operator := Agent{Client: h, Subscribe: h.Subscribe}
+	tools := operator.MCPServer()
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return tools }, &mcp.StreamableHTTPOptions{Stateless: true, MaxRequestBodyBytes: 16 << 20}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.Header.Values("Origin")) != 0 || len(r.Header.Values("Sec-Fetch-Site")) != 0 {
@@ -247,10 +250,37 @@ type mcpService interface {
 	GetDiff(context.Context, *connect.Request[pb.GetDiffRequest]) (*connect.Response[pb.GetDiffResponse], error)
 }
 
-func NewMCPServer(h mcpService) *mcp.Server {
+type Agent struct {
+	Client    mcpService
+	ParentID  string
+	Subscribe func(context.Context, *pb.SubscribeEventsRequest, func(*pb.SubscribeEventsResponse) error) error
+	submitted sync.Map // child id -> turn; tool calls can overlap
+}
+
+func NewAgent(client rpc.SkidServiceClient, parentID string) *Agent {
+	subscribe := func(ctx context.Context, q *pb.SubscribeEventsRequest, send func(*pb.SubscribeEventsResponse) error) error {
+		stream, err := client.SubscribeEvents(ctx, connect.NewRequest(q))
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stream.Close() }()
+		for err == nil && stream.Receive() {
+			err = send(stream.Msg())
+		}
+		return cmp.Or(err, stream.Err())
+	}
+	return &Agent{Client: client, ParentID: parentID, Subscribe: subscribe}
+}
+
+func (a *Agent) MCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "skid", Version: "1"}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 	})
+	a.addTools(s)
+	if a.ParentID != "" {
+		return s
+	}
+	h := a.Client
 	addTool(s, "spawn_session", "start a session on a host using its profile", h.StartSession, "host_id", "profile_key", "cwd")
 	addTool(s, "send_message", "send text or attachments, waking an ended or failed session in place if it has a native id", h.SendMessage, "session_id")
 	addTool(s, "list_sessions", "list sessions, hosts and available profiles", h.GetSnapshot)
@@ -263,4 +293,357 @@ func NewMCPServer(h mcpService) *mcp.Server {
 	addTool(s, "get_quota", "read profile quotas", h.GetQuota)
 	addTool(s, "get_diff", "read the diff for a session's working directory", h.GetDiff, "session_id")
 	return s
+}
+
+const DefaultWait = 55 * time.Second
+
+type turn struct {
+	id  string
+	inc int64
+}
+
+type completion struct {
+	SessionID string `json:"session_id"`
+	TurnID    string `json:"turn_id"`
+	OK        bool   `json:"ok"`
+	Answer    string `json:"answer"`
+}
+
+type waitResult struct {
+	Done       []completion `json:"done"`
+	NeedsInput []string     `json:"needs_input"`
+	Pending    []string     `json:"pending"`
+}
+
+func fullSnapshot() *pb.GetSnapshotRequest {
+	return &pb.GetSnapshotRequest{IncludeEnded: true, EndedLimit: math.MaxInt32}
+}
+
+func session(snap *pb.GetSnapshotResponse, id string) *pb.Session {
+	for _, s := range snap.Sessions {
+		if s.SessionId == id {
+			return s
+		}
+	}
+	return nil
+}
+
+func terminal(child *pb.Session, t turn, events []*pb.SessionEvent) *completion {
+	var lastAnswer, lastErr string
+	finish := func(ok bool, reason string) *completion {
+		if !ok || lastErr != "" {
+			return &completion{child.SessionId, t.id, false, cmp.Or(lastErr, reason, lastAnswer)}
+		}
+		return &completion{child.SessionId, t.id, true, cmp.Or(lastAnswer, reason)}
+	}
+	for _, e := range events {
+		if e.Incarnation != t.inc || e.ScopeId != "" {
+			continue
+		}
+		switch {
+		case e.GetSessionExited() != nil:
+			exit := e.GetSessionExited()
+			return finish(exit.Ok, exit.Reason)
+		case e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started:
+			if e.TurnId == t.id {
+				return finish(true, "")
+			}
+			lastAnswer, lastErr = "", ""
+		case e.WorkerSeq > 0 && e.TurnId == t.id && e.GetError() != nil:
+			lastErr = e.GetError().Message
+		case e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_ASSISTANT && !e.GetMessage().Partial:
+			lastAnswer, lastErr = e.GetMessage().Text, ""
+		}
+	}
+	if child.Incarnation != t.inc {
+		return finish(false, "")
+	}
+	return nil
+}
+
+func (a *Agent) completion(ctx context.Context, child *pb.Session, t *turn) (*completion, error) {
+	res, err := a.Client.GetEvents(ctx, connect.NewRequest(&pb.GetEventsRequest{SessionId: child.SessionId, AfterSeq: t.inc, Limit: math.MaxInt32}))
+	if err != nil {
+		return nil, err
+	}
+	// Recover an untracked turn once. An ended row already points past its exit.
+	events := res.Msg.Events
+	if t.id == "" {
+		t.inc = child.Incarnation
+		if child.Phase >= pb.SessionPhase_SESSION_PHASE_ENDED && len(events) > 0 {
+			t.inc = events[len(events)-1].Incarnation
+		}
+		for _, e := range slices.Backward(events) {
+			if e.Incarnation != t.inc {
+				break
+			}
+			if e.ScopeId == "" && e.TurnId != "" {
+				t.id = e.TurnId
+				break
+			}
+		}
+	}
+	return terminal(child, *t, events), nil
+}
+
+// WaitChildren pins receipts before subscribing. A resync replaces the snapshot,
+// never the target turns or the deadline.
+func (a *Agent) WaitChildren(ctx context.Context, ids []string, all bool, timeout time.Duration) (waitResult, error) {
+	pending := make(map[string]turn, len(ids))
+	discover := len(ids) == 0
+	for _, id := range ids {
+		pending[id] = turn{}
+	}
+	a.submitted.Range(func(key, value any) bool {
+		id := key.(string)
+		if _, wanted := pending[id]; discover || wanted {
+			pending[id] = value.(turn)
+		}
+		return true
+	})
+	return a.waitChildren(ctx, pending, discover, all, timeout)
+}
+
+func (a *Agent) waitChildren(ctx context.Context, pending map[string]turn, discover, all bool, timeout time.Duration) (waitResult, error) {
+	out := waitResult{[]completion{}, []string{}, []string{}}
+	q := &pb.SubscribeEventsRequest{Snapshot: fullSnapshot()}
+	if !discover && len(pending) == 1 {
+		for id := range pending {
+			q.SessionId = id
+		}
+	}
+
+	streamCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		streamCtx, cancel = context.WithTimeout(ctx, min(timeout, 300*time.Second))
+		defer cancel()
+	}
+	resync := errors.New("resync")
+	receive := func(frame *pb.SubscribeEventsResponse) error {
+		if frame.GetResyncRequired() != nil {
+			return resync
+		}
+		snap := frame.GetSnapshot()
+		changed := snap.GetSessions()
+		if discover && snap != nil {
+			for _, child := range changed {
+				if _, tracked := pending[child.SessionId]; !tracked && child.ParentId == a.ParentID && child.Phase < pb.SessionPhase_SESSION_PHASE_ENDED {
+					pending[child.SessionId] = turn{}
+				}
+			}
+			discover = false
+		}
+		if child := frame.GetSessionUpsert(); child != nil {
+			changed = []*pb.Session{child}
+		}
+		missing := len(pending)
+		for _, child := range changed {
+			id := child.SessionId
+			t, wanted := pending[id]
+			if !wanted {
+				continue
+			}
+			missing--
+			if a.ParentID != "" && child.ParentId != a.ParentID {
+				return fmt.Errorf("%q is not a child", id)
+			}
+			done, err := a.completion(streamCtx, child, &t)
+			if err != nil {
+				return err
+			}
+			switch {
+			case done != nil:
+				out.Done = append(out.Done, *done)
+			case child.Phase == pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION:
+				out.NeedsInput = append(out.NeedsInput, id)
+			default:
+				pending[id] = t
+				continue
+			}
+			delete(pending, id)
+		}
+		if snap != nil && missing > 0 {
+			return errors.New("session not found")
+		}
+		if timeout <= 0 || len(out.NeedsInput) > 0 || all && len(pending) == 0 || !all && len(out.Done) > 0 {
+			return io.EOF
+		}
+		return nil
+	}
+	for {
+		err := a.Subscribe(streamCtx, q, receive)
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		if err == io.EOF || streamCtx.Err() == context.DeadlineExceeded {
+			break
+		}
+		if err != resync {
+			return out, cmp.Or(err, io.ErrUnexpectedEOF)
+		}
+	}
+	for id := range pending {
+		out.Pending = append(out.Pending, id)
+	}
+	slices.Sort(out.Pending)
+	return out, nil
+}
+
+type delegateInput struct {
+	Profile   string  `json:"profile,omitempty"`
+	Prompt    string  `json:"prompt"`
+	SessionID string  `json:"session_id,omitempty"`
+	Host      string  `json:"host,omitempty"`
+	Cwd       string  `json:"cwd,omitempty"`
+	Model     string  `json:"model,omitempty"`
+	Effort    *string `json:"effort,omitempty"`
+	Title     string  `json:"title,omitempty"`
+	Worktree  bool    `json:"worktree,omitempty"`
+	WaitS     int     `json:"wait_s,omitempty"`
+}
+
+func catalog(snap *pb.GetSnapshotResponse) string {
+	var choices []string
+	for _, host := range snap.Hosts {
+		if !host.Online {
+			continue
+		}
+		for _, p := range host.Profiles {
+			if p.UnavailableReason != "" {
+				continue
+			}
+			var models []string
+			for _, m := range p.Models {
+				models = append(models, m.Id)
+			}
+			choices = append(choices, fmt.Sprintf("host=%s profile=%s models=%v", host.HostId, p.Key, models))
+		}
+	}
+	slices.Sort(choices)
+	return strings.Join(choices, "\n")
+}
+
+func (a *Agent) delegate(ctx context.Context, in delegateInput) (any, error) {
+	res, err := a.Client.GetSnapshot(ctx, connect.NewRequest(fullSnapshot()))
+	if err != nil {
+		return nil, err
+	}
+	snap, id := res.Msg, in.SessionID
+	var t turn
+	if id == "" {
+		parent := session(snap, a.ParentID)
+		q := &pb.StartSessionRequest{ParentId: a.ParentID, HostId: cmp.Or(in.Host, parent.GetHostId()),
+			Cwd: cmp.Or(in.Cwd, parent.GetWorktreePath(), parent.GetCwd()), ProfileKey: in.Profile,
+			InitialPrompt: in.Prompt, Model: in.Model, ManualTitle: in.Title, CreateWorktree: in.Worktree}
+		if in.Effort != nil {
+			q.Effort = *in.Effort
+		}
+		var start *connect.Response[pb.StartSessionResponse]
+		start, err = a.Client.StartSession(ctx, connect.NewRequest(q))
+		if err == nil {
+			id, t = start.Msg.Session.SessionId, turn{start.Msg.TurnId, 0}
+		}
+	} else {
+		child := session(snap, id)
+		if child == nil || a.ParentID != "" && child.ParentId != a.ParentID {
+			return nil, fmt.Errorf("%q is not a child", id)
+		}
+		in.Profile = cmp.Or(in.Profile, child.ProfileKey)
+		if in.Profile != child.ProfileKey {
+			return nil, fmt.Errorf("child uses profile %q\n%s", child.ProfileKey, catalog(snap))
+		}
+		switch child.Phase {
+		case pb.SessionPhase_SESSION_PHASE_STARTING, pb.SessionPhase_SESSION_PHASE_WORKING,
+			pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION, pb.SessionPhase_SESSION_PHASE_CLOSING:
+			return nil, fmt.Errorf("%s is %s", id, child.Phase)
+		}
+		if v, ok := a.submitted.Load(id); ok {
+			prev := v.(turn)
+			done, err := a.completion(ctx, child, &prev)
+			if err != nil {
+				return nil, err
+			}
+			if done == nil {
+				return nil, fmt.Errorf("%s still has a pending turn", id)
+			}
+		}
+		var send *connect.Response[pb.SendMessageResponse]
+		send, err = a.Client.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Text: in.Prompt, Model: in.Model, Effort: in.Effort}))
+		if err == nil {
+			t = turn{send.Msg.TurnId, send.Msg.Incarnation}
+		}
+	}
+	if err != nil {
+		if connect.CodeOf(err) == connect.CodeInvalidArgument {
+			err = fmt.Errorf("%w\n%s", err, catalog(snap))
+		}
+		return nil, err
+	}
+	if t.id != "" {
+		a.submitted.Store(id, t)
+	}
+	if in.WaitS > 0 {
+		return a.waitChildren(ctx, map[string]turn{id: t}, false, true, time.Duration(min(in.WaitS, 300))*time.Second)
+	}
+	return map[string]string{"session_id": id, "turn_id": t.id}, nil
+}
+
+type waitInput struct {
+	SessionIDs []string `json:"session_ids,omitempty"`
+	WaitAll    *bool    `json:"wait_all,omitempty"`
+	WaitS      *int     `json:"wait_s,omitempty"`
+}
+
+func (a *Agent) addTools(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{Name: "delegate", Description: "start a child or send a follow-up by session_id. set wait_s to wait for its answer."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in delegateInput) (*mcp.CallToolResult, any, error) {
+			out, err := a.delegate(ctx, in)
+			return nil, out, err
+		})
+	mcp.AddTool(s, &mcp.Tool{Name: "wait", Description: "wait for all children or the first completion. returns early on input requests. wait_s defaults to 55 (0–300)."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in waitInput) (*mcp.CallToolResult, waitResult, error) {
+			timeout := DefaultWait
+			if in.WaitS != nil {
+				timeout = time.Duration(max(0, min(*in.WaitS, 300))) * time.Second
+			}
+			out, err := a.WaitChildren(ctx, in.SessionIDs, in.WaitAll == nil || *in.WaitAll, timeout)
+			return nil, out, err
+		})
+	addTool(s, "close", "close a descendant and optionally its subtree", func(ctx context.Context, q *connect.Request[pb.CloseSessionRequest]) (*connect.Response[pb.CloseSessionResponse], error) {
+		res, err := a.Client.GetSnapshot(ctx, connect.NewRequest(fullSnapshot()))
+		if err != nil {
+			return nil, err
+		}
+		for child := session(res.Msg, q.Msg.SessionId); child != nil; child = session(res.Msg, child.ParentId) {
+			if child.ParentId == a.ParentID {
+				return a.Client.CloseSession(ctx, q)
+			}
+		}
+		return nil, fmt.Errorf("%q is not a descendant", q.Msg.SessionId)
+	}, "session_id")
+
+	// The SDK returns a fresh list of shared tool pointers. Only edit a copy.
+	s.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			result, err := next(ctx, method, req)
+			list, ok := result.(*mcp.ListToolsResult)
+			if !ok || err != nil {
+				return result, err
+			}
+			res, err := a.Client.GetSnapshot(ctx, connect.NewRequest(&pb.GetSnapshotRequest{}))
+			if err != nil {
+				return nil, err
+			}
+			choices := catalog(res.Msg)
+			for i, tool := range list.Tools {
+				if tool.Name == "delegate" {
+					updated := *tool
+					updated.Description += "\n" + choices
+					list.Tools[i] = &updated
+				}
+			}
+			return result, nil
+		}
+	})
 }

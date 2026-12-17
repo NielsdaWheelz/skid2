@@ -32,12 +32,19 @@ type Profile struct {
 	Provider                 pb.Provider
 }
 
+type ControlEndpoint struct{ Binary, HubURL string }
+
 type StartConfig struct {
 	SessionID, CWD, Model, Effort, NativeID string
 	Incarnation, BaseWorkerSeq              int64
 	Profile                                 Profile
+	Control                                 ControlEndpoint
 	Worktree                                bool
 	OnStart                                 func(int) error
+}
+
+func (c StartConfig) mcpArgs() []string {
+	return []string{"mcp", "-hub", c.Control.HubURL, "-parent", c.SessionID}
 }
 
 type StagedAttachment struct {
@@ -149,14 +156,15 @@ func ListModels(ctx context.Context, p Profile) (models []*pb.ModelInfo, err err
 func command(ctx context.Context, c StartConfig, binary, homeKey string, argv, env, unset []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, cmp.Or(c.Profile.Binary, binary), argv...)
 	cmd.Dir = c.CWD
-	unset = append(unset, strings.Fields("SKID_SESSION_ID SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY "+
+	unset = append(unset, strings.Fields("SKID_SESSION_ID SKID_HUB_URL SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY "+
 		"ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY")...)
 	cmd.Env = slices.DeleteFunc(cmd.Environ(), func(s string) bool { key, _, _ := strings.Cut(s, "="); return slices.Contains(unset, key) })
 	cmd.Env = append(cmd.Env, env...)
-	for key, value := range map[string]string{homeKey: c.Profile.Home, "SKID_SESSION_ID": c.SessionID} {
-		if value != "" {
-			cmd.Env = append(cmd.Env, key+"="+value)
-		}
+	if c.Profile.Home != "" {
+		cmd.Env = append(cmd.Env, homeKey+"="+c.Profile.Home)
+	}
+	if c.SessionID != "" {
+		cmd.Env = append(cmd.Env, "SKID_SESSION_ID="+c.SessionID, "SKID_HUB_URL="+c.Control.HubURL)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }

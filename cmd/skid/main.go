@@ -41,16 +41,24 @@ type settings struct {
 	Profiles              json.RawMessage
 }
 
-func endpoint(socket, url string) (*http.Client, string) {
+func hubURL(socket, target string) (string, error) {
+	if path, unix := strings.CutPrefix(target, "unix://"); unix || socket != "" {
+		absolute, err := filepath.Abs(cmp.Or(socket, path))
+		return "unix://" + absolute, err
+	}
+	return strings.TrimRight(target, "/"), nil
+}
+
+func endpoint(url string) (*http.Client, string) {
 	transport := new(http.Transport)
-	if path, ok := strings.CutPrefix(url, "unix://"); ok || socket != "" {
-		transport, url = server.UnixTransport(cmp.Or(socket, path)), "http://unix"
+	if path, ok := strings.CutPrefix(url, "unix://"); ok {
+		transport, url = server.UnixTransport(path), "http://unix"
 	}
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetUnencryptedHTTP2(true)
 	transport.Protocols.SetHTTP2(true)
 	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second, WriteByteTimeout: 15 * time.Second}
-	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: transport}, strings.TrimRight(url, "/")
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: transport}, url
 }
 
 func bindSocket(path string) (net.Listener, error) {
@@ -183,7 +191,7 @@ func run(ctx context.Context, args []string) error {
 	}
 	command, args := f.Arg(0), f.Args()[1:]
 	textFlags := map[string]string{
-		"hub": "db listen tls-domain", "worker": "host", "start": "host profile cwd model effort title parent", "send": "model effort", "answer": "option", "events": "before",
+		"hub": "db listen tls-domain", "worker": "host", "mcp": "parent", "start": "host profile cwd model effort title parent", "send": "model effort", "answer": "option", "events": "before",
 	}
 	boolFlags := map[string]string{"ls": "all", "start": "worktree", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children"}
 	s, b := map[string]string{}, map[string]*bool{}
@@ -198,7 +206,11 @@ func run(ctx context.Context, args []string) error {
 	var cfg settings
 	var after int64
 	var limit uint
+	var timeout time.Duration
+	var children []string
 	switch command {
+	case "wait":
+		f.DurationVar(&timeout, "timeout", server.DefaultWait, "maximum wait")
 	case "send", "start":
 		var total int64
 		f.Func("attach", "upload file", func(path string) error { return attachFile(path, &files, &total) })
@@ -218,9 +230,14 @@ func run(ctx context.Context, args []string) error {
 	}
 	idCount := map[string]int{"send": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
 	var ids [2]string
-	for i := 0; ; i++ {
+	for i := 0; ; {
 		if err := f.Parse(args); err != nil {
 			return err
+		}
+		if command == "wait" && f.NArg() > 0 {
+			children = append(children, f.Arg(0))
+			args = f.Args()[1:]
+			continue
 		}
 		if i == idCount {
 			break
@@ -229,6 +246,7 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("%s requires %d id(s)", command, idCount)
 		}
 		ids[i] = f.Arg(0)
+		i++
 		args = f.Args()[1:]
 	}
 	id, tail := ids[0], strings.Join(f.Args(), " ")
@@ -252,13 +270,23 @@ func run(ctx context.Context, args []string) error {
 	if command == "hub" {
 		return serve(ctx, cfg)
 	}
-	client, base := endpoint(*socket, cmp.Or(target, "unix://"+cfg.Unix))
+	target, err := hubURL(*socket, cmp.Or(target, "unix://"+cfg.Unix))
+	if err != nil {
+		return err
+	}
+	client, base := endpoint(target)
 	c := rpc.NewSkidServiceClient(client, base)
 	var r connect.AnyResponse
-	var err error
 	switch command {
 	case "mcp":
-		return server.NewMCPServer(c).Run(ctx, &stdioTransport{})
+		return server.NewAgent(c, s["parent"]).MCPServer().Run(ctx, &stdioTransport{})
+	case "wait":
+		agent := server.NewAgent(c, os.Getenv("SKID_SESSION_ID"))
+		result, err := agent.WaitChildren(ctx, children, true, timeout)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
 	case "worker":
 		var in []profileConfig
 		if cfg.Profiles != nil {
@@ -271,7 +299,14 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		peer := rpc.NewWorkerServiceClient(client, base, connect.WithReadMaxBytes(16<<20))
-		return worker.Run(ctx, peer, cmp.Or(s["host"], cfg.Host), cfg.CacheDir, profiles)
+		if !strings.HasPrefix(target, "unix:///") && !strings.HasPrefix(target, "https://") {
+			return errors.New("worker hub must use https:// or unix:///")
+		}
+		binary, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		return worker.Run(ctx, peer, cmp.Or(s["host"], cfg.Host), cfg.CacheDir, profiles, driver.ControlEndpoint{Binary: binary, HubURL: target})
 	case "ls":
 		q := &pb.GetSnapshotRequest{IncludeEnded: *b["all"]}
 		if q.IncludeEnded {
