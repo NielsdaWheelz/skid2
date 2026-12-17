@@ -1,24 +1,48 @@
 import Foundation
 
+public struct InlineRun: Equatable, Sendable {
+    public let range: NSRange
+    public let intent: InlinePresentationIntent
+    public let link: URL?
+}
+
+public struct RenderedText: Equatable, Sendable {
+    public let text: String
+    public let runs: [InlineRun]
+}
+
+extension RenderedText {
+    init(markdown source: String) {
+        let value = (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(source)
+        text = String(value.characters)
+        runs = value.runs.compactMap { run in
+            guard run.inlinePresentationIntent != nil || run.link != nil else { return nil }
+            return InlineRun(range: NSRange(run.range, in: value),
+                             intent: run.inlinePresentationIntent ?? [], link: run.link)
+        }
+    }
+}
+
 public enum PageBlock: Equatable, Sendable {
-    case heading(String), leadIn(String), paragraph(String), quote(String)
-    case listItem(depth: Int, marker: String, text: String)
+    case heading(RenderedText), leadIn(RenderedText), paragraph(RenderedText), quote(RenderedText)
+    case listItem(depth: Int, marker: String, text: RenderedText)
     case code(language: String, text: String)
     case table(MarkdownTable)
 }
 
 public struct MarkdownTableColumn: Equatable, Sendable {
     public enum Alignment: Sendable { case left, center, right }
-    public let header: String
+    public let header: RenderedText
     public let alignment: Alignment
 }
 
 public struct MarkdownTable: Equatable, Sendable {
     public let columns: [MarkdownTableColumn]
-    public let rows: [[String]]
+    public let rows: [[RenderedText]]
 
-    public subscript(row: Int, column: Int) -> String {
-        guard rows.indices.contains(row), rows[row].indices.contains(column) else { return "" }
+    public subscript(row: Int, column: Int) -> RenderedText {
+        guard rows.indices.contains(row), rows[row].indices.contains(column) else { return RenderedText(text: "", runs: []) }
         return rows[row][column]
     }
 
@@ -49,7 +73,7 @@ public struct MarkdownTable: Equatable, Sendable {
         let titles = Self.cells(header, requirePipe: !delimiter.contains("|"))
         guard titles.count == rules.count else { return nil }
         rest.removeFirst()
-        var rows: [[String]] = []
+        var rows: [[RenderedText]] = []
         var numeric = [Bool?](repeating: nil, count: rules.count)
         let number = /[+−-]?(?:[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?|\.[0-9]+)%?/
         while let row = rest.first, !row.allSatisfy(\.isWhitespace), !startsMarkdownBlock(row) {
@@ -57,7 +81,7 @@ public struct MarkdownTable: Equatable, Sendable {
             for (i, value) in cells.enumerated() where !value.isEmpty && numeric[i] != false {
                 numeric[i] = value.wholeMatch(of: number) != nil
             }
-            rows.append(cells)
+            rows.append(cells.map(RenderedText.init(markdown:)))
             rest.removeFirst()
         }
         self.rows = rows
@@ -71,7 +95,7 @@ public struct MarkdownTable: Equatable, Sendable {
             } else {
                 alignment = .left
             }
-            return .init(header: titles[index], alignment: alignment)
+            return .init(header: RenderedText(markdown: titles[index]), alignment: alignment)
         }
     }
 }
@@ -164,23 +188,31 @@ public func parsePageBlocks(_ text: String) -> [PageBlock] {
     var blocks: [PageBlock] = []
     var paragraph: [Substring] = []
     var contentIndents: [Int] = []
-    var afterBlank = false
+    var marker: String?
     func flush() {
-        if !paragraph.isEmpty {
-            blocks.append(.paragraph(paragraph.joined(separator: "\n")))
-            paragraph.removeAll()
+        guard !paragraph.isEmpty else { return }
+        let text = RenderedText(markdown: paragraph.joined(separator: "\n"))
+        if let bullet = marker {
+            blocks.append(.listItem(depth: contentIndents.count - 1, marker: bullet, text: text))
+            marker = nil
+        } else {
+            blocks.append(.paragraph(text))
         }
+        paragraph.removeAll()
     }
 
     while let line = rest.popFirst() {
-        if line.allSatisfy(\.isWhitespace) { flush(); afterBlank = true; continue }
+        if line.allSatisfy(\.isWhitespace) { flush(); continue }
         let indent = indentWidth(line.prefix(while: \.isWhitespace))
-        while let last = contentIndents.last, last > indent { contentIndents.removeLast() }
+        while let last = contentIndents.last, last > indent {
+            if marker != nil { flush() }
+            contentIndents.removeLast()
+        }
         if let item = matchList(line) {
             flush()
-            blocks.append(.listItem(depth: contentIndents.count, marker: item.marker, text: String(item.body)))
+            marker = item.marker
+            paragraph.append(item.body)
             contentIndents.append(item.contentIndent)
-            afterBlank = false
             continue
         }
         let baseIndent = contentIndents.last ?? 0
@@ -197,26 +229,22 @@ public func parsePageBlocks(_ text: String) -> [PageBlock] {
             block = .code(language: language, text: body.joined(separator: "\n"))
             rest = rest[end...].dropFirst()
         } else if let heading = matchHeading(local) {
-            block = heading.level <= 2 ? .heading(heading.title) : .leadIn(heading.title)
+            let title = RenderedText(markdown: heading.title)
+            block = heading.level <= 2 ? .heading(title) : .leadIn(title)
         } else if let first = matchQuote(local) {
             var rows = [first]
             while let next = rest.first.flatMap({ matchQuote(stripIndent($0, columns: baseIndent)) }) {
                 rows.append(next)
                 rest.removeFirst()
             }
-            block = .quote(rows.joined(separator: "\n"))
+            block = .quote(RenderedText(markdown: rows.joined(separator: "\n")))
         } else if let table = MarkdownTable(header: local, rest: &rest) {
             block = .table(table)
-        } else if !afterBlank, baseIndent > 0, case .listItem(let d, let m, let prev) = blocks.last {
-            blocks[blocks.count - 1] = .listItem(depth: d, marker: m, text: prev + "\n" + local)
-            continue
         } else {
-            paragraph.append(line)
-            afterBlank = false
+            paragraph.append(marker == nil ? line : local)
             continue
         }
         flush()
-        afterBlank = false
         blocks.append(block)
     }
     flush()

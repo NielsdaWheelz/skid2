@@ -24,31 +24,14 @@ extension StripMark {
 
 extension LedgerRow {
     @MainActor func status(_ t: AppTheme, pending: Set<RawUTF8>, now: Int64) -> NSAttributedString {
-        let seconds = deed.seconds(until: now), duration = formatDuration(seconds: seconds)
-        let style = TypeStyle(12, 16)
-        let text: String
-        switch deed {
-        case .tool(let tool):
-            switch tool.state {
-            case .failed:
-                let value = styled("failed", TypeStyle(12, 16, 550), t.bad)
-                value.append(styled(" " + duration, style, t.mid))
-                return value
-            case .stopped: text = "stopped after " + duration
-            case .running: text = duration
-            case .done: text = seconds < 1 ? "" : duration
-            }
-        case .ask(let ask):
-            text = switch ask.status {
-            case .open: ask.isPending(pending) ? waitingWord(for: ask.card) : "expired"
-            case .accepted: "allowed after " + duration
-            case .declined: "denied"
-            case .answered: "answered"
-            case .cancelled: "cancelled"
-            case .expired: "expired"
-            }
+        let status = statusText(pending: pending, now: now)
+        let value = styled(status.text, TypeStyle(12, 16), t.mid)
+        if status.failedPrefix {
+            var prefix = TypeStyle(12, 16, 550).attributes
+            prefix[.foregroundColor] = t.bad
+            value.addAttributes(prefix, range: NSRange(location: 0, length: 6))
         }
-        return styled(text, style, t.mid)
+        return value
     }
 }
 
@@ -127,26 +110,26 @@ final class DeedLineView: Panel {
         let deeds = beat.deeds, t = t, regular = TypeStyle(12, 16), mono = TypeStyle(11, 16, mono: true)
         let value = NSMutableAttributedString()
         var suffix = ""
-        let active = deeds.filter { $0.active(pendingIDs: pending) }
         let errors = deeds.compactMap { if case .tool(let tool) = $0, tool.state == .failed { $0.object } else { nil } }
-        let asks = active.compactMap { if case .ask(let a) = $0 { a } else { nil } }
+        let asks = deeds.compactMap { if case .ask(let a) = $0, a.isPending(pending) { a } else { nil } }
         let label = ["\(deeds.count) actions"] + errors.map { $0.isEmpty ? "failed" : "failed " + $0 } + asks.map { waitingWord(for: $0.card) + " " + $0.label }
         setAccessibilityLabel(label.joined(separator: ", "))
-        let right = beat.closedMs == nil || !active.isEmpty
-        if right {
-            if let ask = asks.first {
-                value.append(styled(ask.label, mono, t.ink))
-                suffix = waitingWord(for: ask.card)
-            } else if let d = active.first(where: { $0.seconds(until: now) >= 3 }) {
-                value.append(styled(d.object, mono, t.mid))
-                suffix = formatDuration(seconds: d.seconds(until: now))
-            } else if let failure = errors.last {
-                value.append(styled("failed", TypeStyle(12, 16, 550), t.bad))
-                if !failure.isEmpty { value.append(styled(" " + failure, mono, t.ink)) }
-            }
-        } else {
-            value.append(styled(String(deeds.count), regular, t.mid))
-            for exception in buildReadoutExceptions(deeds, pendingIDs: pending) {
+        var right = true
+        switch beat.readout(pending: pending, now: now) {
+        case .idle: break
+        case .waiting(let label, let word):
+            value.append(styled(label, mono, t.ink))
+            suffix = word
+        case .running(let object, let duration):
+            value.append(styled(object, mono, t.mid))
+            suffix = duration
+        case .failed(let failure):
+            value.append(styled("failed", TypeStyle(12, 16, 550), t.bad))
+            if !failure.isEmpty { value.append(styled(" " + failure, mono, t.ink)) }
+        case .summary(let count, let exceptions):
+            right = false
+            value.append(styled(count, regular, t.mid))
+            for exception in exceptions {
                 value.append(styled(" · ", regular, t.mid))
                 if exception.hasPrefix("failed ") {
                     value.append(styled("failed", TypeStyle(12, 16, 550), t.bad))

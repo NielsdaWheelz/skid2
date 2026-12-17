@@ -134,6 +134,30 @@ public struct LedgerRow: Sendable {
     public let deed: Deed
     public let directory, object, intent: String
     public let endMs: Int64?
+
+    public func statusText(pending: Set<RawUTF8>, now: Int64) -> (text: String, failedPrefix: Bool) {
+        let seconds = deed.seconds(until: now), duration = formatDuration(seconds: seconds)
+        let text: String
+        switch deed {
+        case .tool(let tool):
+            switch tool.state {
+            case .failed: return ("failed " + duration, true)
+            case .stopped: text = "stopped after " + duration
+            case .running: text = duration
+            case .done: text = seconds < 1 ? "" : duration
+            }
+        case .ask(let ask):
+            text = switch ask.status {
+            case .open: ask.isPending(pending) ? waitingWord(for: ask.card) : "expired"
+            case .accepted: "allowed after " + duration
+            case .declined: "denied"
+            case .answered: "answered"
+            case .cancelled: "cancelled"
+            case .expired: "expired"
+            }
+        }
+        return (text, false)
+    }
 }
 
 public func coalesceLedgerRows(_ deeds: [Deed]) -> [LedgerRow] {
@@ -167,34 +191,73 @@ public func coalesceLedgerRows(_ deeds: [Deed]) -> [LedgerRow] {
     return rows
 }
 
-public func buildReadoutExceptions(_ deeds: [Deed], pendingIDs: Set<RawUTF8>) -> [String] {
+public func buildReadoutExceptions(_ deeds: [Deed]) -> [String] {
     func cut(_ text: String, _ n: Int) -> String { text.count <= n ? text : text.prefix(n - 1) + "…" }
-    var failures: [String] = [], asks: [String] = [], edits: [String] = [], slow: [String] = []
+    var result: [String] = [], edits: [String] = [], slow: [String] = []
     for deed in deeds {
-        switch deed {
-        case .ask(let ask):
-            if ask.isPending(pendingIDs) { asks.append("\(waitingWord(for: ask.card)) \(cut(ask.label, 40))") }
-        case .tool(let tool):
-            let seconds = deed.seconds(until: tool.startMs), duration = formatDuration(seconds: seconds)
-            if tool.state == .failed || tool.state == .stopped {
-                let target = cut(deed.object, 36)
-                let object = target.isEmpty ? "" : " " + target
-                failures.append(tool.state == .failed ? "failed\(object) \(duration)" : "stopped\(object) after \(duration)")
-            } else if tool.verb == .edit {
-                for file in deed.object.components(separatedBy: ", ") where !file.isEmpty && file.utf8.last != 0x2F {
-                    let name = splitDiffPath(RawUTF8(file)).filename
-                    if !edits.contains(where: { $0.utf8.elementsEqual(name.utf8) }) { edits.append(String(name)) }
-                }
-            } else if seconds >= 8 {
-                let target = cut(deed.object, 30)
-                slow.append(target.isEmpty ? duration : "\(target) \(duration)")
+        guard case .tool(let tool) = deed else { continue }
+        let seconds = deed.seconds(until: tool.startMs), duration = formatDuration(seconds: seconds)
+        if tool.state == .failed || tool.state == .stopped {
+            let target = cut(deed.object, 36)
+            let object = target.isEmpty ? "" : " " + target
+            result.append(tool.state == .failed ? "failed\(object) \(duration)" : "stopped\(object) after \(duration)")
+        } else if tool.verb == .edit {
+            for file in deed.object.components(separatedBy: ", ") where !file.isEmpty && file.utf8.last != 0x2F {
+                let name = splitDiffPath(RawUTF8(file)).filename
+                if !edits.contains(where: { $0.utf8.elementsEqual(name.utf8) }) { edits.append(String(name)) }
             }
+        } else if seconds >= 8 {
+            let target = cut(deed.object, 30)
+            slow.append(target.isEmpty ? duration : "\(target) \(duration)")
         }
     }
-    var result = failures + asks
     if !edits.isEmpty {
         result.append("edit " + edits.prefix(3).joined(separator: ", ") + (edits.count > 3 ? " +\(edits.count - 3)" : ""))
     }
     result += slow
     return result.count <= 3 ? result : Array(result.prefix(3)) + ["+\(result.count - 3)"]
+}
+
+public enum StripReadout: Equatable, Sendable {
+    case idle, waiting(String, String), running(String, String), failed(String)
+    case summary(count: String, exceptions: [String])
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.idle, .idle): true
+        case let (.waiting(a, b), .waiting(x, y)), let (.running(a, b), .running(x, y)):
+            a.utf8.elementsEqual(x.utf8) && b.utf8.elementsEqual(y.utf8)
+        case let (.failed(a), .failed(b)): a.utf8.elementsEqual(b.utf8)
+        case let (.summary(count, exceptions), .summary(otherCount, otherExceptions)):
+            count.utf8.elementsEqual(otherCount.utf8) && exceptions.elementsEqual(otherExceptions) { $0.utf8.elementsEqual($1.utf8) }
+        default: false
+        }
+    }
+}
+
+extension Deed {
+    func runningLabel(at now: Int64) -> (object: String, duration: String)? {
+        guard case .tool(let tool) = self, tool.state == .running else { return nil }
+        let seconds = seconds(until: now)
+        guard seconds >= 3 else { return nil }
+        return (object, formatDuration(seconds: seconds))
+    }
+}
+
+public extension Beat {
+    func readout(pending: Set<RawUTF8>, now: Int64) -> StripReadout {
+        if closedMs != nil && !deeds.contains(where: { $0.active(pendingIDs: pending) }) {
+            return .summary(count: String(deeds.count), exceptions: buildReadoutExceptions(deeds))
+        }
+        for case .ask(let ask) in deeds where ask.isPending(pending) {
+            return .waiting(ask.label, waitingWord(for: ask.card))
+        }
+        for deed in deeds {
+            if let label = deed.runningLabel(at: now) { return .running(label.object, label.duration) }
+        }
+        for deed in deeds.reversed() {
+            if case .tool(let tool) = deed, tool.state == .failed { return .failed(deed.object) }
+        }
+        return .idle
+    }
 }

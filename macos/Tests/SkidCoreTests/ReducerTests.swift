@@ -2,7 +2,7 @@ import Foundation
 @testable import SkidCore
 import Testing
 
-private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: String = "", scope: String = "", turn: String = "t") -> Skid_V1_SessionEvent {
+func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: String = "", scope: String = "", turn: String = "t") -> Skid_V1_SessionEvent {
     .with { $0.seq = seq; $0.turnID = turn; $0.tsUnixMs = seq * 1000; $0.payload = payload; $0.itemID = item; $0.scopeID = scope }
 }
 
@@ -128,25 +128,25 @@ private extension Beat {
     var asks: [Ask] { deeds.compactMap { if case .ask(let a) = $0 { a } else { nil } } }
 }
 
-private func start(_ s: Seq = 1, _ id: String = "t") -> Skid_V1_SessionEvent {
+func start(_ s: Seq = 1, _ id: String = "t") -> Skid_V1_SessionEvent {
     event(s, .turnLifecycle(.with { $0.started = true }), turn: id)
 }
-private func end(_ s: Seq, _ id: String = "t", stopped: Bool = false, took: [String] = []) -> Skid_V1_SessionEvent {
+func end(_ s: Seq, _ id: String = "t", stopped: Bool = false, took: [String] = []) -> Skid_V1_SessionEvent {
     event(s, .turnLifecycle(.with { $0.stopped = stopped; $0.took = took }), turn: id)
 }
-private func say(_ s: Seq, _ role: Skid_V1_MessageRole = .thought, _ text: String = "words", id: String = "t") -> Skid_V1_SessionEvent {
+func say(_ s: Seq, _ role: Skid_V1_MessageRole = .thought, _ text: String = "words", id: String = "t") -> Skid_V1_SessionEvent {
     event(s, .message(.with { $0.role = role; $0.text = text }), turn: id)
 }
 private func user(_ s: Seq, _ id: String = "t") -> Skid_V1_SessionEvent { say(s, .user, "u\(s)", id: id) }
-private func call(_ s: Seq, _ item: String = "", _ status: Skid_V1_ToolCallStatus = .inProgress, id: String = "t") -> Skid_V1_SessionEvent {
+func call(_ s: Seq, _ item: String = "", _ status: Skid_V1_ToolCallStatus = .inProgress, id: String = "t") -> Skid_V1_SessionEvent {
     event(s, .toolCall(.with { $0.status = status; $0.toolName = "read" }), item: item, turn: id)
 }
-private func ask(_ s: Seq, _ item: String = "c", req: String = "q") -> Skid_V1_SessionEvent {
+func ask(_ s: Seq, _ item: String = "c", req: String = "q") -> Skid_V1_SessionEvent {
     event(s, .interactionOpened(.with {
         $0.providerRequestID = req; $0.permission.toolCallID = item; $0.permission.summary = "file"
     }))
 }
-private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req: String = "q") -> Skid_V1_SessionEvent {
+func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req: String = "q") -> Skid_V1_SessionEvent {
     event(s, .interactionResolved(.with { $0.providerRequestID = req; $0.disposition = status }))
 }
 
@@ -420,7 +420,11 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
     #expect(asks.map(\.status) == [.accepted, .answered, .cancelled] && asks[1].label == "choose")
     #expect(turn.work.map(\.id) == [2, 6, 11, 12] && feed.latestOpenPlan(requestID: "p")?.id == 11)
     guard case .plan(6, _, "approved") = turn.work[1] else { Issue.record(); return }
-    #expect(feed.blocks[6] == [.heading("**hit** [hit](https://hidden)"), .listItem(depth: 0, marker: "–", text: "silent"),
+    let heading = RenderedText(text: "hit hit", runs: [
+        InlineRun(range: NSRange(location: 0, length: 3), intent: .stronglyEmphasized, link: nil),
+        InlineRun(range: NSRange(location: 4, length: 3), intent: [], link: URL(string: "https://hidden")),
+    ])
+    #expect(feed.blocks[6] == [.heading(heading), .listItem(depth: 0, marker: "–", text: .init(text: "silent", runs: [])),
                                .code(language: "go", text: "hit")])
     for id: Seq in [2, 6, 11] {
         #expect(feed.blocks[id] == feed.blocks[12])
@@ -441,7 +445,7 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
     #expect(feed.scopeCard(id: "s")?.label == "renamed" && feed.scopeCard(id: "a")?.model == "small")
     #expect(feed.turns.first?.beats.first?.closedMs == 4000 && feed.blocks.isEmpty)
     let scoped = fold(events: events, activeTurnID: "t", scopeID: "s")
-    #expect(scoped.blocks[5] == [.heading("native")] && scoped.turns.first?.openBeat?.tools.first?.state == .running)
+    #expect(scoped.blocks[5] == [.heading(.init(text: "native", runs: []))] && scoped.turns.first?.openBeat?.tools.first?.state == .running)
     let closed = events + [event(10, .scopeLifecycle(.with { $0.status = .completed }), scope: "s")]
     #expect(fold(events: closed).scopeCard(id: "s")?.status == .completed)
     let reopened = closed + [event(11, .scopeLifecycle(life), scope: "s"),
@@ -613,19 +617,23 @@ private func tool(_ name: String, _ object: String = "", _ state: ToolState = .d
     #expect(coalesceLedgerRows([tool("read", "é/a"), tool("read", "e\u{301}/b")]).count == 2)
     let combining = coalesceLedgerRows([tool("read", "d/a"), tool("read", "d/\u{301}x")])
     #expect(combining.map(\.object) == ["a, \u{301}x"] && combining.first?.directory == "d/")
-    #expect(buildReadoutExceptions([tool("edit", "d/\u{301}x")], pendingIDs: []) == ["edit \u{301}x"])
+    #expect(buildReadoutExceptions([tool("edit", "d/\u{301}x")]) == ["edit \u{301}x"])
     let pending = Deed.ask(Ask(id: 3, card: ask(3).interactionOpened, startMs: 0, gapMs: 0))
     let edits = tool("edit", "d/a, b, d/a, c, e", .done, 10000)
     let slow = tool("bash", "test", .done, 8000)
     let ds = [slow, edits, pending, tool("read", "x", .stopped), tool("bash", "y", .failed)]
-    #expect(buildReadoutExceptions(ds, pendingIDs: [RawUTF8("q")]) == ["stopped x after 1s", "failed y 1s", "allow? file", "+2"])
-    #expect(buildReadoutExceptions(Array(ds.prefix(3)), pendingIDs: []) == ["edit a, b, c +1", "test 8s"])
+    let beat = Beat(id: 1, deeds: ds, closedMs: 10000)
+    #expect(beat.readout(pending: [RawUTF8("q")], now: 11000) == .waiting("file", "allow?"))
+    #expect(beat.readout(pending: [], now: 11000) == .summary(count: "5", exceptions: [
+        "stopped x after 1s", "failed y 1s", "edit a, b, c +1", "+1",
+    ]))
+    #expect(buildReadoutExceptions(Array(ds.prefix(3))) == ["edit a, b, c +1", "test 8s"])
     let unknown = [tool("probe", "file", .failed), tool("scan", "", .stopped), tool("custom", "arg", .done, 8000)]
-    #expect(buildReadoutExceptions(unknown, pendingIDs: []) == ["failed probe file 1s", "stopped scan after 1s", "custom arg 8s"])
+    #expect(buildReadoutExceptions(unknown) == ["failed probe file 1s", "stopped scan after 1s", "custom arg 8s"])
     let empty = [tool("read", "", .failed, 2000), tool("bash", "", .stopped, 2000)]
-    #expect(buildReadoutExceptions(empty, pendingIDs: []) == ["failed 2s", "stopped after 2s"])
+    #expect(buildReadoutExceptions(empty) == ["failed 2s", "stopped after 2s"])
     let files = tool("edit", "d/, a/é, b/é, c/e\u{301}, /")
-    #expect(buildReadoutExceptions([files], pendingIDs: []) == ["edit é, e\u{301}"])
+    #expect(buildReadoutExceptions([files]) == ["edit é, e\u{301}"])
 }
 
 @Test func anonymousIDsNeverMatchButExitExpiresOpenAsks() throws {

@@ -171,16 +171,6 @@ import SkidCore
     }
 }
 
-private extension PageBlock {
-    var grounded: Bool { switch self { case .table, .quote, .code: true; default: false } }
-    func gap(after other: Self) -> CGFloat {
-        switch (other, self) {
-        case (.leadIn, _), (.listItem, .listItem): 0
-        default: grounded || other.grounded ? 12 : 8
-        }
-    }
-}
-
 final class PenView: Panel {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func draw(_ dirtyRect: NSRect) { t.good.setFill(); bounds.fill() }
@@ -293,23 +283,24 @@ private extension TurnFeed {
     }
 }
 
-@MainActor private func prose(_ source: String, _ t: AppTheme, _ links: Set<String>, baseItalic: Bool,
+@MainActor private func prose(_ source: RenderedText, _ t: AppTheme, _ links: Set<String>, baseItalic: Bool,
                               size: CGFloat = 14, weight: Int = 400,
                               alignment: MarkdownTableColumn.Alignment = .left) -> NSAttributedString {
-    let value = (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-        ?? AttributedString(source)
     let height: CGFloat = size == 16 ? 24 : size == 14 ? 22 : size == 13 ? 20 : 16
     let paragraph = NSMutableParagraphStyle()
     paragraph.minimumLineHeight = height
     paragraph.maximumLineHeight = height
     paragraph.alignment = alignment == .right ? .right : alignment == .center ? .center : .left
-    let result = NSMutableAttributedString()
-    for run in value.runs {
-        let intent = run.inlinePresentationIntent ?? [], range = run.range
+    let base = TypeStyle(size, height, weight, italic: baseItalic)
+    let result = NSMutableAttributedString(string: source.text, attributes: [
+        .paragraphStyle: paragraph, .font: base.font, .baselineOffset: base.extra / 2,
+        .foregroundColor: size == 12 ? t.mid : t.ink,
+    ])
+    for run in source.runs {
+        let intent = run.intent
         let code = intent.contains(.code), bold = intent.contains(.stronglyEmphasized) ? 700 : weight
         let style = code ? TypeStyle(12.5, height, mono: true) : TypeStyle(size, height, bold, italic: baseItalic || intent.contains(.emphasized))
-        var attrs: [NSAttributedString.Key: Any] = [.paragraphStyle: paragraph, .font: style.font,
-            .baselineOffset: style.extra / 2, .foregroundColor: size == 12 ? t.mid : t.ink]
+        var attrs: [NSAttributedString.Key: Any] = [.font: style.font, .baselineOffset: style.extra / 2]
         if code { attrs[.backgroundColor] = t.tint }
         if intent.contains(.strikethrough) { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
         if let url = run.link {
@@ -318,7 +309,7 @@ private extension TurnFeed {
                 attrs[.backgroundColor] = t.tint
             } else { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         }
-        result.append(NSAttributedString(string: String(value[range].characters), attributes: attrs))
+        result.addAttributes(attrs, range: run.range)
     }
     return result
 }
@@ -327,7 +318,7 @@ private extension TurnFeed {
     var spans: [Span] = []
     for (i, block) in blocks.enumerated() {
         let key = "\(id).\(i)"
-        func add(_ text: String, key: String = key, size: CGFloat = 14, weight: Int = 400,
+        func add(_ text: RenderedText, key: String = key, size: CGFloat = 14, weight: Int = 400,
                  alignment: MarkdownTableColumn.Alignment = .left) {
             spans.append((key, prose(text, theme, links, baseItalic: italic, size: size, weight: weight, alignment: alignment)))
         }
@@ -844,8 +835,8 @@ private final class Page: Panel, NSTextViewDelegate {
                         y += 10
                         ground.frame.size.height = y - ground.frame.minY
                     case .table(let table):
-                        var lengths = table.columns.map(\.header.count)
-                        for row in table.rows { for c in row.indices { lengths[c] = max(lengths[c], row[c].count) } }
+                        var lengths = table.columns.map(\.header.text.count)
+                        for row in table.rows { for c in row.indices { lengths[c] = max(lengths[c], row[c].text.count) } }
                         let weights = lengths.map { CGFloat(max(6, min(32, $0))) }, total = weights.reduce(0, +)
                         for r in -1..<table.rows.count {
                             let header = r == -1

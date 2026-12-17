@@ -24,6 +24,8 @@ struct ThemeTests {
     }
 }
 
+private func plain(_ text: String) -> RenderedText { RenderedText(text: text, runs: []) }
+
 @Test func blockGrammar() {
     let text = """
     # first
@@ -42,18 +44,18 @@ struct ThemeTests {
     > next
     """
     #expect(parsePageBlocks(text) == [
-        .heading("first"), .heading("second"), .leadIn("third"), .leadIn("sixth"),
-        .paragraph("####### text\ncontinued"),
-        .listItem(depth: 0, marker: "–", text: "one"), .listItem(depth: 1, marker: "3.", text: "two"),
-        .listItem(depth: 2, marker: "–", text: "three"), .listItem(depth: 1, marker: "–", text: "four"),
-        .listItem(depth: 0, marker: "5.", text: "five"), .quote("quote\nnext"),
+        .heading(plain("first")), .heading(plain("second")), .leadIn(plain("third")), .leadIn(plain("sixth")),
+        .paragraph(plain("####### text\ncontinued")),
+        .listItem(depth: 0, marker: "–", text: plain("one")), .listItem(depth: 1, marker: "3.", text: plain("two")),
+        .listItem(depth: 2, marker: "–", text: plain("three")), .listItem(depth: 1, marker: "–", text: plain("four")),
+        .listItem(depth: 0, marker: "5.", text: plain("five")), .quote(plain("quote\nnext")),
     ])
     #expect(parsePageBlocks("- parent\n  continued\n  - child") == [
-        .listItem(depth: 0, marker: "–", text: "parent\ncontinued"),
-        .listItem(depth: 1, marker: "–", text: "child"),
+        .listItem(depth: 0, marker: "–", text: plain("parent\ncontinued")),
+        .listItem(depth: 1, marker: "–", text: plain("child")),
     ])
     #expect(parsePageBlocks("  - nested\n    ```go\n    x()\n    ```") == [
-        .listItem(depth: 0, marker: "–", text: "nested"),
+        .listItem(depth: 0, marker: "–", text: plain("nested")),
         .code(language: "go", text: "x()"),
     ])
     #expect(parsePageBlocks("  ~~~swift\n    a\n b\nc\n  ~~~") == [.code(language: "swift", text: "  a\nb\nc")])
@@ -70,33 +72,40 @@ struct ThemeTests {
     """)
     try #require(blocks.count == 2)
     guard case .table(let table) = blocks[0] else { Issue.record("missing table"); return }
-    #expect(table.columns.map(\.header) == ["name", "count", "note", "delta"])
+    #expect(table.columns.map(\.header.text) == ["name", "count", "note", "delta"])
     #expect(table.columns.map(\.alignment) == [.left, .right, .center, .right])
-    #expect(table.rows == [["a|b", "2", "ok", "−2.5%"], ["c", "3", "ok", "1,200"], ["d", "4"]])
-    #expect(table[2, 1] == "4" && table[2, 3] == "")
-    #expect(blocks[1] == .heading("next"))
+    #expect(table.rows.map { $0.map(\.text) } == [["a|b", "2", "ok", "−2.5%"], ["c", "3", "ok", "1,200"], ["d", "4"]])
+    #expect(table[2, 1] == plain("4") && table[2, 3] == plain(""))
+    #expect(blocks[1] == .heading(plain("next")))
     let bareHash = parsePageBlocks("a | b\n--- | ---\n1 | 2\n#\nafter")
     try #require(bareHash.count == 3)
     guard case .table(let t2) = bareHash[0] else { Issue.record("missing bare-hash table"); return }
-    #expect(t2.rows == [["1", "2"]])
-    #expect(bareHash[1] == .heading("") && bareHash[2] == .paragraph("after"))
-    for bad in ["a | b\n--- | --- | ---", "| a | b |\n| --- | x |", "pipe | prose\njust | words", "a \\| b\n------"] {
-        #expect(parsePageBlocks(bad) == [.paragraph(bad)])
+    #expect(t2.rows.map { $0.map(\.text) } == [["1", "2"]])
+    #expect(bareHash[1] == .heading(plain("")) && bareHash[2] == .paragraph(plain("after")))
+    for bad in ["a | b\n--- | --- | ---", "| a | b |\n| --- | x |", "pipe | prose\njust | words"] {
+        #expect(parsePageBlocks(bad) == [.paragraph(plain(bad))])
     }
+    #expect(parsePageBlocks("a \\| b\n------") == [.paragraph(plain("a | b\n------"))])
 }
 
 @Test func raggedTableScalesWithSuppliedCells() {
     let size = 16_384
     let text = String(repeating: "h|", count: size) + "\n" + String(repeating: "---|", count: size)
         + String(repeating: "\n1", count: size)
-    let start = ContinuousClock.now
-    guard case .table(let table) = parsePageBlocks(text).first else { Issue.record("missing table"); return }
-    let elapsed = start.duration(to: .now)
+    let began = ContinuousClock.now
+    let feed = fold(events: [start(), say(2, .assistant, text)])
+    guard case .table(let table) = feed.blocks[2]?.first else { Issue.record("missing table"); return }
+    let elapsed = began.duration(to: .now)
     #expect(elapsed < .milliseconds(400))
     #expect(table.columns.count == size && table.rows.count == size)
     #expect(table.rows.allSatisfy { $0.count == 1 })
     #expect(table.columns.first?.alignment == .right && table.columns.last?.alignment == .left)
-    #expect(table[size - 1, size - 1] == "")
+    #expect(table[size - 1, size - 1] == plain(""))
+    let projected = project(feed)
+    let cells = projected[0].tableCells
+    #expect(cells.count == size * 2 && cells[size - 1].col == size - 1)
+    #expect(cells.last?.row == size && cells.last?.col == 0)
+    #expect(clipboard(projected) == String(repeating: "h\t", count: size - 1) + "h" + String(repeating: "\n1", count: size))
 }
 
 @Test func codeLanguageAndContents() throws {
@@ -754,4 +763,556 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
     let detail = try Skid_V1_RefusalDetail.with { $0.code = .notFound; $0.message = "gone" }.serializedData().base64EncodedString()
     let json = #"{"error":{"code":"not_found","details":[{"type":"skid.v1.RefusalDetail","value":"\#(detail)"}]}}"#
     #expect(throws: SkidError.refusal(.notFound, "gone")) { try checkEndStream(Data(json.utf8)) }
+}
+
+private func project(_ feed: TurnFeed, partials: [Skid_V1_MessageRole: String] = [:], pending: Set<RawUTF8> = [],
+                     open: Set<Seq> = [], closed: Bool = false, divider: DividerTarget? = nil, now: Int64 = 7000,
+                     failed: Bool = false, wakeable: Bool = false) -> [ProjectedFragment] {
+    projectTranscript(feed: feed, partials: partials, pendingIDs: pending, openLedgers: open,
+                      includeClosedLedgers: closed, divider: divider, nowMs: now, blockWidth: 324,
+                      isFailed: failed, isWakeable: wakeable)
+}
+
+private func r(_ location: Int, _ length: Int = 0) -> NSRange { NSRange(location: location, length: length) }
+
+private func emitted(_ projected: [ProjectedFragment]) -> [EmittedFragment] {
+    var offset = 0
+    return projected.map { fragment in
+        let range = r(offset, fragment.text.utf16.count)
+        offset += range.length
+        return (fragment, range)
+    }
+}
+
+private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = nil) -> String {
+    let text = projected.map(\.text).joined() as NSString
+    return serializeClipboard(storageText: text, ranges: ranges ?? [r(0, text.length)], fragments: emitted(projected))
+}
+
+@Test func transcriptInlineOffsetsAndListContinuations() throws {
+    let md = "one **two**\n\n- **𝄞hi\n  there** and [two](https://hidden)\nnext"
+    let feed = fold(events: [start(), say(2, .assistant, md)])
+    let fragments = project(feed, partials: [.assistant: "two"])
+    #expect(fragments.map(\.text) == ["one two\n", "– 𝄞hi\nthere and two\n", "next\n", "two\n"])
+    let list = try #require(fragments.first { $0.id == .text(2, 1) })
+    #expect(list.runs.first?.intent == .stronglyEmphasized && list.runs.first?.range == r(2, 10))
+    #expect(list.runs.last?.link?.host == "hidden" && list.runs.last?.range == r(17, 3))
+    #expect(list.margin == .list(depth: 0, marker: "–"))
+    let hits = findTranscriptMatches(in: fragments, query: "TWO")
+    #expect(hits.matches.map(\.fragment) == [.text(2, 0), .text(2, 1)])
+    #expect(hits.matches.map(\.range) == [r(4, 3), r(17, 3)])
+    #expect(findTranscriptMatches(in: fragments, query: "hidden").matches.isEmpty)
+    #expect(findTranscriptMatches(in: fragments, query: "").matches.isEmpty)
+}
+
+@Test func transcriptNestedInlineIntents() {
+    let md = "**bold *both* `code` [link](https://test)**"
+    let doc = project(fold(events: [start(), say(2, .assistant, md)]))
+    #expect(doc[0].text == "bold both code link\n")
+    #expect(doc[0].runs == [
+        InlineRun(range: r(0, 5), intent: .stronglyEmphasized, link: nil),
+        InlineRun(range: r(5, 4), intent: [.stronglyEmphasized, .emphasized], link: nil),
+        InlineRun(range: r(9, 1), intent: .stronglyEmphasized, link: nil),
+        InlineRun(range: r(10, 4), intent: [.stronglyEmphasized, .code], link: nil),
+        InlineRun(range: r(14, 1), intent: .stronglyEmphasized, link: nil),
+        InlineRun(range: r(15, 4), intent: .stronglyEmphasized, link: URL(string: "https://test")),
+    ])
+}
+
+@Test func transcriptSparseCellProvenance() {
+    let md = "**𝄞** | b | c\n--- | ---: | :---:\na&#10;b | *z*\n|\nlast"
+    let doc = project(fold(events: [start(), say(2, .assistant, md)]))
+    let cells = doc[0].tableCells
+    #expect(cells.map(\.row) == [0, 0, 0, 1, 1, 2, 3])
+    #expect(cells.map(\.col) == [0, 1, 2, 0, 1, 0, 0])
+    #expect(cells.map(\.colSpan) == [1, 1, 1, 1, 1, 3, 1])
+    #expect(cells.map(\.alignment) == [.left, .right, .center, .left, .right, .left, .left])
+    #expect(cells.map(\.range) == [r(0, 3), r(3, 2), r(5, 2), r(7, 4), r(11, 2), r(13, 1), r(14, 5)])
+    #expect(doc[0].runs.map(\.range) == [r(0, 2), r(11, 1)])
+    #expect(clipboard(doc) == "𝄞\tb\tc\na\nb\tz\n\nlast")
+    #expect(clipboard(doc, [r(7, 6)]) == "a\nb\tz\n")
+    #expect(clipboard(doc, [r(9, 3)]) == "b\tz")
+}
+
+@Test func transcriptTailOrderingAndCopy() {
+    let events = [start(), say(2, .assistant, "A"), say(3, .thought, "T"), say(4, .assistant, "B\n\nb"), say(5, .assistant, "C")]
+    let live = fold(events: events)
+    let streaming = project(fold(events: events + [say(6, .user, "later", id: "q")]),
+                            partials: [.assistant: "D", .thought: "t"])
+    #expect(streaming.map(\.id) == [.text(2, 0), .text(3, 0), .partial(.thought), .text(4, 0), .text(4, 1),
+                                   .text(5, 0), .partial(.assistant), .text(6, 0)])
+    #expect(streaming.map(\.isWorking) == [true, true, true, false, false, false, false, false])
+    #expect(streaming.filter(\.isThought).map(\.text) == ["T\n", "t\n"])
+    #expect(streaming.last?.box == .user(.waiting) && streaming.last?.turnID == nil)
+    #expect(streaming.dropLast().allSatisfy { $0.turnID == 1 && $0.text.hasSuffix("\n") })
+    let onlyAnswer = fold(events: [start(), say(2, .assistant, "B")])
+    let divided = project(onlyAnswer, partials: [.thought: "t"], divider: .work(turnID: 1, workID: 2))
+    #expect(divided.filter(\.hasDivider).map(\.id) == [.text(2, 0)])
+    let settled = project(fold(events: events + [end(6)]), divider: .answer(turnID: 1))
+    #expect(settled.filter(\.hasDivider).map(\.id) == [.text(4, 0)])
+    #expect(settled.last?.id == .band(.footer, 1))
+    #expect(settled.last?.band == .footer(label: "", elapsed: "0:05", hasAnswer: true))
+    #expect(clipboard(project(live)) == "A\nT\nB\nb\nC")
+    #expect(clipboard(project(live)) == clipboard(settled))
+    let stopped = project(fold(events: events + [end(6, stopped: true)]), divider: .receipt(turnID: 1))
+    #expect(stopped.last?.band == .footer(label: "stopped", elapsed: "0:05", hasAnswer: false))
+    #expect(stopped.last?.hasDivider == true && stopped.dropLast().allSatisfy { $0.isWorking })
+    #expect(project(fold(events: [start()])).first?.band == .liveAnchor)
+    #expect(project(fold(events: []), partials: [.assistant: "a", .thought: "t"]).map(\.id) == [.partial(.thought), .partial(.assistant)])
+}
+
+@Test func transcriptClipboardBandsCodeAndQuote() {
+    let events = [start(), say(2, .assistant, "~~~go\n  x\u{FFFC}\n\n~~~"), end(3), event(4, .sessionExited(.init()))]
+    let doc = project(fold(events: events), failed: true, wakeable: true)
+    #expect(doc.map(\.id) == [.text(2, 0), .band(.footer, 1), .band(.exit, 4)])
+    #expect(doc[0].isCode && doc[0].box == .code(language: "go"))
+    #expect(doc.map(\.text) == ["  x\u{FFFC}\n\n", "\u{FFFC}\n", "\u{FFFC}\n"])
+    #expect(clipboard(doc) == "  x\u{FFFC}\n")
+    #expect(clipboard(doc, [r(6, 2), r(8, 2)]) == "")
+    #expect(clipboard(doc, [r(2, 1), r(3, 1), r(5, 1), r(6, 2), r(8, 2)]) == "x\n\u{FFFC}")
+    #expect(findTranscriptMatches(in: doc, query: "\u{FFFC}").matches.map(\.range) == [r(3, 1)])
+    guard case .exit(let stamp, true) = doc.last?.band else { Issue.record(); return }
+    #expect(stamp.hasPrefix("failed "))
+    #expect(formatQuoteInReply("x\n\ny\n", existingDraft: "") == "> x\n> \n> y\n> \n\n")
+    #expect(formatQuoteInReply("x", existingDraft: "draft") == "\n> x\n\n")
+    #expect(formatQuoteInReply("x", existingDraft: "draft\n") == "> x\n\n")
+}
+
+@Test func transcriptAttachmentChipBoundaries() {
+    func files(_ names: [String]) -> ProjectedFragment {
+        var prompt = say(2, .user, "")
+        prompt.message.attachments = names.map { name in .with { $0.filename = name } }
+        return project(fold(events: [start(), prompt]))[0]
+    }
+    let one = files(["a  b"]), two = files(["a", "b"])
+    #expect(one.id == .text(2, 1) && one.text == two.text && one != two)
+    #expect(one.runs == [InlineRun(range: r(0, 4), intent: [], link: nil)])
+    #expect(two.runs.map(\.range) == [r(0, 1), r(3, 1)])
+    #expect(files(["𝄞", "b"]).runs.map(\.range) == [r(0, 2), r(4, 1)])
+}
+
+@Test func transcriptPromptPlanScopeAndExit() {
+    var prompt = say(2, .user, "> old\n\nbody")
+    prompt.message.attachments = [.with { $0.filename = "notes" }]
+    let plan = event(3, .interactionOpened(.with { $0.providerRequestID = "p"; $0.planExit.planMarkdown = "# title\n- go" }))
+    let scope = event(4, .scopeLifecycle(.with { $0.status = .running; $0.label = "worker"; $0.model = "small" }), scope: "s")
+    let events = [start(), prompt, plan, scope, event(5, .error(.with { $0.message = "oops" }))]
+    let live = fold(events: events)
+    let doc = project(live, pending: [RawUTF8("p")], divider: .work(turnID: 1, workID: 3))
+    #expect(doc.map(\.id) == [.text(2, -1), .text(2, 0), .text(2, 1), .text(3, -1), .text(3, 0), .text(3, 1),
+                             .band(.scope, 4), .text(5, 0)])
+    #expect(doc.prefix(3).allSatisfy { $0.box == .user(.idle) })
+    #expect(doc.dropFirst(3).allSatisfy { $0.isWorking })
+    #expect(doc.filter(\.hasDivider).map(\.text) == ["plan\n"])
+    #expect(doc.prefix(4).map(\.topGap) == [0, 4, 6, 58])
+    #expect(doc[3].topGap == project(live)[3].topGap + 28)
+    #expect(doc[3...5].map(\.style) == [.meta, .heading, .body])
+    #expect(doc[6].band == .scope(id: "s", title: "worker · small", status: .running))
+    #expect(doc[7].margin == .error)
+    #expect(clipboard(doc) == "old\nbody\nnotes\nplan\ntitle\n– go\noops")
+    let failed = project(fold(events: events + [event(6, .sessionExited(.with { $0.reason = "closed" }))]),
+                         divider: .row(6), failed: true, wakeable: true)
+    #expect(failed[6].band != doc[6].band && failed.last?.text == "closed\n")
+    #expect(failed.last?.hasDivider == true)
+    guard case .exit(let stamp, true) = failed.last?.margin else { Issue.record(); return }
+    #expect(stamp.hasPrefix("failed "))
+    #expect(tailStatus(feed: live, partials: [:], pendingIDs: [RawUTF8("p")], nowMs: 7000, unreadCount: 2) == .live("plan"))
+}
+
+@Test func transcriptStylesAndBoxGaps() {
+    let md = "# heading\n### lead\nbody\n> quoted\n~~~go\ncode\n~~~\nend"
+    let doc = project(fold(events: [start(), say(2, .thought, md)]))
+    #expect(doc.map(\.style) == [.heading, .leadIn, .body, .body, .body, .body])
+    #expect(doc.allSatisfy { $0.isThought })
+    #expect(doc.map(\.topGap) == [0, 8, 0, 22, 46, 22])
+}
+
+@Test func transcriptBandEqualityUsesExactBytes() {
+    func scope(_ title: String) -> ProjectedFragment {
+        let life = event(1, .scopeLifecycle(.with { $0.label = title; $0.status = .running }), scope: "s")
+        return project(fold(events: [life]))[0]
+    }
+    #expect(scope(nfc).band != scope(nfd).band)
+    #expect(scope("") == scope("s"))
+    #expect(StripReadout.waiting(nfc, "allow?") != .waiting(nfd, "allow?"))
+    #expect(StripReadout.running(nfc, "5s") != .running(nfd, "5s"))
+    #expect(StripReadout.failed(nfc) != .failed(nfd))
+    #expect(StripReadout.summary(count: "1", exceptions: [nfc]) != .summary(count: "1", exceptions: [nfd]))
+}
+
+@Test func transcriptLedgerTickAndFind() throws {
+    var tool = call(2, "c")
+    tool.toolCall.summary = "src/file"
+    tool.toolCall.intent = "why"
+    let events = [start(), tool, say(3, .thought, "next")]
+    let feed = fold(events: events)
+    #expect(project(feed).map(\.id) == [.band(.marks, 2), .text(3, 0)])
+    let running = project(feed, closed: true), later = project(feed, closed: true, now: 12000)
+    let row = try #require(running.first { $0.id == .ledgerRow(2) })
+    #expect(row.text == "read\nsrc/file why\n5s\n\n" && row.tempLedgerID == 2)
+    #expect(row.excludedSearchRange == row.tableCells[2].range)
+    var unicode = tool
+    unicode.toolCall.summary = "𝄞/𝄞"
+    let unicodeRow = project(fold(events: [start(), unicode]), open: [2])[1]
+    guard case .ledger(_, false, 3, 2) = unicodeRow.margin else { Issue.record(); return }
+    #expect(row.margin != later[1].margin && running[0].band != later[0].band)
+    #expect(clipboard(running) == "read\tsrc/file why\t5s\t\nnext")
+    #expect(findTranscriptMatches(in: running, query: "5s").matches.isEmpty)
+    let done = fold(events: events + [call(7, "c", .completed)])
+    let closed = project(done, closed: true)
+    #expect(closed[1].text == "read\nsrc/file why\n5s\n0:06\n" && closed[1].excludedSearchRange == nil)
+    let hits = findTranscriptMatches(in: closed, query: "5s")
+    #expect(hits.matches == [.init(fragment: .ledgerRow(2), range: r(18, 2), tempLedgerID: 2)])
+    #expect(hits.ledgerHits == [2: 1])
+    let manual = project(done, open: [2])
+    let opened = findTranscriptMatches(in: manual, query: "5s")
+    #expect(opened.matches.count == 1 && opened.matches[0].tempLedgerID == nil && opened.ledgerHits.isEmpty)
+    let failed = project(fold(events: events + [call(7, "c", .failed)]), open: [2])
+    guard case .ledger(let mark, true, 4, 4) = failed[1].margin else { Issue.record(); return }
+    #expect(mark.tone == .bad && failed[1].text.contains("failed 5s"))
+}
+
+@Test func transcriptDisclosureSurvivesBackfillAndSeparatesOnAcceptance() {
+    let history = [start(), call(2, "c"), call(3, "c")]
+    for events in [[start(), call(3, "c")], history, history + [ask(4)]] {
+        let doc = project(fold(events: events), open: [3])
+        guard case .marks(_, _, 0, true, true, let ids) = doc.first?.band else { Issue.record(); return }
+        #expect(ids.contains(3) && doc[1].tempLedgerID == nil)
+        #expect(doc[1].id == .ledgerRow(events.last!.seq == 4 ? 4 : events[1].seq))
+    }
+    let prepended = project(fold(events: [start(), ask(2), call(3, "c")]), open: [3])
+    #expect(prepended.map(\.id) == [.band(.marks, 2), .ledgerRow(2)])
+    #expect(prepended[1].tempLedgerID == nil)
+    let separate = fold(events: history + [ask(4), say(5), end(6), resolve(7)])
+    let doc = project(separate, open: [3], closed: true)
+    guard case .marks(_, _, 0, false, false, let askIDs) = doc[0].band,
+          case .marks(_, _, 0, true, true, let toolIDs) = doc[2].band else { Issue.record(); return }
+    #expect(askIDs == [4] && toolIDs == [2, 3])
+    #expect(doc[1].tempLedgerID == 4 && doc[3].tempLedgerID == nil)
+    #expect(project(separate, open: [4]).filter { !$0.tableCells.isEmpty }.map(\.id) == [.ledgerRow(4)])
+}
+
+@Test func transcriptFindOpensOnlyTheActiveLedger() {
+    let feed = fold(events: [start(), call(2), call(3), say(4), call(5), say(6), call(7)])
+    let all = project(feed, open: [7], closed: true)
+    let hits = findTranscriptMatches(in: all, query: "read")
+    #expect(hits.ledgerHits == [2: 2, 5: 1])
+    #expect(hits.matches.map(\.tempLedgerID) == [2, 2, 5, nil])
+    let shown = hits.displayed(in: all, activeTempLedger: 5)
+    #expect(shown.filter { !$0.tableCells.isEmpty }.map(\.id) == [.ledgerRow(5), .ledgerRow(7)])
+    guard case .marks(_, _, 2, false, false, _) = shown.first?.band,
+          case .marks(_, _, 0, false, true, _) = shown[2].band,
+          case .marks(_, _, 0, true, true, _) = shown[5].band else { Issue.record(); return }
+    #expect(hits.displayed(in: all, activeTempLedger: nil).filter { !$0.tableCells.isEmpty }.map(\.id) == [.ledgerRow(7)])
+    #expect(all.first?.band != shown.first?.band)
+    #expect(shown[2].id == .band(.marks, 5) && shown[2].id == all[4].id)
+    #expect(shown[2].band != all[4].band)
+    #expect(shown[5].band == all[7].band)
+}
+
+@Test func transcriptEmptyPartialsAndEarlyGap() {
+    let empty: [Skid_V1_MessageRole: String] = [.thought: "", .assistant: ""]
+    let events = [start(), end(2)]
+    let done = fold(events: events)
+    let live = fold(events: events + [start(3, "next")])
+    #expect(project(done, partials: empty) == project(done))
+    #expect(project(live, partials: empty).last?.band == .liveAnchor)
+    #expect(tailStatus(feed: done, partials: empty, pendingIDs: [], nowMs: 7000, unreadCount: 1) == .unread(1))
+    let early: [Skid_V1_MessageRole: String] = [.thought: "", .assistant: "hi"]
+    #expect(project(done, partials: early).map(\.topGap) == [0, 28])
+    #expect(project(live, partials: early).map(\.topGap) == [0, 28])
+    let beat = fold(events: [start(), call(2, "c"), call(3, "c", .completed)])
+    guard case .marks(let strip, _, _, _, _, _) = project(beat, partials: empty).first?.band else { Issue.record(); return }
+    #expect(strip.penOrigin != nil)
+    #expect(project(beat, partials: empty) == project(beat))
+}
+
+@Test func transcriptPlanPillPrecedesPendingSnapshot() {
+    for id in ["p", ""] {
+        let plan = event(2, .interactionOpened(.with { $0.providerRequestID = id; $0.planExit.planMarkdown = "draft" }))
+        let feed = fold(events: [start(), plan])
+        #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 7000, unreadCount: 0) == .live("plan"))
+        #expect(project(feed).last?.band == .liveAnchor)
+        #expect((project(feed, pending: [RawUTF8(id)]).last?.band == .liveAnchor) == id.isEmpty)
+    }
+}
+
+@Test func transcriptPillSkipsBlankNarration() {
+    func pill(_ texts: [String]) -> TailPill? {
+        let events = texts.enumerated().map { i, text in say(Seq(i + 2), .assistant, text) }
+        return tailStatus(feed: fold(events: [start()] + events), partials: [:], pendingIDs: [], nowMs: 7000, unreadCount: 0)
+    }
+    #expect(pill(["\n"]) == .live("working"))
+    #expect(pill(["first", "\n\t \n"]) == .live("first"))
+    #expect(pill(["first", "   \n  actual \t\nlast"]) == .live("actual"))
+}
+
+@Test func transcriptPillPriority() {
+    var tool = call(3, "c")
+    let unnamed = fold(events: [start(), tool])
+    #expect(tailStatus(feed: unnamed, partials: [:], pendingIDs: [], nowMs: 6000, unreadCount: 0) == .live("read · 3s"))
+    tool.toolCall.summary = "file"
+    let events = [start(), say(2, .assistant, "first\nsecond"), tool]
+    let feed = fold(events: events)
+    #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 5999, unreadCount: 9) == .live("first"))
+    #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 6000, unreadCount: 9) == .live("file · 3s"))
+    let pending = fold(events: events + [ask(4, "another")])
+    #expect(tailStatus(feed: pending, partials: [:], pendingIDs: [RawUTF8("q")], nowMs: 7000, unreadCount: 9) == .live("allow?"))
+    let done = fold(events: events + [end(7)])
+    #expect(tailStatus(feed: done, partials: [.assistant: "a"], pendingIDs: [], nowMs: 7000, unreadCount: 9) == .live("working"))
+    #expect(tailStatus(feed: done, partials: [:], pendingIDs: [], nowMs: 7000, unreadCount: 9) == .unread(9))
+    #expect(tailStatus(feed: done, partials: [:], pendingIDs: [], nowMs: 7000, unreadCount: 0) == nil)
+}
+
+@Test func transcriptSearchLatency() {
+    let text = String(repeating: "Hit ", count: 65_536)
+    let doc = project(fold(events: [start(), say(2, .assistant, "~~~\n\(text)\n~~~")]))
+    let began = ContinuousClock.now
+    let result = findTranscriptMatches(in: doc, query: "hit")
+    #expect(began.duration(to: .now) < .milliseconds(400))
+    #expect(result.matches.count == 65_536 && result.matches.last?.range == r(262_140, 3))
+}
+
+@Test func transcriptDisjointDiff() {
+    let a = FragmentID.text(1, 0), b = FragmentID.text(2, 0), z = FragmentID.text(3, 0)
+    let h = diffFragmentHunks(old: [a], new: [z, a, b])
+    #expect(h == [.init(oldIndices: 0..<0, newIndices: 0..<1), .init(oldIndices: 1..<1, newIndices: 2..<3)])
+    #expect(diffFragmentHunks(old: [z, a, b], new: [a]) == [
+        .init(oldIndices: 0..<1, newIndices: 0..<0), .init(oldIndices: 2..<3, newIndices: 1..<1)])
+    #expect(diffFragmentHunks(old: [a, b], new: [z, b]) == [.init(oldIndices: 0..<1, newIndices: 0..<1)])
+    #expect(diffFragmentHunks(old: [a], new: [a]).isEmpty)
+    #expect(diffFragmentHunks(old: [a, b, a, z], new: [a, b, z]) == [.init(oldIndices: 2..<3, newIndices: 2..<2)])
+    #expect(diffFragmentHunks(old: [], new: []).isEmpty)
+    #expect(diffFragmentHunks(old: [], new: [a, b]) == [.init(oldIndices: 0..<0, newIndices: 0..<2)])
+    #expect(diffFragmentHunks(old: [a, b], new: []) == [.init(oldIndices: 0..<2, newIndices: 0..<0)])
+    #expect(diffFragmentHunks(old: [z, a, b], new: [a, b, z]) == [
+        .init(oldIndices: 0..<1, newIndices: 0..<0), .init(oldIndices: 3..<3, newIndices: 2..<3)])
+    let x = FragmentID.ledgerRow(4), y = FragmentID.ledgerRow(5)
+    #expect(diffFragmentHunks(old: [a, x, b, y], new: [z, a, b, .text(6, 0)]) == [
+        .init(oldIndices: 0..<0, newIndices: 0..<1), .init(oldIndices: 1..<2, newIndices: 2..<2),
+        .init(oldIndices: 3..<4, newIndices: 3..<4)])
+}
+
+private func remap(_ selection: NSRange, from old: [ProjectedFragment], to new: [ProjectedFragment]) -> [NSRange] {
+    let before = emitted(old).map { (id: $0.fragment.id, range: $0.range) }
+    let after = emitted(new).map { (id: $0.fragment.id, range: $0.range) }
+    let diff = diffFragmentHunks(old: old.map(\.id), new: new.map(\.id))
+    var edits = diff.map { h in
+        ReplacedHunk(oldStart: old[..<h.oldIndices.lowerBound].reduce(0) { $0 + $1.text.utf16.count },
+                     oldText: old[h.oldIndices].map(\.text).joined(),
+                     newStart: new[..<h.newIndices.lowerBound].reduce(0) { $0 + $1.text.utf16.count },
+                     newText: new[h.newIndices].map(\.text).joined())
+    }
+    let keptOld = old.indices.filter { i in !diff.contains { $0.oldIndices.contains(i) } }
+    let keptNew = new.indices.filter { i in !diff.contains { $0.newIndices.contains(i) } }
+    for (i, j) in zip(keptOld, keptNew) {
+        let (ot, nt) = trimUTF16Diff(old: old[i].text, new: new[j].text)
+        if ot.length == 0 && nt.length == 0 { continue }
+        edits.append(ReplacedHunk(oldStart: before[i].range.location + ot.location,
+                                  oldText: (old[i].text as NSString).substring(with: ot),
+                                  newStart: after[j].range.location + nt.location,
+                                  newText: (new[j].text as NSString).substring(with: nt)))
+    }
+    return remapSelection(oldRanges: [selection], oldFragments: before, newFragments: after,
+                          hunks: edits, newLength: NSMaxRange(after.last!.range))
+}
+
+@Test func transcriptMovedPromptSelection() {
+    let events = [say(2, .user, "> Q\n\nR"), say(3, .assistant, "A\n\nB\n\nC")]
+    let old = project(fold(events: events, activeTurnID: "t"))
+    let new = project(fold(events: [start(1, "t")] + events, activeTurnID: "t"))
+    #expect(old.map(\.text).joined() == "A\nB\nC\nQ\nR\n")
+    #expect(new.map(\.text).joined() == "Q\nR\nA\nB\nC\n")
+    #expect(remap(r(6, 3), from: old, to: new) == [r(0, 3)])
+    let all = remap(r(0, 10), from: old, to: new)
+    #expect(all == [r(0, 10)])
+    #expect(clipboard(new, all) == "Q\nR\nA\nB\nC")
+}
+
+@Test func transcriptUnselectedAnswerMovesBetweenPrompts() {
+    let events = [say(2, .user, "> Q\n\nR"), say(3, .assistant, "A"), say(5, .user, "S", id: "next")]
+    let old = project(fold(events: events, activeTurnID: "t"))
+    let new = project(fold(events: [start(1, "t")] + events, activeTurnID: "t"))
+    #expect(old.map(\.text) == ["A\n", "Q\n", "R\n", "S\n"])
+    #expect(new.map(\.text) == ["Q\n", "R\n", "A\n", "S\n"])
+    let selection = remap(r(2, 5), from: old, to: new)
+    #expect(selection == [r(0, 4), r(6, 1)])
+    #expect(clipboard(new, selection) == "Q\nR\nS")
+}
+
+@Test func transcriptDeletedStartAndMovedEndInSameHunk() {
+    let old: [EmittedRange] = [(.text(1, 0), r(0, 2)), (.text(2, 0), r(2, 2)), (.text(3, 0), r(4, 2))]
+    let new: [EmittedRange] = [(.text(4, 0), r(0, 6)), (.text(3, 0), r(6, 2)), (.text(2, 0), r(8, 2))]
+    let edits = [ReplacedHunk(oldStart: 0, oldText: "x\nM\n", newStart: 0, newText: "foo\nM\n"),
+                 ReplacedHunk(oldStart: 6, oldText: "", newStart: 8, newText: "M\n")]
+    #expect(remapSelection(oldRanges: [r(1, 2)], oldFragments: old, newFragments: new,
+                           hunks: edits, newLength: 10) == [r(8, 1)])
+}
+
+@Test func transcriptMovedPromptOverlapsLedgerClock() {
+    var read = call(716, "c")
+    read.toolCall.summary = "foo"
+    let feed = fold(events: [start(), read, call(721, "c", .completed), say(722, .assistant, "A\n\nB"),
+                             say(723, .user, "12:00", id: "next")])
+    let old = project(feed, open: [716])
+    #expect(old.map(\.text) == ["\u{FFFC}\n", "read\nfoo\n5s\n12:00\n", "A\n", "B\n", "12:00\n"])
+    let new = [old[0], old[4], old[2], old[3]]
+    #expect(remap(r(14, 15), from: old, to: new) == [r(2, 10)])
+}
+
+@Test func transcriptSwappedMovesInSameHunk() {
+    let old = project(fold(events: [start(), say(2, .assistant, "A\n\nB\n\nQ\n\nR")]))
+    let new = [old[3], old[2], old[0], old[1]]
+    let swapped = remap(r(4, 4), from: old, to: new)
+    #expect(swapped == [r(0, 4)])
+    #expect(clipboard(new, swapped) == "R\nQ")
+}
+
+@Test func transcriptSelectAllAcrossBandsAndMovedPrompt() {
+    let scope = event(4, .scopeLifecycle(.with { $0.status = .running }), scope: "s")
+    let events = [say(2, .user, "Q"), call(3), scope]
+    let old = project(fold(events: events, activeTurnID: "t"))
+    let new = project(fold(events: [start(1, "t")] + events, activeTurnID: "t"))
+    #expect(old.map(\.id) == [.band(.marks, 3), .band(.scope, 4), .text(2, 0)])
+    #expect(new.map(\.id) == [.text(2, 0), .band(.marks, 3), .band(.scope, 4)])
+    #expect(clipboard(old, [r(0, 6)]) == "Q")
+    let all = remap(r(0, 6), from: old, to: new)
+    #expect(all == [r(0, 6)])
+    #expect(clipboard(new, all) == "Q")
+}
+
+@Test(arguments: [true, false]) func transcriptMovedPromptToSurvivingPrompt(bands: Bool) {
+    let scope = event(4, .scopeLifecycle(.with { $0.status = .running }), scope: "s")
+    let middle = bands ? [call(3), scope] : [say(3, .assistant, "A\n\nB")]
+    let events = [say(2, .user, "Q")] + middle + [say(5, .user, "S", id: "next")]
+    let old = project(fold(events: events, activeTurnID: "t"))
+    let new = project(fold(events: [start(1, "t")] + events, activeTurnID: "t"))
+    let ids: [FragmentID] = bands ? [.band(.marks, 3), .band(.scope, 4)] : [.text(3, 0), .text(3, 1)]
+    #expect(old.map(\.id) == ids + [.text(2, 0), .text(5, 0)])
+    #expect(new.map(\.id) == [.text(2, 0)] + ids + [.text(5, 0)])
+    let selection = remap(r(4, 3), from: old, to: new)
+    #expect(selection == [r(0, 2), r(6, 1)])
+    #expect(clipboard(new, selection) == "Q\nS")
+}
+
+@Test(arguments: ["T", "T𝄞T"]) func transcriptMovedThoughtSelection(_ thought: String) {
+    let events = [start(), say(2, .assistant, "A"), say(3, .assistant, "B")]
+    let old = project(fold(events: events), partials: [.thought: "T"])
+    let new = project(fold(events: events + [call(4)]), partials: [.thought: thought])
+    #expect(old.map(\.id) == [.partial(.thought), .text(2, 0), .text(3, 0)])
+    #expect(new.map(\.id) == [.text(2, 0), .text(3, 0), .band(.marks, 4), .partial(.thought)])
+    #expect(remap(r(0, 1), from: old, to: new) == [r(6, 1)])
+    #expect(remap(r(1, 1), from: old, to: new) == [r(6 + thought.utf16.count, 1)])
+    #expect(remap(r(1), from: old, to: new) == [r(6 + thought.utf16.count)])
+    let inverted = remap(r(0, 3), from: old, to: new)
+    #expect(inverted == [r(0, 1), r(6, thought.utf16.count + 1)])
+    #expect(clipboard(new, inverted) == "A\n\(thought)")
+}
+
+@Test func transcriptLedgerTickToMovedThought() {
+    let events = [start(), call(2), say(3, .assistant, "A"), say(4, .assistant, "B")]
+    let old = project(fold(events: events), partials: [.thought: "T"], open: [2], now: 7499)
+    let new = project(fold(events: events + [call(5)]), partials: [.thought: "T"], open: [2], now: 7500)
+    let marks = "\u{FFFC}\n"
+    #expect(old.map(\.text) == [marks, "read\n\n5s\n\n", "T\n", "A\n", "B\n"])
+    #expect(new.map(\.text) == [marks, "read\n\n6s\n\n", "A\n", "B\n", marks, "T\n"])
+    let selection = remap(r(8, 5), from: old, to: new)
+    #expect(selection == [r(9, 3), r(18, 1)])
+    #expect(clipboard(new, selection) == "s\t\nT")
+
+    let before = project(fold(events: events), partials: [.thought: "xyz"], open: [2], now: 7499)
+    let after = project(fold(events: events + [call(5)]), partials: [.thought: "a𝄞xb"], open: [2], now: 7500)
+    #expect(remap(r(8, 5), from: before, to: after) == [r(9, 3)])
+    let a = before[3], b = before[4]
+    #expect(remap(r(0, 5), from: [a, b, before[2]], to: [after[5], a, b]) == [r(6, 4)])
+}
+
+@Test func transcriptMovedEditedThoughtEndpoints() {
+    let events = [start(), say(2, .assistant, "A"), say(3, .assistant, "B")]
+    let old = project(fold(events: events), partials: [.thought: "Txyz"])
+    let new = project(fold(events: events + [call(4)]), partials: [.thought: "Ta𝄞yb"])
+    #expect(remap(r(4), from: old, to: new) == [r(12)])
+    #expect(remap(r(2, 1), from: old, to: new) == [r(10, 1)])
+    #expect(remap(r(0, 2), from: old, to: new) == [r(6, 1)])
+    #expect(remap(r(2, 3), from: old, to: new) == [r(12, 1)])
+}
+
+@Test func transcriptScalarSafeTrim() {
+    let high = trimUTF16Diff(old: "a\u{1D400}z", new: "a\u{1D401}z")
+    #expect(high.old == r(1, 2) && high.new == r(1, 2))
+    let low = trimUTF16Diff(old: "a\u{1D400}z", new: "a\u{1D800}z")
+    #expect(low.old == r(1, 2) && low.new == r(1, 2))
+    let accent = trimUTF16Diff(old: "e\u{301}\n", new: "é\n")
+    #expect(accent.old == r(0, 2) && accent.new == r(0, 1))
+    let grew = trimUTF16Diff(old: "hi\n", new: "hi𝄞\n")
+    #expect(grew.old == r(2) && grew.new == r(2, 2))
+    #expect(trimUTF16Diff(old: "", new: "x").new == r(0, 1))
+    #expect(trimUTF16Diff(old: "a", new: "a").old == r(1))
+}
+
+@Test func transcriptSelectionLiteralUniqueness() {
+    func replace(_ before: String, _ after: String, _ selection: NSRange) -> [NSRange] {
+        remapSelection(oldRanges: [selection], oldFragments: [(.partial(.assistant), r(0, before.utf16.count))],
+                       newFragments: [(.text(1, 0), r(0, after.utf16.count))],
+                       hunks: [.init(oldStart: 0, oldText: before, newStart: 0, newText: after)], newLength: after.utf16.count)
+    }
+    #expect(replace("aa", "aaa", r(0, 2)) == [r(0)])
+    #expect(replace("aaaa", "aaa", r(2, 2)) == [r(3)])
+    #expect(replace("a𝄞b", "𝄞!", r(1, 2)) == [r(0, 2)])
+    #expect(replace("one", "someone", r(0, 3)) == [r(4, 3)])
+    #expect(replace("e\u{301}", "é", r(0, 2)) == [r(0)])
+    #expect(replace("abc", "xyz", r(2)) == [r(3)])
+    #expect(replace("abc", "xyz", r(3)) == [r(3)])
+}
+
+@Test func transcriptSelectionCrossing() {
+    let left = FragmentID.partial(.thought), middle = FragmentID.text(2, 0), right = FragmentID.partial(.assistant)
+    func crossing(_ head: String, _ tail: String, _ selected: NSRange) -> [NSRange] {
+        let old: [EmittedRange] = [(left, r(0, 3)), (middle, r(3, 2)), (right, r(5, 3))]
+        let new: [EmittedRange] = [(.text(1, 0), r(0, head.utf16.count)), (middle, r(head.utf16.count, 2)),
+                                   (.text(3, 0), r(head.utf16.count + 2, tail.utf16.count))]
+        let edits = [ReplacedHunk(oldStart: 0, oldText: "xe\u{301}", newStart: 0, newText: head),
+                     ReplacedHunk(oldStart: 5, oldText: "e\u{301}x", newStart: head.utf16.count + 2, newText: tail)]
+        return remapSelection(oldRanges: [selected], oldFragments: old, newFragments: new, hunks: edits,
+                              newLength: head.utf16.count + 2 + tail.utf16.count)
+    }
+    #expect(crossing("YYe\u{301}", "e\u{301}Z", r(1, 6)) == [r(2, 6)])
+    #expect(crossing("Xé", "éX", r(1, 6)) == [r(2, 2)])
+    #expect(crossing("Xé", "éX", r(3, 4)) == [r(2, 2)])
+    #expect(crossing("XXe\u{301}", "éX", r(1, 4)) == [r(2, 4)])
+    #expect(crossing("Xé", "e\u{301}", r(1, 6)) == [r(2, 4)])
+}
+
+@Test func transcriptSelectionBoundariesAndSurvivingSuffix() {
+    let a = FragmentID.text(1, 0), b = FragmentID.partial(.assistant)
+    let old: [EmittedRange] = [(a, r(0, 3)), (b, r(3, 5))]
+    let new: [EmittedRange] = [(.text(0, 0), r(0, 2)), (a, r(2, 3)), (.ledgerRow(7), r(5, 3)), (b, r(8, 7))]
+    let hunks = [ReplacedHunk(oldStart: 0, oldText: "", newStart: 0, newText: "z\n"),
+                 ReplacedHunk(oldStart: 3, oldText: "", newStart: 5, newText: "YY\n"),
+                 ReplacedHunk(oldStart: 5, oldText: "x", newStart: 10, newText: "abc")]
+    func mapped(_ range: NSRange) -> [NSRange] {
+        remapSelection(oldRanges: [range], oldFragments: old, newFragments: new, hunks: hunks, newLength: 15)
+    }
+    #expect(mapped(r(0, 3)) == [r(2, 3)]) // End belongs to A, even though B starts at 3.
+    #expect(mapped(r(3, 2)) == [r(8, 2)])
+    #expect(mapped(r(6, 2)) == [r(13, 2)])
+    #expect(mapped(r(8)) == [r(15)])
+    #expect(mapped(r(1, 6)) == [r(3, 11)])
+    let closed = remapSelection(oldRanges: [r(5, 3)], oldFragments: new,
+                                newFragments: [new[0], new[1], (b, r(5, 7))],
+                                hunks: [.init(oldStart: 5, oldText: "YY\n", newStart: 5, newText: "")], newLength: 12)
+    #expect(closed == [r(5)])
+}
+
+@Test func transcriptSelectionNormalization() {
+    let doc: [EmittedRange] = [(.text(1, 0), r(0, 12))]
+    func normalize(_ ranges: [NSRange]) -> [NSRange] {
+        remapSelection(oldRanges: ranges, oldFragments: doc, newFragments: doc, hunks: [], newLength: 12)
+    }
+    #expect(remapSelection(oldRanges: [], oldFragments: [], newFragments: doc, hunks: [], newLength: 12) == [r(0)])
+    #expect(remapSelection(oldRanges: [r(2, 3)], oldFragments: doc, newFragments: [], hunks: [], newLength: 0) == [r(0)])
+    #expect(normalize([]) == [r(0)])
+    #expect(normalize([r(8), r(1)]) == [r(1)])
+    #expect(normalize([r(9, 2), r(0), r(3, 3), r(2, 2), r(1, 1), r(12)]) == [r(1, 5), r(9, 2)])
+    #expect(normalize([r(12)]) == [r(12)])
 }
