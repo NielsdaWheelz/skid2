@@ -42,7 +42,7 @@ type worker struct {
 	wg               sync.WaitGroup
 	mu               sync.Mutex
 	runs             map[string]*session
-	draining         map[*session]struct{} // until done, including superseded runs
+	draining         map[*session]struct{} // all unfinished runs, including superseded ones
 }
 
 type profileSlot struct {
@@ -51,16 +51,17 @@ type profileSlot struct {
 }
 
 type session struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	jobs             chan *pb.WorkerCommand
-	h                driver.RunHandle
-	ordinal          int
-	incarnation      int64
-	dir, journal     string
-	published        bool // guarded by w.mu, true once the handle is journaled
-	done, eventsDone chan struct{}
-	stopKeys         []string // guarded by w.mu
+	sessionID, profileKey  string
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	jobs                   chan *pb.WorkerCommand
+	h                      driver.RunHandle
+	ordinal                int
+	incarnation            int64
+	dir, journal           string
+	published              bool // guarded by w.mu, true once the handle is journaled
+	writerDone, eventsDone chan struct{}
+	closeErr               error // read after eventsDone
 }
 
 // Run serves the validated, uniquely keyed profiles from the command configuration.
@@ -338,18 +339,17 @@ func (w *worker) deliver(ctx context.Context, r *session, events []*pb.SessionEv
 }
 
 func (w *worker) report(ctx context.Context, res *pb.ReportCommandResultRequest, err error) {
-	if res.CommandId == "" {
-		return
-	}
+	w.wg.Go(func() { w.postResult(ctx, res, err) })
+}
+
+func (w *worker) postResult(ctx context.Context, res *pb.ReportCommandResultRequest, err error) {
 	res.HostId, res.WorkerBootId = w.host, w.boot
 	if err != nil {
 		res.ErrorCode, res.ErrorMessage = driver.ErrorCode(err), err.Error()
 	}
-	w.wg.Go(func() {
-		post(ctx, strings.HasPrefix(res.CommandId, "stop:"), func(attempt context.Context) error {
-			_, err := w.client.ReportCommandResult(attempt, connect.NewRequest(res))
-			return err
-		})
+	post(ctx, strings.HasPrefix(res.CommandId, "stop:"), func(attempt context.Context) error {
+		_, err := w.client.ReportCommandResult(attempt, connect.NewRequest(res))
+		return err
 	})
 }
 
@@ -419,50 +419,70 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 }
 
 func (w *worker) stop(ctx context.Context, id string, inc int64, key string) {
+	var covered []*session
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if r := w.runs[id]; r != nil && r.incarnation <= inc {
-		r.cancel()
-		if key != "" {
-			r.stopKeys = append(r.stopKeys, key)
+	for r := range w.draining {
+		if r.sessionID == id && r.incarnation <= inc {
+			r.cancel()
+			covered = append(covered, r)
 		}
-	} else {
-		w.report(ctx, &pb.ReportCommandResultRequest{CommandId: key}, nil)
 	}
+	w.mu.Unlock()
+	if key == "" {
+		return
+	}
+	w.wg.Go(func() {
+		var err error
+		for _, r := range covered {
+			<-r.eventsDone
+			err = errors.Join(err, r.closeErr)
+		}
+		w.postResult(ctx, &pb.ReportCommandResultRequest{CommandId: key}, err)
+	})
 }
 
 // Called under w.mu. The run owns all provider operations after registration.
 func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
-	id, inc := cmd.GetStartRun().SessionId, cmd.GetStartRun().Incarnation
-	if prior := w.runs[id]; prior != nil {
+	c := cmd.GetStartRun()
+	id, inc := c.SessionId, c.Incarnation
+	prior := w.runs[id]
+	if prior != nil {
 		prior.cancel()
 	}
-	// A cancelled successor can finish before its predecessor. Wait for each
-	// cancelled writer directly, even if it is no longer in runs.
 	var wait []<-chan struct{}
-	for other := range w.draining {
-		if other.ctx.Err() != nil {
-			wait = append(wait, other.done)
+	if c.ResumeNativeId != "" {
+		// A cancelled successor can finish before its predecessor.
+		for other := range w.draining {
+			if other.profileKey == c.ProfileKey && other.ctx.Err() != nil {
+				wait = append(wait, other.writerDone)
+			}
 		}
+	} else if prior != nil {
+		wait = append(wait, prior.writerDone)
 	}
 	name := fmt.Sprintf("%s-%d", id, inc)
-	r := &session{incarnation: inc, dir: filepath.Join(w.root, "attach", name), journal: filepath.Join(w.root, "pgids", name),
-		jobs: make(chan *pb.WorkerCommand, 64), done: make(chan struct{})}
+	r := &session{sessionID: id, profileKey: c.ProfileKey, incarnation: inc,
+		dir: filepath.Join(w.root, "attach", name), journal: filepath.Join(w.root, "pgids", name),
+		jobs: make(chan *pb.WorkerCommand, 64), writerDone: make(chan struct{}), eventsDone: make(chan struct{})}
 	r.ctx, r.cancel = context.WithCancel(ctx)
 	w.runs[id] = r
 	w.draining[r] = struct{}{}
 	w.wg.Go(func() {
-		err := w.runSession(ctx, r, cmd, wait)
+		worktreeDir, loopDone, err := w.runSession(ctx, r, cmd, wait)
 		r.cancel()
+		cleanup := context.WithoutCancel(ctx)
 		var closeErr error
 		if r.h != nil {
-			closeErr = r.h.Close(context.WithoutCancel(ctx))
+			closeErr = r.h.Close(cleanup)
 		}
 		closeErr = errors.Join(closeErr, os.RemoveAll(r.journal), os.RemoveAll(r.dir))
-		if r.eventsDone != nil {
-			<-r.eventsDone
+		close(r.writerDone)
+		if r.published {
+			<-loopDone
+		} else if worktreeDir != "" {
+			closeErr = errors.Join(closeErr, removeWorktree(cleanup, c.Cwd, worktreeDir))
 		}
-		close(r.done)
+		r.closeErr = closeErr
 		w.mu.Lock()
 		if w.runs[id] == r {
 			delete(w.runs, id)
@@ -470,9 +490,7 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 		delete(w.draining, r)
 		close(r.jobs)
 		w.mu.Unlock()
-		for _, key := range r.stopKeys {
-			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: key}, closeErr)
-		}
+		close(r.eventsDone)
 		if err != nil {
 			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: cmd.CommandId}, errors.Join(err, closeErr))
 		}
@@ -515,31 +533,33 @@ func (r *session) execute(c *pb.WorkerCommand) (string, error) {
 	return r.h.SendTurn(r.ctx, msg)
 }
 
-func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerCommand, wait []<-chan struct{}) error {
+func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerCommand, wait []<-chan struct{}) (string, <-chan struct{}, error) {
 	for _, ch := range wait {
 		if !waitFor(r.ctx, ch) {
-			return r.ctx.Err()
+			return "", nil, r.ctx.Err()
 		}
 	}
 	if err := r.ctx.Err(); err != nil {
-		return err
+		return "", nil, err
 	}
 	c := cmd.GetStartRun()
 	p := w.profiles[c.ProfileKey].Profile
 	if p.Home == "" {
-		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
+		return "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
 	}
 	cfg := driver.StartConfig{SessionID: c.SessionId, CWD: c.Cwd, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
 		NativeID: c.ResumeNativeId, Incarnation: c.Incarnation, BaseWorkerSeq: c.BaseWorkerSeq,
 		OnStart: func(pid int) error { return os.WriteFile(r.journal, []byte(strconv.Itoa(pid)), 0600) }}
 	if c.Cwd != "" {
 		if fi, err := os.Stat(c.Cwd); err != nil || !fi.IsDir() {
-			return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: fmt.Sprintf("working directory unavailable: %s", c.Cwd)}
+			return "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: fmt.Sprintf("working directory unavailable: %s", c.Cwd)}
 		}
 	}
+	var worktreeDir string
 	err := os.MkdirAll(r.dir, 0700)
 	if err == nil && c.CreateWorktree {
-		cfg.CWD, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId)
+		worktreeDir, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId)
+		cfg.CWD = worktreeDir
 	}
 	if err == nil {
 		r.h, err = w.open(r.ctx, cfg)
@@ -552,12 +572,12 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	}
 	w.mu.Unlock()
 	if err != nil {
-		return err
+		return worktreeDir, nil, err
 	}
 	w.wg.Go(func() { <-r.h.Done(); r.cancel() })
-	r.eventsDone = make(chan struct{})
+	loopDone := make(chan struct{})
 	w.wg.Go(func() {
-		defer close(r.eventsDone)
+		defer close(loopDone)
 		for batch := r.h.NextEvents(); batch != nil; batch = r.h.NextEvents() {
 			for part := range slices.Chunk(batch, 64) {
 				w.deliver(ctx, r, part)
@@ -567,7 +587,7 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 	for job := cmd; ; {
 		turn, err := r.execute(job)
 		if job == cmd && err != nil {
-			return err
+			return worktreeDir, loopDone, err
 		}
 		res := &pb.ReportCommandResultRequest{CommandId: job.CommandId}
 		if turn != "" {
@@ -577,7 +597,7 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 		select {
 		case job = <-r.jobs:
 		case <-r.ctx.Done():
-			return nil
+			return worktreeDir, loopDone, nil
 		}
 	}
 }
@@ -598,10 +618,31 @@ func CreateWorktree(ctx context.Context, cwd, id string) (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(strings.TrimSuffix(string(root), "\n"), ".skid-worktrees", id)
-	if b, err := exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "add", "--detach", dir, "HEAD").CombinedOutput(); err != nil {
-		return "", fmt.Errorf("git worktree: %w: %s", err, b)
+	add := exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "add", "--detach", dir, "HEAD")
+	add.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	add.Cancel = func() error { return syscall.Kill(-add.Process.Pid, syscall.SIGKILL) }
+	add.WaitDelay = 250 * time.Millisecond
+	if b, err := add.CombinedOutput(); err != nil {
+		return dir, fmt.Errorf("git worktree: %w: %s", err, b)
 	}
 	return dir, nil
+}
+
+func removeWorktree(ctx context.Context, cwd, dir string) error {
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); errors.Is(err, os.ErrNotExist) {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+		_, err = exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "prune").CombinedOutput()
+		return err
+	}
+	if b, err := exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "remove", "--force", "--force", dir).CombinedOutput(); err != nil {
+		return fmt.Errorf("git worktree remove: %w: %s", err, b)
+	}
+	return nil
 }
 
 const diffLimit = 512 << 10

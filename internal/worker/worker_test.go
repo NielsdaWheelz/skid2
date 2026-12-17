@@ -134,7 +134,7 @@ func TestHubWorkerPeer(t *testing.T) {
 }
 
 type fakeHub struct {
-	skidv1connect.UnimplementedWorkerServiceHandler
+	skidv1connect.WorkerServiceClient
 	streams   chan *pb.OpenCommandStreamRequest
 	ackStream <-chan struct{}
 	catalogs  chan *pb.UpdateProfilesRequest
@@ -145,7 +145,9 @@ type fakeHub struct {
 	fences    []string
 }
 
-func (h *fakeHub) OpenCommandStream(ctx context.Context, req *connect.Request[pb.OpenCommandStreamRequest], s *connect.ServerStream[pb.OpenCommandStreamResponse]) error {
+type streamHub struct{ *fakeHub }
+
+func (h streamHub) OpenCommandStream(ctx context.Context, req *connect.Request[pb.OpenCommandStreamRequest], s *connect.ServerStream[pb.OpenCommandStreamResponse]) error {
 	h.streams <- req.Msg
 	if h.ackStream != nil && !waitFor(ctx, h.ackStream) {
 		return ctx.Err()
@@ -201,7 +203,7 @@ func next[T any](t *testing.T, c <-chan T) T {
 
 func TestReadQuotaCommand(t *testing.T) {
 	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 1)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	_, handler := skidv1connect.NewWorkerServiceHandler(streamHub{h})
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	w := newTestWorker(t, fakeProvider{}, server.URL)
@@ -284,7 +286,7 @@ func TestCatalogPublication(t *testing.T) {
 	var calls atomic.Int32
 	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 2), commands: make(chan *pb.WorkerCommand, 1),
 		ackStream: ack, catalogs: make(chan *pb.UpdateProfilesRequest, 2)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	_, handler := skidv1connect.NewWorkerServiceHandler(streamHub{h})
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	w := newTestWorker(t, fakeProvider{}, server.URL)
@@ -450,7 +452,7 @@ func TestProfileRefresh(t *testing.T) {
 func TestWorkerReconnectAndAttachments(t *testing.T) {
 	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 4), commands: make(chan *pb.WorkerCommand, 16), results: make(chan *pb.ReportCommandResultRequest, 16),
 		events: make(chan *pb.ReportEventsRequest, 16)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	_, handler := skidv1connect.NewWorkerServiceHandler(streamHub{h})
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	p := fakeProvider{sent: make(chan driver.TurnInput, 4)}
@@ -555,8 +557,8 @@ func TestLateBirthStopRetriesOnlyItsReceipt(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		client := &flakyResults{attempts: map[string]int{}}
-		r := &session{ctx: ctx, cancel: cancel, incarnation: 31}
-		w := &worker{client: client, runs: map[string]*session{"s": r}}
+		r := &session{sessionID: "s", ctx: ctx, cancel: cancel, incarnation: 31, writerDone: make(chan struct{}), eventsDone: make(chan struct{})}
+		w := &worker{client: client, runs: map[string]*session{"s": r}, draining: map[*session]struct{}{r: {}}}
 		w.stop(t.Context(), "s", 0, "stop:s:0")
 		w.wg.Wait()
 		if ctx.Err() != nil || client.attempts["stop:s:0"] != 2 {
@@ -572,57 +574,55 @@ func TestLateBirthStopRetriesOnlyItsReceipt(t *testing.T) {
 
 // Once stop is acknowledged the hub may finish the session with reason "stopped".
 func TestStopReceiptWaitsForExitReport(t *testing.T) {
-	ack := make(chan struct{})
-	release := sync.OnceFunc(func() { close(ack) })
-	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 2), events: make(chan *pb.ReportEventsRequest, 1), ackEvents: ack, fences: []string{"s"}}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
-	server := httptest.NewServer(handler)
-	defer server.Close()
-	defer release()
-	w := newTestWorker(t, fakeProvider{}, server.URL)
-	w.command(t.Context(), &pb.WorkerCommand{CommandId: "open", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", ProfileKey: "test"}}})
-	next(t, h.results)
-	w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:s:0", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "s"}}})
-	if event := next(t, h.events).Events[0]; event.GetSessionExited().GetReason() != "exit 0" {
-		t.Fatal(event)
-	}
-	if live := w.registration().LiveRuns; len(live) != 1 || live[0].SessionId != "s" || live[0].Incarnation != 0 {
-		t.Fatal("draining published run omitted from reconnect inventory", live)
-	}
-	// The hub has committed the exit and requested a wake, but the response
-	// fencing the old run is still in flight.
-	w.command(t.Context(), &pb.WorkerCommand{CommandId: "wake", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", Incarnation: 4, ProfileKey: "test"}}})
-	select {
-	case result := <-h.results:
-		t.Fatalf("receipt before exit was acknowledged: %v", result)
-	case <-time.After(75 * time.Millisecond):
-	}
-	release()
-	want := map[string]bool{"stop:s:0": true, "wake": true}
-	for range 2 {
-		result := next(t, h.results)
-		if !want[result.CommandId] || result.ErrorCode != 0 {
-			t.Fatal(result)
+	synctest.Test(t, func(t *testing.T) {
+		ack := make(chan struct{})
+		release := sync.OnceFunc(func() { close(ack) })
+		h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 2), events: make(chan *pb.ReportEventsRequest, 1), ackEvents: ack, fences: []string{"s"}}
+		defer release()
+		w := newTestWorker(t, fakeProvider{}, "")
+		w.client = h
+		w.command(t.Context(), &pb.WorkerCommand{CommandId: "open", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", ProfileKey: "test"}}})
+		next(t, h.results)
+		w.command(t.Context(), &pb.WorkerCommand{CommandId: "stop:s:0", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "s"}}})
+		if event := next(t, h.events).Events[0]; event.GetSessionExited().GetReason() != "exit 0" {
+			t.Fatal(event)
 		}
-		delete(want, result.CommandId)
-	}
-	if live := w.registration().LiveRuns; len(live) != 1 || live[0].Incarnation != 4 {
-		t.Fatal("late fence or cleanup lost successor", live)
-	}
-	if _, err := os.Stat(filepath.Join(w.root, "pgids", "s-0")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("old journal survived teardown", err)
-	}
-	if _, err := os.Stat(filepath.Join(w.root, "pgids", "s-4")); err != nil {
-		t.Fatal("successor journal missing", err)
-	}
-	w.stop(t.Context(), "s", 4, "")
-	w.wg.Wait()
+		synctest.Wait()
+		if live := w.registration().LiveRuns; len(live) != 1 || live[0].SessionId != "s" || live[0].Incarnation != 0 {
+			t.Fatal("draining published run omitted from reconnect inventory", live)
+		}
+		// The hub has committed the exit and requested a wake, but the response
+		// fencing the old run is still in flight.
+		w.command(t.Context(), &pb.WorkerCommand{CommandId: "wake", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", Incarnation: 4, ProfileKey: "test", ResumeNativeId: "same"}}})
+		if r := next(t, h.results); r.CommandId != "wake" || r.ErrorCode != 0 {
+			t.Fatal(r)
+		}
+		synctest.Wait()
+		if len(h.results) != 0 {
+			t.Fatal("receipt before exit was acknowledged", <-h.results)
+		}
+		release()
+		if r := next(t, h.results); r.CommandId != "stop:s:0" || r.ErrorCode != 0 {
+			t.Fatal(r)
+		}
+		if live := w.registration().LiveRuns; len(live) != 1 || live[0].Incarnation != 4 {
+			t.Fatal("late fence or cleanup lost successor", live)
+		}
+		if _, err := os.Stat(filepath.Join(w.root, "pgids", "s-0")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("old journal survived teardown", err)
+		}
+		if _, err := os.Stat(filepath.Join(w.root, "pgids", "s-4")); err != nil {
+			t.Fatal("successor journal missing", err)
+		}
+		w.stop(t.Context(), "s", 4, "")
+		w.wg.Wait()
+	})
 }
 
 func connectWorker(t *testing.T, w *worker) {
 	t.Helper()
 	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 1)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	_, handler := skidv1connect.NewWorkerServiceHandler(streamHub{h})
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	w.client = skidv1connect.NewWorkerServiceClient(srv.Client(), srv.URL)
@@ -687,7 +687,7 @@ func TestWorkerCWD(t *testing.T) {
 	} {
 		start := &pb.StartRunCommand{SessionId: "test", ProfileKey: "test", Cwd: tc.cwd, CreateWorktree: tc.worktree}
 		cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_StartRun{StartRun: start}}
-		err := w.runSession(t.Context(), &session{ctx: t.Context(), dir: t.TempDir()}, cmd, nil)
+		_, _, err := w.runSession(t.Context(), &session{ctx: t.Context(), dir: t.TempDir()}, cmd, nil)
 		if driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || err.Error() != "working directory unavailable: "+tc.cwd {
 			t.Fatal(err)
 		}
@@ -724,6 +724,17 @@ esac
 	}
 }
 
+func testGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %v %s", args, err, out)
+	}
+	return string(out)
+}
+
 func TestDiffAndWorktree(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("LC_ALL", "C")
@@ -737,14 +748,7 @@ func TestDiffAndWorktree(t *testing.T) {
 	if err := os.MkdirAll(sub, 0700); err != nil {
 		t.Fatal(err)
 	}
-	git := func(args ...string) {
-		t.Helper()
-		c := exec.CommandContext(ctx, "git", args...)
-		c.Dir = dir
-		if b, err := c.CombinedOutput(); err != nil {
-			t.Fatalf("%v: %v %s", args, err, b)
-		}
-	}
+	git := func(args ...string) { testGit(t, dir, args...) }
 	diff := func(path string) *pb.DiffPayload {
 		t.Helper()
 		d, err := readDiff(ctx, sub, path, false)
@@ -825,10 +829,135 @@ func TestDiffAndWorktree(t *testing.T) {
 	}
 }
 
+func TestUnpublishedWorktreeCleanup(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testGit(t, dir, "init", "-b", "trunk")
+	write(".gitattributes", "file filter=hold\n")
+	write("file", "checkout\n")
+	testGit(t, dir, "add", ".")
+	testGit(t, dir, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL_GIT", realGit)
+	t.Setenv("REPO", dir)
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	write("git", `#!/bin/sh
+case "$4" in
+  add)
+    export ADD_PID=$$
+    if [ "$STAGE" = "after checkout" ]; then
+      "$REAL_GIT" "$@" || exit 1
+      touch "$REPO/$STAGE"
+      exec sleep 30
+    fi ;;
+  remove)
+    if [ "$STAGE" = "before publish" ]; then
+      touch "$REPO/$STAGE"
+      while [ -f "$REPO/$STAGE" ]; do sleep 0.01; done
+      "$REAL_GIT" "$@" || exit 1
+      echo "cleanup error" >&2
+      exit 1
+    fi ;;
+esac
+exec "$REAL_GIT" "$@"
+`)
+	for _, stage := range []string{"failed open", "before publish", "after checkout", "mid checkout"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Setenv("STAGE", stage)
+			marker := filepath.Join(dir, stage)
+			wait := func() {
+				t.Helper()
+				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+					if _, err := os.Stat(marker); err == nil {
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				t.Fatal("waiting for", stage)
+			}
+			h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 3), events: make(chan *pb.ReportEventsRequest, 1)}
+			w := newTestWorker(t, fakeProvider{}, "")
+			w.client = h
+			tree := filepath.Join(dir, ".skid-worktrees", "s")
+			w.open = func(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+				if c.SessionID != "s" {
+					return fakeProvider{}.Open(ctx, c)
+				}
+				if c.CWD != tree || strings.HasSuffix(stage, "checkout") {
+					t.Error("unexpected open", c.CWD)
+				}
+				if stage == "failed open" {
+					return nil, errors.New("open failed")
+				}
+				handle, err := fakeProvider{}.Open(ctx, c)
+				handle.(*fakeHandle).beforeClose = func() {
+					if _, err := os.Stat(tree); err != nil {
+						t.Error("worktree removed before close", err)
+					}
+				}
+				w.stop(t.Context(), "s", 0, "stop:s:0")
+				return handle, err
+			}
+			if stage == "mid checkout" {
+				// An uncooperative child holds stdout/stderr and leaves git's initializing lock on SIGKILL.
+				testGit(t, dir, "config", "filter.hold.smudge", `touch "$REPO/$STAGE"; sleep 30; cat`)
+			}
+			start := &pb.StartRunCommand{SessionId: "s", ProfileKey: "test", Cwd: dir, CreateWorktree: true}
+			w.command(t.Context(), &pb.WorkerCommand{CommandId: "start", Kind: &pb.WorkerCommand_StartRun{StartRun: start}})
+			switch stage {
+			case "after checkout", "mid checkout":
+				wait()
+				if _, err := os.Stat(tree); err != nil {
+					t.Fatal(err)
+				}
+				w.stop(t.Context(), "s", 0, "")
+			case "before publish":
+				wait()
+				w.command(t.Context(), &pb.WorkerCommand{CommandId: "wake", Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "other", ProfileKey: "test", ResumeNativeId: "same", Incarnation: 1}}})
+				if r := next(t, h.results); r.CommandId != "wake" || r.ErrorCode != 0 {
+					t.Fatal("only the wake may finish during cleanup", r)
+				}
+				w.stop(t.Context(), "other", 1, "")
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := next(t, h.results)
+			if _, err := os.Stat(tree); !errors.Is(err, os.ErrNotExist) || strings.Contains(testGit(t, dir, "worktree", "list", "--porcelain"), tree) {
+				t.Fatal("worktree survived failure report", err, r)
+			}
+			if stage == "before publish" {
+				other := next(t, h.results)
+				if r.CommandId == "stop:s:0" {
+					r, other = other, r
+				}
+				if other.CommandId != "stop:s:0" || other.ErrorCode == 0 || !strings.Contains(other.ErrorMessage, "cleanup error") || !strings.Contains(r.ErrorMessage, "cleanup error") {
+					t.Fatal("lost cleanup error", r, other)
+				}
+			}
+			if r.CommandId != "start" || r.ErrorCode == 0 || (stage == "failed open" && r.ErrorMessage != "open failed") {
+				t.Fatal(r)
+			}
+			w.wg.Wait()
+		})
+	}
+}
+
 func TestFailedInitialTurnCleansUp(t *testing.T) {
 	p := fakeProvider{sendErr: errors.New("prompt refused"), sent: make(chan driver.TurnInput, 1)}
 	h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 2), events: make(chan *pb.ReportEventsRequest, 2)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	_, handler := skidv1connect.NewWorkerServiceHandler(streamHub{h})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 	w := newTestWorker(t, p, srv.URL)
@@ -846,130 +975,160 @@ func TestFailedInitialTurnCleansUp(t *testing.T) {
 	}
 }
 
-type lateResume struct {
-	fakeProvider
-	entered, cancelled, release        chan struct{}
-	closing, releaseClose, replacement chan struct{}
-}
-
-func (p lateResume) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
-	if c.Incarnation == 0 {
-		close(p.entered)
-		<-ctx.Done()
-		close(p.cancelled)
-		<-p.release
-		h, err := p.fakeProvider.Open(ctx, c)
-		h.(*fakeHandle).beforeClose = func() { close(p.closing); <-p.releaseClose }
-		return h, err
-	}
-	close(p.replacement)
-	return nil, errors.New("replacement observed")
-}
-
 func TestWakeWaitsForAllDrainingIncarnations(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := lateResume{
-			entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{}),
-			closing: make(chan struct{}), releaseClose: make(chan struct{}), replacement: make(chan struct{}),
-		}
-		w := newTestWorker(t, p, "")
-		releaseOpen := sync.OnceFunc(func() { close(p.release) })
-		releaseClose := sync.OnceFunc(func() { close(p.releaseClose) })
-		defer releaseOpen()
-		defer releaseClose()
-		start := func(inc int64) {
-			w.mu.Lock()
-			defer w.mu.Unlock()
-			w.start(t.Context(), &pb.WorkerCommand{Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: "s", Incarnation: inc, ProfileKey: "test", ResumeNativeId: "same"}}})
-		}
-		start(0)
-		next(t, p.entered)
-		if ids := w.registration().LiveRuns; len(ids) != 0 {
-			t.Fatalf("unpublished resume advertised as live: %v", ids)
-		}
-		next(t, p.cancelled)
-		start(3)
-		w.mu.Lock()
-		waiting := w.runs["s"]
-		w.mu.Unlock()
-		w.stop(t.Context(), "s", 3, "")
-		next(t, waiting.done)
-		start(5)
-		checkBlocked := func() {
-			t.Helper()
-			synctest.Wait()
-			select {
-			case <-p.replacement:
-				t.Fatal("replacement entered provider before the omitted writer closed")
-			default:
-			}
-		}
-		checkBlocked()
-		releaseOpen()
-		next(t, p.closing)
-		checkBlocked()
-		releaseClose()
-		next(t, p.replacement)
-		w.wg.Wait()
-	})
-}
-
-type blockingClose struct {
-	fakeProvider
-	entered, release chan struct{}
-	starts           chan string
-}
-
-func (p blockingClose) Open(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
-	p.starts <- c.NativeID
-	h, err := p.fakeProvider.Open(ctx, c)
-	if c.SessionID == "old" {
-		h.(*fakeHandle).beforeClose = func() { close(p.entered); <-p.release }
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse=%v", reverse), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := &fakeHub{results: make(chan *pb.ReportCommandResultRequest, 4)}
+				w := newTestWorker(t, fakeProvider{}, "")
+				w.client = h
+				opened := make(chan int64, 2)
+				releaseOpen0, releaseClose0 := make(chan struct{}), make(chan struct{})
+				releaseOpen3 := make(chan struct{})
+				w.open = func(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+					opened <- c.Incarnation
+					switch c.Incarnation {
+					case 0:
+						<-releaseOpen0
+						handle, err := fakeProvider{}.Open(ctx, c)
+						handle.(*fakeHandle).beforeClose = func() { <-releaseClose0 }
+						return handle, err
+					case 3:
+						if reverse {
+							<-releaseOpen3
+						}
+						return nil, errors.New("replacement observed")
+					default:
+						return nil, errors.New("replacement observed")
+					}
+				}
+				start := func(inc int64) {
+					cmd := &pb.StartRunCommand{SessionId: "s", Incarnation: inc, ProfileKey: "test", ResumeNativeId: "same"}
+					w.command(t.Context(), &pb.WorkerCommand{CommandId: fmt.Sprint(inc), Kind: &pb.WorkerCommand_StartRun{StartRun: cmd}})
+				}
+				start(0)
+				next(t, opened)
+				first := w.runs["s"]
+				if ids := w.registration().LiveRuns; len(ids) != 0 {
+					t.Fatal("unpublished resume advertised as live", ids)
+				}
+				next(t, first.ctx.Done())
+				start(3)
+				if reverse {
+					close(releaseOpen0)
+					close(releaseClose0)
+					if inc := next(t, opened); inc != 3 {
+						t.Fatal(inc)
+					}
+					w.stop(t.Context(), "s", 3, "stop:s:3")
+					if r := next(t, h.results); r.CommandId != "0" || r.ErrorCode == 0 {
+						t.Fatal("expected cancelled s:0", r)
+					}
+					synctest.Wait()
+					if len(h.results) != 0 {
+						t.Fatal("stop:s:3 confirmed before s:3 finished")
+					}
+					close(releaseOpen3)
+					w.wg.Wait()
+					want := map[string]bool{"3": true, "stop:s:3": false}
+					for range 2 {
+						r := next(t, h.results)
+						if failed, ok := want[r.CommandId]; !ok || failed != (r.ErrorCode != 0) {
+							t.Fatal(r)
+						}
+						delete(want, r.CommandId)
+					}
+					return
+				}
+				w.stop(t.Context(), "s", 3, "stop:s:3")
+				if r := next(t, h.results); r.CommandId != "3" || r.ErrorCode == 0 {
+					t.Fatal("expected cancelled s:3", r)
+				}
+				start(5)
+				for _, release := range []chan struct{}{releaseOpen0, releaseClose0} {
+					synctest.Wait()
+					if len(h.results) != 0 || len(opened) != 0 {
+						t.Fatal("stop:s:3 confirmed or s:5 opened before s:0 closed")
+					}
+					close(release)
+				}
+				w.wg.Wait()
+				if inc := next(t, opened); inc != 5 {
+					t.Fatal(inc)
+				}
+				want := map[string]bool{"0": true, "5": true, "stop:s:3": false}
+				for range 3 {
+					r := next(t, h.results)
+					if failed, ok := want[r.CommandId]; !ok || failed != (r.ErrorCode != 0) {
+						t.Fatal(r)
+					}
+					delete(want, r.CommandId)
+				}
+			})
+		})
 	}
-	return h, err
 }
 
 func TestReconnectStopsBeforeResume(t *testing.T) {
-	p := blockingClose{entered: make(chan struct{}), release: make(chan struct{}), starts: make(chan string, 2)}
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	starts := make(chan string, 2)
 	h := &fakeHub{streams: make(chan *pb.OpenCommandStreamRequest, 2), commands: make(chan *pb.WorkerCommand, 5), results: make(chan *pb.ReportCommandResultRequest, 5), events: make(chan *pb.ReportEventsRequest, 5)}
-	_, handler := skidv1connect.NewWorkerServiceHandler(h)
+	_, handler := skidv1connect.NewWorkerServiceHandler(streamHub{h})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
-	w := newTestWorker(t, p, srv.URL)
+	w := newTestWorker(t, fakeProvider{}, srv.URL)
+	w.open = func(ctx context.Context, c driver.StartConfig) (driver.RunHandle, error) {
+		starts <- c.NativeID
+		handle, err := fakeProvider{}.Open(ctx, c)
+		if c.SessionID == "old" {
+			handle.(*fakeHandle).beforeClose = func() { close(entered); <-unblock }
+		}
+		return handle, err
+	}
+	w.profiles["other"] = profileSlot{Profile: driver.Profile{Key: "other", Home: t.TempDir()}}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- w.run(ctx) }()
+	release := sync.OnceFunc(func() { close(unblock) })
 	defer func() {
+		release()
 		cancel()
 		if err := next(t, done); !errors.Is(err, context.Canceled) {
 			t.Error(err)
 		}
 	}()
 	next(t, h.streams)
-	start := func(id string) {
-		h.commands <- &pb.WorkerCommand{CommandId: "open-" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: "test", ResumeNativeId: "same"}}}
+	start := func(id, profile, native string) {
+		h.commands <- &pb.WorkerCommand{CommandId: "open-" + id, Kind: &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: id, ProfileKey: profile, ResumeNativeId: native}}}
 	}
-	start("old")
-	next(t, p.starts)
+	start("old", "test", "same")
+	next(t, starts)
 	next(t, h.results)
 	h.commands <- nil
 	if s := next(t, h.streams); len(s.LiveRuns) != 1 || s.LiveRuns[0].SessionId != "old" || s.LiveRuns[0].Incarnation != 0 {
 		t.Fatal(s)
 	}
 	h.commands <- &pb.WorkerCommand{CommandId: "stop:old:0", Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: "old"}}}
-	start("new")
-	next(t, p.entered)
+	next(t, entered)
+	start("new", "test", "same")
+	start("birth", "test", "")
+	if native := next(t, starts); native != "" {
+		t.Fatal("expected independent birth", native)
+	}
+	start("independent", "other", "different")
+	if native := next(t, starts); native != "different" {
+		t.Fatal("expected independent wake", native)
+	}
 	select {
-	case <-p.starts:
-		close(p.release)
+	case <-starts:
 		t.Fatal("resumed while old writer was closing")
 	case <-time.After(75 * time.Millisecond):
 	}
-	close(p.release)
-	if native := next(t, p.starts); native != "same" {
+	release()
+	if native := next(t, starts); native != "same" {
 		t.Fatal(native)
 	}
-	for range 2 {
+	for range 4 {
 		if r := next(t, h.results); r.ErrorMessage != "" || r.ErrorCode != 0 {
 			t.Fatal(r)
 		}

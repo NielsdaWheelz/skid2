@@ -52,6 +52,8 @@ check WorkerReconnect stale-boot CurrentWorkerOnly
 check WorkerReconnect skip-reap NoDualNativeWriter
 check WorkerReconnect forget-opening NoDualNativeWriter
 check WorkerReconnect skip-stop-wait NoDualNativeWriter
+check WorkerReconnect skip-profile-wait NoDualNativeWriter
+check WorkerReconnect early-stop-ack NoEarlyStopAck
 check WorkerReconnect split-start NoZombieAfterStop
 check WorkerReconnect split-close NoChildSpawnUnderClosingParent
 check WorkerReconnect wake-under-close NoChildSpawnUnderClosingParent
