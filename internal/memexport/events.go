@@ -61,7 +61,7 @@ type event struct {
 	Role       string         `json:"role"`
 	Kind       string         `json:"kind"`
 	Text       string         `json:"text"`
-	OccurredAt string         `json:"occurred_at"`
+	OccurredAt string         `json:"occurred_at,omitempty"`
 	TurnID     string         `json:"turn_id,omitempty"`
 	Attributes map[string]any `json:"attributes"`
 }
@@ -137,7 +137,11 @@ func project(e *pb.SessionEvent) []item {
 }
 
 func occurredAt(e *pb.SessionEvent) string {
-	return time.UnixMilli(e.TsUnixMs).UTC().Format(time.RFC3339Nano)
+	t := time.UnixMilli(e.TsUnixMs).UTC()
+	if y := t.Year(); y < 1 || y > 9999 {
+		return ""
+	}
+	return t.Format(time.RFC3339Nano)
 }
 
 const omission = "[secret omitted]"

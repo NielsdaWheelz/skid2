@@ -178,6 +178,7 @@ func (x *exporter) commit(ctx context.Context, b batch) error {
 	gap := event{ID: fmt.Sprintf("%d/gap", first.Seq), Role: "host", Kind: "gap",
 		OccurredAt: occurredAt(first), Attributes: map[string]any{"reason": "unreadable"}}
 	raw, _ := json.Marshal(gap)
+	b.Conversation.Host, b.Conversation.Profile, b.Conversation.NativeID = "", "", ""
 	b.Events = []item{{raw, first, gap.ID}}
 	if err := b.send(ctx, x.transport); err != nil {
 		return err

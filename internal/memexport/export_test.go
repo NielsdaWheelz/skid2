@@ -641,3 +641,29 @@ func TestSecretBoundaries(t *testing.T) {
 		t.Fatal(text, n)
 	}
 }
+
+func TestQuarantineGapDropsUnsafeFields(t *testing.T) {
+	if got := occurredAt(&pb.SessionEvent{TsUnixMs: 253402300800000}); got != "" {
+		t.Fatalf("expected year-10000 timestamp omitted, got %q", got)
+	}
+	e := msg("a", "conflict", user)
+	e.TsUnixMs = 253402300800000
+	x := ledger(t, e)
+	var gap packet
+	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
+		if p.Events[0].Kind == "gap" {
+			gap = p
+			return true
+		}
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":{"code":"source_conflict"}}`))
+		return false
+	})
+	defer stop()
+	_, err := x.page(t.Context())
+	check(t, err)
+	cursor(t, x, 1)
+	if gap.Conversation.NativeID != "" || gap.Events[0].OccurredAt != "" {
+		t.Fatalf("gap leaked rejected fields: %+v", gap)
+	}
+}
