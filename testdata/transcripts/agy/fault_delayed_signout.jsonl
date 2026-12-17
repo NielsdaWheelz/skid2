@@ -1,0 +1,4 @@
+{"cli_version":"1.5.31","expect_kill":true,"ignore_term":false,"note":"hold the models probe until the store has seen quota, then report sign-out","provenance":"fault","provider":"agy","scenario":"fault_delayed_signout"}
+{"wait":"signout"}
+{"err_raw":"Error: Please sign in\n"}
+{"exit":1}

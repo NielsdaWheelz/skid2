@@ -249,3 +249,19 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(!staged.hasUserChanges && !staged.hasModelChange && !staged.hasEffortChange)
     #expect(resolve("", canChange: true).overrides.effort == nil)
 }
+
+@Test func trailingThoughtStaysLiveUntilFlushed() {
+    let events: [Skid_V1_SessionEvent] = [.with { $0.seq = 1; $0.toolCall.status = .completed }, event(2, .message(.with { $0.role = .thought }))]
+    guard case .work(let live) = buildFeed(orderedEvents: events).items.first?.content else { Issue.record(); return }
+    #expect(live.isLive)
+    let message = event(5, .message(.with { $0.role = .assistant }))
+    guard case .work(let done) = buildFeed(orderedEvents: events + [message]).items.first?.content else { Issue.record(); return }
+    #expect(done.finishedAtMs == 5000)
+}
+
+@Test func turnStartClosesOrphanedWork() {
+    let start = Skid_V1_SessionEvent.with { $0.seq = 2; $0.tsUnixMs = 4000; $0.turnLifecycle.started = true }
+    let feed = buildFeed(orderedEvents: [.with { $0.seq = 1; $0.toolCall.status = .unspecified }, start])
+    guard case .work(let run) = feed.items.first?.content else { Issue.record(); return }
+    #expect(run.isStopped && run.finishedAtMs == 4000)
+}

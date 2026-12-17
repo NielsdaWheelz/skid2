@@ -1,0 +1,3 @@
+{"cli_version":"1.5.31","ignore_term":false,"note":"reject initialize with authentication error","provenance":"fault","provider":"agy","scenario":"fault_signin_rpc"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}}},"protocolVersion":1}}}
+{"out":{"jsonrpc":"2.0","id":"1","error":{"code":-32000,"message":"sign in"}}}

@@ -1,0 +1,6 @@
+{"cli_version":"1.5.31","ignore_term":false,"note":"split the sign-in diagnostic on stderr across initialize and authenticate","provenance":"fault","provider":"agy","scenario":"fault_signin_split_open"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}}},"protocolVersion":1}}}
+{"err_raw":"Open the fo"}
+{"out":{"id":"1","jsonrpc":"2.0","result":{"protocolVersion":1}}}
+{"in":{"jsonrpc":"2.0","id":"2","method":"authenticate","params":{"methodId":"oauth-personal"}}}
+{"err_raw":"llowing link\n"}

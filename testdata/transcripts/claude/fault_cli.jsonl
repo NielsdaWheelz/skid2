@@ -1,0 +1,20 @@
+{"cli_version":"2.1.347 (Claude Code)","ignore_term":false,"note":"from session_full, vary effort, block two child reports behind plan rejection and echo delivered reports before interrupt","provenance":"fault","provider":"claude","scenario":"fault_cli"}
+{"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
+{"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{},"subtype":"success"},"type":"control_response"}}
+{"in":{"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:first"}}
+{"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:first"]}}
+{"in":{"request":{"settings":{"effortLevel":null},"subtype":"apply_flag_settings"},"request_id":"2","type":"control_request"}}
+{"out":{"response":{"request_id":"2","subtype":"success"},"type":"control_response"}}
+{"in":{"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:second"}}
+{"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:second"]}}
+{"in":{"request":{"settings":{"effortLevel":"high"},"subtype":"apply_flag_settings"},"request_id":"3","type":"control_request"}}
+{"out":{"response":{"request_id":"3","subtype":"success"},"type":"control_response"}}
+{"in":{"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:third"}}
+{"out":{"type":"control_request","request_id":"plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"go"}}}}
+{"in":{"type":"control_response","response":{"request_id":"plan","subtype":"success","response":{"behavior":"deny","message":"user declined"}}}}
+{"in":{"message":{"content":[{"text":"$capture:child1","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:turnchild1"}}
+{"out":{"session_id":"$var:NATIVE_ID","type":"assistant","uuid":"child1","message":{"role":"assistant","content":[{"type":"text","text":"$var:child1"}]}}}
+{"in":{"message":{"content":[{"text":"$capture:child2","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:turnchild2"}}
+{"out":{"session_id":"$var:NATIVE_ID","type":"assistant","uuid":"child2","message":{"role":"assistant","content":[{"type":"text","text":"$var:child2"}]}}}
+{"in":{"request":{"subtype":"interrupt"},"request_id":"5","type":"control_request"}}
+{"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:third"]}}

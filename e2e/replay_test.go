@@ -1,0 +1,270 @@
+package e2e
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type object = map[string]any
+
+func TestMain(m *testing.M) {
+	switch filepath.Base(os.Args[0]) {
+	case "skid-replay", "codex", "claude", "agy":
+		home := filepath.Dir(os.Args[0])
+		defer func() {
+			if failure := recover(); failure != nil {
+				_ = os.WriteFile(filepath.Join(home, "replay.err"), fmt.Appendln(nil, failure), 0600)
+				os.Exit(1)
+			}
+		}()
+		runReplay(home, os.Args[1:])
+	default:
+		os.Exit(m.Run())
+	}
+}
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func scanner(r io.Reader) *bufio.Scanner {
+	s := bufio.NewScanner(r)
+	s.Buffer(nil, 32<<20)
+	return s
+}
+
+func decode(line []byte) object {
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.UseNumber()
+	var m object
+	must(d.Decode(&m))
+	if d.Decode(new(any)) != io.EOF {
+		panic("trailing JSON")
+	}
+	return m
+}
+
+func transcript(path string) []object {
+	data, err := os.ReadFile(path)
+	must(err)
+	var steps []object
+	s := scanner(bytes.NewReader(data))
+	for s.Scan() {
+		steps = append(steps, decode(s.Bytes()))
+	}
+	must(s.Err())
+	return steps
+}
+
+func expand(v, actual any, vars object) any {
+	switch x := v.(type) {
+	case object:
+		m, _ := actual.(object)
+		for k, a := range x {
+			x[k] = expand(a, m[k], vars)
+		}
+	case []any:
+		a, _ := actual.([]any)
+		for i, elem := range x {
+			var got any
+			if i < len(a) {
+				got = a[i]
+			}
+			x[i] = expand(elem, got, vars)
+		}
+	case string:
+		token, key, _ := strings.Cut(x, ":")
+		switch token {
+		case "$capture":
+			vars[key] = actual
+			return actual
+		case "$var":
+			value, ok := vars[key]
+			if !ok {
+				panic("unbound " + key)
+			}
+			return value
+		case "$suffix":
+			if s, ok := actual.(string); ok && strings.HasSuffix(s, key) {
+				return s
+			}
+			panic("expected suffix " + key)
+		}
+	}
+	return v
+}
+
+func runReplay(home string, args []string) {
+	// Observe a closed stdin even when TERM arrives in the same driver call.
+	probe := os.Getenv("SKID_SESSION_ID") == ""
+	signal.Ignore(syscall.SIGTERM)
+	if args[0] == "descendant_lock" {
+		time.Sleep(30 * time.Second)
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(home, "replay.json"))
+	must(err)
+	var cfg replayConfig
+	must(json.Unmarshal(data, &cfg))
+	cwd, err := os.Getwd()
+	must(err)
+	cwd, err = filepath.EvalSymlinks(cwd)
+	must(err)
+	env := map[string]string{}
+	for _, key := range strings.Fields(scrubbed + " CODEX_HOME CLAUDE_CONFIG_DIR HOME CLAUDECODE STRIPE_API_KEY SKID_SESSION_ID AGY_CLI_DISABLE_AUTO_UPDATE BROWSER") {
+		if v, ok := os.LookupEnv(key); ok {
+			env[key] = v
+		}
+	}
+	f, err := os.OpenFile(filepath.Join(home, "spawns.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	must(err)
+	must(json.NewEncoder(f).Encode(spawn{args, cwd, env}))
+	must(f.Close())
+	vars := object{"CWD": cwd}
+	for _, arg := range args {
+		if name, value, _ := strings.Cut(arg, "="); name == "--session-id" || name == "--resume" {
+			vars["NATIVE_ID"] = value
+		}
+	}
+	claimSlot := func(prefix string) (string, string, int) {
+		for i := 0; ; i++ {
+			name := filepath.Join(home, fmt.Sprintf("%sclaim-%d", prefix, i))
+			f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			must(err)
+			must(f.Close())
+			return name, fmt.Sprintf("%sdone-%d", prefix, i), i
+		}
+	}
+	var path, claimFile, marker string
+	if !probe {
+		var i int
+		claimFile, marker, i = claimSlot("")
+		path = cfg.Sessions[min(i, len(cfg.Sessions)-1)]
+		switch cfg.FaultMode {
+		case "descendant_lock":
+			descendantLock(home)
+		case "pipe_pressure":
+			vars["image"] = base64.StdEncoding.EncodeToString(make([]byte, 256<<10))
+			vars["padding"] = strings.Repeat("x", 256<<10)
+		}
+	} else {
+		claimFile, marker, _ = claimSlot("probe-")
+		path = cfg.Models
+		if args[0] == "usage" {
+			path = cfg.Quota
+		}
+		must(os.WriteFile(claimFile, []byte(path), 0600))
+	}
+	done := func() { must(os.WriteFile(filepath.Join(home, marker), nil, 0600)) }
+	steps := transcript(path)
+	ignore := steps[0]["ignore_term"] == true
+	input := scanner(os.Stdin)
+	for steps = steps[1:]; len(steps) > 0; steps = steps[1:] {
+		step := steps[0]
+		switch {
+		case step["in"] != nil:
+			want := step["in"].(object)
+			if !probe && cfg.FaultMode == "pipe_pressure" {
+				response, _ := want["response"].(object)
+				if want["method"] == "session/prompt" && want["id"] == "7" || response["request_id"] == "question" {
+					input = pipePressure(args[0] == "acp")
+				}
+			}
+			if !input.Scan() {
+				must(input.Err())
+				// ListModels stops after initialize. Agy close is best effort (TryLock).
+				if probe && args[0] == "--print" && want["request"].(object)["subtype"] == "get_usage" ||
+					args[0] == "acp" && want["method"] == "session/close" && len(steps) == 2 && steps[1]["out"] != nil {
+					done()
+					return
+				}
+				panic(fmt.Sprintf("%s: unconsumed %v", path, want))
+			}
+			got := decode(input.Bytes())
+			if probe && args[0] == "app-server" && want["method"] == "model/list" && got["method"] == "account/rateLimits/read" {
+				path = cfg.Quota
+				must(os.WriteFile(claimFile, []byte(path), 0600))
+				steps = transcript(path)
+				for ; len(steps) > 0; steps = steps[1:] {
+					want, _ = steps[0]["in"].(object)
+					if want["method"] == got["method"] {
+						break
+					}
+				}
+			}
+			if !reflect.DeepEqual(got, expand(want, got, vars)) {
+				panic(fmt.Sprintf("%s: got %v want %v", path, got, want))
+			}
+		case step["out_raw"] != nil:
+			_, err = io.WriteString(os.Stdout, step["out_raw"].(string))
+		case step["err_raw"] != nil:
+			_, err = io.WriteString(os.Stderr, step["err_raw"].(string))
+		case step["wait"] != nil:
+			file := filepath.Join(home, step["wait"].(string))
+			for _, err = os.Stat(file); errors.Is(err, os.ErrNotExist); _, err = os.Stat(file) {
+				time.Sleep(5 * time.Millisecond)
+			}
+		case step["exit"] != nil:
+			n, e := step["exit"].(json.Number).Int64()
+			must(e)
+			done()
+			os.Exit(int(n))
+		default:
+			err = json.NewEncoder(os.Stdout).Encode(expand(step["out"], nil, vars))
+		}
+		must(err)
+	}
+	if ignore {
+		for {
+			time.Sleep(time.Hour)
+		}
+	}
+	if input.Scan() {
+		panic("unexpected frame: " + input.Text())
+	}
+	must(input.Err())
+	done()
+}
+
+func pipePressure(agy bool) *bufio.Scanner {
+	var first [1]byte
+	_, err := io.ReadFull(os.Stdin, first[:])
+	must(err)
+	if agy {
+		fmt.Println(`{"jsonrpc":"2.0","id":"extension","method":"future/extension"}`)
+	}
+	// Dispatch one complete frame while the writer still owns stdin.
+	for range 2 {
+		must(json.NewEncoder(os.Stdout).Encode(object{"type": "future_extension", "padding": strings.Repeat("x", 256<<10)}))
+	}
+	return scanner(io.MultiReader(bytes.NewReader(first[:]), os.Stdin))
+}
+
+func descendantLock(home string) {
+	f, err := os.Create(filepath.Join(home, "descendant.lock"))
+	must(err)
+	must(syscall.Flock(int(f.Fd()), syscall.LOCK_EX))
+	child := exec.Command(os.Args[0], "descendant_lock")
+	child.ExtraFiles = []*os.File{f}
+	must(child.Start())
+	must(f.Close())
+}

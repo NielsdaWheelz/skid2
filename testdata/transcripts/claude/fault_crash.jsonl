@@ -1,0 +1,2 @@
+{"cli_version":"2.1.347 (Claude Code)","ignore_term":true,"expect_kill":true,"note":"from session_full, withhold initialize response and ignore TERM across worker crash","provenance":"fault","provider":"claude","scenario":"fault_crash"}
+{"err_raw":"waiting for worker crash"}

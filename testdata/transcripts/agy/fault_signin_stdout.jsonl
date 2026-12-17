@@ -1,0 +1,3 @@
+{"cli_version":"1.5.31","ignore_term":false,"note":"replace initialize reply with stdout sign-in prompt","provenance":"fault","provider":"agy","scenario":"fault_signin_stdout"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}}},"protocolVersion":1}}}
+{"out_raw":"Open this URL: https://example.test/auth\n"}

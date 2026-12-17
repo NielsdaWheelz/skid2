@@ -408,6 +408,10 @@ func agyModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseAgyModels(out), nil
+}
+
+func parseAgyModels(out []byte) []*pb.ModelInfo {
 	order := strings.Fields("none low medium high xhigh max ultra persistent")
 	byID := map[string]*pb.ModelInfo{}
 	var models []*pb.ModelInfo
@@ -436,7 +440,7 @@ func agyModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
 	for _, m := range models {
 		slices.SortFunc(m.Efforts, func(a, b string) int { return slices.Index(order, a) - slices.Index(order, b) })
 	}
-	return models, nil
+	return models
 }
 
 func agyQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {

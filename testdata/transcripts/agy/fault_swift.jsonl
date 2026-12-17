@@ -1,0 +1,19 @@
+{"cli_version":"1.5.31","ignore_term":false,"note":"interactions with text-only prompt, permission and scalar form holding partials across session_full tool updates","provenance":"fault","provider":"agy","scenario":"fault_swift"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}}},"protocolVersion":1}}}
+{"out":{"id":"1","jsonrpc":"2.0","result":{"protocolVersion":1}}}
+{"in":{"jsonrpc":"2.0","id":"2","method":"authenticate","params":{"methodId":"oauth-personal"}}}
+{"out":{"id":"2","jsonrpc":"2.0","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"3","method":"session/new","params":{"cwd":"$var:CWD","mcpServers":[]}}}
+{"out":{"id":"3","jsonrpc":"2.0","result":{"sessionId":"stock"}}}
+{"in":{"jsonrpc":"2.0","id":"5","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"review"}]}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"hmm","type":"text"}}}}}
+{"out":{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"stock","toolCall":{"toolCallId":"cmd","kind":"execute","rawInput":{"command":"echo hello"}},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"allow_always","optionId":"always"},{"kind":"reject_once","optionId":"no"}]}}}
+{"in":{"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"selected","optionId":"yes"}}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"args":{"CommandLine":"echo hello","WaitMsBeforeAsync":5000,"toolSummary":"Echo hello"},"kind":"execute","name":"run_command","rawInput":{"CommandLine":"echo hello","WaitMsBeforeAsync":5000,"toolSummary":"Echo hello"},"sessionUpdate":"tool_call","status":"in_progress","title":"echo hello","toolCallId":"cmd"}}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"args":{"CommandLine":"echo hello","WaitMsBeforeAsync":5000,"toolSummary":"Echo hello"},"content":[{"content":{"text":"Command exited with code 0.\n\nCommand output:\nhello\r\n","type":"text"},"type":"content"}],"kind":"execute","name":"run_command","rawInput":{"CommandLine":"echo hello","WaitMsBeforeAsync":5000,"toolSummary":"Echo hello"},"rawOutput":{"exit_code":0,"output":"Command exited with code 0.\n\nCommand output:\nhello\r\n"},"sessionUpdate":"tool_call_update","status":"completed","title":"echo hello","toolCallId":"cmd"}}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok","type":"text"}}}}}
+{"out":{"jsonrpc":"2.0","id":2,"method":"elicitation/create","params":{"sessionId":"stock","requestedSchema":{"type":"object","properties":{"color":{"type":"string","oneOf":[{"const":"red","title":"red"}]},"color_other":{"type":"string"},"count":{"type":"integer"},"scale":{"type":"number"},"enabled":{"type":"boolean"}}}}}}
+{"in":{"jsonrpc":"2.0","id":2,"result":{"action":"accept","content":{"color_other":"ochre","count":7,"scale":1.5,"enabled":true}}}}
+{"out":{"id":"5","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
+{"in":{"id":"$capture:close","jsonrpc":"2.0","method":"session/close","params":{"sessionId":"stock"}}}
+{"out":{"id":"$var:close","jsonrpc":"2.0","result":{}}}

@@ -332,7 +332,10 @@ func claudeModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
 		return nil, err
 	}
 	defer r.stop()
-	rows := arr(init["models"])
+	return parseClaudeModels(arr(init["models"])), nil
+}
+
+func parseClaudeModels(rows []any) []*pb.ModelInfo {
 	recommended := ""
 	seen := map[string]bool{"": true, "default": true}
 	for _, raw := range rows {
@@ -360,7 +363,7 @@ func claudeModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
 		}
 		models = append(models, m)
 	}
-	return models, nil
+	return models
 }
 
 var (
@@ -378,6 +381,10 @@ func claudeQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseClaudeQuota(reply)
+}
+
+func parseClaudeQuota(reply object) (*pb.ProfileQuota, error) {
 	if reply["rate_limits_available"] == false {
 		return nil, nil
 	}

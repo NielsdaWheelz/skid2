@@ -1,0 +1,28 @@
+{"cli_version":"2.1.347 (Claude Code)","ignore_term":false,"note":"session_full with rejected model, then partially applied model and effort change before resync and interrupt","provenance":"fault","provider":"claude","scenario":"fault_rejected_switch"}
+{"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
+{"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{},"subtype":"success"},"type":"control_response"}}
+{"in":{"type":"control_request","request_id":"2","request":{"subtype":"set_model","model":"missing"}}}
+{"out":{"type":"control_response","response":{"request_id":"2","subtype":"error","error":"unknown model"}}}
+{"in":{"type":"control_request","request_id":"3","request":{"subtype":"set_model","model":"second"}}}
+{"out":{"type":"control_response","response":{"request_id":"3","subtype":"success"}}}
+{"in":{"type":"control_request","request_id":"4","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}}}
+{"out":{"type":"control_response","response":{"request_id":"4","subtype":"error","error":"effort rejected"}}}
+{"in":{"type":"control_request","request_id":"5","request":{"subtype":"set_model","model":"first"}}}
+{"out":{"type":"control_response","response":{"request_id":"5","subtype":"success"}}}
+{"in":{"type":"control_request","request_id":"6","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}}}
+{"out":{"type":"control_response","response":{"request_id":"6","subtype":"success"}}}
+{"in":{"type":"user","uuid":"$capture:recover","message":{"content":[{"type":"text","text":"recover"}],"role":"user"}}}
+{"out":{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}}
+{"in":{"type":"control_request","request_id":"7","request":{"subtype":"interrupt"}}}
+{"out":{"type":"control_response","response":{"request_id":"7","subtype":"success"}}}
+{"out":{"type":"result","subtype":"success","modelUsage":{}}}
+{"in":{"type":"control_request","request_id":"8","request":{"subtype":"set_model","model":"second"}}}
+{"out":{"type":"control_response","response":{"request_id":"8","subtype":"success"}}}
+{"in":{"type":"control_request","request_id":"9","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}}}
+{"out":{"type":"control_response","response":{"request_id":"9","subtype":"success"}}}
+{"in":{"type":"user","uuid":"$capture:switch","message":{"content":[{"type":"text","text":"switch"}],"role":"user"}}}
+{"out":{"type":"result","subtype":"success","modelUsage":{}}}
+{"in":{"type":"control_request","request_id":"10","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":null}}}}
+{"out":{"type":"control_response","response":{"request_id":"10","subtype":"success"}}}
+{"in":{"type":"user","uuid":"$capture:clear","message":{"content":[{"type":"text","text":"clear"}],"role":"user"}}}
+{"out":{"type":"result","subtype":"success","modelUsage":{}}}

@@ -33,6 +33,14 @@ struct SessionComposer {
 
 @MainActor final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var mainWindow = MainWindowController(self)
+    private let windowActive: @MainActor (MainWindowController) -> Bool
+
+    init(windowActive: @escaping @MainActor (MainWindowController) -> Bool = {
+        NSApp.isActive && $0.isKeyWindow && $0.isVisible && !$0.isMiniaturized
+    }) {
+        self.windowActive = windowActive
+    }
+
     var fields: [FocusTarget: NSTextField] = [:]
     var hubURL = (ProcessInfo.processInfo.environment["SKID_HUB_URL"] ?? UserDefaults.standard.string(forKey: "hubURL") ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -105,7 +113,7 @@ struct SessionComposer {
     func windowDidMiniaturize(_ notification: Notification) { visibility(false) }
     func windowDidDeminiaturize(_ notification: Notification) { visibility() }
     private func visibility(_ showing: Bool = true) {
-        isMainWindowKey = showing && NSApp.isActive && mainWindow.isKeyWindow && mainWindow.isVisible && !mainWindow.isMiniaturized
+        isMainWindowKey = showing && windowActive(mainWindow)
         if !isMainWindowKey { disarmClose() }
         render()
     }

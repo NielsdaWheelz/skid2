@@ -1,0 +1,8 @@
+{"cli_version":"2.1.347 (Claude Code)","ignore_term":false,"note":"from session_full, stage attachment and inject a blocking plan before interrupt","provenance":"fault","provider":"claude","scenario":"fault_mcp"}
+{"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
+{"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{},"subtype":"success"},"type":"control_response"}}
+{"in":{"message":{"content":[{"text":"hello","type":"text"},{"type":"text","text":"$suffix:/1-0-escape]"},{"type":"text","text":"$suffix:/1-1-file]"}],"role":"user"},"type":"user","uuid":"$capture:input"}}
+{"out":{"type":"control_request","request_id":"plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"go"}}}}
+{"in":{"type":"control_response","response":{"request_id":"plan","subtype":"success","response":{"behavior":"deny","message":"user declined"}}}}
+{"in":{"request":{"subtype":"interrupt"},"request_id":"3","type":"control_request"}}
+{"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:input"]}}

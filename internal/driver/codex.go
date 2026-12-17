@@ -304,26 +304,18 @@ func codexModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
 	defer r.stop()
 
 	var models []*pb.ModelInfo
-	seen := map[string]bool{"": true}
+	seen := map[string]bool{}
 	params := object{"includeHidden": false, "limit": 100}
 	for range 10 {
 		page, err := r.call(ctx, "model/list", params)
 		if err != nil {
 			return nil, err
 		}
-		for _, raw := range arr(page["data"]) {
-			row := obj(raw)
-			id := cmp.Or(str(row["model"]), str(row["id"]))
-			if row["hidden"] == true || seen[id] {
-				continue
+		for _, m := range parseCodexModels(arr(page["data"])) {
+			if !seen[m.Id] {
+				seen[m.Id] = true
+				models = append(models, m)
 			}
-			seen[id] = true
-			m := &pb.ModelInfo{Id: id, Label: cmp.Or(str(row["displayName"]), id), IsDefault: row["isDefault"] == true,
-				DefaultEffort: str(row["defaultReasoningEffort"])}
-			for _, e := range arr(row["supportedReasoningEfforts"]) {
-				addEffort(m, str(obj(e)["reasoningEffort"]))
-			}
-			models = append(models, m)
 		}
 		if str(page["nextCursor"]) == "" {
 			return models, nil
@@ -331,6 +323,24 @@ func codexModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
 		params["cursor"] = page["nextCursor"]
 	}
 	return nil, errors.New("codex model list exceeded 10 pages")
+}
+
+func parseCodexModels(rows []any) []*pb.ModelInfo {
+	var models []*pb.ModelInfo
+	for _, raw := range rows {
+		row := obj(raw)
+		id := cmp.Or(str(row["model"]), str(row["id"]))
+		if row["hidden"] == true || id == "" {
+			continue
+		}
+		m := &pb.ModelInfo{Id: id, Label: cmp.Or(str(row["displayName"]), id), IsDefault: row["isDefault"] == true,
+			DefaultEffort: str(row["defaultReasoningEffort"])}
+		for _, e := range arr(row["supportedReasoningEfforts"]) {
+			addEffort(m, str(obj(e)["reasoningEffort"]))
+		}
+		models = append(models, m)
+	}
+	return models
 }
 
 func codexQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {

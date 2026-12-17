@@ -1,0 +1,35 @@
+{"cli_version":"1.5.31","ignore_term":false,"note":"defer session config and inject rejected settings, stale updates and a cancelled queue before switching and clearing effort","provenance":"fault","provider":"agy","scenario":"fault_deferred_config_and_partial_switch"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}}},"protocolVersion":1}}}
+{"out":{"id":"1","jsonrpc":"2.0","result":{"protocolVersion":1}}}
+{"in":{"jsonrpc":"2.0","id":"2","method":"authenticate","params":{"methodId":"oauth-personal"}}}
+{"out":{"id":"2","jsonrpc":"2.0","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"3","method":"session/new","params":{"cwd":"$var:CWD","mcpServers":[]}}}
+{"out":{"id":"3","jsonrpc":"2.0","result":{"sessionId":"stock"}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"config_option_update","configOptions":[{"category":"model","id":"model","currentValue":"first"},{"category":"thought_level","id":"effort","currentValue":"medium"}]}}}}
+{"in":{"jsonrpc":"2.0","id":"4","method":"session/set_config_option","params":{"sessionId":"stock","configId":"effort","value":"low"}}}
+{"out":{"id":"4","jsonrpc":"2.0","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"6","method":"session/set_config_option","params":{"sessionId":"stock","configId":"model","value":"missing"}}}
+{"out":{"id":"6","jsonrpc":"2.0","error":{"code":-32602,"message":"rejected setting"}}}
+{"in":{"jsonrpc":"2.0","id":"8","method":"session/set_config_option","params":{"sessionId":"stock","configId":"model","value":"second"}}}
+{"out":{"id":"8","jsonrpc":"2.0","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"9","method":"session/set_config_option","params":{"sessionId":"stock","configId":"effort","value":"high"}}}
+{"out":{"id":"9","jsonrpc":"2.0","error":{"code":-32602,"message":"rejected setting"}}}
+{"in":{"jsonrpc":"2.0","id":"11","method":"session/set_config_option","params":{"sessionId":"stock","configId":"model","value":"first"}}}
+{"out":{"id":"11","jsonrpc":"2.0","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"12","method":"session/set_config_option","params":{"sessionId":"stock","configId":"effort","value":"low"}}}
+{"out":{"id":"12","jsonrpc":"2.0","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"13","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"recover"}]}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"session_info_update","title":"foreign"}}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"session_info_update","title":"foreign"},"_meta":{"isReplay":true}}}}
+{"in":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"stock"}}}
+{"out":{"id":"13","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"16","method":"session/set_config_option","params":{"sessionId":"stock","configId":"model","value":"second"}}}
+{"out":{"id":"16","jsonrpc":"2.0","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"17","method":"session/set_config_option","params":{"sessionId":"stock","configId":"effort","value":"high"}}}
+{"out":{"id":"17","jsonrpc":"2.0","result":{}}}
+{"in":{"jsonrpc":"2.0","id":"18","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"switch"}]}}}
+{"out":{"id":"18","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"20","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"clear"}]}}}
+{"out":{"id":"20","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"21","method":"session/close","params":{"sessionId":"stock"}}}
+{"out":{"id":"21","jsonrpc":"2.0","result":{}}}

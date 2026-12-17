@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
 CGO_ENABLED=0 go build ./...
-for d in cmd internal; do
+for d in cmd internal e2e; do
     if [ -d "$d" ]; then
         unformatted=$(gofmt -l "$d")
         if [ -n "$unformatted" ]; then
@@ -15,6 +15,7 @@ for d in cmd internal; do
         fi
     fi
 done
+test -z "$(gofmt -l testdata/record.go)" || { echo 'unformatted testdata/record.go' >&2; exit 1; }
 go test -race ./...
 golangci-lint run
 buf lint
@@ -29,7 +30,7 @@ if [ "$(uname -s)" = Darwin ]; then
     buf generate --template macos/buf.gen.yaml --output "$tmp"
     diff -ru macos/Sources/SkidCore/Gen "$tmp/macos/Sources/SkidCore/Gen"
     swift build --package-path macos --product SkidApp --only-use-versions-from-resolved-file
-    SKID_SWIFT_WIRE=1 go test -race -count=1 -run TestSwiftWire ./internal/server
+    SKID_SWIFT_WIRE=1 go test -race -count=1 -run TestLiveSwiftE2E ./e2e
 fi
 
 sqlite3 -bail :memory: < internal/store/schema.sql > /dev/null
@@ -68,9 +69,14 @@ from pathlib import Path
 def loc(paths):
     return sum(bool(line.strip()) for path in paths for line in path.read_text().splitlines())
 
-go = [p for root in ('cmd', 'internal') for p in Path(root).rglob('*.go')]
+go = [p for root in ('cmd', 'internal', 'e2e') for p in Path(root).rglob('*.go')]
 print('production go loc:', loc(p for p in go if not p.name.endswith('_test.go')))
-print('test go loc:', loc(p for p in go if p.name.endswith('_test.go')))
+tests = loc(p for p in go if p.name.endswith('_test.go'))
+recorder = loc([Path('testdata/record.go')])
+print('test go loc:', tests)
+print('recorder go loc:', recorder)
 print('production swift loc:', loc(p for p in Path('macos/Sources').rglob('*.swift') if 'Gen' not in p.parts))
-print('test swift loc:', loc(Path('macos/Tests').rglob('*.swift')))
+swift_tests = loc(Path('macos/Tests').rglob('*.swift'))
+print('test swift loc:', swift_tests)
+print('total test loc including recorder:', tests + recorder + swift_tests)
 PY
