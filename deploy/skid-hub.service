@@ -10,6 +10,7 @@ SupplementaryGroups=skid-ingest tailscale-certs
 StateDirectory=skid
 StateDirectoryMode=0700
 ProtectSystem=strict
+PrivateTmp=yes
 ReadWritePaths=/run/skid/jarvis
 # install the binary as root:root 0755 and the configuration as root:skid 0640.
 ExecStart=/usr/local/bin/skid2 hub --config /etc/skid/hub.json
