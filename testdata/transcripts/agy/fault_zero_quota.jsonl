@@ -1,0 +1,2 @@
+{"cli_version":"1.5.31","ignore_term":false,"note":"reduce usage to an exhausted weekly bucket","provenance":"fault","provider":"agy","scenario":"fault_zero_quota"}
+{"out":{"command":{"data":{"groups":[{"buckets":[{"window":"weekly","remaining_fraction":0}]}]}}}}

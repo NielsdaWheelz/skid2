@@ -1,0 +1,3 @@
+{"cli_version":"2.1.347 (Claude Code)","ignore_term":false,"note":"initialize retains cached email and model but has no token source","provenance":"fault","provider":"claude","scenario":"fault_signed_out"}
+{"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
+{"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{"account":{"organization":"","tokenSource":"none","email":"cached@example.org"},"models":[{"value":"sonnet"}]},"subtype":"success"},"type":"control_response"}}

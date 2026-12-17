@@ -1,0 +1,12 @@
+{"cli_version":"1.5.31","ignore_term":false,"note":"move the resume title ahead of session/resume reply, omit catalog and model selection","provenance":"fault","provider":"agy","scenario":"fault_early_title"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}}},"protocolVersion":1}}}
+{"out":{"id":"1","jsonrpc":"2.0","result":{"protocolVersion":1}}}
+{"in":{"id":"2","jsonrpc":"2.0","method":"authenticate","params":{"methodId":"oauth-personal"}}}
+{"out":{"id":"2","jsonrpc":"2.0","result":{}}}
+{"in":{"id":"3","jsonrpc":"2.0","method":"session/resume","params":{"cwd":"$var:CWD","mcpServers":[],"sessionId":"stock"}}}
+{"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"session_info_update","title":"Run Echo Hello Command"}}}}
+{"out":{"id":"3","jsonrpc":"2.0","result":{}}}
+{"in":{"id":"5","jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"reply with one word ok","type":"text"}],"sessionId":"stock"}}}
+{"out":{"id":"5","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
+{"in":{"id":"$capture:close","jsonrpc":"2.0","method":"session/close","params":{"sessionId":"stock"}}}
+{"out":{"id":"$var:close","jsonrpc":"2.0","result":{}}}

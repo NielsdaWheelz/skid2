@@ -1,0 +1,15 @@
+{"cli_version":"1.5.31","ignore_term":false,"note":"session_full with abbreviated handshake. flood stdout during the image write and require the extension rejection before ending the turn","provenance":"fault","provider":"agy","scenario":"fault_pipe_pressure"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}}},"protocolVersion":1}}}
+{"out":{"id":"1","jsonrpc":"2.0","result":{"protocolVersion":1}}}
+{"in":{"id":"2","jsonrpc":"2.0","method":"authenticate","params":{"methodId":"oauth-personal"}}}
+{"out":{"id":"2","jsonrpc":"2.0","result":{}}}
+{"in":{"id":"3","jsonrpc":"2.0","method":"session/new","params":{"cwd":"$var:CWD","mcpServers":[]}}}
+{"out":{"id":"3","jsonrpc":"2.0","result":{"sessionId":"stock"}}}
+{"in":{"jsonrpc":"2.0","id":"5","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"first"}]}}}
+{"wait":"queued"}
+{"out":{"jsonrpc":"2.0","id":"5","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"7","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"image","mimeType":"image/png","data":"$var:image"}]}}}
+{"in":{"jsonrpc":"2.0","id":"extension","error":{"code":-32601,"message":"unsupported method: future/extension"}}}
+{"out":{"jsonrpc":"2.0","id":"7","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"8","method":"session/close","params":{"sessionId":"stock"}}}
+{"out":{"jsonrpc":"2.0","id":"8","result":{}}}

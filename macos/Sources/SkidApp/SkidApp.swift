@@ -165,9 +165,13 @@ extension AppController: NSMenuItemValidation {
     }
 }
 
-let app = NSApplication.shared, controller = AppController()
-app.setActivationPolicy(.regular)
-app.delegate = controller
-controller.setTheme(nil)
-app.mainMenu = MainMenu(controller)
-withExtendedLifetime(controller) { app.run() }
+@main enum SkidAppEntry {
+    @MainActor static func main() {
+        let app = NSApplication.shared, controller = AppController()
+        app.setActivationPolicy(.regular)
+        app.delegate = controller
+        controller.setTheme(nil)
+        app.mainMenu = MainMenu(controller)
+        withExtendedLifetime(controller) { app.run() }
+    }
+}

@@ -1,0 +1,4 @@
+{"cli_version":"1.5.31","ignore_term":false,"expect_kill":true,"note":"split sign-in diagnostic on models or usage triggers process-group KILL before exit","provenance":"fault","provider":"agy","scenario":"fault_signed_out_probe"}
+{"err_raw":"Error: Please sign i"}
+{"err_raw":"n\n"}
+{"exit":1}

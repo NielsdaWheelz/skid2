@@ -1,0 +1,46 @@
+{"cli_version":"codex-cli 0.177.3","ignore_term":false,"note":"session_full with staged inputs and injected permission, form, withdrawal, unknown request and reasoning frames","provenance":"fault","provider":"codex","scenario":"interactions"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated","item/fileChange/outputDelta","item/fileChange/patchUpdated"]},"clientInfo":{"name":"skid","version":"1"}}}}
+{"out":{"id":"1","result":{"codexHome":"/profile/.codex-work","platformFamily":"unix","platformOs":"macos","userAgent":"skid/0.177.3 (Mac OS 27.0.1; arm64) dumb (skid; 1)"}}}
+{"in":{"method":"initialized"}}
+{"in":{"id":"2","jsonrpc":"2.0","method":"thread/start","params":{"approvalPolicy":"never","cwd":"$var:CWD","sandbox":"danger-full-access"}}}
+{"out":{"id":"2","result":{"thread":{"id":"thread"}}}}
+{"in":{"jsonrpc":"2.0","id":"3","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"review"},{"type":"localImage","path":"$suffix:/1-0-picture.png"},{"type":"text","text":"$suffix:/1-1-notes.txt]"}]}}}
+{"out":{"id":"3","result":{"turn":{"id":"turn"}}}}
+{"out":{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn"}}}}
+{"out":{"id":96,"method":"item/permissions/requestApproval","params":{"threadId":"thread","itemId":"policy","permissions":{"network":{"enabled":true}},"reason":"network"}}}
+{"in":{"jsonrpc":"2.0","id":96,"result":{"permissions":{},"scope":"turn"}}}
+{"out":{"id":97,"method":"item/permissions/requestApproval","params":{"threadId":"thread","itemId":"grant","permissions":{"network":{"enabled":true}},"reason":"network"}}}
+{"in":{"jsonrpc":"2.0","id":97,"result":{"permissions":{"network":{"enabled":true}},"scope":"session"}}}
+{"out":{"id":2,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","itemId":"exec","command":"git status","proposedExecpolicyAmendment":["git","status"]}}}
+{"in":{"jsonrpc":"2.0","id":2,"result":{"decision":{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","status"]}}}}}
+{"out":{"id":3,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","itemId":"net","command":"fetch","networkApprovalContext":{"host":"example.test"},"proposedNetworkPolicyAmendments":[{"action":"allow","host":"example.test"}]}}}
+{"in":{"jsonrpc":"2.0","id":3,"result":{"decision":{"applyNetworkPolicyAmendment":{"network_policy_amendment":{"action":"allow","host":"example.test"}}}}}}
+{"out":{"id":4,"method":"item/fileChange/requestApproval","params":{"threadId":"thread","itemId":"edit","changes":[{"path":"notes.txt"}]}}}
+{"in":{"jsonrpc":"2.0","id":4,"result":{"decision":"accept"}}}
+{"out":{"id":5,"method":"item/tool/requestUserInput","params":{"threadId":"thread","isBlocking":false,"questions":[{"id":"q","question":"which?","isOther":true,"isSecret":true,"options":[{"label":"x","description":"desc"}]}]}}}
+{"in":{"jsonrpc":"2.0","id":5,"result":{"answers":{"q":{"answers":["x"]}}}}}
+{"out":{"id":6,"method":"mcpServer/elicitation/request","params":{"threadId":"thread","mode":"form","requestedSchema":{"type":"object","properties":{}},"_meta":{"codex_approval_kind":"mcp_tool_call"}}}}
+{"in":{"id":6,"result":{"action":"accept","content":{}}}}
+{"out":{"id":7,"method":"mcpServer/elicitation/request","params":{"threadId":"thread","mode":"form","requestedSchema":{"type":"object","properties":{"port":{"type":"integer"}}}}}}
+{"in":{"jsonrpc":"2.0","id":7,"result":{"action":"accept","content":{"port":7}}}}
+{"out":{"id":8,"method":"mcpServer/elicitation/request","params":{"threadId":"thread","mode":"url","url":"https://example.test","_meta":{"codex_approval_kind":"mcp_tool_call"}}}}
+{"in":{"jsonrpc":"2.0","id":8,"result":{"action":"cancel"}}}
+{"out":{"id":1,"method":"item/fileChange/requestApproval","params":{"threadId":"thread","itemId":"first"}}}
+{"out":{"id":1,"method":"item/fileChange/requestApproval","params":{"threadId":"thread","itemId":"second"}}}
+{"out":{"id":95,"method":"item/fileChange/requestApproval","params":{"threadId":"thread","itemId":"number"}}}
+{"out":{"id":"95","method":"item/fileChange/requestApproval","params":{"threadId":"thread","itemId":"string"}}}
+{"wait":"withdraw"}
+{"out":{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":1}}}
+{"out":{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":95}}}
+{"in":{"jsonrpc":"2.0","id":"95","result":{"decision":"accept"}}}
+{"out":{"id":9,"method":"future/extension","params":{"threadId":"thread"}}}
+{"in":{"id":9,"jsonrpc":"2.0","error":{"code":-32601,"message":"unsupported method: future/extension"}}}
+{"out":{"method":"thread/name/updated","params":{"threadId":"thread","threadName":"reviewed"}}}
+{"out":{"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"type":"fileChange","id":"edit","name":"vendor","changes":[{"path":"a.go"},{"path":"b.go"}]}}}}
+{"out":{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"fileChange","id":"edit","changes":{"input":{"description":"modified"}}}}}}
+{"out":{"method":"item/started","params":{"threadId":"thread","turnId":"turn","item":{"type":"mcpToolCall","id":"mcp","tool":"Bash","arguments":{"query":"q"}}}}}
+{"out":{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread","turnId":"turn","itemId":"thought","delta":"hmm"}}}
+{"out":{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"thought","type":"reasoning","summary":["hmm"]}}}}
+{"out":{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"turn","itemId":"message","delta":"ok"}}}
+{"out":{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"id":"message","type":"agentMessage","text":"ok"}}}}
+{"out":{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn"}}}}

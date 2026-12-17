@@ -414,9 +414,11 @@ func (a *Agent) waitChildren(ctx context.Context, pending map[string]turn, disco
 	}
 
 	streamCtx := ctx
+	var deadline time.Time
 	if timeout > 0 {
 		var cancel context.CancelFunc
-		streamCtx, cancel = context.WithTimeout(ctx, min(timeout, 300*time.Second))
+		deadline = time.Now().Add(min(timeout, 300*time.Second))
+		streamCtx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
 	resync := errors.New("resync")
@@ -476,7 +478,9 @@ func (a *Agent) waitChildren(ctx context.Context, pending map[string]turn, disco
 		if ctx.Err() != nil {
 			return out, ctx.Err()
 		}
-		if err == io.EOF || streamCtx.Err() == context.DeadlineExceeded {
+		// Connect truncates the wire timeout to milliseconds, so the hub can expire first.
+		if err == io.EOF || streamCtx.Err() == context.DeadlineExceeded ||
+			timeout > 0 && connect.CodeOf(err) == connect.CodeDeadlineExceeded && time.Until(deadline) < time.Millisecond {
 			break
 		}
 		if err != resync {

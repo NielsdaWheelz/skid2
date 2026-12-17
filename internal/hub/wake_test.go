@@ -13,18 +13,14 @@ import (
 func (p testPeer) session(id string) *pb.Session {
 	p.t.Helper()
 	s, err := p.st.Read(p.t.Context()).GetSession(id)
-	if err != nil {
-		p.t.Fatal(err)
-	}
+	check(p.t, err)
 	return s
 }
 
 func (p testPeer) latestSeq() int64 {
 	p.t.Helper()
 	s, err := call(p.GetSnapshot, p.t.Context(), &pb.GetSnapshotRequest{})
-	if err != nil {
-		p.t.Fatal(err)
-	}
+	check(p.t, err)
 	return s.LatestSeq
 }
 
@@ -97,8 +93,8 @@ func TestWakeFencesDelayedStartExitAndStop(t *testing.T) {
 			p.result(late)
 			if err := <-oldDone; failed {
 				codeIs(t, err, late.ErrorCode)
-			} else if err != nil {
-				t.Fatal(err)
+			} else {
+				check(t, err)
 			}
 			delta := &pb.SessionEvent{SessionId: id, Incarnation: first, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "stale", Partial: true}}}
 			exit.WorkerSeq++ // not a duplicate, the incarnation alone must reject it
@@ -177,33 +173,31 @@ func TestWakePreflightAndSettings(t *testing.T) {
 	if s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.Model != "good" || s.Effort != "high" || s.Incarnation <= exit.Seq {
 		t.Fatal(s)
 	}
-	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Attachments: []*pb.AttachmentUpload{{Filename: "a"}}})
-	if run := cmd.GetStartRun(); run.GetModel() != "good" || run.Effort != "high" || run.BaseWorkerSeq != 5 || run.Incarnation != s.Incarnation || len(run.Attachments) != 1 {
+	file := &pb.AttachmentUpload{Filename: "a", Data: []byte("a")}
+	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Attachments: []*pb.AttachmentUpload{file}})
+	if run := cmd.GetStartRun(); run.GetModel() != "good" || run.Effort != "high" || run.BaseWorkerSeq != 5 || run.Incarnation != s.Incarnation || run.InitialPrompt != "" || len(run.Attachments) != 1 || !proto.Equal(run.Attachments[0], file) {
 		t.Fatal(cmd)
 	}
 	p.ack(cmd, done)
-	exit = exitEvent(id, true, "done")
-	exit.Incarnation, exit.WorkerSeq = s.Incarnation, 6
-	p.event(exit)
-	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Text: "clear", Model: "good", Effort: new("")})
-	if run := cmd.GetStartRun(); run == nil || run.Model != "good" || run.Effort != "" || p.session(id).Effort != "high" {
-		t.Fatal(cmd)
-	}
-	p.ack(cmd, done)
-	if s := p.session(id); s.Model != "good" || s.Effort != "" {
-		t.Fatal("explicit wake clear was lost", s)
-	}
-	p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "restore", Effort: new("high")}))
-	exit = exitEvent(id, true, "done")
-	exit.Incarnation, exit.WorkerSeq = p.session(id).Incarnation, 7
-	p.event(exit)
-	cmd, done = p.send(&pb.SendMessageRequest{SessionId: id, Text: "switch", Model: "next"})
-	if run := cmd.GetStartRun(); run == nil || run.Model != "next" || run.Effort != "" || p.session(id).Model != "good" {
-		t.Fatal(cmd)
-	}
-	p.ack(cmd, done)
-	if s := p.session(id); s.Model != "next" || s.Effort != "" {
-		t.Fatal("failed to switch model and clear effort", s)
+	for seq, model := range []string{"good", "next"} {
+		exit := exitEvent(id, true, "done")
+		exit.Incarnation, exit.WorkerSeq = p.session(id).Incarnation, int64(seq+6)
+		p.event(exit)
+		q := &pb.SendMessageRequest{SessionId: id, Text: "clear", Model: model}
+		if model == "good" {
+			q.Effort = new("")
+		}
+		cmd, done := p.send(q)
+		if run, saved := cmd.GetStartRun(), p.session(id); run.GetModel() != model || run.Effort != "" || saved.Model != "good" || saved.Effort != "high" {
+			t.Fatal(cmd, saved)
+		}
+		p.ack(cmd, done)
+		if saved := p.session(id); saved.Model != model || saved.Effort != "" {
+			t.Fatal(saved)
+		}
+		if model == "good" {
+			p.ack(p.send(&pb.SendMessageRequest{SessionId: id, Text: "restore", Effort: new("high")}))
+		}
 	}
 }
 

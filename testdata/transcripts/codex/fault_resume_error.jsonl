@@ -1,0 +1,6 @@
+{"cli_version":"codex-cli 0.177.3","ignore_term":false,"note":"resume envelope with thread/resume returning an invalid request","provenance":"fault","provider":"codex","scenario":"fault_resume_error"}
+{"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated","item/fileChange/outputDelta","item/fileChange/patchUpdated"]},"clientInfo":{"name":"skid","version":"1"}}}}
+{"out":{"id":"1","result":{"codexHome":"/profile/.codex-work","platformFamily":"unix","platformOs":"macos","userAgent":"skid/0.177.3 (Mac OS 27.0.1; arm64) dumb (skid; 1)"}}}
+{"in":{"method":"initialized"}}
+{"in":{"id":"2","jsonrpc":"2.0","method":"thread/resume","params":{"approvalPolicy":"never","cwd":"$var:CWD","sandbox":"danger-full-access","threadId":"thread"}}}
+{"out":{"id":"2","error":{"code":-32600,"message":"thread has no turns"}}}

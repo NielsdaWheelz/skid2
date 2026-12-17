@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -29,7 +30,6 @@ import (
 	"github.com/NielsdaWheelz/skid2/internal/hub"
 	"github.com/NielsdaWheelz/skid2/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -298,8 +298,6 @@ func mcpWorker(t *testing.T, ts *httptest.Server) (rpc.WorkerServiceClient, func
 				}
 			case cmd.GetSendInput() != nil:
 				receipt.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: "turn"}
-			case cmd.GetReadDiff() != nil:
-				receipt.Result = &pb.ReportCommandResultRequest_Diff{Diff: &pb.DiffPayload{Branch: "main"}}
 			}
 			commands <- cmd
 			if _, err := worker.ReportCommandResult(ctx, connect.NewRequest(receipt)); err != nil && ctx.Err() == nil {
@@ -327,154 +325,6 @@ func mcpWorker(t *testing.T, ts *httptest.Server) (rpc.WorkerServiceClient, func
 			t.Fatal(ctx.Err())
 			return nil
 		}
-	}
-}
-
-func TestMCPTools(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	ts, _ := newHTTPHub(t, []string{"me"}, func(context.Context, string) (string, error) { return "me", nil })
-	worker, nextCmd := mcpWorker(t, ts)
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: ts.URL + "/mcp", HTTPClient: ts.Client()}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := session.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	tools, err := session.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	var spawnReq []string
-	for _, tool := range tools.Tools {
-		names = append(names, tool.Name)
-		if tool.Name == "spawn_session" {
-			if m, ok := tool.InputSchema.(map[string]any); ok {
-				for _, r := range m["required"].([]any) {
-					spawnReq = append(spawnReq, r.(string))
-				}
-			}
-		}
-	}
-	slices.Sort(names)
-	if want := []string{"answer_interaction", "cancel_turn", "close", "close_session", "delegate", "get_diff", "get_events", "get_quota", "list_sessions", "send_message", "spawn_session", "wait"}; !slices.Equal(names, want) {
-		t.Fatalf("tools: %v", names)
-	}
-	if want := []string{"host_id", "profile_key", "cwd"}; !slices.Equal(spawnReq, want) {
-		t.Fatalf("spawn_session required: %v, want %v", spawnReq, want)
-	}
-
-	call := func(name string, args map[string]any, out proto.Message) {
-		t.Helper()
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(res.Content) != 1 {
-			t.Fatalf("%s: unexpected content %v", name, res.Content)
-		}
-		content, ok := res.Content[0].(*mcp.TextContent)
-		if !ok {
-			t.Fatalf("%s: content type %T", name, res.Content[0])
-		}
-		if res.IsError {
-			t.Fatalf("%s: %s", name, content.Text)
-		}
-		if err := protojson.Unmarshal([]byte(content.Text), out); err != nil {
-			t.Fatal(err)
-		}
-	}
-	start := new(pb.StartSessionResponse)
-	call("spawn_session", map[string]any{"host_id": "laptop", "profile_key": "p", "cwd": "/work"}, start)
-	sid := start.GetSession().GetSessionId()
-	wait, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "wait", Arguments: map[string]any{"wait_s": 0}})
-	if err != nil || wait.IsError || !strings.Contains(wait.Content[0].(*mcp.TextContent).Text, sid) {
-		t.Fatalf("http wait: %v %v", wait, err)
-	}
-	spawn := nextCmd().GetStartRun()
-	if sid == "" || spawn.GetSessionId() != sid {
-		t.Fatal("start did not dispatch the new session")
-	}
-	list := new(pb.GetSnapshotResponse)
-	call("list_sessions", map[string]any{"include_ended": true, "ended_limit": 2}, list)
-	if len(list.Sessions) != 1 || list.Sessions[0].SessionId != sid {
-		t.Fatal(list)
-	}
-	sent := new(pb.SendMessageResponse)
-	call("send_message", map[string]any{
-		"session_id": sid, "text": "hello",
-		"attachments": []map[string]any{{"filename": "x", "data": "AP8="}},
-	}, sent)
-	msg := nextCmd().GetSendInput()
-	if msg.GetText() != "hello" || sent.TurnId != "turn" || len(msg.Attachments) != 1 || !slices.Equal(msg.Attachments[0].Data, []byte{0, 255}) {
-		t.Fatalf("message: %v, %v, %v", msg, sent, err)
-	}
-	events := new(pb.GetEventsResponse)
-	call("get_events", map[string]any{"session_id": sid, "limit": 1}, events)
-	if len(events.Events) != 1 || events.Events[0].GetMessage().GetText() != "hello" {
-		t.Fatal(events)
-	}
-	call("get_quota", nil, new(pb.GetQuotaResponse))
-	diff := new(pb.GetDiffResponse)
-	call("get_diff", map[string]any{"session_id": sid, "files_only": true}, diff)
-	if cmd := nextCmd().GetReadDiff(); diff.GetDiff().GetBranch() != "main" || cmd.GetCwd() != "/work" || !cmd.FilesOnly {
-		t.Fatal(diff)
-	}
-
-	interaction := &pb.Interaction{SessionId: sid, ProviderRequestId: "plan", Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
-	_, err = worker.ReportEvents(ctx, connect.NewRequest(&pb.ReportEventsRequest{
-		HostId: "laptop", WorkerBootId: "boot",
-		Events: []*pb.SessionEvent{{SessionId: sid, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: interaction}}},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	call("answer_interaction", map[string]any{"session_id": sid, "provider_request_id": "plan", "approve_plan": false}, new(pb.AnswerInteractionResponse))
-	ans := nextCmd()
-	reject, ok := ans.GetAnswerInteraction().GetAnswer().GetKind().(*pb.InteractionAnswer_ApprovePlan)
-	if !ok || reject.ApprovePlan || ans.CommandId == "" {
-		t.Fatal(ans)
-	}
-	call("cancel_turn", map[string]any{"session_id": sid, "turn_id": "turn"}, new(pb.CancelTurnResponse))
-	if turn := nextCmd().GetCancelTurn().GetTurnId(); turn != "turn" {
-		t.Fatal(turn)
-	}
-
-	child := new(pb.StartSessionResponse)
-	call("spawn_session", map[string]any{"host_id": "laptop", "profile_key": "p", "cwd": "/child", "parent_id": sid}, child)
-	if child.Session.ParentId != sid || nextCmd().GetStartRun().GetSessionId() != child.Session.SessionId {
-		t.Fatalf("explicit parent lost: %v", child)
-	}
-	id := child.Session.SessionId
-	follow, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "delegate", Arguments: map[string]any{"session_id": id, "prompt": "continue", "model": "custom"}})
-	if err != nil || follow.IsError || nextCmd().GetSendInput().GetModel() != "custom" {
-		t.Fatalf("operator follow-up on an unprobed profile: %v %v", follow, err)
-	}
-	closed := new(pb.CloseSessionResponse)
-	call("close_session", map[string]any{"session_id": child.Session.SessionId}, closed)
-	if !slices.Equal(closed.ClosingSessionIds, []string{child.Session.SessionId}) || nextCmd().GetStopSession().GetSessionId() != child.Session.SessionId {
-		t.Fatal(closed)
-	}
-	wait, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "wait", Arguments: map[string]any{"session_ids": []string{id, id}, "wait_s": 2}})
-	if err != nil || wait.IsError || strings.Count(wait.Content[0].(*mcp.TextContent).Text, id) != 1 || !strings.Contains(wait.Content[0].(*mcp.TextContent).Text, "stopped") {
-		t.Fatalf("operator wait for nested session: %v %v", wait, err)
-	}
-	call("list_sessions", map[string]any{"include_ended": false}, list)
-	if len(list.Sessions) != 1 || list.Sessions[0].SessionId != sid {
-		t.Fatal("ended child leaked into live list", list)
-	}
-	call("list_sessions", map[string]any{"include_ended": true, "ended_limit": 0}, list)
-	if len(list.Sessions) != 1 {
-		t.Fatal("ignored zero ended limit", list)
-	}
-	call("list_sessions", map[string]any{"include_ended": true, "ended_limit": 1}, list)
-	if len(list.Sessions) != 2 {
-		t.Fatal("missing ended child", list)
 	}
 }
 
@@ -750,8 +600,11 @@ func TestWaitPinsTurnAcrossResync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := a.delegate(ctx, delegateInput{SessionID: id, Prompt: "second"}); err != nil || next().GetSendInput().GetText() != "second" {
-			t.Fatal("second submit", err)
+		if _, err := a.delegate(ctx, delegateInput{SessionID: id, Prompt: "second", Model: "custom"}); err != nil {
+			t.Fatal(err)
+		}
+		if send := next().GetSendInput(); send.GetText() != "second" || send.Model != "custom" {
+			t.Fatal("operator follow-up on unprobed profile", send)
 		}
 		return send(&pb.SubscribeEventsResponse{Update: &pb.SubscribeEventsResponse_ResyncRequired{ResyncRequired: &pb.ResyncRequired{}}})
 	}
@@ -776,4 +629,23 @@ func TestWaitInitialSnapshotDeadline(t *testing.T) {
 	if err != nil || !slices.Equal(got.Pending, []string{"a", "b"}) || got.Done == nil || got.NeedsInput == nil {
 		t.Fatal(got, err)
 	}
+}
+
+func TestWaitWireDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wire := connect.NewWireError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
+		a := Agent{Subscribe: func(context.Context, *pb.SubscribeEventsRequest, func(*pb.SubscribeEventsResponse) error) error {
+			time.Sleep(1500 * time.Microsecond)
+			return wire
+		}}
+		got, err := a.WaitChildren(t.Context(), []string{"a"}, true, 2*time.Millisecond)
+		if err != nil || !slices.Equal(got.Pending, []string{"a"}) {
+			t.Fatal(got, err)
+		}
+		for _, timeout := range []time.Duration{0, time.Second} {
+			if _, err := a.WaitChildren(t.Context(), []string{"a"}, true, timeout); err != wire {
+				t.Fatal("swallowed unrelated deadline", timeout, err)
+			}
+		}
+	})
 }

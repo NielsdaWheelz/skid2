@@ -1,0 +1,9 @@
+{"cli_version":"2.1.347 (Claude Code)","ignore_term":false,"note":"from session_full, wake then keep a turn active across command stream loss or a delayed exit fence","provenance":"fault","provider":"claude","scenario":"fault_wake"}
+{"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
+{"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{},"subtype":"success"},"type":"control_response"}}
+{"in":{"message":{"content":[{"text":"wake","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:wake"}}
+{"out":{"isReplay":true,"message":{"content":[{"text":"wake","type":"text"}],"role":"user"},"parent_tool_use_id":null,"session_id":"$var:NATIVE_ID","type":"user","uuid":"$var:wake"}}
+{"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:wake"]}}
+{"in":{"message":{"content":[{"text":"still here","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:again"}}
+{"out":{"isReplay":true,"message":{"content":[{"text":"still here","type":"text"}],"role":"user"},"parent_tool_use_id":null,"session_id":"$var:NATIVE_ID","type":"user","uuid":"$var:again"}}
+{"out":{"session_id":"$var:NATIVE_ID","type":"assistant","uuid":"active","message":{"role":"assistant","content":[{"type":"text","text":"still here"}]}}}

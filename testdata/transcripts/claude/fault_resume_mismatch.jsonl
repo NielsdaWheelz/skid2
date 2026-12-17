@@ -1,0 +1,6 @@
+{"cli_version":"2.1.347 (Claude Code)","ignore_term":true,"expect_kill":true,"note":"resume init names a different session after a successful wake receipt and wait for the driver to kill the group","provenance":"fault","provider":"claude","scenario":"fault_resume_mismatch"}
+{"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
+{"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{},"subtype":"success"},"type":"control_response"}}
+{"in":{"type":"user","uuid":"$capture:wake","message":{"content":[{"type":"text","text":"wake"}],"role":"user"}}}
+{"wait":"mismatch"}
+{"out":{"type":"system","subtype":"init","session_id":"stranger"}}
