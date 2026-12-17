@@ -260,7 +260,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     let divider = try #require(store.unreadDividerTarget)
     // The answer was read before its turn ended.
     let turn = try #require(store.feed.turns.last)
-    #expect(divider == .answer(turnID: turn.id) && turn.answer?.id == cursor && turn.end.seq == last)
+    #expect(divider == .answer(turnID: turn.id) && turn.answer.map(\.id) == [cursor] && turn.end.seq == last)
     #expect(store.unreadBelowCount == 1)
     #expect(notices.isEmpty)
 
@@ -555,8 +555,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     let first = try #require(store.selectedEvents.first { $0.message.role == .assistant })
     let divider = try #require(store.unreadDividerTarget)
     let turn = try #require(store.feed.turns.first)
-    let target: DividerTarget = turn.answer?.id == first.seq ? .answer(turnID: turn.id) : .work(turnID: turn.id, workID: first.seq)
-    #expect(divider == target && store.unreadBelowCount == 1)
+    #expect(divider == .work(turnID: turn.id, workID: first.seq) && store.unreadBelowCount == 1)
     store.receive(.event(reply(seq + 1, id: id)))
     #expect(key(savedY, height: 1100, inspecting: false) == before)
     #expect(store.visitID == visit && store.visitUnreadAnchor == first.seq - 1 && store.unreadBelowCount == 1)

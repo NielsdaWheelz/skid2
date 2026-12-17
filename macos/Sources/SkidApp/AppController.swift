@@ -3,7 +3,7 @@ import SkidCore
 
 enum OverlayMode: Equatable {
     case none
-    case finder(query: String, previewID: String?)
+    case finder(query: String, highlightedID: String?)
     case find(query: String, activeIndex: Int)
     case rename(text: String, original: String)
     case armedClose(includeChildren: Bool)
@@ -75,9 +75,9 @@ struct SessionComposer {
     private(set) var postAnswerNav = PostAnswerNav.none
 
     var selectedSession: Skid_V1_Session? { store?.selectedSession }
-    var previewID: String? { if case .finder(_, let id) = overlay { id } else { nil } }
+    var highlightedID: String? { if case .finder(_, let id) = overlay { id } else { nil } }
     var finderQuery: String? { if case .finder(let query, _) = overlay { query } else { nil } }
-    var showDiff: Bool { activeDiff.openFile != nil && previewID == nil }
+    var showDiff: Bool { activeDiff.openFile != nil }
     private(set) var isTranscriptVisible = false
     var waitingCount: Int { sessionList.waitingSessionOrder.count }
     var activeCard: InteractionDraft? {
@@ -181,7 +181,7 @@ struct SessionComposer {
 
     func render(restoringRootY: CGFloat? = nil) {
         let wasVisible = isTranscriptVisible
-        isTranscriptVisible = isMainWindowKey && activeDiff.openFile == nil && previewID == nil
+        isTranscriptVisible = isMainWindowKey && !showDiff
         guard !rendering else { return }
         rendering = true
         defer { rendering = false }
@@ -237,7 +237,6 @@ struct SessionComposer {
             render()
         case .notice(let notice):
             notifications.post(notice)
-            if notice.sessionID == previewID { mainWindow.transcript.invalidatePreview() }
             guard notice.sessionID == store.selectedSessionID else { return }
             switch notice.kind {
             case .turnCompleted, .sessionExited: invalidateDiff(); render()
@@ -276,10 +275,6 @@ struct SessionComposer {
             if replaced || (postAnswerNav == .showMoreWaiting && waitingCount == 0) { postAnswerNav = .none }
             notifications.syncSessions(waiting: waitingCount, pending: Set(pending.keys))
             returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)
-            if let pid = previewID {
-                if !listedIDs.contains(pid) { setOverlay(.finder(query: finderQuery ?? "", previewID: nil)) }
-                else { mainWindow.transcript.invalidatePreview() }
-            }
             if let pid = pendingStartedID, store.sessions[pid] != nil { selectSession(pid) }
         }
     }
@@ -289,6 +284,9 @@ struct SessionComposer {
         let pin = id == store?.selectedSessionID && id.map(sessionList.liveIDs.contains) == true
         sessionList = buildSessionList(sessions: store?.sessions ?? [:], selectedSessionID: id, pinnedInLiveList: pin,
                                        expandedFinishedParents: expandedFinishedParents, showSettled: showSettled, filterQuery: finderQuery ?? "")
+        if case .finder(let query, let id?) = overlay, !listedIDs.contains(id) {
+            overlay = .finder(query: query, highlightedID: nil)
+        }
     }
     var listedIDs: [String] {
         sessionList.rows.compactMap { if case .session(let id, _, _, _) = $0 { id } else { nil } }
@@ -453,7 +451,7 @@ extension AppController {
             activeProfile?.unavailableReason.isEmpty == true && activeProfile?.models.isEmpty == false
     }
     var canSendNow: Bool {
-        guard inspectedScope == nil, previewID == nil, let store, store.connection == .connected, hostOnline, activeBuffer.isReady else { return false }
+        guard inspectedScope == nil, let store, store.connection == .connected, hostOnline, activeBuffer.isReady else { return false }
         guard let s = selectedSession else { return blockers.isEmpty }
         return s.isTerminal ? isWakeCandidate(s, hosts: store.hosts) : s.canSendMessage
     }

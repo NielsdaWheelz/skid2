@@ -61,7 +61,7 @@ public extension Deed {
 }
 
 public struct StripMark: Equatable, Sendable {
-    public enum Tone: Sendable { case ink, mid, good, bad, faint }
+    public enum Tone: Sendable { case ink, mid, good, bad }
     public let rect: CGRect
     public let tone: Tone
     public let hollow: Bool
@@ -73,7 +73,7 @@ public struct StripLayout: Equatable, Sendable {
     public let penOrigin: CGPoint?
 }
 
-public func layoutStrip(groups: [Beat], maxWidth: CGFloat, nowMs: Int64, pendingIDs: Set<RawUTF8> = [],
+public func layoutStrip(beat: Beat, maxWidth: CGFloat, nowMs: Int64, pendingIDs: Set<RawUTF8> = [],
                         penGapSeconds: Double? = nil, trueDuration: Bool = false) -> StripLayout {
     func px(_ seconds: Double) -> CGFloat { (2 * sqrt(max(0, seconds))).rounded() }
     var x: CGFloat = 0, y: CGFloat = 0
@@ -84,53 +84,47 @@ public func layoutStrip(groups: [Beat], maxWidth: CGFloat, nowMs: Int64, pending
         defer { x += width }
         return x
     }
-    for (g, beat) in groups.enumerated() {
-        if g > 0 {
-            let left = advance(5, gap: 3)
-            marks.append(.init(rect: CGRect(x: left, y: y, width: 1, height: 16), tone: .faint, hollow: false))
+    for (i, deed) in beat.deeds.enumerated() {
+        var end = deed.endMs ?? nowMs
+        if case .ask(let a) = deed, a.endMs == nil && !a.isPending(pendingIDs) {
+            end = a.startMs
         }
-        for (i, deed) in beat.deeds.enumerated() {
-            var end = deed.endMs ?? nowMs
-            if case .ask(let a) = deed, a.endMs == nil && !a.isPending(pendingIDs) {
-                end = a.startMs
+        if !trueDuration {
+            if let closed = beat.closedMs {
+                if deed.runningAtBeatClose || deed.endMs == nil { end = closed }
+                if i == beat.deeds.count - 1 { end = min(end, closed) }
             }
-            if !trueDuration {
-                if let closed = beat.closedMs {
-                    if deed.runningAtBeatClose || deed.endMs == nil { end = closed }
-                    if i == beat.deeds.count - 1 { end = min(end, closed) }
-                }
-                if i + 1 < beat.deeds.count {
-                    let next = beat.deeds[i + 1].startMs
-                    if next >= deed.startMs { end = min(end, next) }
-                }
+            if i + 1 < beat.deeds.count {
+                let next = beat.deeds[i + 1].startMs
+                if next >= deed.startMs { end = min(end, next) }
             }
-            var width = max(2, px(Double(end - deed.startMs) / 1000))
-            var height: CGFloat = 10, descender: CGFloat = 0
-            var tone = StripMark.Tone.ink, hollow = false
-            switch deed {
-            case .ask:
-                hollow = true
-                width = min(24, max(4, width))
-            case .tool(let tool) where tool.state == .stopped:
-                hollow = true
-                tone = .mid
-                if trueDuration || !tool.runningAtBeatClose { width = max(4, width) }
-            case .tool(let tool):
-                switch tool.verb {
-                case .run, .spawn: break
-                case .edit: descender = 3
-                default: height = 4; tone = .mid
-                }
-                if tool.state == .running { tone = .good }
-                if tool.state == .failed { tone = .bad }
-            }
-            width = min(trueDuration ? 40 : max(1, maxWidth), width)
-            let gap = i == 0 ? 0 : max(1, px(Double(deed.gapMs) / 1000))
-            let rect = CGRect(x: advance(width, gap: gap), y: y + 12 - height, width: width, height: height + descender)
-            marks.append(.init(rect: rect, tone: tone, hollow: hollow))
         }
-        if !trueDuration, let white = beat.trailingWhiteMs { x = min(maxWidth, x + px(Double(white) / 1000)) }
+        var width = max(2, px(Double(end - deed.startMs) / 1000))
+        var height: CGFloat = 10, descender: CGFloat = 0
+        var tone = StripMark.Tone.ink, hollow = false
+        switch deed {
+        case .ask:
+            hollow = true
+            width = min(24, max(4, width))
+        case .tool(let tool) where tool.state == .stopped:
+            hollow = true
+            tone = .mid
+            if trueDuration || !tool.runningAtBeatClose { width = max(4, width) }
+        case .tool(let tool):
+            switch tool.verb {
+            case .run, .spawn: break
+            case .edit: descender = 3
+            default: height = 4; tone = .mid
+            }
+            if tool.state == .running { tone = .good }
+            if tool.state == .failed { tone = .bad }
+        }
+        width = min(trueDuration ? 40 : max(1, maxWidth), width)
+        let gap = i == 0 ? 0 : max(1, px(Double(deed.gapMs) / 1000))
+        let rect = CGRect(x: advance(width, gap: gap), y: y + 12 - height, width: width, height: height + descender)
+        marks.append(.init(rect: rect, tone: tone, hollow: hollow))
     }
+    if !trueDuration, let white = beat.trailingWhiteMs { x = min(maxWidth, x + px(Double(white) / 1000)) }
     let pen = penGapSeconds.map { CGPoint(x: advance(8, gap: max(2, px($0))), y: y + 10) }
     return StripLayout(marks: marks, width: x, height: y + 16, penOrigin: pen)
 }

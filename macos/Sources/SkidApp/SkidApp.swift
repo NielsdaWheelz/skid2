@@ -141,7 +141,7 @@ extension AppController: NSMenuItemValidation {
             if let draft = activeCard { answer(draft, optionIndex: command.option) }
         case .finder:
             commitRename()
-            setOverlay(.finder(query: finderQuery ?? "", previewID: previewID))
+            setOverlay(.finder(query: finderQuery ?? "", highlightedID: highlightedID))
             focus = .finder
             render()
         case .find:

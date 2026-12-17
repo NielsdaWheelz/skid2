@@ -3,12 +3,8 @@ import Foundation
 public enum PageBlock: Equatable, Sendable {
     case heading(String), leadIn(String), paragraph(String), quote(String)
     case listItem(depth: Int, marker: String, text: String)
-    case code(language: String, text: String, lineCount: Int)
+    case code(language: String, text: String)
     case table(MarkdownTable)
-
-    public var hiddenLineCount: Int {
-        if case .code(_, _, let count) = self { max(0, count - 16) } else { 0 }
-    }
 }
 
 public struct MarkdownTableColumn: Equatable, Sendable {
@@ -198,7 +194,7 @@ public func parsePageBlocks(_ text: String) -> [PageBlock] {
             } ?? rest.endIndex
             let body = rest[..<end].lazy.map { stripIndent($0, columns: strip) }
             let language = open.info.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
-            block = .code(language: language, text: body.joined(separator: "\n"), lineCount: body.count)
+            block = .code(language: language, text: body.joined(separator: "\n"))
             rest = rest[end...].dropFirst()
         } else if let heading = matchHeading(local) {
             block = heading.level <= 2 ? .heading(heading.title) : .leadIn(heading.title)
@@ -257,11 +253,10 @@ public func splitLeadingQuote(_ text: String) -> (quote: String?, body: String) 
 // A span key survives prepends. Ranges address the rendered string, never the markdown source.
 public struct FindItem: Sendable {
     public let key, text: String
-    public let turnID, ledgerID: Seq?
-    public init(_ key: String, _ text: String, turnID: Seq? = nil, ledgerID: Seq? = nil) {
+    public let ledgerID: Seq?
+    public init(_ key: String, _ text: String, ledgerID: Seq? = nil) {
         self.key = key
         self.text = text
-        self.turnID = turnID
         self.ledgerID = ledgerID
     }
 }
@@ -274,17 +269,16 @@ public struct FindHit: Equatable, Sendable {
 
 public struct TurnFindResult: Sendable {
     public let matches: [FindHit]
-    public let ledgerHits, turnHits: [Seq: Int]
+    public let ledgerHits: [Seq: Int]
 }
 
 public func findTaggedMatches(in items: [FindItem], query: String) -> TurnFindResult {
-    var matches: [FindHit] = [], ledgers: [Seq: Int] = [:], turns: [Seq: Int] = [:]
+    var matches: [FindHit] = [], ledgers: [Seq: Int] = [:]
     for item in items {
         let ranges = matchRanges(in: item.text, query: query)
         guard !ranges.isEmpty else { continue }
         matches += ranges.map { FindHit(key: item.key, range: $0, ledgerID: item.ledgerID) }
         if let id = item.ledgerID { ledgers[id, default: 0] += ranges.count }
-        if let id = item.turnID { turns[id, default: 0] += ranges.count }
     }
-    return TurnFindResult(matches: matches, ledgerHits: ledgers, turnHits: turns)
+    return TurnFindResult(matches: matches, ledgerHits: ledgers)
 }

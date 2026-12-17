@@ -111,16 +111,17 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
             word(text, end + inset, width, size, weight, tag == nil ? t.mid : tag == t.bad ? t.bad : t.paper)
             end -= 8
         }
-        let selected: Bool, preview: Bool
+        let selected: Bool, highlighted: Bool
         switch rows[row] {
-        case .session(let id, _, _, _): selected = store.selectedSessionID == id; preview = app.previewID == id
-        case .blankDraft: selected = store.selectedSessionID == nil; preview = false
-        default: selected = false; preview = false
+        case .session(let id, _, _, _): selected = store.selectedSessionID == id; highlighted = app.highlightedID == id
+        case .blankDraft: selected = store.selectedSessionID == nil; highlighted = false
+        default: selected = false; highlighted = false
         }
+        if highlighted || (!selected && row == hoveredRow) { fill(rect, t.tint2Side) }
+        else if selected { fill(rect, t.paper) }
         if selected {
-            fill(rect, t.paper)
             for edge in [y, rect.maxY - t.bw] { fill(NSRect(x: 0, y: edge, width: 272, height: t.bw), t.ink) }
-        } else if preview || row == hoveredRow { fill(rect, t.tint2Side) }
+        }
         let prev = ancestors(row - 1), next = ancestors(row + 1)
         for (i, owner) in chain.enumerated() {
             let a: CGFloat = prev.indices.contains(i) && prev[i] == owner ? 0 : 4
@@ -235,15 +236,18 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         footer.frame = NSRect(x: 0, y: h - y - 10, width: 272, height: y + 10)
         view.put(list, 0, top, 272, max(0, footer.frame.minY - top))
         list.put(scroll, 0, 0, 272, list.bounds.height)
-        table.needsDisplay = true
-        let target = app.previewID ?? store.selectedSessionID ?? ""
-        if target != revealedID {
-            revealedID = target
-            if let i = app.sessionList.rows.firstIndex(where: {
-                switch $0 { case .session(let id, _, _, _): id == target; case .blankDraft: target.isEmpty; default: false }
-            }) { table.scrollRowToVisible(i) }
-        }
+        let target = app.highlightedID ?? store.selectedSessionID ?? ""
+        if target != revealedID { reveal(target) }
+        else { table.needsDisplay = true }
         pins()
+    }
+
+    func reveal(_ target: String) {
+        revealedID = target
+        table.needsDisplay = true
+        if let i = table.app.sessionList.rows.firstIndex(where: {
+            switch $0 { case .session(let id, _, _, _): id == target; case .blankDraft: target.isEmpty; default: false }
+        }) { table.scrollRowToVisible(i) }
     }
 
     private func pins() {

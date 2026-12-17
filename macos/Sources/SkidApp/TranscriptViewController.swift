@@ -2,15 +2,14 @@ import AppKit
 import SkidCore
 
 @MainActor final class TranscriptViewController {
-    private final class Preview: Scroll { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
     let view = Panel()
     private unowned let controller: AppController
-    private let scroll = Scroll(), preview = Preview()
-    private let page, sample: Page
+    private let scroll = Scroll()
+    private let page: Page
     private var scopedFeed: (id: RawUTF8, revision: Int, active: RawUTF8, feed: TurnFeed)?
-    private var visitID: Int?, previewID: String?, previewDirty = false
-    private var previewTask: Task<Void, Never>?, partialTask: Task<Void, Never>?
-    private var more: Press?
+    private var visitID: Int?
+    private var partialTask: Task<Void, Never>?
+    private var unread: Press?
     private var timer: Timer?
     isolated deinit { timer?.invalidate() }
     private(set) var isNearBottom = true
@@ -22,28 +21,19 @@ import SkidCore
     init(_ controller: AppController) {
         self.controller = controller
         page = Page(controller)
-        sample = Page(controller, live: false)
-        for (port, doc) in [(scroll, page), (preview, sample)] {
-            view.addSubview(port)
-            port.documentView = doc
-        }
+        view.addSubview(scroll)
+        scroll.documentView = page
     }
 
     func reset() {
         timer?.invalidate()
         timer = nil
-        previewTask?.cancel()
         partialTask?.cancel()
         partialTask = nil
-        previewID = nil
-        previewDirty = false
         visitID = nil
         scopedFeed = nil
         page.clear()
-        sample.clear()
     }
-
-    func invalidatePreview() { previewDirty = true }
 
     func becameVisible(_ store: SkidStore) {
         // Arm before the synchronous callback. No new anchor means no new placement.
@@ -82,7 +72,7 @@ import SkidCore
         let anchors = !autoFollow && !rootPending && restoringRootY == nil && oldHeight > 0
             ? page.anchors(in: scroll.documentVisibleRect) : []
         scroll.frame = view.bounds
-        scroll.isHidden = controller.showDiff || controller.previewID != nil
+        scroll.isHidden = controller.showDiff
         let divider = scope == nil ? store.unreadDividerTarget : nil
         let feed: TurnFeed
         if let scope {
@@ -125,13 +115,13 @@ import SkidCore
             timer?.invalidate()
             timer = nil
         }
-        more?.removeFromSuperview()
-        more = nil
+        unread?.removeFromSuperview()
+        unread = nil
         let count = scope == nil ? store.unreadBelowCount : 0
         if !scroll.isHidden, !controller.isFindOpen, count > 0 {
-            more = view.button("↓ \(count) new   ⌘↓", layout.blockX - layout.L + layout.blockW - 112,
-                               view.bounds.height - 24, 112, 24, size: 12,
-                               fill: view.t.paper.blended(withFraction: view.t.tokens.tint, of: view.t.ink)) {
+            unread = view.button("↓ \(count) new   ⌘↓", layout.blockX - layout.L + layout.blockW - 112,
+                                 view.bounds.height - 24, 112, 24, size: 12,
+                                 fill: view.t.paper.blended(withFraction: view.t.tokens.tint, of: view.t.ink)) {
                 [unowned self] _ in jumpToTail()
             }
         }
@@ -141,26 +131,6 @@ import SkidCore
             if controller.inspectedScope == nil { pendingPlacement = false }
             measure()
         }
-        preview.isHidden = controller.previewID == nil
-        if controller.previewID != previewID || (previewID != nil && previewDirty) {
-            previewTask?.cancel()
-            if controller.previewID != previewID { sample.clear() }
-            previewID = controller.previewID
-            previewDirty = false
-            if let id = previewID {
-                previewTask = Task { [weak self] in
-                    do {
-                        let result = try await store.client.getEvents(.with { $0.sessionID = id; $0.beforeSeq = .max })
-                        guard let self, !Task.isCancelled else { return }
-                        sample.update(fold(events: result.events, activeTurnID: store.sessions[id]?.activeTurnID ?? ""), store.sessions[id], controller.layout)
-                    } catch { if !Task.isCancelled { self?.controller.statusNotice = error.localizedDescription } }
-                }
-            }
-        }
-        if let id = previewID {
-            preview.frame = view.bounds
-            if let feed = sample.feed { sample.update(feed, store.sessions[id], layout) }
-        }
     }
 
     private var atBottom: Bool { page.bounds.maxY - scroll.contentView.bounds.maxY <= 24 }
@@ -168,7 +138,7 @@ import SkidCore
         page.displayRows()
         isNearBottom = atBottom
         controller.reevaluateRead()
-        more?.isHidden = isNearBottom
+        unread?.isHidden = isNearBottom
     }
 
     func revealActiveMatch() {
@@ -290,10 +260,10 @@ private extension TurnFeed {
                     let target = DividerTarget.work(turnID: id, workID: item.id)
                     switch item {
                     case .beat(let beat):
+                        let working = beat.said.count - (beat.closedMs == nil ? turn.provisionalAnswer.count : 0)
                         for (i, m) in beat.said.enumerated() {
-                            let provisional = turn.provisionalAnswer?.id == m.id
-                            if i > 0 { gap = provisional ? 14 : 8 }
-                            add(.prose(m, elapsed: nil), id, work: !provisional, target: i == 0 ? target : nil)
+                            if i > 0 { gap = i < working ? 8 : 14 }
+                            add(.prose(m, elapsed: nil), id, work: i < working, target: i == 0 ? target : nil)
                         }
                         if !beat.deeds.isEmpty {
                             if !beat.said.isEmpty { gap = 1 }
@@ -308,9 +278,11 @@ private extension TurnFeed {
                 }
                 if let ms = turn.end.ms {
                     let elapsed = Int(max(0, ms - turn.startMs) / 1000)
-                    if let answer = turn.answer {
-                        add(.prose(answer, elapsed: elapsed), id, target: .answer(turnID: id))
-                    } else {
+                    for answer in turn.answer {
+                        add(.prose(answer, elapsed: answer.id == turn.answer.last?.id ? elapsed : nil), id,
+                            target: answer.id == turn.answer.first?.id ? .answer(turnID: id) : nil)
+                    }
+                    if turn.answer.isEmpty {
                         let label = if case .stopped = turn.end { "stopped" } else { "ended" }
                         add(.receipt(id, label, elapsed), id, target: .receipt(turnID: id))
                     }
@@ -318,11 +290,6 @@ private extension TurnFeed {
             }
         }
         return sections
-    }
-
-    var liveTurn: Turn? {
-        for case .turn(let turn) in rows.reversed() { return turn.end.isLive ? turn : nil }
-        return nil
     }
 }
 
@@ -368,7 +335,7 @@ private extension TurnFeed {
         case .heading(let title): add(title, size: 16, weight: 700)
         case .leadIn(let title): add(title, weight: 700)
         case .paragraph(let text), .quote(let text), .listItem(_, _, let text): add(text)
-        case .code(_, let text, _): spans.append((key, styled(text, TypeStyle(12.5, 20, mono: true), theme.ink)))
+        case .code(_, let text): spans.append((key, styled(text, TypeStyle(12.5, 20, mono: true), theme.ink)))
         case .table(let table):
             for (c, col) in table.columns.enumerated() { add(col.header, key: "\(key).-1.\(c)", size: 12, alignment: col.alignment) }
             for (r, row) in table.rows.enumerated() {
@@ -410,7 +377,7 @@ private final class Page: Panel, NSTextViewDelegate {
         var index: Int
     }
     enum Anchor {
-        case match(String, NSRange, CGFloat, CGFloat?)
+        case match(String, NSRange, CGFloat)
         case row(NSUserInterfaceItemIdentifier, CGFloat)
     }
 
@@ -428,18 +395,17 @@ private final class Page: Panel, NSTextViewDelegate {
     private var activeMatch: Match?
     private let history = Panel(), tail = Tail()
     private let bracket = BracketView()
-    private let pen: PenView?
+    private let pen = PenView()
     private var blocks: [Block] = []
     private var inputs: Inputs?
     private var cache: [Seq: [Span]] = [:]
-    private var openLedgers: Set<Seq> = [], expanded: Set<String> = []
-    private(set) var feed: TurnFeed?
+    private var openLedgers: Set<Seq> = []
+    private var feed: TurnFeed?
     private(set) var findCount = 0
     private unowned let controller: AppController
 
-    init(_ controller: AppController, live: Bool = true) {
+    init(_ controller: AppController) {
         self.controller = controller
-        pen = live ? PenView() : nil
         super.init(frame: .zero)
         subviews = [history, tail]
     }
@@ -469,15 +435,9 @@ private final class Page: Panel, NSTextViewDelegate {
 
     func anchors(in viewport: NSRect) -> [Anchor] {
         var result: [Anchor] = []
-        if controller.isFindOpen, let hit = activeMatch, hit.view.isDescendant(of: self),
-           let port = hit.view.enclosingScrollView {
-            let rect = hit.rect, inPage = convert(rect, from: hit.view)
-            if inPage.intersects(viewport) && (port === enclosingScrollView || port.documentView.map {
-                $0.convert(rect, from: hit.view).intersects(port.documentVisibleRect)
-            } == true) {
-                let x = port === enclosingScrollView ? nil : port.documentVisibleRect.minX
-                result.append(.match(hit.key, hit.range, inPage.minY - viewport.minY, x))
-            }
+        if controller.isFindOpen, let hit = activeMatch, hit.view.isDescendant(of: self) {
+            let rect = convert(hit.rect, from: hit.view)
+            if rect.intersects(viewport) { result.append(.match(hit.key, hit.range, rect.minY - viewport.minY)) }
         }
         for (parent, views) in anchorRows {
             let clip = convert(viewport, to: parent)
@@ -491,14 +451,9 @@ private final class Page: Panel, NSTextViewDelegate {
     func restore(_ anchors: [Anchor], in port: NSScrollView) {
         for anchor in anchors {
             switch anchor {
-            case let .match(key, range, offset, x):
+            case let .match(key, range, offset):
                 guard let hit = activeMatch, hit.key == key, hit.range == range else { continue }
-                let rect = hit.rect
-                if let x, let strip = hit.view.enclosingScrollView, let body = strip.documentView {
-                    let r = body.convert(rect, from: hit.view)
-                    body.scroll(NSPoint(x: min(r.minX, max(x, r.maxX - strip.contentSize.width)), y: 0))
-                }
-                let r = convert(rect, from: hit.view)
+                let r = convert(hit.rect, from: hit.view)
                 scroll(NSPoint(x: 0, y: min(r.minY, max(r.minY - offset, r.maxY - port.contentSize.height))))
                 return
             case let .row(id, offset):
@@ -518,10 +473,9 @@ private final class Page: Panel, NSTextViewDelegate {
         cache.removeAll()
         inputs = nil
         openLedgers.removeAll()
-        expanded.removeAll()
         blocks = []
         findCount = 0
-        pen?.removeFromSuperview()
+        pen.removeFromSuperview()
         bracket.removeFromSuperview()
         history.subviews = []
         tail.subviews = []
@@ -534,12 +488,11 @@ private final class Page: Panel, NSTextViewDelegate {
         return true
     }
 
-    @discardableResult
     func update(_ feed: TurnFeed, _ session: Skid_V1_Session?, _ l: PageShellLayout,
-                _ divider: DividerTarget? = nil, _ partials: [Skid_V1_MessageRole: String]? = nil, anchors: [Anchor] = []) -> Bool {
+                _ divider: DividerTarget?, _ partials: [Skid_V1_MessageRole: String], anchors: [Anchor]) -> Bool {
         guard let port = enclosingScrollView, let store = controller.store else { return false }
         let query: String, index: Int
-        if partials != nil, !controller.showDiff, case .find(let q, let i) = controller.overlay { (query, index) = (q, i) }
+        if !controller.showDiff, case .find(let q, let i) = controller.overlay { (query, index) = (q, i) }
         else { (query, index) = ("", 0) }
         let pending = Set((session?.pendingInteractions ?? []).map { RawUTF8($0.providerRequestID) })
         let next = Inputs(appearance: effectiveAppearance.name, links: Set(store.sessions.keys), width: l.blockW, divider: divider,
@@ -554,15 +507,14 @@ private final class Page: Panel, NSTextViewDelegate {
         }
         tail.subviews = []
         for role: Skid_V1_MessageRole in [.thought, .assistant] {
-            guard let words = partials?[role], !words.isEmpty else { continue }
+            guard let words = partials[role], !words.isEmpty else { continue }
             let value = styled(words, TypeStyle(14, 22, italic: role == .thought), t.ink)
-            let host = role == .assistant || partials?[.assistant]?.isEmpty != false
+            let host = role == .assistant || partials[.assistant]?.isEmpty != false
             let text = drawText(value, in: tail, x: 14, y: 0, width: l.blockW - 28, host: host)
             text.identifier = .init(role == .thought ? "thought" : "assistant")
         }
         history.frame.origin.x = l.blockX - l.L
         reflow(now: Int64(Date().timeIntervalSince1970 * 1000))
-        if partials == nil { scroll(NSPoint(x: 0, y: frame.height)); displayRows() }
         if reveal, revealActiveMatch() { return true }
         restore(anchors, in: port)
         return false
@@ -598,9 +550,9 @@ private final class Page: Panel, NSTextViewDelegate {
         }
         let split = blocks.firstIndex(where: \.queued) ?? blocks.endIndex
         let durable = blocks[..<split]
-        let provisional = tail.subviews.first?.identifier?.rawValue == "thought" && live?.provisionalAnswer != nil
-            ? durable.last : nil
-        for block in durable where block !== provisional {
+        let thoughtFirst = tail.subviews.first?.identifier?.rawValue == "thought"
+        let provisional = durable.suffix(thoughtFirst ? live?.provisionalAnswer.count ?? 0 : 0)
+        for block in durable.dropLast(provisional.count) {
             y += block.gap
             block.frame.origin.y = y
             if let line = block.line, line.beat.closedMs == nil {
@@ -624,7 +576,7 @@ private final class Page: Panel, NSTextViewDelegate {
             for text in tail.subviews {
                 let thought = text.identifier?.rawValue == "thought"
                 if y > 0 {
-                    if let provisional, thought { y += provisional.gap }
+                    if thought, let first = provisional.first { y += first.gap }
                     else if y == tailStart, let live, live.work.isEmpty { y += live.prompt.isEmpty ? 28 : 20 }
                     else { y += 14 }
                 }
@@ -635,23 +587,19 @@ private final class Page: Panel, NSTextViewDelegate {
                     point = CGPoint(x: host.frame.minX + end.x, y: y + end.y)
                 }
                 y += text.frame.height
-                if thought, let provisional {
-                    provisional.frame.origin.y = y + 14
-                    y = provisional.frame.maxY
+                if thought {
+                    for block in provisional {
+                        block.frame.origin.y = y + 14
+                        y = block.frame.maxY
+                    }
                 }
             }
         } else if let live {
             if let beat = live.openBeat, beat.deeds.isEmpty, let last = beat.said.last,
-               let block = blocks.last(where: { $0.identifier?.rawValue == String(last.id) }) {
-                func host(in view: NSView) -> NSTextView? {
-                    if let text = view as? NSTextView { return text }
-                    for child in view.subviews.reversed() { if let text = host(in: child) { return text } }
-                    return nil
-                }
-                if let text = host(in: block) {
-                    let end = block.convert(glyphEnd(text), from: text)
-                    point = CGPoint(x: end.x, y: block.frame.minY + end.y)
-                }
+               let block = blocks.last(where: { $0.identifier?.rawValue == String(last.id) }),
+               let text = block.subviews.last(where: { $0 is NSTextView }) as? NSTextView {
+                let end = block.convert(glyphEnd(text), from: text)
+                point = CGPoint(x: end.x, y: block.frame.minY + end.y)
             } else if live.openBeat == nil && !hasActive {
                 if y > 0 { y += !live.work.isEmpty ? 14 : live.prompt.isEmpty ? 28 : 20 }
                 point = CGPoint(x: 14, y: y + 15)
@@ -672,19 +620,15 @@ private final class Page: Panel, NSTextViewDelegate {
         put(bracket, x, top, 5, y)
         bracket.segments = segments
         bracket.needsDisplay = true
-        if let pen {
-            if let point {
-                if pen.superview == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { pen.isHidden = false }
-                put(pen, x + point.x, top + point.y, 8, 2)
-            } else { pen.removeFromSuperview() }
-        }
+        if let point {
+            if pen.superview == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { pen.isHidden = false }
+            put(pen, x + point.x, top + point.y, 8, 2)
+        } else { pen.removeFromSuperview() }
     }
 
     func tick(_ now: Int64) -> Bool {
         guard let inputs else { return false }
-        if let pen {
-            pen.isHidden = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !pen.isHidden
-        }
+        pen.isHidden = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !pen.isHidden
         let old = frame.height
         for block in blocks {
             guard let line = block.line else { continue }
@@ -717,7 +661,6 @@ private final class Page: Panel, NSTextViewDelegate {
             history.addSubview(block)
         }
         let rect = hit.rect
-        hit.view.scrollToVisible(rect)
         scroll(NSPoint(x: 0, y: convert(rect, from: hit.view).midY - port.contentSize.height / 2))
         return true
     }
@@ -761,7 +704,7 @@ private final class Page: Panel, NSTextViewDelegate {
             let part = section.part, id = part.key
             func add(_ key: String, _ value: NSAttributedString, ledger: Seq? = nil) {
                 values[key] = value
-                if !input.query.isEmpty { items.append(FindItem(key, value.string, turnID: section.turn, ledgerID: ledger)) }
+                if !input.query.isEmpty { items.append(FindItem(key, value.string, ledgerID: ledger)) }
             }
             switch part {
             case .user(let m, let standing):
@@ -769,10 +712,10 @@ private final class Page: Panel, NSTextViewDelegate {
                 if standing == .waiting { add(id + ".tag", styled("queued", TypeStyle(12, 16, 550), t.mid)) }
                 if standing == .taken { add(id + ".tag", styled("read during the turn above", TypeStyle(12, 16), t.mid)) }
                 if let q = quote.quote { add(id + ".quote", styled(q, TypeStyle(12, 16), t.mid)) }
-                add(id, styled(quote.body, TypeStyle(14, 22, 550), color))
+                if !quote.body.isEmpty { add(id, styled(quote.body, TypeStyle(14, 22, 550), color)) }
                 for (i, file) in m.files.enumerated() { add("\(id).file\(i)", styled(file.filename, TypeStyle(12, 16, 550), color)) }
             case .line(let beat, let start):
-                if input.query.isEmpty && !openLedgers.contains(beat.id) { continue }
+                if input.query.isEmpty && openLedgers.isDisjoint(with: beat.disclosureIDs) { continue }
                 for row in coalesceLedgerRows(beat.deeds) {
                     let key = String(row.id)
                     add("verb" + key, styled(row.deed.verb, TypeStyle(12, 16, 550), t.ink), ledger: beat.id)
@@ -869,15 +812,6 @@ private final class Page: Panel, NSTextViewDelegate {
                 }
                 return drawn.frame.height
             }
-            func more(_ key: String, _ label: String, at y: CGFloat) {
-                guard !marked.contains(key) || expanded.contains(key) else { return }
-                block.button(expanded.contains(key) ? "show less" : label,
-                             w - 164, y, 150, 16, size: 12, color: t.mid) { [unowned self] _ in
-                    if !expanded.insert(key).inserted { expanded.remove(key) }
-                    self.feed = nil
-                    controller.render()
-                }
-            }
 
             var y: CGFloat = 0
             if section.divider {
@@ -888,13 +822,11 @@ private final class Page: Panel, NSTextViewDelegate {
             switch part {
             case .prose, .plan:
                 if case .plan = part { _ = text(id, 14, y, w - 28); y += 28 }
-                let parts = feed.blocks[part.id] ?? []
+                let parts = feed.blocks[part.id] ?? [], width = w - 28
                 for (i, piece) in parts.enumerated() {
                     let key = "\(part.id).\(i)"
                     if i > 0 { y += piece.gap(after: parts[i - 1]) }
-                    let last = i == parts.count - 1, host = last && hostID == part.id
-                    let elapsed: Int? = if last, case .prose(_, let seconds) = part { seconds } else { nil }
-                    let width = w - 28 - (elapsed != nil && !piece.grounded ? 56 : 0)
+                    let host = i == parts.count - 1 && hostID == part.id
                     switch piece {
                     case .heading, .leadIn, .paragraph: y += text(key, 14, y, width, host: host)
                     case .listItem(let depth, let marker, _):
@@ -904,19 +836,11 @@ private final class Page: Panel, NSTextViewDelegate {
                     case .quote, .code:
                         let ground = block.box(0, y, w, 0, t.tint)
                         y += 10
-                        if case .code(let language, _, let count) = piece {
-                            let narration = if case .prose = part { section.working } else { false }
-                            let full = narration || expanded.contains(key) || marked.contains(key)
-                            let height = CGFloat(full ? count : min(16, count)) * 20
-                            let strip = block.put(NSScrollView(), 14, y, width, height)
-                            strip.drawsBackground = false
-                            let body = Panel(frame: NSRect(x: 0, y: 0, width: ceil(values[key]?.size().width ?? 0) + 4, height: height))
-                            strip.documentView = body
-                            _ = text(key, 0, 0, body.bounds.width, limit: height, in: body, host: host)
-                            block.label(language, w - 110, y - 2, 96, 14, 11, 400, t.mid, align: .right)
-                            y += height
-                            if !narration && piece.hiddenLineCount > 0 { more(key, "show \(piece.hiddenLineCount) more lines", at: y); y += 16 }
-                        } else { y += text(key, 14, y, width, host: host) }
+                        if case .code(let language, _) = piece, !language.isEmpty {
+                            block.label(language, w - 110, y, 96, 14, 11, 400, t.mid, align: .right)
+                            y += 14
+                        }
+                        y += text(key, 14, y, width, host: host)
                         y += 10
                         ground.frame.size.height = y - ground.frame.minY
                     case .table(let table):
@@ -939,10 +863,10 @@ private final class Page: Panel, NSTextViewDelegate {
                             y += header ? t.bw : 1
                         }
                     }
-                    if let elapsed {
-                        if piece.grounded { y += 16 }
-                        block.label(formatElapsed(seconds: elapsed), w - 66, y - 16, 52, 16, 12, 400, t.mid, align: .right)
-                    }
+                }
+                if case .prose(_, let elapsed?) = part {
+                    block.label(formatElapsed(seconds: elapsed), w - 66, y, 52, 16, 12, 400, t.mid, align: .right)
+                    y += 16
                 }
 
             case .user(let m, let standing):
@@ -957,40 +881,31 @@ private final class Page: Panel, NSTextViewDelegate {
                     let height = text(id + ".quote", inset + 34, y, width - 20, limit: 16, single: active?.key != id + ".quote")
                     y += max(16, height) + 4
                 }
-                if let value = values[id], value.length > 0 {
-                    let full = expanded.contains(id) || marked.contains(id)
-                    let height = text(id, inset + 14, y, width, limit: full ? .greatestFiniteMagnitude : 132)
-                    y += height
-                    if height >= 132, value.boundingRect(with: NSSize(width: width, height: 176), options: .usesLineFragmentOrigin).height > 132 {
-                        y += 6
-                        more(id, "show \(m.text.split(whereSeparator: \.isWhitespace).count) words", at: y)
-                        y += 16
-                    }
-                }
+                y += text(id, inset + 14, y, width)
                 if !m.files.isEmpty {
                     if !m.text.isEmpty { y += 6 }
-                    let strip = block.put(NSScrollView(), inset + 14, y, width, 22), body = Panel()
-                    strip.documentView = body
-                    strip.drawsBackground = false
+                    var x: CGFloat = 0, bottom = y
                     for (i, file) in m.files.enumerated() {
-                        let key = "\(id).file\(i)", name = ceil(values[key]?.size().width ?? 0) + 4
-                        let chip = body.box(body.frame.width, 0, name + 88, 22, t.paper)
-                        _ = text(key, 8, 3, name, in: chip)
+                        let key = "\(id).file\(i)", name = min(width - 88, ceil(values[key]!.size().width) + 4)
+                        if x > 0 && x + name + 88 > width { x = 0; y = bottom + 6 }
+                        let chip = block.box(inset + 14 + x, y, name + 88, 22, t.paper)
+                        chip.frame.size.height = max(22, text(key, 8, 3, name, in: chip) + 6)
                         chip.label(file.sizeBytes.formatted(.byteCount(style: .file)).lowercased(), 14 + name, 0, 68, 22, 12, 400, t.mid)
-                        body.frame.size = NSSize(width: chip.frame.maxX + 6, height: 22)
+                        x += chip.frame.width + 6
+                        bottom = max(bottom, chip.frame.maxY)
                     }
-                    y += 22
+                    y = bottom
                 }
                 y += 10
                 bubble.frame.size.height = y - bubble.frame.minY
 
             case .line(let beat, _):
-                let manual = openLedgers.contains(beat.id)
+                let ids = beat.disclosureIDs, manual = !openLedgers.isDisjoint(with: ids)
                 let opened = manual || active?.ledgerID == beat.id
                 let line = DeedLineView(beat, width: w - 28, now: now, pending: input.pending,
-                                        opened: opened, found: result.ledgerHits[beat.id] ?? 0) { [unowned self, beatID = beat.id] in
-                    if manual { openLedgers.remove(beatID) }
-                    else if !opened { openLedgers.insert(beatID) }
+                                        opened: opened, found: result.ledgerHits[beat.id] ?? 0) { [unowned self] in
+                    if manual { openLedgers.subtract(ids) }
+                    else if !opened { openLedgers.formUnion(ids) }
                     else { return }
                     self.feed = nil
                     controller.render()

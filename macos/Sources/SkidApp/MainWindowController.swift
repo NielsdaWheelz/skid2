@@ -63,13 +63,8 @@ extension AppController {
         render()
     }
 
-    func editFinder(_ query: String) {
-        setOverlay(.finder(query: query, previewID: previewID))
-        if let id = previewID, !listedIDs.contains(id) { setOverlay(.finder(query: query, previewID: nil)) }
-    }
-
     func commitFinder() {
-        let target = previewID ?? listedIDs.first
+        let target = highlightedID ?? listedIDs.first
         dismissOverlay()
         if let target, target != store?.selectedSessionID { selectSession(target) }
     }
@@ -307,9 +302,10 @@ extension AppController: NSTextFieldDelegate {
             let ids = listedIDs
             guard !ids.isEmpty else { return true }
             let step = event.keyCode == 125 ? 1 : -1
-            let i = previewID.flatMap { ids.firstIndex(of: $0) } ?? (step > 0 ? -1 : ids.count)
-            setOverlay(.finder(query: query, previewID: ids[min(ids.count - 1, max(0, i + step))]))
-            render()
+            let i = highlightedID.flatMap { ids.firstIndex(of: $0) } ?? (step > 0 ? -1 : ids.count)
+            let id = ids[min(ids.count - 1, max(0, i + step))]
+            setOverlay(.finder(query: query, highlightedID: id))
+            mainWindow.sessions.reveal(id)
             return true
         }
         guard !mainWindow.editing, flags.intersection([.control, .command]).isEmpty else { return false }
@@ -347,7 +343,7 @@ extension AppController: NSTextFieldDelegate {
         let value = field.stringValue
         switch fields.first(where: { $0.value === field })?.key {
         case .hub: hubURL = value
-        case .finder: editFinder(value)
+        case .finder: setOverlay(.finder(query: value, highlightedID: highlightedID))
         case .title:
             if case .rename(_, let original) = overlay { setOverlay(.rename(text: value, original: original)) }
             else { setOverlay(.find(query: value, activeIndex: 0)) }
@@ -433,7 +429,7 @@ final class TitleStripView: Panel {
             field.drawsBackground = true
             field.backgroundColor = t.tint2
         default:
-            if c.showDiff, let file = c.activeDiff.openFile {
+            if let file = c.activeDiff.openFile {
                 let back = button("    transcript", x - 6, 8, 102, 24, fill: t.tint) { _ in c.exitDiff() }
                 back.icon(.back, 6, 6)
                 if s?.unread == true { back.box(90, 9, 6, 6, t.ink) }
@@ -457,7 +453,7 @@ final class TitleStripView: Panel {
                 path.attributedStringValue = text
                 return
             }
-            guard let s = c.previewID.flatMap({ store.sessions[$0] }) ?? s else {
+            guard let s else {
                 label(c.draftTitle, x, 8, width, 24, 14, 400, t.mid)
                 return
             }
@@ -467,7 +463,7 @@ final class TitleStripView: Panel {
                 if back { b.icon(.back, 6, 6) }
                 x += w + 10
             }
-            if let scope = c.inspectedScope, c.previewID == nil {
+            if let scope = c.inspectedScope {
                 let card = store.feed.scopeCard(id: scope.id)
                 let active = s.activeScopes.first { $0.scopeID.utf8.elementsEqual(scope.id.utf8) }
                 let label = [active?.label, card?.label].compactMap { $0 }.first { !$0.isEmpty } ?? scope.id
@@ -476,7 +472,7 @@ final class TitleStripView: Panel {
                 button(title, x, 8, width, 24, size: 12, fill: t.tint, help: title) { _ in c.exitScope() }
                 return
             }
-            if let origin = c.returnOrigin, c.previewID == nil {
+            if let origin = c.returnOrigin {
                 let name = switch origin { case .session(let id): store.sessions[id]?.displayTitle ?? id; case .draft: "new session" }
                 crumb("      \(name)  esc", back: true) { _ in c.goBack() }
             } else if let parent = store.sessions[s.parentID] {
@@ -485,9 +481,8 @@ final class TitleStripView: Panel {
                 x += 10
             }
             let w = min(end - x, ceil(s.displayTitle.size(withAttributes: [.font: TypeStyle(14, 20, 700).font]).width) + 4)
-            button(s.displayTitle, x, 8, w, 24, size: 14, weight: 700, fill: c.focus == .title ? t.tint : nil,
-                   enabled: c.previewID == nil) { _ in c.beginRename() }
-            if !l.rightOpen && c.previewID == nil && end - x - w >= 164 {
+            button(s.displayTitle, x, 8, w, 24, size: 14, weight: 700, fill: c.focus == .title ? t.tint : nil) { _ in c.beginRename() }
+            if !l.rightOpen && end - x - w >= 164 {
                 let dir = s.effectiveDir.split(separator: "/").last.map { "…/" + $0 } ?? ""
                 var parts = [s.hostID, dir, [s.model, s.effort].filter { !$0.isEmpty }.joined(separator: " "), s.contextLabel ?? ""]
                 if store.connection == .connected && c.hostOnline, case .loaded(let meta) = c.activeDiff.listing,

@@ -353,14 +353,29 @@ func (r *claudeRun) frame(m object) {
 			blocks = []any{obj(m["event"])["delta"]}
 		}
 		var texts []string
+		runStart := 0
+		flushText := func() {
+			if runStart < len(texts) {
+				r.message(r.active, scope, item, strings.Join(texts[runStart:], "\n"), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
+				runStart = len(texts)
+			}
+		}
 		for _, v := range blocks {
 			b := obj(v)
-			switch strings.TrimSuffix(str(b["type"]), "_delta") {
+			blockType := str(b["type"])
+			if partial {
+				blockType = strings.TrimSuffix(blockType, "_delta")
+			}
+			if blockType != "text" {
+				flushText()
+			}
+			switch blockType {
 			case "text":
 				text := str(b["text"])
-				if kind != "user" {
+				if partial {
+					r.message(r.active, scope, item, text, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
+				} else if kind == "assistant" {
 					texts = append(texts, text)
-					r.message(r.active, scope, item, text, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, partial)
 				} else if scope != "" {
 					r.message(r.active, scope, item, text, pb.MessageRole_MESSAGE_ROLE_USER, false)
 				}
@@ -396,7 +411,8 @@ func (r *claudeRun) frame(m object) {
 				r.tool(r.active, scope, id, cmp.Or(t[0], "tool"), t[1], "", status)
 			}
 		}
-		if scope == "" && !partial && len(texts) > 0 {
+		flushText()
+		if scope == "" && len(texts) > 0 {
 			r.lastText = strings.Join(texts, "\n")
 		}
 	case "result":

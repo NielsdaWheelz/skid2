@@ -801,6 +801,36 @@ func TestAbortedTurns(t *testing.T) {
 	}
 }
 
+func TestClaudeTextRuns(t *testing.T) {
+	a, b := object{"type": "text", "text": "A"}, object{"type": "text", "text": "B"}
+	tool := object{"type": "tool_use", "id": "c", "name": "Read"}
+	for _, tc := range []struct {
+		blocks []any
+		want   []string
+	}{
+		{[]any{a, b}, []string{"A\nB"}},
+		{[]any{a, tool, b}, []string{"A", "read", "B"}},
+		{[]any{a, object{"type": "unknown_block"}, b}, []string{"A", "B"}},
+		{[]any{a, object{"type": "text_delta", "text": "ignored"}, b}, []string{"A", "B"}},
+	} {
+		r := &claudeRun{stdioProc: &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}, tools: map[string][2]string{}}
+		r.frame(object{"type": "assistant", "message": object{"content": tc.blocks}})
+		for i, e := range scopedEvents(t, r.stdioProc, "", len(tc.want)) {
+			if tc.want[i] == "read" {
+				if e.GetToolCall().GetToolName() != "read" {
+					t.Fatal(e)
+				}
+			} else if m := e.GetMessage(); m.GetRole() != pb.MessageRole_MESSAGE_ROLE_ASSISTANT || m.Text != tc.want[i] {
+				t.Fatal(e)
+			}
+		}
+		r.frame(object{"type": "result", "result": "A\nB"})
+		if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetTurnLifecycle() == nil {
+			t.Fatal(e)
+		}
+	}
+}
+
 func TestClaudeToolIntent(t *testing.T) {
 	cwd := "/" + strings.Repeat("a", 170)
 	r := &claudeRun{stdioProc: &stdioProc{active: "turn", cwd: cwd, events: make(chan []*pb.SessionEvent, 1), pending: map[string]pendingReq{}}, tools: map[string][2]string{}}

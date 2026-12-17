@@ -42,13 +42,18 @@ public enum End: Equatable, Sendable {
     public var isLive: Bool { self == .live }
 }
 
+private func trailingSaidSuffix(in speeches: [Speech]) -> ArraySlice<Speech> {
+    let start = speeches.lastIndex { $0.voice != .said }.map { $0 + 1 } ?? 0
+    return speeches[start...]
+}
+
 public struct Turn: Identifiable, Sendable {
     public let id: Seq
     public let turnID: RawUTF8?
     public let implicit: Bool
     public var prompt: [Speech]
     public var work: [Work] = []
-    public var answer: Speech?
+    public var answer: [Speech] = []
     public var end: End = .live
     public let startMs: Int64
 
@@ -57,9 +62,19 @@ public struct Turn: Identifiable, Sendable {
         return nil
     }
 
-    public var provisionalAnswer: Speech? {
-        guard let beat = openBeat, beat.deeds.isEmpty, beat.said.last?.voice == .said else { return nil }
-        return beat.said.last
+    public var provisionalAnswer: [Speech] {
+        guard let beat = openBeat, beat.deeds.isEmpty else { return [] }
+        return Array(trailingSaidSuffix(in: beat.said))
+    }
+
+    public var answerMarkdown: String { answer.map(\.text).joined(separator: "\n\n") }
+
+    public var saidMarkdown: String {
+        var texts: [String] = []
+        for case .beat(let beat) in work {
+            for speech in beat.said where speech.voice == .said { texts.append(speech.text) }
+        }
+        return (texts + answer.map(\.text)).joined(separator: "\n\n")
     }
 
     fileprivate mutating func closeBeat(at ms: Int64) {
@@ -129,6 +144,15 @@ public struct Beat: Identifiable, Sendable {
         self.trailingWhiteMs = trailingWhiteMs
     }
 
+    public var disclosureIDs: [Seq] {
+        deeds.flatMap { deed in
+            switch deed {
+            case .tool(let tool): tool.disclosureIDs
+            case .ask(let ask): [ask.id] + (ask.held?.disclosureIDs ?? [])
+            }
+        }
+    }
+
     fileprivate func gap(at ms: Int64) -> Int64 { deeds.last?.endMs.map { max(0, ms - $0) } ?? 0 }
 }
 
@@ -157,6 +181,8 @@ public enum Deed: Identifiable, Sendable {
 
 public struct Tool: Identifiable, Sendable {
     public let id: Seq
+    public var aliasIDs: [Seq] = []
+    fileprivate var disclosureIDs: [Seq] { [id] + aliasIDs }
     public var name = "", object = "", intent = ""
     public var state: ToolState = .running
     public var startMs: Int64
@@ -164,7 +190,8 @@ public struct Tool: Identifiable, Sendable {
     public let gapMs: Int64
     public var runningAtBeatClose = false
 
-    fileprivate mutating func update(_ call: Skid_V1_ToolCallEvent, at ms: Int64) {
+    fileprivate mutating func update(_ call: Skid_V1_ToolCallEvent, seq: Seq, at ms: Int64) {
+        if seq != id { aliasIDs.append(seq) }
         if name.isEmpty { name = call.toolName }
         if object.isEmpty { object = call.summary }
         if intent.isEmpty { intent = call.intent }
@@ -185,6 +212,7 @@ public struct Tool: Identifiable, Sendable {
 public struct Ask: Identifiable, Sendable {
     public let id: Seq
     public let card: Skid_V1_Interaction
+    public var held: Tool?
     public var status: AskStatus = .open
     public let startMs: Int64
     public var endMs: Int64?
@@ -211,6 +239,11 @@ public final class TurnFeed: Sendable {
         self.blocks = blocks
         self.prompts = prompts
         self.attentionSeq = attentionSeq
+    }
+
+    public var liveTurn: Turn? {
+        for case .turn(let turn) in rows.reversed() { return turn.end.isLive ? turn : nil }
+        return nil
     }
 
     public func scopeCard(id: String) -> ScopeCard? {
@@ -277,7 +310,7 @@ public final class TurnFeed: Sendable {
                     if let seq, seq > anchor { return .work(turnID: turn.id, workID: work.id) }
                 }
                 if !isChild, let s = turn.end.seq, s > anchor {
-                    return turn.answer == nil ? .receipt(turnID: turn.id) : .answer(turnID: turn.id)
+                    return turn.answer.isEmpty ? .receipt(turnID: turn.id) : .answer(turnID: turn.id)
                 }
             case .error(let s, _) where s > anchor: return .row(s)
             case .exit(let s, let exit, _) where s > anchor && (!isChild || !exit.ok): return .row(s)
@@ -303,7 +336,7 @@ private enum ToolSlot {
 }
 
 private enum AskTarget {
-    case beatAsk(turnID: Seq, beatID: Seq, askID: Seq, toolCallID: RawUTF8?, held: Tool?)
+    case beatAsk(turnID: Seq, beatID: Seq, askID: Seq, toolCallID: RawUTF8?)
     case plan(turnID: Seq, planID: Seq)
 }
 
@@ -369,28 +402,25 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
         guard var turn = open else { return }
         open = nil
         let ms = end.ms!
-        turn.editDeeds { [id = turn.id] deed in
+        turn.editDeeds { deed in
             switch deed {
             case .tool(var tool):
                 tool.stop(at: ms)
                 deed = .tool(tool)
-            case .ask(let ask) where ask.status != .open:
-                if let req = key(ask.card.providerRequestID), case .beatAsk(id, _, ask.id, _, nil) = asksByID[req] {
+            case .ask(var ask):
+                ask.held?.stop(at: ms)
+                deed = .ask(ask)
+                if ask.status == .accepted, let req = key(ask.card.providerRequestID),
+                   case .beatAsk(_, _, ask.id, _) = asksByID[req] {
                     asksByID[req] = nil
                 }
-            default: break
-            }
-        }
-        for (req, target) in asksByID {
-            if case .beatAsk(turn.id, let beat, let ask, let cid, var tool?) = target {
-                tool.stop(at: ms)
-                asksByID[req] = .beatAsk(turnID: turn.id, beatID: beat, askID: ask, toolCallID: cid, held: tool)
             }
         }
         toolSlots.removeAll()
         turn.closeBeat(at: ms)
-        if case .done = end, case .beat(var beat) = turn.work.last, beat.deeds.isEmpty, beat.said.last?.voice == .said {
-            turn.answer = beat.said.removeLast()
+        if case .done = end, case .beat(var beat) = turn.work.last, beat.deeds.isEmpty {
+            turn.answer = Array(trailingSaidSuffix(in: beat.said))
+            beat.said.removeLast(turn.answer.count)
             turn.work.removeLast()
             if !beat.said.isEmpty { turn.work.append(.beat(beat)) }
         }
@@ -491,25 +521,40 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
         asksByID.removeAll()
     }
 
-    func placeAcceptedTool(_ value: Tool, after askID: Seq, in beatID: Seq, turnID: Seq, eventSeq: Seq, toolCallID: RawUTF8?) {
-        var tool = value
-        let here = turnID == open?.id && beatID == open?.openBeat?.id
-        if here {
-            open!.editBeat(beatID) { beat in
-                let i = beat.deeds.firstIndex { $0.id == askID }!
-                beat.deeds.insert(.tool(tool), at: i + 1)
+    // Permission and tool events can arrive in either order. The ask owns the call until both are present.
+    func updateAsk(_ req: RawUTF8, at event: Skid_V1_SessionEvent, _ update: (inout Ask) -> Bool) {
+        guard case .beatAsk(let owner, let beatID, let askID, let cid) = asksByID[req] else { preconditionFailure() }
+        let current = owner == open?.id, seq = event.seq
+        editTurn(owner) { turn in
+            let i = turn.work.lastIndex { $0.id == beatID }!
+            guard case .beat(var beat) = turn.work[i] else { preconditionFailure() }
+            let j = beat.deeds.firstIndex { $0.id == askID }!
+            guard case .ask(var ask) = beat.deeds[j] else { preconditionFailure() }
+            guard update(&ask) else { return }
+            defer {
+                beat.deeds[j] = .ask(ask)
+                turn.work[i] = .beat(beat)
             }
-        } else {
-            tool.runningAtBeatClose = true
-            let beat = Beat(id: eventSeq, deeds: [.tool(tool)], closedMs: tool.startMs, trailingWhiteMs: 0)
-            editTurn(turnID) { turn in
-                var i = turn.work.firstIndex { $0.id == beatID }! + 1
-                while i < turn.work.count, case .beat(let next) = turn.work[i], next.said.isEmpty, next.id < eventSeq { i += 1 }
-                turn.work.insert(.beat(beat), at: i)
+            if current { last = (seq, event.tsUnixMs) }
+            if ask.status == .open { return }
+            if ask.status == .accepted, var tool = ask.held {
+                ask.held = nil
+                tool.startMs = min(tool.endMs ?? .max, max(tool.startMs, ask.endMs!))
+                if beat.closedMs == nil {
+                    beat.deeds.insert(.tool(tool), at: j + 1)
+                } else {
+                    tool.runningAtBeatClose = true
+                    let extra = Beat(id: seq, deeds: [.tool(tool)], closedMs: tool.startMs, trailingWhiteMs: 0)
+                    var k = i + 1
+                    while k < turn.work.count, case .beat(let next) = turn.work[k], next.said.isEmpty { k += 1 }
+                    turn.work.insert(.beat(extra), at: k)
+                }
+                if current, let cid { toolSlots[cid] = .active(beatID: beat.closedMs == nil ? beatID : seq, toolID: tool.id) }
+            } else if current, let cid {
+                if ask.status == .accepted { return } // The first tool event still needs this ask.
+                toolSlots[cid] = .suppressed
             }
-        }
-        if open?.id == turnID, let cid = toolCallID {
-            toolSlots[cid] = .active(beatID: here ? beatID : eventSeq, toolID: tool.id)
+            asksByID[req] = nil
         }
     }
 
@@ -577,29 +622,22 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                 open!.editBeat(beatID) { beat in
                     let i = beat.deeds.lastIndex { $0.id == toolID }!
                     guard case .tool(var tool) = beat.deeds[i], tool.endMs == nil else { return }
-                    tool.update(call, at: ms)
+                    tool.update(call, seq: seq, at: ms)
                     beat.deeds[i] = .tool(tool)
                     last = (seq, ms)
                 }
             case .awaiting(let req):
-                guard case .beatAsk(let owner, let beatID, let askID, _, let held) = asksByID[req] else { continue }
-                var tool = held ?? Tool(id: seq, startMs: terminal ? .min : ms, gapMs: 0)
-                guard tool.endMs == nil else { continue }
-                tool.update(call, at: ms)
-                let work = open!.work.last { $0.id == beatID }
-                guard case .beat(let beat) = work, case .ask(let ask) = beat.deeds.first(where: { $0.id == askID }) else { preconditionFailure() }
-                if ask.status == .open {
-                    asksByID[req] = .beatAsk(turnID: owner, beatID: beatID, askID: askID, toolCallID: cid, held: tool)
-                } else {
-                    tool.startMs = terminal ? min(ms, ask.endMs ?? ms) : max(ms, ask.endMs ?? ms)
-                    placeAcceptedTool(tool, after: askID, in: beatID, turnID: owner, eventSeq: seq, toolCallID: cid)
-                    asksByID[req] = nil
+                updateAsk(req, at: event) { ask in
+                    var tool = ask.held ?? Tool(id: seq, startMs: terminal ? .min : ms, gapMs: 0)
+                    guard tool.endMs == nil else { return false }
+                    tool.update(call, seq: seq, at: ms)
+                    ask.held = tool
+                    return true
                 }
-                last = (seq, ms)
             case nil:
                 var beat = takeBeat(event)
                 var tool = Tool(id: seq, startMs: ms, gapMs: beat.gap(at: ms))
-                tool.update(call, at: ms)
+                tool.update(call, seq: seq, at: ms)
                 beat.deeds.append(.tool(tool))
                 open!.work.append(.beat(beat))
                 if let cid { toolSlots[cid] = .active(beatID: beat.id, toolID: seq) }
@@ -623,7 +661,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                     index = beat.deeds.firstIndex { $0.id == toolID }!
                     guard case .tool(let tool) = beat.deeds.remove(at: index) else { preconditionFailure() }
                     gap = tool.gapMs
-                    held = Tool(id: tool.id, name: tool.name, object: tool.object, intent: tool.intent, state: tool.state,
+                    held = Tool(id: tool.id, aliasIDs: tool.aliasIDs, name: tool.name, object: tool.object, intent: tool.intent, state: tool.state,
                                 startMs: tool.startMs, endMs: tool.endMs, gapMs: 0)
                     joined = cid
                 case nil: joined = cid
@@ -631,10 +669,10 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                 }
                 if joined != nil { toolSlots[cid] = .awaiting(reqID: req) }
             }
-            let ask = Ask(id: seq, card: card, startMs: ms, gapMs: gap)
+            let ask = Ask(id: seq, card: card, held: held, startMs: ms, gapMs: gap)
             beat.deeds.insert(.ask(ask), at: index)
             open!.work.append(.beat(beat))
-            if let req { asksByID[req] = .beatAsk(turnID: open!.id, beatID: beat.id, askID: seq, toolCallID: joined, held: held) }
+            if let req { asksByID[req] = .beatAsk(turnID: open!.id, beatID: beat.id, askID: seq, toolCallID: joined) }
 
         case .interactionResolved(let resolution):
             guard let req = key(resolution.providerRequestID), let target = asksByID[req] else { continue }
@@ -655,28 +693,13 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                 }
                 if owner == open?.id { last = (seq, ms) }
                 asksByID[req] = nil
-            case .beatAsk(let owner, let beatID, let askID, let cid, let held):
-                var resolved = false
-                editTurn(owner) { turn in
-                    turn.editBeat(beatID) { beat in
-                        let i = beat.deeds.firstIndex { $0.id == askID }!
-                        guard case .ask(var ask) = beat.deeds[i], ask.status == .open else { return }
-                        ask.status = status
-                        ask.endMs = ms
-                        beat.deeds[i] = .ask(ask)
-                        resolved = true
-                    }
+            case .beatAsk:
+                updateAsk(req, at: event) { ask in
+                    guard ask.status == .open else { return false }
+                    ask.status = status
+                    ask.endMs = ms
+                    return true
                 }
-                guard resolved else { continue }
-                if owner == open?.id { last = (seq, ms) }
-                if status == .accepted, var tool = held {
-                    tool.startMs = tool.endMs.map { min(max(tool.startMs, ms), $0) } ?? max(tool.startMs, ms)
-                    placeAcceptedTool(tool, after: askID, in: beatID, turnID: owner, eventSeq: seq, toolCallID: cid)
-                } else if owner == open?.id, let cid {
-                    if status == .accepted { continue } // The first tool event still needs this ask.
-                    toolSlots[cid] = .suppressed
-                }
-                asksByID[req] = nil
             }
 
         case .error(let error):

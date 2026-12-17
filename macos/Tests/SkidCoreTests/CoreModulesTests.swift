@@ -54,9 +54,9 @@ struct ThemeTests {
     ])
     #expect(parsePageBlocks("  - nested\n    ```go\n    x()\n    ```") == [
         .listItem(depth: 0, marker: "–", text: "nested"),
-        .code(language: "go", text: "x()", lineCount: 1),
+        .code(language: "go", text: "x()"),
     ])
-    #expect(parsePageBlocks("  ~~~swift\n    a\n b\nc\n  ~~~") == [.code(language: "swift", text: "  a\nb\nc", lineCount: 3)])
+    #expect(parsePageBlocks("  ~~~swift\n    a\n b\nc\n  ~~~") == [.code(language: "swift", text: "  a\nb\nc")])
 }
 
 @Test func tablesAndDelimiters() throws {
@@ -99,33 +99,30 @@ struct ThemeTests {
     #expect(table[size - 1, size - 1] == "")
 }
 
-@Test func codeLanguageAndClamp() throws {
+@Test func codeLanguageAndContents() throws {
     let code = (1...17).map(String.init).joined(separator: "\n")
     let block = try #require(parsePageBlocks("~~~~swift extra\n\(code)\n~~~~~").first)
-    #expect(block == .code(language: "swift", text: code, lineCount: 17))
-    #expect(block.hiddenLineCount == 1)
+    #expect(block == .code(language: "swift", text: code))
     let open = "````"
     let short = "```"
     #expect(parsePageBlocks("\(open)\n\(short)\n\n# code\n\(open)") == [
-        .code(language: "", text: "\(short)\n\n# code", lineCount: 3),
+        .code(language: "", text: "\(short)\n\n# code"),
     ])
-    #expect(parsePageBlocks("~~~go\nx\n") == [.code(language: "go", text: "x", lineCount: 1)])
-    #expect(parsePageBlocks("~~~\n~~~") == [.code(language: "", text: "", lineCount: 0)])
-    #expect(parsePageBlocks("~~~\n\(String(repeating: "x\n", count: 16))~~~").first?.hiddenLineCount == 0)
+    #expect(parsePageBlocks("~~~go\nx\n") == [.code(language: "go", text: "x")])
+    #expect(parsePageBlocks("~~~\n~~~") == [.code(language: "", text: "")])
 }
 
 @Test func searchInReadingOrder() {
     let inputs: [FindItem] = [
-        .init("heading", "𝄞Hit", turnID: 1), .init("user", "hit", turnID: 1),
-        .init("arg", "hit hit", turnID: 1, ledgerID: 2), .init("verb", "hit", turnID: 1, ledgerID: 3),
-        .init("intent", "HIT", turnID: 1, ledgerID: 3), .init("object", "miss", turnID: 1, ledgerID: 4),
-        .init("code", "hit", turnID: 5), .init("skip", "miss"),
+        .init("heading", "𝄞Hit"), .init("user", "hit"),
+        .init("arg", "hit hit", ledgerID: 2), .init("verb", "hit", ledgerID: 3),
+        .init("intent", "HIT", ledgerID: 3), .init("object", "miss", ledgerID: 4),
+        .init("code", "hit"), .init("skip", "miss"),
     ]
     let result = findTaggedMatches(in: inputs, query: "hit")
     #expect(result.matches.map(\.key) == ["heading", "user", "arg", "arg", "verb", "intent", "code"])
     #expect(result.matches.map(\.range) == [2, 0, 0, 4, 0, 0, 0].map { NSRange(location: $0, length: 3) })
     #expect(result.ledgerHits == [2: 2, 3: 2])
-    #expect(result.turnHits == [1: 6, 5: 1])
     #expect(findTaggedMatches(in: inputs, query: "").matches.isEmpty)
 }
 

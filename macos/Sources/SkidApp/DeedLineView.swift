@@ -8,7 +8,6 @@ extension StripMark {
         case .ink: t.ink
         case .good: t.good
         case .bad: t.bad
-        case .faint: t.faint
         }
         color.set()
         let box = rect.offsetBy(dx: 0, dy: dy)
@@ -64,8 +63,8 @@ final class LedgerMark: Panel {
     required init?(coder: NSCoder) { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        let group = Beat(id: row.id, deeds: [row.deed])
-        let strip = layoutStrip(groups: [group], maxWidth: 40, nowMs: Int64(Date().timeIntervalSince1970 * 1000),
+        let beat = Beat(id: row.id, deeds: [row.deed])
+        let strip = layoutStrip(beat: beat, maxWidth: 40, nowMs: Int64(Date().timeIntervalSince1970 * 1000),
                                 pendingIDs: pending, trueDuration: true)
         strip.marks[0].draw(t)
     }
@@ -79,7 +78,6 @@ final class DeedLineView: Panel {
     private let toggle: () -> Void
     private let readout = NSTextField(labelWithString: ""), suffixLabel = NSTextField(labelWithString: "")
     private(set) var strip: StripLayout
-    private var hover: Int?
 
     init(_ beat: Beat, width: CGFloat, now: Int64, pending: Set<RawUTF8>, opened: Bool, found: Int,
          toggle: @escaping () -> Void) {
@@ -90,7 +88,7 @@ final class DeedLineView: Panel {
         let title = "\(found) found"
         let chipWidth = found > 0 && !opened ? ceil(title.size(withAttributes: TypeStyle(11, 14).attributes).width) + 12 : 0
         edge = chipWidth > 0 ? width - chipWidth - 8 : width
-        strip = layoutStrip(groups: [beat], maxWidth: width - 132, nowMs: now, pendingIDs: pending)
+        strip = layoutStrip(beat: beat, maxWidth: width - 132, nowMs: now, pendingIDs: pending)
         super.init(frame: NSRect(x: 14, y: 0, width: width, height: strip.height + 6))
         addSubview(readout)
         addSubview(suffixLabel)
@@ -103,7 +101,6 @@ final class DeedLineView: Panel {
         if opened { paint(t.tint) }
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        addTrackingArea(.init(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved], owner: self))
         showReadout(now)
     }
     required init?(coder: NSCoder) { nil }
@@ -111,23 +108,6 @@ final class DeedLineView: Panel {
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
     override func accessibilityPerformPress() -> Bool { toggle(); return true }
     override func mouseDown(with event: NSEvent) { toggle() }
-    override func mouseEntered(with event: NSEvent) { paint(t.tint); mouseMoved(with: event) }
-    override func mouseExited(with event: NSEvent) {
-        if !opened { paint(.clear) }
-        peek(at: nil)
-    }
-    override func mouseMoved(with event: NSEvent) { peek(at: convert(event.locationInWindow, from: nil)) }
-
-    func peek(at point: NSPoint?) {
-        hover = point.flatMap { p in
-            strip.marks.firstIndex { mark in
-                let row = floor(mark.rect.minY / 16) * 16
-                let y = min(strip.height - 1, max(0, p.y - 3))
-                return y >= row && y < row + 16 && p.x >= mark.rect.minX - 1 && p.x <= mark.rect.maxX + 1
-            }
-        }
-        showReadout(Int64(Date().timeIntervalSince1970 * 1000))
-    }
 
     override func draw(_ dirtyRect: NSRect) {
         for mark in strip.marks { mark.draw(t, dy: 3) }
@@ -136,7 +116,7 @@ final class DeedLineView: Panel {
     func step(_ now: Int64, pen: Bool) {
         if beat.closedMs == nil {
             let gap = pen ? Double(max(0, now - (beat.deeds.last?.endMs ?? now))) / 1000 : nil
-            strip = layoutStrip(groups: [beat], maxWidth: bounds.width - 132, nowMs: now, pendingIDs: pending, penGapSeconds: gap)
+            strip = layoutStrip(beat: beat, maxWidth: bounds.width - 132, nowMs: now, pendingIDs: pending, penGapSeconds: gap)
             frame.size.height = strip.height + 6
             needsDisplay = true
         }
@@ -146,20 +126,14 @@ final class DeedLineView: Panel {
     private func showReadout(_ now: Int64) {
         let deeds = beat.deeds, t = t, regular = TypeStyle(12, 16), mono = TypeStyle(11, 16, mono: true)
         let value = NSMutableAttributedString()
-        var right = false, suffix = ""
+        var suffix = ""
         let active = deeds.filter { $0.active(pendingIDs: pending) }
         let errors = deeds.compactMap { if case .tool(let tool) = $0, tool.state == .failed { $0.object } else { nil } }
         let asks = active.compactMap { if case .ask(let a) = $0 { a } else { nil } }
         let label = ["\(deeds.count) actions"] + errors.map { $0.isEmpty ? "failed" : "failed " + $0 } + asks.map { waitingWord(for: $0.card) + " " + $0.label }
         setAccessibilityLabel(label.joined(separator: ", "))
-        if let i = hover {
-            let d = deeds[i]
-            value.append(styled("\(i + 1) of \(deeds.count) · \(d.verb) ", regular, t.mid))
-            value.append(styled(d.object, mono, t.ink))
-            if case .ask(let a) = d, a.endMs == nil && !a.isPending(pending) { suffix = " · expired" }
-            else { suffix = " · " + formatDuration(seconds: d.seconds(until: now)) }
-        } else if beat.closedMs == nil || !active.isEmpty {
-            right = true
+        let right = beat.closedMs == nil || !active.isEmpty
+        if right {
             if let ask = asks.first {
                 value.append(styled(ask.label, mono, t.ink))
                 suffix = waitingWord(for: ask.card)

@@ -156,12 +156,12 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
     let turn = try #require(feed.turns.first)
     #expect(turn.beats.map { $0.deeds.map(\.id) } == [[3, 4, 6], [8, 9]])
     #expect(turn.beats.map { $0.said.map(\.id) } == [[2], [7]])
-    #expect(turn.answer?.id == 10 && turn.end == .done(seq: 12, ms: 12000))
+    #expect(turn.answer.map(\.id) == [10] && turn.end == .done(seq: 12, ms: 12000))
     #expect(Set(feed.blocks.keys) == [2, 7, 10])
     let headless = fold(events: [start(), call(2), call(3), say(4), say(5), call(6), say(7, .assistant, ""), end(8)])
     let beats = try #require(headless.turns.first?.beats)
     #expect(beats.map { $0.said.map(\.id) } == [[], [4, 5]])
-    #expect(beats.map { $0.deeds.count } == [2, 1] && headless.turns.first?.answer == nil)
+    #expect(beats.map { $0.deeds.count } == [2, 1] && headless.turns.first?.answer.isEmpty == true)
 }
 
 @Test func whitespaceDoesNotReplaceAReceiptOrOpenAPlan() throws {
@@ -169,7 +169,7 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
     #expect(fold(events: blank).rows.isEmpty)
     let feed = fold(events: [start()] + blank + [end(4)])
     let turn = try #require(feed.turns.first)
-    #expect(feed.blocks.isEmpty && turn.work.isEmpty && turn.answer == nil)
+    #expect(feed.blocks.isEmpty && turn.work.isEmpty && turn.answer.isEmpty)
     #expect(feed.divider(after: 1, isChild: false) == .receipt(turnID: 1))
     let ms = try #require(turn.end.ms)
     #expect(formatElapsed(seconds: Int((ms - turn.startMs) / 1000)) == "0:03")
@@ -181,14 +181,29 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
 @Test func speechIsProvisionalUntilDone() throws {
     let events = [start(), say(2, .assistant), call(3), say(4), say(5, .assistant)]
     let live = try #require(fold(events: events).turns.first)
-    #expect(live.provisionalAnswer?.id == 5 && live.answer == nil && live.prompt.isEmpty)
+    #expect(live.provisionalAnswer.map(\.id) == [5] && live.answer.isEmpty && live.prompt.isEmpty)
     for stopped in [true, false] {
         let turn = try #require(fold(events: events + [end(6, stopped: stopped)]).turns.first)
         #expect(turn.beats.first?.said.first?.voice == .said && turn.beats.first?.tools.first?.state == .stopped)
         #expect(turn.end == (stopped ? .stopped(seq: 6, ms: 6000) : .done(seq: 6, ms: 6000)))
         #expect(turn.beats.last?.said.map(\.id) == (stopped ? [4, 5] : [4]))
-        #expect(turn.answer?.id == (stopped ? nil : 5))
+        #expect(turn.answer.map(\.id) == (stopped ? [] : [5]))
     }
+}
+
+@Test func answerIsTheEntireTrailingSpeechRun() throws {
+    let events = [start(), say(2, .assistant, "intro"), call(3), say(4, .assistant, "A"), say(5, .thought, "T"),
+                  say(6, .assistant, "**B**"), say(7, .assistant, "C")]
+    let live = try #require(fold(events: events + [user(8, "queued")]).liveTurn)
+    #expect(live.provisionalAnswer.map(\.id) == [6, 7] && live.answer.isEmpty)
+    let feed = fold(events: events + [end(8)])
+    let done = try #require(feed.turns.first)
+    #expect(feed.liveTurn == nil && done.provisionalAnswer.isEmpty)
+    #expect(done.beats.map { $0.said.map(\.id) } == [[2], [4, 5]])
+    #expect(done.answer.map(\.id) == [6, 7] && done.answerMarkdown == "**B**\n\nC")
+    #expect(done.saidMarkdown == "intro\n\nA\n\n**B**\n\nC" && live.saidMarkdown == done.saidMarkdown)
+    let cut = try #require(fold(events: events + [start(8, "next")]).turns.first)
+    #expect(cut.answer.isEmpty && cut.saidMarkdown == done.saidMarkdown)
 }
 
 @Test func lateToolUsesItsOriginalBeatAndFreezesWhitespace() throws {
@@ -202,8 +217,8 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
     #expect(after.tools.first?.state == .done && after.tools.first?.endMs == 9000)
     #expect(after.tools.first?.object == "late" && after.tools.first?.intent == "why")
     #expect(after.tools.first?.runningAtBeatClose == true && after.trailingWhiteMs == 3000)
-    #expect(layoutStrip(groups: [before], maxWidth: 400, nowMs: 8000).marks.map(\.rect) ==
-            layoutStrip(groups: [after], maxWidth: 400, nowMs: 10000).marks.map(\.rect))
+    #expect(layoutStrip(beat: before, maxWidth: 400, nowMs: 8000).marks.map(\.rect) ==
+            layoutStrip(beat: after, maxWidth: 400, nowMs: 10000).marks.map(\.rect))
 }
 
 @Test func staleIDsAndImplicitBoundaries() throws {
@@ -223,7 +238,7 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
     #expect(fold(events: [anonymous, end(2)]).turns.first?.end == .done(seq: 2, ms: 2000))
     let intact = fold(events: [start(1, "t1"), say(2, .assistant, "ok", id: "t1"), start(3, ""), end(4, "t1")])
     #expect(intact.turns.map(\.end) == [.done(seq: 4, ms: 4000)] && intact.turns.first?.turnID == RawUTF8("t1"))
-    #expect(intact.turns.first?.answer?.text == "ok" && intact.attentionSeq == 4)
+    #expect(intact.turns.first?.answerMarkdown == "ok" && intact.attentionSeq == 4)
     #expect(fold(events: [start(), start(2, "u")]).turns.map(\.end) == [.cut(seq: 2, ms: 2000), .live])
 }
 
@@ -280,6 +295,23 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
     guard case .exit = exit.rows[3] else { Issue.record(); return }
 }
 
+@Test func disclosureFollowsTheToolThroughBackfillAndAcceptance() throws {
+    let calls = [call(3, "c"), call(4, "c")]
+    let original = try #require(fold(events: [calls[1]], activeTurnID: "t").liveTurn?.openBeat)
+    #expect(original.disclosureIDs == [4])
+    let earlier = try #require(fold(events: [start()] + calls).liveTurn?.openBeat)
+    #expect(earlier.tools.first?.aliasIDs == [4] && earlier.disclosureIDs == [3, 4])
+    for events in [[start(), ask(2)] + calls, [start()] + calls + [ask(5)]] {
+        let held = try #require(fold(events: events).liveTurn?.openBeat)
+        let ask = try #require(held.asks.first)
+        #expect(held.tools.isEmpty && ask.held?.id == 3 && ask.held?.aliasIDs == [4])
+        #expect(held.disclosureIDs == [ask.id, 3, 4])
+        let accepted = try #require(fold(events: events + [say(6), resolve(7), call(8, "c", .completed)]).liveTurn)
+        #expect(accepted.beats.first?.asks.first?.held == nil)
+        #expect(accepted.beats.map(\.disclosureIDs) == [[ask.id], [3, 4, 8], []])
+    }
+}
+
 @Test func permissionsJoinInEitherOrder() throws {
     for events in [[call(2, "c"), ask(3)], [ask(2), call(3, "c")]] {
         let pending = [start()] + events
@@ -287,7 +319,7 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
         #expect(beat.deeds.count == 1 && beat.asks.first?.status == .open)
         let allowed = fold(events: pending + [resolve(4), call(6, "c", .completed)])
         let done = try #require(allowed.turns.first?.openBeat)
-        #expect(done.asks.first?.status == .accepted && done.tools.first?.startMs == 4000)
+        #expect(done.asks.first?.status == .accepted && done.asks.first?.held == nil && done.tools.first?.startMs == 4000)
         #expect(done.tools.first?.endMs == 6000 && done.tools.first?.gapMs == 0)
         let denied = fold(events: pending + [resolve(4, .declined), call(6, "c", .failed)])
         #expect(denied.turns.first?.openBeat?.deeds.count == 1 && denied.turns.first?.openBeat?.asks.first?.status == .declined)
@@ -335,6 +367,7 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
         try #require(turn.beats.count == 3)
         let extra = turn.beats[1], tool = try #require(extra.tools.first)
         #expect(turn.beats.first?.asks.first?.status == .accepted && turn.beats.last?.id == 4)
+        #expect(turn.beats.first?.asks.first?.held == nil)
         #expect(extra.said.isEmpty && extra.closedMs == tool.startMs && tool.runningAtBeatClose && extra.trailingWhiteMs == 0)
         if !turn.end.isLive { #expect(tool.state == .stopped && tool.endMs == 5000 && tool.startMs == 5000) }
     }
@@ -388,7 +421,7 @@ private func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accep
     #expect(turn.work.map(\.id) == [2, 6, 11, 12] && feed.latestOpenPlan(requestID: "p")?.id == 11)
     guard case .plan(6, _, "approved") = turn.work[1] else { Issue.record(); return }
     #expect(feed.blocks[6] == [.heading("**hit** [hit](https://hidden)"), .listItem(depth: 0, marker: "–", text: "silent"),
-                               .code(language: "go", text: "hit", lineCount: 1)])
+                               .code(language: "go", text: "hit")])
     for id: Seq in [2, 6, 11] {
         #expect(feed.blocks[id] == feed.blocks[12])
         let reused = old.blocks[id]!.withUnsafeBufferPointer { a in feed.blocks[id]!.withUnsafeBufferPointer { a.baseAddress == $0.baseAddress } }
@@ -513,7 +546,7 @@ private func tool(_ name: String, _ object: String = "", _ state: ToolState = .d
     let a = Ask(id: 9, card: .init(), startMs: 0, endMs: 500000, gapMs: 0)
     let marks = [tool("read"), tool("bash"), tool("edit"), tool("web", "", .failed), tool("agent", "", .running),
                  tool("custom", "", .stopped), Deed.ask(a)].map {
-        layoutStrip(groups: [Beat(id: 1, deeds: [$0])], maxWidth: 400, nowMs: 9000).marks[0]
+        layoutStrip(beat: Beat(id: 1, deeds: [$0]), maxWidth: 400, nowMs: 9000).marks[0]
     }
     #expect(marks.map(\.tone) == [.mid, .ink, .ink, .bad, .good, .mid, .ink])
     #expect(marks.map(\.rect.height) == [4, 10, 13, 4, 10, 10, 10])
@@ -522,19 +555,18 @@ private func tool(_ name: String, _ object: String = "", _ state: ToolState = .d
     #expect(marks[2].rect.maxY == 15 && marks[0].rect.minY == 8)
     let b = Beat(id: 1, deeds: [tool("read"), tool("edit", "", .done, 14000, start: 10000, gap: 9000)],
                  closedMs: 18000, trailingWhiteMs: 4000)
-    let pair = layoutStrip(groups: [b, b], maxWidth: 200, nowMs: 90000)
-    #expect(pair.marks.map(\.rect.minX) == [0, 8, 19, 24, 32] && pair.width == 40)
-    #expect(pair.marks[2].tone == .faint && pair.marks[2].rect.size == CGSize(width: 1, height: 16))
-    let wrap = layoutStrip(groups: [b], maxWidth: 10, nowMs: 0)
+    let strip = layoutStrip(beat: b, maxWidth: 200, nowMs: 90000)
+    #expect(strip.marks.map(\.rect.minX) == [0, 8] && strip.width == 16)
+    let wrap = layoutStrip(beat: b, maxWidth: 10, nowMs: 0)
     #expect(wrap.height == 32 && wrap.marks.last?.rect.minY == 18 && wrap.marks.last?.rect.minX == 0)
-    let pen = layoutStrip(groups: [Beat(id: 1, deeds: [tool("bash")])], maxWidth: 20, nowMs: 0, penGapSeconds: 9)
+    let pen = layoutStrip(beat: Beat(id: 1, deeds: [tool("bash")]), maxWidth: 20, nowMs: 0, penGapSeconds: 9)
     #expect(pen.penOrigin == CGPoint(x: 8, y: 10) && pen.width == 16)
 }
 
 @Test func stripBoundsLongCallsAndTrailingSilence() {
     for beat in [Beat(id: 1, deeds: [tool("bash", "", .done, 90_000_000)]),
                  Beat(id: 1, deeds: [tool("read")], closedMs: 90_001_000, trailingWhiteMs: 90_000_000)] {
-        let layout = layoutStrip(groups: [beat], maxWidth: 120, nowMs: 90_001_000)
+        let layout = layoutStrip(beat: beat, maxWidth: 120, nowMs: 90_001_000)
         #expect(layout.width == 120 && layout.marks.allSatisfy { $0.rect.maxX <= 120 })
     }
 }
@@ -544,20 +576,20 @@ private func tool(_ name: String, _ object: String = "", _ state: ToolState = .d
     let open = Beat(id: 1, deeds: [deed]), closed = Beat(id: 1, deeds: [deed], closedMs: 9000)
     for now: Int64 in [16000, 90000] {
         for ledger in [false, true] {
-            let mark = layoutStrip(groups: [open], maxWidth: 40, nowMs: now, trueDuration: ledger).marks[0]
+            let mark = layoutStrip(beat: open, maxWidth: 40, nowMs: now, trueDuration: ledger).marks[0]
             #expect(mark.hollow && mark.rect.width == 4)
-            let pending = layoutStrip(groups: [open], maxWidth: 40, nowMs: now, pendingIDs: [RawUTF8("q")], trueDuration: ledger)
+            let pending = layoutStrip(beat: open, maxWidth: 40, nowMs: now, pendingIDs: [RawUTF8("q")], trueDuration: ledger)
             #expect(pending.width > 4)
         }
-        #expect(layoutStrip(groups: [closed], maxWidth: 40, nowMs: now).width == 6)
-        #expect(layoutStrip(groups: [closed], maxWidth: 40, nowMs: now, trueDuration: true).width == 4)
+        #expect(layoutStrip(beat: closed, maxWidth: 40, nowMs: now).width == 6)
+        #expect(layoutStrip(beat: closed, maxWidth: 40, nowMs: now, trueDuration: true).width == 4)
     }
 }
 
 @Test func stripUsesCloseInsteadOfSkewedTerminals() {
     let ask = Ask(id: 1, card: .init(), startMs: 0, endMs: 100, gapMs: 0, runningAtBeatClose: true)
     func widths(_ d: [Deed], full: Bool = false) -> [CGFloat] {
-        layoutStrip(groups: [Beat(id: 1, deeds: d, closedMs: 10000)], maxWidth: 500, nowMs: 80000,
+        layoutStrip(beat: Beat(id: 1, deeds: d, closedMs: 10000), maxWidth: 500, nowMs: 80000,
                     trueDuration: full).marks.map(\.rect.width)
     }
     #expect(widths([.ask(ask)]) == [6])
