@@ -54,6 +54,7 @@ import UserNotifications
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             content.sound = .default
         case .turnCompleted:
+            if store.sessions[id]?.parentID.isEmpty == false { return }
             identifier = "turn:\(id):\(notice.seq)"
             content.body = "finished turn"
         case .error(let message):

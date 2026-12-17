@@ -2,8 +2,8 @@ import Foundation
 @testable import SkidCore
 import Testing
 
-private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: String = "") -> Skid_V1_SessionEvent {
-    .with { $0.seq = seq; $0.tsUnixMs = seq * 1000; $0.payload = payload; $0.itemID = item }
+private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: String = "", scope: String = "") -> Skid_V1_SessionEvent {
+    .with { $0.seq = seq; $0.tsUnixMs = seq * 1000; $0.payload = payload; $0.itemID = item; $0.scopeID = scope }
 }
 
 @Test func reusableCwd() {
@@ -174,9 +174,9 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     let child = Skid_V1_Session.with { $0.sessionID = "b"; $0.parentID = "a"; $0.phase = .ended }
     let ask = Skid_V1_Session.with { $0.sessionID = "c"; $0.parentID = "b"; $0.phase = .idle; $0.pendingInteractions = [.init()] }
     let sessions = ["a": parent, "b": child, "c": ask]
-    #expect(hasLiveDescendants(of: "a", in: sessions))
-    #expect(!hasLiveDescendants(of: "a", in: ["b": child]))
-    #expect(buildSessionList(sessions: sessions).waitingSessionOrder == ["a", "c"])
+    let list = buildSessionList(sessions: sessions)
+    #expect(list.rollups["a"]?.liveManaged == 1 && list.rollups["c"]?.liveManaged == 0)
+    #expect(list.waitingSessionOrder == ["a", "c"])
     parent.phase = .closing
     #expect(parent.pendingCard == nil)
     #expect(buildSessionList(sessions: ["a": parent, "c": ask]).waitingSessionOrder == ["c"])
@@ -248,4 +248,89 @@ private func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, 
     #expect(staged.overrides.model == "" && staged.overrides.effort == "")
     #expect(!staged.hasUserChanges && !staged.hasModelChange && !staged.hasEffortChange)
     #expect(resolve("", canChange: true).overrides.effort == nil)
+}
+
+@Test func scopedFeedSeparatesRunsAndFoldsLifecycleByOpening() throws {
+    let open = Skid_V1_ScopeLifecycleEvent.with { $0.label = "probe"; $0.model = "small"; $0.status = .running }
+    let events = [
+        event(1, .sessionExited(.init())),
+        event(2, .toolCall(.with { $0.status = .inProgress }), item: "same"),
+        event(3, .scopeLifecycle(open), scope: "s"),
+        event(4, .message(.with { $0.role = .assistant; $0.text = "# native" }), scope: "s"),
+        event(5, .toolCall(.with { $0.status = .inProgress }), item: "same", scope: "s"),
+        event(6, .message(.with { $0.role = .assistant; $0.text = "root" })),
+        event(7, .scopeLifecycle(.with { $0.label = "renamed"; $0.status = .running }), scope: "s"),
+        event(8, .scopeLifecycle(.with { $0.status = .completed }), scope: "other"),
+    ]
+    let root = buildFeed(orderedEvents: events)
+    try #require(root.items.map(\.id) == [1, 2, 3, 6])
+    guard case .scopeCard(let card) = root.items[2].content else { Issue.record(); return }
+    #expect(card.scopeID == "s" && card.label == "renamed" && card.status == .running)
+    let scoped = buildFeed(orderedEvents: events, scopeID: "s")
+    try #require(scoped.items.map(\.id) == [4, 5])
+    guard case .work(let work) = scoped.items[1].content else { Issue.record(); return }
+    #expect(work.isLive)
+    let closed = events + [event(9, .scopeLifecycle(.with { $0.status = .completed }), scope: "s"),
+                           event(10, .scopeLifecycle(open), scope: "s")]
+    let folded = buildFeed(orderedEvents: closed, reusing: root)
+    try #require(folded.items.map(\.id) == [1, 2, 3, 6, 10])
+    guard case .scopeCard(let old) = folded.items[2].content, case .scopeCard(let next) = folded.items[4].content,
+          case .work(let parent) = folded.items[1].content else { Issue.record(); return }
+    #expect(old.status == .completed && parent.isLive)
+    #expect(next.status == .running && next.label == "probe" && next.model == "small")
+    let scopedEnd = buildFeed(orderedEvents: closed, scopeID: "s", reusing: scoped)
+    guard case .work(let stopped) = scopedEnd.items.last?.content else { Issue.record(); return }
+    #expect(stopped.isStopped && stopped.finishedAtMs == 9000)
+    let reused = scoped.items[0].blocks.withUnsafeBufferPointer { old in
+        scopedEnd.items[0].blocks.withUnsafeBufferPointer { $0.baseAddress == old.baseAddress }
+    }
+    #expect(reused && scopedEnd.items[0].blocks == [.heading("native")])
+}
+
+@Test(arguments: [true, false]) func exitSettlesRunningScopesAndTools(ok: Bool) throws {
+    let events = [
+        event(1, .scopeLifecycle(.with { $0.status = .running }), scope: "s"),
+        event(2, .toolCall(.with { $0.status = .inProgress }), scope: "s"),
+        event(3, .scopeLifecycle(.with { $0.status = .running }), scope: "t"),
+        event(4, .sessionExited(.with { $0.ok = ok })),
+    ]
+    let root = buildFeed(orderedEvents: events)
+    try #require(root.items.map(\.id) == [1, 3, 4])
+    for item in root.items.prefix(2) {
+        guard case .scopeCard(let card) = item.content else { Issue.record(); return }
+        #expect(card.status == (ok ? .cancelled : .failed))
+    }
+    let scoped = buildFeed(orderedEvents: events, scopeID: "s")
+    #expect(scoped.items.map(\.id) == [2])
+    guard case .work(let run) = scoped.items.first?.content, case .step(let tool) = run.entries.first else { Issue.record(); return }
+    #expect(tool.state == .stopped && tool.finishedAtMs == 4000 && !run.isLive)
+}
+
+@Test func attentionMatchesSessionMetrics() {
+    let events = [
+        event(1, .message(.with { $0.role = .assistant })),
+        event(2, .scopeLifecycle(.with { $0.status = .running }), scope: "s"),
+        event(3, .interactionOpened(.with { $0.planExit.planMarkdown = "plan" })),
+        event(4, .error(.init())), event(5, .sessionExited(.with { $0.ok = true })),
+        event(6, .sessionExited(.with { $0.ok = false })),
+    ]
+    for child in [true, false] {
+        let items = buildFeed(orderedEvents: events, isChild: child).items
+        let expected: [Int64] = child ? [3, 4, 6] : [1, 3, 4, 5, 6]
+        #expect(items.filter { $0.isAttention(isChild: child) }.map(\.id) == expected)
+        #expect(events.filter { $0.isAttention(isChild: child) }.map(\.seq) == expected)
+    }
+}
+
+@Test func attentionSequenceIncludesDockOnlyRequestsAndExcludesScopes() {
+    let events = [
+        event(1, .error(.init())),
+        event(2, .interactionOpened(.with { $0.permission = .init() })),
+        event(3, .message(.with { $0.role = .assistant })),
+        event(4, .sessionExited(.with { $0.ok = true })),
+        event(5, .message(.with { $0.role = .assistant }), scope: "s"),
+    ]
+    #expect(buildFeed(orderedEvents: events).attentionSeq == 4)
+    #expect(buildFeed(orderedEvents: events, isChild: true).attentionSeq == 2)
+    #expect(buildFeed(orderedEvents: events, scopeID: "s").attentionSeq == 0)
 }

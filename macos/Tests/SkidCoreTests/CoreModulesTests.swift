@@ -247,14 +247,14 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
 
 @Test func pinBeforeClosure() {
     let orphan = ["child": session("child", .ended, parent: "gone", unread: true)]
-    #expect(computeLiveIDs(sessions: orphan, selectedSessionID: "gone", pinnedInLiveList: true).isEmpty)
+    #expect(buildSessionList(sessions: orphan, selectedSessionID: "gone", pinnedInLiveList: true).liveIDs.isEmpty)
     for phase in [Skid_V1_SessionPhase.failed, .working] {
         var sessions = [
             "a": session("a", phase, unread: true), "b": session("b", .ended, parent: "a", unread: true),
             "c": session("c", .ended, parent: "b", unread: true), "d": session("d", .ended, parent: "c", unread: true),
             "e": session("e", .ended),
         ]
-        let base = computeLiveIDs(sessions: sessions, selectedSessionID: nil, pinnedInLiveList: false)
+        let base = buildSessionList(sessions: sessions).liveIDs
         #expect(base == ["a", "b", "c", "d"])
         for id in sessions.keys {
             #expect(buildSessionList(sessions: sessions, selectedSessionID: id).liveIDs == base)
@@ -283,15 +283,16 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
     ]
     let view = buildSessionList(sessions: sessions)
     #expect(view.rows == [
+        .session(id: "g", depth: 0, matches: [], isAncestorStub: true),
+        .session(id: "i", depth: 1, matches: []),
         .session(id: "b", depth: 0, matches: []), .session(id: "c", depth: 1, matches: []),
         .session(id: "d", depth: 1, matches: []), .finishedToggle(parentID: "b", depth: 1, count: 1, expanded: false),
-        .session(id: "a", depth: 0, matches: []), .session(id: "i", depth: 0, matches: []),
-        .blankDraft, .settledToggle(count: 3, expanded: false),
+        .session(id: "a", depth: 0, matches: []), .blankDraft, .settledToggle(count: 2, expanded: false),
     ])
-    #expect(view.waitingSessionOrder == ["c", "a", "i"])
+    #expect(view.waitingSessionOrder == ["i", "c", "a"])
     let expanded = buildSessionList(sessions: sessions, expandedFinishedParents: ["b"], showSettled: true)
-    #expect(expanded.rows[4] == .session(id: "e", depth: 1, matches: []))
-    #expect(Array(expanded.rows.suffix(3)) == ["g", "h", "f"].map { .session(id: $0, depth: 0, matches: []) })
+    #expect(expanded.rows[6] == .session(id: "e", depth: 1, matches: []))
+    #expect(Array(expanded.rows.suffix(2)) == ["h", "f"].map { .session(id: $0, depth: 0, matches: []) })
     for (id, depth) in [("e", 1), ("f", 0)] {
         #expect(buildSessionList(sessions: sessions, selectedSessionID: id).rows.contains(.session(id: id, depth: depth, matches: [])))
     }
@@ -303,11 +304,50 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
         .session(id: "h", depth: 0, matches: [NSRange(location: 0, length: 2)]),
     ])
     #expect(buildSessionList(sessions: sessions, filterQuery: "no match").rows.isEmpty)
-    #expect(hasLiveDescendants(of: "b", in: sessions))
-    #expect(!hasLiveDescendants(of: "a", in: sessions))
-    #expect(hasLiveDescendants(of: "root", in: [
-        "ended": session("ended", .ended, parent: "root"), "live": session("live", .idle, parent: "ended"),
-    ]))
+}
+
+@Test func stubKeepsWaitingGrandchildWithoutBecomingLive() throws {
+    var sessions = [
+        "a": session("a", .working),
+        "b": session("b", .ended, parent: "a"),
+        "c": session("c", .awaitingInteraction, parent: "b", asks: true),
+        "d": session("d", .failed, parent: "c", unread: true),
+        "e": session("e", .ended, parent: "b", unread: true),
+    ]
+    sessions["a"]?.activeScopes = [.init()]
+    sessions["c"]?.activeScopes = [.init(), .init()]
+    let list = buildSessionList(sessions: sessions, selectedSessionID: "b", pinnedInLiveList: true)
+    #expect(list.rows == [
+        .session(id: "a", depth: 0, matches: []),
+        .session(id: "b", depth: 1, matches: [], isAncestorStub: true),
+        .session(id: "c", depth: 2, matches: []),
+        .session(id: "d", depth: 3, matches: []),
+        .finishedToggle(parentID: "b", depth: 2, count: 1, expanded: false), .blankDraft,
+    ])
+    #expect(list.liveIDs == ["a", "c", "d"])
+    #expect(list.rollups["b"]?.hasLiveSubtree == true)
+    let total = try #require(list.rollups["a"])
+    #expect(total.liveManaged == 1 && total.liveNative == 3 && total.waiting == 1 && total.failed == 1)
+    #expect(list.waitingSessionOrder == ["c"])
+    #expect(buildSessionList(sessions: sessions, filterQuery: "absent").waitingSessionOrder == ["c"])
+    sessions["c"]?.phase = .ended
+    sessions["d"]?.unread = false
+    #expect(buildSessionList(sessions: sessions, selectedSessionID: "b", pinnedInLiveList: list.liveIDs.contains("b")).liveIDs == ["a"])
+}
+
+@Test func deepUnreadChainAndSettledFamily() {
+    var sessions = ["0": session("0", .working, parent: "missing")]
+    for i in 1...8 { sessions[String(i)] = session(String(i), .ended, parent: String(i - 1), unread: true) }
+    let nested = (0...8).map { SessionListRow.session(id: String($0), depth: $0, matches: []) }
+    let live = buildSessionList(sessions: sessions)
+    #expect(live.rows == nested + [.blankDraft] && live.liveIDs == Set(sessions.keys))
+    sessions["0"]?.phase = .ended
+    #expect(buildSessionList(sessions: sessions).rows == [.blankDraft, .settledToggle(count: 1, expanded: false)])
+    #expect(buildSessionList(sessions: sessions, showSettled: true).rows == [.blankDraft, .settledToggle(count: 1, expanded: true)] + nested)
+    #expect(buildSessionList(sessions: sessions, selectedSessionID: "8").rows == [.blankDraft, .settledToggle(count: 1, expanded: false)] + nested)
+    #expect(buildSessionList(sessions: sessions, filterQuery: "8").rows == [
+        .session(id: "8", depth: 8, matches: [NSRange(location: 0, length: 1)]),
+    ])
 }
 
 @Test func candidacyAndManifest() {
@@ -631,6 +671,13 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
         RawUTF8("a"): .with { $0.hostID = "a"; $0.online = true },
     ]
     #expect(offlineHostIDs(hosts).map(RawUTF8.init) == [RawUTF8(nfd), RawUTF8(nfc)])
+}
+
+@Test func scopeTitleUsesNonemptyParts() {
+    #expect(scopeTitle("", "", fallback: "s") == "s")
+    #expect(scopeTitle("", "small", fallback: "s") == "s · small")
+    #expect(scopeTitle("reader", "small", fallback: "s") == "reader · small")
+    #expect(scopeTitle("", "small") == "small")
 }
 
 @Test func titleAndPathFormatting() {

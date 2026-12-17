@@ -165,7 +165,7 @@ final class MainWindowController: NSWindow {
         }
     }
 
-    func render() {
+    func render(restoringRootY: CGFloat? = nil) {
         let c = controller, l = c.layout, h = l.H - 40
         root.paint(root.t.paper)
         c.fields.removeAll()
@@ -180,7 +180,7 @@ final class MainWindowController: NSWindow {
             if l.leftOpen { root.put(sessions.view, 0, 40, 272, h); sessions.render(store) }
             if l.rightOpen { root.put(manifest.view, l.W - 272, 40, 272, h); manifest.render(store) }
             root.put(column, l.L, 40, l.freeW, h)
-            renderColumn(store, l)
+            renderColumn(store, l, restoringRootY: restoringRootY)
         } else {
             connect.frame = root.bounds
             connect.render(c, l)
@@ -195,11 +195,15 @@ final class MainWindowController: NSWindow {
         }
     }
 
-    func renderColumn(_ store: SkidStore, _ l: PageShellLayout) {
-        let c = controller, h = column.bounds.height, dockH = dock.render(store, l)
+    func renderColumn(_ store: SkidStore, _ l: PageShellLayout, restoringRootY: CGFloat? = nil) {
+        let c = controller, h = column.bounds.height
+        if c.inspectedScope != nil { column.unregisterDraggedTypes() }
+        else if dock.view.isHidden { column.registerForDraggedTypes([.fileURL]) }
+        dock.view.isHidden = c.inspectedScope != nil
+        let dockH = dock.view.isHidden ? 0 : dock.render(store, l)
         column.put(dock.view, l.blockX - l.L, h - dockH, l.blockW, dockH)
         column.put(transcript.view, 0, 0, l.freeW, h - dockH)
-        transcript.render(store, l)
+        transcript.render(store, l, restoringRootY: restoringRootY)
         diff.view.isHidden = !c.showDiff
         if c.activeDiff.openFile != nil {
             column.put(diff.view, l.blockX - l.L, 0, l.blockW, h - dockH)
@@ -220,7 +224,7 @@ final class WindowContent: Panel {
 }
 
 extension AppController: NSTextFieldDelegate {
-    var canCompose: Bool { store != nil && (selectedSession?.canCompose ?? true) }
+    var canCompose: Bool { inspectedScope == nil && store != nil && (selectedSession?.canCompose ?? true) }
     func focusComposer() {
         focus = canCompose ? .composer : nil
         mainWindow.makeFirstResponder(canCompose ? mainWindow.dock.editor : nil)
@@ -249,7 +253,7 @@ extension AppController: NSTextFieldDelegate {
         targets += manifestFields.map(FocusTarget.manifest)
         switch overlay {
         case .find, .rename: targets.append(.title)
-        case .none where !showDiff && selectedSession != nil: targets.append(.title)
+        case .none where !showDiff && inspectedScope == nil && selectedSession != nil: targets.append(.title)
         default: break
         }
         return targets
@@ -273,6 +277,7 @@ extension AppController: NSTextFieldDelegate {
         if event.keyCode == 53 {
             if overlay != .none { dismissOverlay() }
             else if showDiff { exitDiff() }
+            else if inspectedScope != nil { exitScope() }
             else { goBack() }
             return true
         }
@@ -451,6 +456,18 @@ final class TitleStripView: Panel {
                 let b = button(name, x - 6, 8, w, 24, fill: t.tint, action: action)
                 if back { b.icon(.back, 6, 6) }
                 x += w + 10
+            }
+            if let scope = c.inspectedScope, c.previewID == nil {
+                let card = store.feed.items.reversed().lazy.compactMap { item -> ScopeCard? in
+                    if case .scopeCard(let card) = item.content, card.scopeID.utf8.elementsEqual(scope.id.utf8) { return card }
+                    return nil
+                }.first
+                let active = s.activeScopes.first { $0.scopeID.utf8.elementsEqual(scope.id.utf8) }
+                let label = [active?.label, card?.label].compactMap { $0 }.first { !$0.isEmpty } ?? scope.id
+                let model = [active?.model, card?.model].compactMap { $0 }.first { !$0.isEmpty } ?? ""
+                let title = "← \(s.displayTitle) · native \(providerName(s.provider)) · \(scopeTitle(label, model))"
+                button(title, x, 8, width, 24, size: 12, fill: t.tint, help: title) { _ in c.exitScope() }
+                return
             }
             if let origin = c.returnOrigin, c.previewID == nil {
                 let name = switch origin { case .session(let id): store.sessions[id]?.displayTitle ?? id; case .draft: "new session" }

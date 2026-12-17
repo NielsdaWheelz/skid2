@@ -56,6 +56,7 @@ struct SessionComposer {
     private(set) var overlay = OverlayMode.none
     private(set) var sessionList = buildSessionList(sessions: [:]) { didSet { mainWindow.sessions.reload() } }
     private(set) var activeDiff = ActiveDiffState()
+    private(set) var inspectedScope: (id: String, rootScrollY: CGFloat)?
     private(set) var returnOrigin: ReturnOrigin?
     private var pendingStartedID: String?
     var leftWanted = true, rightWanted = true, narrowPane = NarrowPane.auto, draftManifestForced = false
@@ -70,8 +71,10 @@ struct SessionComposer {
     var finderQuery: String? { if case .finder(let query, _) = overlay { query } else { nil } }
     var showDiff: Bool { activeDiff.openFile != nil && previewID == nil }
     private(set) var isTranscriptVisible = false
-    var waitingCount: Int { store?.waitingCount ?? 0 }
-    var activeCard: InteractionDraft? { selectedSession?.pendingCard.flatMap { interactions[interactionKey($0)] } }
+    var waitingCount: Int { sessionList.waitingSessionOrder.count }
+    var activeCard: InteractionDraft? {
+        inspectedScope == nil ? selectedSession?.pendingCard.flatMap { interactions[interactionKey($0)] } : nil
+    }
     var draftTitle: String {
         let words = sanitizeTitleInput(newDraft.buffer.text.replacingOccurrences(of: "\n", with: " "))
         return words.isEmpty ? "new session" : words
@@ -168,20 +171,22 @@ struct SessionComposer {
         }
     }
 
-    func render() {
+    func render(restoringRootY: CGFloat? = nil) {
         let wasVisible = isTranscriptVisible
         isTranscriptVisible = isMainWindowKey && activeDiff.openFile == nil && previewID == nil
         guard !rendering else { return }
         rendering = true
         defer { rendering = false }
-        if !wasVisible && isTranscriptVisible, let store { mainWindow.transcript.becameVisible(store) }
+        if !wasVisible && isTranscriptVisible && inspectedScope == nil && restoringRootY == nil, let store {
+            mainWindow.transcript.becameVisible(store)
+        }
         normalizeFocus()
-        mainWindow.render()
+        mainWindow.render(restoringRootY: restoringRootY)
     }
 
     private var eligibility: MarkReadKey? {
         let page = mainWindow.transcript
-        return store?.markReadKey(isTranscriptVisible: isTranscriptVisible, isNearBottom: page.isNearBottom,
+        return store?.markReadKey(isTranscriptVisible: isTranscriptVisible && inspectedScope == nil, isNearBottom: page.isNearBottom,
                                   pendingScrollToDivider: page.pendingPlacement)
     }
     func reevaluateRead() {
@@ -248,7 +253,6 @@ struct SessionComposer {
                 default: break
                 }
             }
-            if replaced || (postAnswerNav == .showMoreWaiting && waitingCount == 0) { postAnswerNav = .none }
             if case .question = focus, session?.pendingCard.map(interactionKey) != old?.pendingCard.map(interactionKey) { focusComposer() }
             var pending = [String: InteractionDraft]()
             for s in store.sessions.values where s.isOpen {
@@ -259,10 +263,11 @@ struct SessionComposer {
                 }
             }
             interactions = pending
-            notifications.syncSessions(waiting: waitingCount, pending: Set(pending.keys))
-            returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)
             expandedFinishedParents = expandedFinishedParents.filter { store.sessions[$0] != nil }
             rebuildList()
+            if replaced || (postAnswerNav == .showMoreWaiting && waitingCount == 0) { postAnswerNav = .none }
+            notifications.syncSessions(waiting: waitingCount, pending: Set(pending.keys))
+            returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)
             if let pid = previewID {
                 if !listedIDs.contains(pid) { setOverlay(.finder(query: finderQuery ?? "", previewID: nil)) }
                 else { mainWindow.transcript.invalidatePreview() }
@@ -278,7 +283,7 @@ struct SessionComposer {
                                        expandedFinishedParents: expandedFinishedParents, showSettled: showSettled, filterQuery: finderQuery ?? "")
     }
     var listedIDs: [String] {
-        sessionList.rows.compactMap { if case .session(let id, _, _) = $0 { id } else { nil } }
+        sessionList.rows.compactMap { if case .session(let id, _, _, _) = $0 { id } else { nil } }
     }
 
     private func discardMarkedText() {
@@ -287,7 +292,24 @@ struct SessionComposer {
             editor.unmarkText()
         }
     }
+    func inspectScope(_ id: String) {
+        commitRename()
+        setOverlay(.none)
+        inspectedScope = (id, inspectedScope?.rootScrollY ?? mainWindow.transcript.scrollY)
+        if showDiff { exitDiff() }
+        else { focusComposer(); render() }
+        mainWindow.transcript.jumpToTail()
+    }
+
+    func exitScope() {
+        guard let scope = inspectedScope else { return }
+        inspectedScope = nil
+        render(restoringRootY: scope.rootScrollY)
+        focusComposer()
+    }
+
     private func endVisit() {
+        inspectedScope = nil
         discardMarkedText()
         mainWindow.dock.editor.undoManager?.removeAllActions()
         postAnswerNav = .none
@@ -308,6 +330,9 @@ struct SessionComposer {
             focus = .composer
             store.selectSession(id)
             invalidateDiff()
+        } else if inspectedScope != nil {
+            setOverlay(.none)
+            exitScope()
         } else { dismissOverlay() }
     }
 
@@ -414,13 +439,13 @@ extension AppController {
                                      canChangeSettings: s.canSendMessage && s.canChangeSettings)
     }
     var canEditSettings: Bool {
-        guard activeBuffer.delivery != .sending else { return false }
+        guard inspectedScope == nil, activeBuffer.delivery != .sending else { return false }
         guard let s = selectedSession else { return true }
         return s.canSendMessage && s.canChangeSettings && hostOnline &&
             activeProfile?.unavailableReason.isEmpty == true && activeProfile?.models.isEmpty == false
     }
     var canSendNow: Bool {
-        guard previewID == nil, let store, store.connection == .connected, hostOnline, activeBuffer.isReady else { return false }
+        guard inspectedScope == nil, previewID == nil, let store, store.connection == .connected, hostOnline, activeBuffer.isReady else { return false }
         guard let s = selectedSession else { return blockers.isEmpty }
         return s.isTerminal ? isWakeCandidate(s, hosts: store.hosts) : s.canSendMessage
     }
@@ -539,12 +564,12 @@ extension AppController {
     }
 
     func closeSession() {
-        guard let store, let s = selectedSession else { return }
+        guard let s = selectedSession else { return }
         if case .armedClose(let children) = overlay {
             disarmClose()
             control(.close(children))
         } else {
-            let children = hasLiveDescendants(of: s.sessionID, in: store.sessions)
+            let children = (sessionList.rollups[s.sessionID]?.liveManaged ?? 0) > 0
             if s.phase == .idle && !children { control(.close(false)) }
             else { setOverlay(.armedClose(includeChildren: children)); render() }
         }
@@ -572,7 +597,7 @@ extension AppController {
                 guard self.store === store else { return }
                 if case .close(false) = action, case SkidError.refusal(.hasChildren, _) = error,
                    store.selectedSessionID == id, store.sessions[id]?.isOpen == true,
-                   store.sessions[id]?.incarnation == s.incarnation, isMainWindowKey, overlay == .none {
+                   store.sessions[id]?.incarnation == s.incarnation, isMainWindowKey, overlay == .none, inspectedScope == nil {
                     setOverlay(.armedClose(includeChildren: true))
                     render()
                 } else { statusNotice = error.localizedDescription }

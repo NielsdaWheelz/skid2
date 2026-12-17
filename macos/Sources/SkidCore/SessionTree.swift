@@ -16,24 +16,6 @@ public extension Skid_V1_Session {
     var canChangeSettings: Bool { provider == .claude || !hasActiveTurn }
 }
 
-public func hasLiveDescendants(of sessionID: String, in sessions: [String: Skid_V1_Session]) -> Bool {
-    sessions.values.contains { child in
-        child.parentID == sessionID && (!child.isTerminal || hasLiveDescendants(of: child.sessionID, in: sessions))
-    }
-}
-
-public func computeLiveIDs(sessions: [String: Skid_V1_Session], selectedSessionID: String?,
-                           pinnedInLiveList: Bool) -> Set<String> {
-    var live = Set(sessions.values.lazy.filter { !$0.isTerminal || ($0.phase == .failed && $0.unread) }.map(\.sessionID))
-    if pinnedInLiveList, let selectedSessionID, sessions[selectedSessionID] != nil { live.insert(selectedSessionID) }
-    for _ in 0..<4 {
-        let count = live.count
-        for s in sessions.values where s.unread && live.contains(s.parentID) { live.insert(s.sessionID) }
-        if count == live.count { break }
-    }
-    return live
-}
-
 public func isWakeCandidate(_ session: Skid_V1_Session, hosts: [RawUTF8: Skid_V1_HostInfo]) -> Bool {
     guard !session.nativeID.isEmpty, let host = hosts[RawUTF8(session.hostID)], host.online else { return false }
     return host.profiles.contains {
@@ -42,13 +24,19 @@ public func isWakeCandidate(_ session: Skid_V1_Session, hosts: [RawUTF8: Skid_V1
 }
 
 public enum SessionListRow: Equatable, Sendable {
-    case session(id: String, depth: Int, matches: [NSRange])
+    case session(id: String, depth: Int, matches: [NSRange], isAncestorStub: Bool = false)
     case finishedToggle(parentID: String, depth: Int, count: Int, expanded: Bool)
     case blankDraft
     case settledToggle(count: Int, expanded: Bool)
 }
 
+public struct FamilyRollup: Sendable {
+    public fileprivate(set) var liveManaged = 0, liveNative = 0, waiting = 0, failed = 0
+    public fileprivate(set) var hasLiveSubtree = false
+}
+
 public struct SessionListProjection: Sendable {
+    public let rollups: [String: FamilyRollup]
     public let liveIDs: Set<String>
     public let rows: [SessionListRow]
     public let waitingSessionOrder: [String]
@@ -57,46 +45,84 @@ public struct SessionListProjection: Sendable {
 public func buildSessionList(sessions: [String: Skid_V1_Session], selectedSessionID: String? = nil,
                              pinnedInLiveList: Bool = false, expandedFinishedParents: Set<String> = [],
                              showSettled: Bool = false, filterQuery: String = "") -> SessionListProjection {
-    let live = computeLiveIDs(sessions: sessions, selectedSessionID: selectedSessionID, pinnedInLiveList: pinnedInLiveList)
     let ordered = sessions.values.sorted { ($0.createdAtUnixMs, $0.sessionID) < ($1.createdAtUnixMs, $1.sessionID) }
-    let roots = ordered.filter { !live.contains($0.parentID) }
+    let roots = ordered.filter { $0.parentID.isEmpty || sessions[$0.parentID] == nil }
     let children = Dictionary(grouping: ordered, by: \.parentID)
     let query = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    var rows: [SessionListRow] = []
+    var live: Set<String> = [], selectedPath: Set<String> = []
+    var rollups: [String: FamilyRollup] = [:]
     var waiting: [String] = []
+    var rows: [SessionListRow] = []
 
-    func append(_ session: Skid_V1_Session, depth: Int) {
+    // Resolve independent live subtrees before pinning. A stub cannot transmit liveness.
+    func measure(_ session: Skid_V1_Session) -> FamilyRollup {
         let id = session.sessionID
-        if session.pendingCard != nil { waiting.append(id) }
+        if id == selectedSessionID { selectedPath.insert(id) }
+        var total = FamilyRollup()
+        if session.pendingCard != nil {
+            waiting.append(id)
+            total.waiting = 1
+        }
+        for child in children[id] ?? [] {
+            let family = measure(child)
+            total.liveManaged += family.liveManaged + (child.isTerminal ? 0 : 1)
+            total.liveNative += family.liveNative
+            total.waiting += family.waiting
+            total.failed += family.failed
+            total.hasLiveSubtree = total.hasLiveSubtree || family.hasLiveSubtree
+            if selectedPath.contains(child.sessionID) { selectedPath.insert(id) }
+        }
+        if !session.isTerminal || (session.phase == .failed && session.unread) ||
+            (pinnedInLiveList && id == selectedSessionID && !total.hasLiveSubtree) {
+            live.insert(id)
+            total.hasLiveSubtree = true
+            total.liveNative += session.activeScopes.count
+            if session.phase == .failed { total.failed += 1 }
+        }
+        rollups[id] = total
+        return total
+    }
+    for root in roots { _ = measure(root) }
+
+    func inLiveTree(_ session: Skid_V1_Session) -> Bool { rollups[session.sessionID]?.hasLiveSubtree == true }
+
+    func append(_ session: Skid_V1_Session, depth: Int, expanded: Bool = false) {
+        let id = session.sessionID
         let matches = matchRanges(in: session.displayTitle, query: query)
         if query.isEmpty || !matches.isEmpty {
-            rows.append(.session(id: id, depth: depth, matches: matches))
+            rows.append(.session(id: id, depth: depth, matches: matches, isAncestorStub: inLiveTree(session) && !live.contains(id)))
         }
-        // Filtering hides a row, never its subtree or its place in the waiting cycle.
-        guard live.contains(id), let family = children[id] else { return }
-        for child in family where live.contains(child.sessionID) { append(child, depth: depth + 1) }
-        let finished = family.filter { !live.contains($0.sessionID) }
-        guard !finished.isEmpty else { return }
-        let expanded = expandedFinishedParents.contains(id)
-        if query.isEmpty {
-            rows.append(.finishedToggle(parentID: id, depth: depth + 1, count: finished.count, expanded: expanded))
+        guard let family = children[id] else { return }
+        // Unread terminal children inherit liveness at every depth, including below a pin.
+        var finished: [Skid_V1_Session] = []
+        for child in family {
+            if child.unread && live.contains(id) {
+                live.insert(child.sessionID)
+                rollups[child.sessionID]?.hasLiveSubtree = true
+            }
+            if inLiveTree(child) { append(child, depth: depth + 1) }
+            else { finished.append(child) }
         }
-        for child in finished where expanded || child.sessionID == selectedSessionID || !query.isEmpty {
-            append(child, depth: depth + 1)
+        let show = inLiveTree(session) ? expandedFinishedParents.contains(id) : expanded
+        if inLiveTree(session) && !finished.isEmpty && query.isEmpty {
+            rows.append(.finishedToggle(parentID: id, depth: depth + 1, count: finished.count, expanded: show))
+        }
+        for child in finished where show || selectedPath.contains(child.sessionID) || !query.isEmpty {
+            append(child, depth: depth + 1, expanded: show)
         }
     }
 
-    for root in roots where live.contains(root.sessionID) { append(root, depth: 0) }
+    for root in roots where inLiveTree(root) { append(root, depth: 0) }
     if query.isEmpty { rows.append(.blankDraft) }
-    let settled = roots.filter { !live.contains($0.sessionID) }.sorted {
+    let settled = roots.filter { !inLiveTree($0) }.sorted {
         if $0.updatedAtUnixMs != $1.updatedAtUnixMs { return $0.updatedAtUnixMs > $1.updatedAtUnixMs }
         return $0.sessionID < $1.sessionID
     }
     if query.isEmpty && !settled.isEmpty { rows.append(.settledToggle(count: settled.count, expanded: showSettled)) }
-    for root in settled where showSettled || root.sessionID == selectedSessionID || !query.isEmpty {
-        append(root, depth: 0)
+    for root in settled where showSettled || selectedPath.contains(root.sessionID) || !query.isEmpty {
+        append(root, depth: 0, expanded: showSettled)
     }
-    return SessionListProjection(liveIDs: live, rows: rows, waitingSessionOrder: waiting)
+    return SessionListProjection(rollups: rollups, liveIDs: live, rows: rows, waitingSessionOrder: waiting)
 }
 
 public enum ReturnOrigin: Equatable, Sendable {

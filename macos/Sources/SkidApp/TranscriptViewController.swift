@@ -7,12 +7,14 @@ import SkidCore
     private unowned let controller: AppController
     private let scroll = Scroll(), preview = Preview()
     private let page, sample: Page
+    private var scopedFeed: (id: RawUTF8, revision: Int, feed: FeedProjection)?
     private var visitID: Int?, previewID: String?, previewDirty = false
     private var previewTask: Task<Void, Never>?, partialTask: Task<Void, Never>?
     private var more: Press?
     private(set) var isNearBottom = true
     private(set) var pendingPlacement = false
     var findCount: Int { page.findCount }
+    var scrollY: CGFloat { scroll.contentView.bounds.minY }
 
     init(_ controller: AppController) {
         self.controller = controller
@@ -31,6 +33,7 @@ import SkidCore
         previewID = nil
         previewDirty = false
         visitID = nil
+        scopedFeed = nil
         page.clear()
         sample.clear()
     }
@@ -46,7 +49,7 @@ import SkidCore
     }
 
     func partialsChanged() {
-        guard partialTask == nil else { return }
+        guard controller.inspectedScope == nil, partialTask == nil else { return }
         partialTask = Task {
             do { try await Task.sleep(for: .seconds(1.0 / 30)) } catch { return }
             partialTask = nil
@@ -54,12 +57,12 @@ import SkidCore
         }
     }
 
-    func render(_ store: SkidStore, _ layout: PageShellLayout) {
+    func render(_ store: SkidStore, _ layout: PageShellLayout, restoringRootY: CGFloat? = nil) {
         // A frame change can reflect an intermediate clip before the new rows exist.
         scroll.onScroll = nil
-        let switched = visitID != store.visitID
-        if switched {
+        if visitID != store.visitID {
             visitID = store.visitID
+            scopedFeed = nil
             page.clear()
             pendingPlacement = true
             isNearBottom = false
@@ -67,23 +70,39 @@ import SkidCore
         let oldHeight = page.bounds.height, oldViewport = scroll.contentSize.height
         scroll.frame = view.bounds
         scroll.isHidden = controller.showDiff || controller.previewID != nil
-        let divider = store.unreadDividerIndex
-        page.update(store.feed, store.selectedSession, layout, divider, store.selectedPartials)
-        if pendingPlacement && store.history == .complete && controller.isTranscriptVisible && !controller.isFindOpen {
-            if store.visitUnreadAnchor != nil, let divider {
-                page.scroll(NSPoint(x: 0, y: page.rowY(divider) - scroll.contentSize.height / 3))
-            } else { jumpToTail() }
-            isNearBottom = atBottom
-            pendingPlacement = false
-        } else if pendingPlacement && store.visitUnreadAnchor == nil && controller.isTranscriptVisible && !controller.isFindOpen {
-            jumpToTail()
-        } else if isNearBottom && controller.isTranscriptVisible && !controller.isFindOpen && !pendingPlacement &&
-                  (switched || page.bounds.height > oldHeight || scroll.contentSize.height < oldViewport) {
+        let scope = controller.inspectedScope
+        let divider = scope == nil ? store.unreadDividerIndex : nil
+        if let scope {
+            let id = RawUTF8(scope.id), revision = store.selectedEventsRevision
+            let feed: FeedProjection
+            if let cached = scopedFeed, cached.id == id, cached.revision == revision {
+                feed = cached.feed
+            } else {
+                feed = buildFeed(orderedEvents: store.selectedEvents, scopeID: scope.id,
+                                 reusing: scopedFeed?.id == id ? scopedFeed?.feed : nil)
+                scopedFeed = (id, revision, feed)
+            }
+            page.update(feed, nil, layout, nil, [:])
+        } else {
+            scopedFeed = nil
+            page.update(store.feed, store.selectedSession, layout, divider, store.selectedPartials)
+        }
+        let follow = controller.isTranscriptVisible && !controller.isFindOpen
+        if let restoringRootY, !pendingPlacement {
+            page.scroll(NSPoint(x: 0, y: restoringRootY))
+        } else if scope == nil && pendingPlacement && follow {
+            if store.history == .complete {
+                if let divider {
+                    page.scroll(NSPoint(x: 0, y: page.rowY(divider) - scroll.contentSize.height / 3))
+                } else { jumpToTail() }
+                pendingPlacement = false
+            } else if store.visitUnreadAnchor == nil { jumpToTail() }
+        } else if isNearBottom && follow && (page.bounds.height > oldHeight || scroll.contentSize.height < oldViewport) {
             jumpToTail()
         }
         more?.removeFromSuperview()
         more = nil
-        let count = store.unreadBelowCount
+        let count = scope == nil ? store.unreadBelowCount : 0
         if !scroll.isHidden, count > 0 {
             more = view.button("↓ \(count) new   ⌘↓", layout.blockX - layout.L + layout.blockW - 112,
                                view.bounds.height - 24, 112, 24, size: 12,
@@ -92,7 +111,11 @@ import SkidCore
             }
         }
         measure()
-        scroll.onScroll = { [weak self] in self?.measure() }
+        scroll.onScroll = { [weak self] in
+            guard let self else { return }
+            if controller.inspectedScope == nil { pendingPlacement = false }
+            measure()
+        }
         preview.isHidden = controller.previewID == nil
         if controller.previewID != previewID || (previewID != nil && previewDirty) {
             previewTask?.cancel()
@@ -213,6 +236,8 @@ private extension PageBlock {
                     _ = add("arg\(step.id)", step.summary, TypeStyle(12.5, 20, mono: true), t.ink)
                 }
             }
+        case .scopeCard(let card):
+            _ = add(id, scopeTitle(card.label, card.model, fallback: card.scopeID), TypeStyle(13, 20, 550), t.ink)
         case .receipt(let receipt):
             let label = [receipt.status, receipt.toolName, receipt.summary].filter { !$0.isEmpty }.joined(separator: " · ")
             let text = add(id, label, TypeStyle(12, 16), t.mid), n = receipt.summary.utf16.count
@@ -390,7 +415,7 @@ private final class Page: Panel, NSTextViewDelegate {
         for item in feed.items {
             // Older pages can supply a receipt's prompt. Later pages can finish a step.
             if self.feed !== feed {
-                switch item.content { case .work, .receipt: rows[item.id] = nil; default: break }
+                switch item.content { case .work, .receipt, .scopeCard: rows[item.id] = nil; default: break }
             }
             let row = rows[item.id] ?? Row(item, t, input.links)
             rows[item.id] = row
@@ -564,6 +589,11 @@ private final class Page: Panel, NSTextViewDelegate {
                     y += 4
                     ground.frame.size.height = y - ground.frame.minY
                 }
+            case .scopeCard(let card):
+                let button = block.button("", 0, y, w, 28, fill: t.tint) { [unowned self] _ in controller.inspectScope(card.scopeID) }
+                _ = text(id, 14, 4, w - 128, limit: 20, in: button)
+                button.label("\(card.status)  →", w - 110, 0, 96, 28, 12, 400, card.status == .failed ? t.bad : t.mid, align: .right)
+                y += 28
             case .receipt: y += text(id, 14, y, w - 28, limit: 16)
             case .error:
                 block.box(0, y + 5, 12, 12, .clear, border: t.bad).label("!", 0, 0, 12, 12, 10, 700, t.bad, align: .center)

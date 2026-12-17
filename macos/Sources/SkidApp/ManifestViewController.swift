@@ -253,8 +253,9 @@ extension AppController {
                 if !NSPasteboard.general.setString(id, forType: .string) { app.statusNotice = "could not copy session id" }
             }
             copy.label("\(id.prefix(8))…\(id.suffix(4))", 6, 0, 150, 26, 12, mono: true)
-            let children = store.children(of: id).filter { app.sessionList.liveIDs.contains($0.sessionID) }
-            let siblings = s.parentID.isEmpty ? [] : store.children(of: s.parentID).filter { $0.sessionID != id && app.sessionList.liveIDs.contains($0.sessionID) }
+            let rollups = app.sessionList.rollups
+            let children = store.children(of: id).filter { rollups[$0.sessionID]?.hasLiveSubtree == true }
+            let siblings = s.parentID.isEmpty ? [] : store.children(of: s.parentID).filter { $0.sessionID != id && rollups[$0.sessionID]?.hasLiveSubtree == true }
             let parent = [store.sessions[s.parentID]].compactMap { $0 }
             if !children.isEmpty || !siblings.isEmpty || !parent.isEmpty { rule() }
             for (name, family) in [("parent", parent), ("children", children), ("siblings", siblings)] {

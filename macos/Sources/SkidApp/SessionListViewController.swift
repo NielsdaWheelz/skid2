@@ -22,8 +22,18 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
     }
     required init?(coder: NSCoder) { nil }
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? { rows[row] }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        if case .settledToggle = rows[row] { 44 } else { 28 }
+        switch rows[row] {
+        case .session(let id, _, _, _): 28 + 24 * CGFloat(app.store?.sessions[id]?.activeScopes.count ?? 0)
+        case .settledToggle: 44
+        default: 28
+        }
+    }
+
+    private func pill(_ index: Int, depth: Int, row: NSRect) -> NSRect {
+        let x = min(CGFloat(30 + 12 * depth), 156)
+        return NSRect(x: x, y: row.minY + CGFloat(28 + 24 * index), width: 256 - x, height: 20)
     }
 
     private var hoveredRow = -1
@@ -37,10 +47,18 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
     override func mouseMoved(with event: NSEvent) { updateHover(row(at: convert(event.locationInWindow, from: nil))) }
     override func mouseExited(with event: NSEvent) { updateHover(-1) }
     override func mouseDown(with event: NSEvent) {
-        let index = row(at: convert(event.locationInWindow, from: nil))
+        let point = convert(event.locationInWindow, from: nil)
+        let index = row(at: point)
         guard index >= 0 else { return }
         switch rows[index] {
-        case .session(let id, _, _): return app.selectSession(id)
+        case .session(let id, let depth, _, _):
+            let rect = rect(ofRow: index)
+            let scopes = app.store?.sessions[id]?.activeScopes ?? []
+            for (i, scope) in scopes.enumerated() where pill(i, depth: depth, row: rect).contains(point) {
+                if id != app.store?.selectedSessionID { app.selectSession(id) }
+                return app.inspectScope(scope.scopeID)
+            }
+            return app.selectSession(id)
         case .blankDraft: return app.blankDraft()
         case .finishedToggle(let id, _, _, let expanded):
             if expanded { app.expandedFinishedParents.remove(id) } else { app.expandedFinishedParents.insert(id) }
@@ -54,7 +72,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         guard rows.indices.contains(index) else { return [] }
         var id: String, depth: Int
         switch rows[index] {
-        case .session(let child, let d, _): id = app.store?.sessions[child]?.parentID ?? ""; depth = d
+        case .session(let child, let d, _, _): id = app.store?.sessions[child]?.parentID ?? ""; depth = d
         case .finishedToggle(let parent, let d, _, _): id = parent; depth = d
         default: return []
         }
@@ -65,10 +83,12 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
 
     override func drawRow(_ row: Int, clipRect: NSRect) {
         guard let store = app.store else { return }
-        let t = t, rect = rect(ofRow: row), y = rect.maxY - 28, chain = ancestors(row)
+        let t = t, rect = rect(ofRow: row), chain = ancestors(row)
+        let y = if case .settledToggle = rows[row] { rect.maxY - 28 } else { rect.minY }
         let x = CGFloat(14 + chain.count * 12)
         func fill(_ rect: NSRect, _ color: NSColor) { color.setFill(); rect.fill() }
-        func word(_ text: String, _ left: CGFloat, _ width: CGFloat, _ size: CGFloat, _ weight: Int, _ color: NSColor, _ matches: [NSRange] = []) {
+        func word(_ text: String, _ left: CGFloat, _ width: CGFloat, _ size: CGFloat, _ weight: Int, _ color: NSColor,
+                  _ matches: [NSRange] = [], center: CGFloat? = nil) {
             let style = NSMutableParagraphStyle()
             style.lineBreakMode = .byTruncatingTail
             let value = NSMutableAttributedString(string: text, attributes: [
@@ -76,7 +96,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
             ])
             for hit in matches { value.addAttribute(.backgroundColor, value: t.tint2Side, range: hit) }
             let h = ceil(value.size().height)
-            value.draw(in: NSRect(x: left, y: y + (28 - h) / 2, width: max(0, width), height: h))
+            value.draw(in: NSRect(x: left, y: (center ?? (y + 14)) - h / 2, width: max(0, width), height: h))
         }
         var end: CGFloat = 256
         func trailing(_ text: String, size: CGFloat = 12, tag: NSColor? = nil) {
@@ -91,31 +111,27 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
             word(text, end + inset, width, size, weight, tag == nil ? t.mid : tag == t.bad ? t.bad : t.paper)
             end -= 8
         }
-        let selected: Bool
+        let selected: Bool, preview: Bool
         switch rows[row] {
-        case .session(let id, _, _): selected = store.selectedSessionID == id
-        case .blankDraft: selected = store.selectedSessionID == nil
-        default: selected = false
+        case .session(let id, _, _, _): selected = store.selectedSessionID == id; preview = app.previewID == id
+        case .blankDraft: selected = store.selectedSessionID == nil; preview = false
+        default: selected = false; preview = false
         }
         if selected {
             fill(rect, t.paper)
             for edge in [y, rect.maxY - t.bw] { fill(NSRect(x: 0, y: edge, width: 272, height: t.bw), t.ink) }
-        } else {
-            let hovered = row == hoveredRow
-            if hovered { fill(rect, t.tint2Side) }
-            let prev = ancestors(row - 1), next = ancestors(row + 1)
-            for (i, owner) in chain.enumerated() {
-                let a: CGFloat = prev.indices.contains(i) && prev[i] == owner ? 0 : 4
-                let b: CGFloat = next.indices.contains(i) && next[i] == owner ? 0 : 4
-                fill(NSRect(x: CGFloat(17 + 12 * i), y: y + a, width: 1, height: 28 - a - b), t.faint)
-            }
+        } else if preview || row == hoveredRow { fill(rect, t.tint2Side) }
+        let prev = ancestors(row - 1), next = ancestors(row + 1)
+        for (i, owner) in chain.enumerated() {
+            let a: CGFloat = prev.indices.contains(i) && prev[i] == owner ? 0 : 4
+            let b: CGFloat = next.indices.contains(i) && next[i] == owner ? 0 : 4
+            fill(NSRect(x: CGFloat(17 + 12 * i), y: y + a, width: 1, height: rect.height - a - b), t.faint)
         }
         let mark = NSRect(x: x, y: y + 11, width: 6, height: 6)
         let working = NSRect(x: x, y: y + 19, width: 8, height: 2)
         switch rows[row] {
-        case .session(let id, _, let matches):
+        case .session(let id, let depth, let matches, let stub):
             guard let s = store.sessions[id] else { return }
-            if !selected && app.previewID == id { fill(rect, t.tint2Side) }
             let online = store.hosts[RawUTF8(s.hostID)]?.online == true
             let live = app.sessionList.liveIDs.contains(id), failed = s.phase == .failed && live
             if failed { word("!", x, 8, 13, 700, t.bad) }
@@ -126,8 +142,21 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
             else if !online { trailing("offline") }
             else if !app.isLocal(s.hostID) { trailing(s.hostID) }
             else if s.isTerminal && isWakeCandidate(s, hosts: store.hosts) { trailing("wakeable") }
+            if depth == 0, let family = app.sessionList.rollups[id] {
+                let counts = [(family.liveManaged, "m"), (family.liveNative, "n"), (family.waiting, "?"), (family.failed, "!")]
+                let summary = counts.compactMap { $0.0 > 0 ? "\($0.0)\($0.1)" : nil }.joined(separator: " ")
+                if !summary.isEmpty { trailing(summary, size: 11) }
+            }
             let title = if selected, case .rename(let text, _) = app.overlay { text } else { s.displayTitle }
-            word(title, x + 16, end - x - 16, 13, selected || s.unread ? 550 : 400, online && live ? t.ink : t.mid, matches)
+            word(title, x + 16, end - x - 16, 13, selected || s.unread ? 550 : 400,
+                 stub ? t.mid.withAlphaComponent(0.7) : online && live ? t.ink : t.mid, matches)
+            for (i, scope) in s.activeScopes.enumerated() {
+                let box = pill(i, depth: depth, row: rect)
+                t.tint.setFill()
+                NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).fill()
+                word(scopeTitle(scope.label, scope.model, fallback: scope.scopeID), box.minX + 9, box.width - 18,
+                     12, 400, t.ink, center: box.midY)
+            }
         case .blankDraft:
             let starting = app.newDraft.buffer.delivery == .sending
             let active = starting || !app.newDraft.buffer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -211,7 +240,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         if target != revealedID {
             revealedID = target
             if let i = app.sessionList.rows.firstIndex(where: {
-                switch $0 { case .session(let id, _, _): id == target; case .blankDraft: target.isEmpty; default: false }
+                switch $0 { case .session(let id, _, _, _): id == target; case .blankDraft: target.isEmpty; default: false }
             }) { table.scrollRowToVisible(i) }
         }
         pins()
@@ -222,7 +251,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         let rows = table.app.sessionList.rows, visible = scroll.documentVisibleRect, t = view.t
         if rows.isEmpty { list.label("no session matches", 30, 0, 226, 28, 13, 400, t.mid) }
         let asks = rows.indices.filter { i in
-            if case .session(let id, _, _) = rows[i] { table.app.store?.sessions[id]?.pendingCard != nil } else { false }
+            if case .session(let id, _, _, _) = rows[i] { table.app.store?.sessions[id]?.pendingCard != nil } else { false }
         }
         for up in [true, false] {
             let outside = asks.filter { up ? table.rect(ofRow: $0).maxY <= visible.minY : table.rect(ofRow: $0).minY >= visible.maxY }

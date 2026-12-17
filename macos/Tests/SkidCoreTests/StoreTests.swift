@@ -635,3 +635,89 @@ private final class HistoryProtocol: URLProtocol, @unchecked Sendable {
     try await waitUntil { store.selectedSessionID == "b" && store.history == .complete }
     #expect(store.visitUnreadAnchor == 5 && store.unreadDividerIndex == 0)
 }
+
+@Test @MainActor func scopedEventsAdvanceHistoryWithoutRootReduction() {
+    var changes: [Bool] = [], notices: [SkidNotice.Kind] = []
+    let store = offlineStore {
+        switch $0 {
+        case .stateChanged(let partial): changes.append(partial)
+        case .notice(let n): notices.append(n.kind)
+        default: break
+        }
+    }
+    var parent = row()
+    parent.activeTurnID = "root"
+    store.receive(.sessionUpsert(parent))
+    store.selectSession("a")
+    let revision = store.selectedEventsRevision
+    var partial = reply(0)
+    partial.message.partial = true
+    partial.message.text = "root"
+    store.receive(.event(partial))
+    changes = []
+    partial.scopeID = "s"
+    partial.message.text = "native"
+    store.receive(.event(partial))
+    #expect(changes.isEmpty && store.selectedEvents.isEmpty)
+    let root = store.feed
+    let payloads: [Skid_V1_SessionEvent.OneOf_Payload] = [
+        .message(.with { $0.role = .assistant }), .toolCall(.init()), .error(.init()),
+        .turnLifecycle(.init()), .interactionOpened(.init()), .sessionExited(.init()),
+    ]
+    for (i, payload) in payloads.enumerated() {
+        store.receive(.event(.with {
+            $0.seq = Int64(i + 1); $0.sessionID = "a"; $0.scopeID = "s"; $0.turnID = "root"; $0.payload = payload
+        }))
+    }
+    #expect(store.feed === root && store.selectedEvents.map(\.seq) == Array(1...6))
+    #expect(changes == Array(repeating: false, count: 6) && store.streamSeq == 6)
+    #expect(store.selectedEventsRevision == revision + 6)
+    let opening = Skid_V1_SessionEvent.with { $0.seq = 7; $0.sessionID = "a"; $0.scopeID = "s"; $0.scopeLifecycle.status = .running }
+    store.receive(.event(opening))
+    #expect(store.feed.items.map(\.id) == [7] && store.selectedEvents.last?.seq == 7)
+    #expect(store.selectedEventsRevision == revision + 7 && changes.count == 7)
+    store.receive(.event(opening))
+    #expect(store.selectedEventsRevision == revision + 7 && changes.count == 7)
+    store.receive(.event(.with { $0.seq = 8; $0.sessionID = "b"; $0.scopeID = "s"; $0.error.message = "other" }))
+    #expect(store.streamSeq == 8 && store.selectedEvents.count == 7 && changes.count == 7)
+    #expect(store.selectedSession == parent && store.selectedPartials == [.assistant: "root"] && notices.isEmpty)
+    store.selectSession(nil)
+    #expect(store.selectedEventsRevision == revision + 7)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func childAttentionGovernsReadKeyCountAndDivider() async throws {
+    var notices: [SkidNotice.Kind] = []
+    let store = historyStore { if case .notice(let n) = $0 { notices.append(n.kind) } }
+    var child = row(read: 1, unread: true)
+    child.parentID = "parent"
+    store.receive(.snapshot(.with { $0.sessions = [child]; $0.latestSeq = 2 }))
+    store.selectSession("a")
+    store.receive(.event(.with { $0.seq = 3; $0.sessionID = "a"; $0.sessionExited.ok = true }))
+    try await waitUntil { store.history == .complete }
+    #expect(store.unreadBelowCount == 0 && store.visitUnreadAnchor == nil)
+    #expect(!store.markReadKey(isTranscriptVisible: true, isNearBottom: true, pendingScrollToDivider: false).eligible)
+    store.receive(.event(.with { $0.seq = 4; $0.sessionID = "a"; $0.turnLifecycle.started = false }))
+    #expect(notices.last == .turnCompleted)
+    store.receive(.event(.with { $0.seq = 5; $0.sessionID = "a"; $0.error.message = "error" }))
+    store.onTranscriptBecameVisible()
+    #expect(store.visitUnreadAnchor == 1 && store.unreadDividerIndex == 2 && store.unreadBelowCount == 1)
+    #expect(store.markReadKey(isTranscriptVisible: true, isNearBottom: true, pendingScrollToDivider: false).eligible)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func inspectionKeepsScrolledUpParentUnread() async throws {
+    let store = historyStore()
+    store.receive(.snapshot(.with { $0.sessions = [row(read: 1, unread: true)]; $0.latestSeq = 2 }))
+    store.selectSession("a")
+    try await waitUntil { store.history == .complete }
+    let visit = store.visitID
+    func key(_ y: CGFloat, height: CGFloat, inspecting: Bool) -> MarkReadKey {
+        store.markReadKey(isTranscriptVisible: !inspecting, isNearBottom: height - (y + 400) <= 24, pendingScrollToDivider: false)
+    }
+    let savedY: CGFloat = 200
+    let before = key(savedY, height: 1000, inspecting: false)
+    #expect(!before.eligible && !key(0, height: 400, inspecting: true).eligible)
+    store.receive(.event(reply(3)))
+    #expect(key(savedY, height: 1100, inspecting: false) == before)
+    #expect(store.visitID == visit && store.visitUnreadAnchor == 1 && store.unreadBelowCount == 2)
+    #expect(key(700, height: 1100, inspecting: false).eligible)
+}

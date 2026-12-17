@@ -1,7 +1,12 @@
 import Foundation
 
 extension Skid_V1_SessionEvent {
-    var affectsFeed: Bool {
+    var affectsRootFeed: Bool {
+        if case .scopeLifecycle = payload { return true }
+        return scopeID.isEmpty && affectsFeed
+    }
+
+    fileprivate var affectsFeed: Bool {
         switch payload {
         case .message(let message): !message.partial
         case .usageUpdated, .titleUpdated, .nativeIDBound, .worktreeBound, nil: false
@@ -91,9 +96,15 @@ public struct Receipt: Sendable {
     public let status, toolName, summary: String
 }
 
+public struct ScopeCard: Sendable {
+    public let scopeID: String
+    public fileprivate(set) var label, model: String
+    public fileprivate(set) var status: Skid_V1_ScopeStatus
+}
+
 public struct FeedItem: Identifiable, Sendable {
     public enum Content: Sendable {
-        case message(Skid_V1_MessageEvent), work(WorkRun)
+        case message(Skid_V1_MessageEvent), work(WorkRun), scopeCard(ScopeCard)
         case plan(requestID: String, status: String)
         case receipt(Receipt), error(String), exit(Skid_V1_SessionExitedEvent, atMs: Int64), turnFooter
     }
@@ -102,10 +113,11 @@ public struct FeedItem: Identifiable, Sendable {
     public fileprivate(set) var blocks: [PageBlock] = []
     public fileprivate(set) var elapsedSeconds: Int?
 
-    public var isAttention: Bool {
+    public func isAttention(isChild: Bool) -> Bool {
         switch content {
-        case .plan, .error, .exit: true
-        case .message(let message): message.role == .assistant
+        case .plan, .error: true
+        case .exit(let exit, _): !isChild || !exit.ok
+        case .message(let message): !isChild && message.role == .assistant
         default: false
         }
     }
@@ -115,15 +127,20 @@ public struct FeedItem: Identifiable, Sendable {
 public final class FeedProjection: Sendable {
     public let items: [FeedItem]
     public let prompts: [(seq: Int64, text: String)]
+    let attentionSeq: Int64
 
-    init(items: [FeedItem] = [], prompts: [(Int64, String)] = []) {
+    init(items: [FeedItem] = [], prompts: [(Int64, String)] = [], attentionSeq: Int64 = 0) {
+        self.attentionSeq = attentionSeq
         self.items = items
         self.prompts = prompts
     }
 }
 
-public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent], reusing previous: FeedProjection? = nil) -> FeedProjection {
+public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent], scopeID: String = "", isChild: Bool = false,
+                      reusing previous: FeedProjection? = nil) -> FeedProjection {
     var items: [FeedItem] = []
+    var scopes: [RawUTF8: Int] = [:]
+    var attentionSeq: Int64 = 0
     var turnStart: (id: String, seq: Int64, time: Int64)?
     var prompts: [(Int64, String)] = []
     var steps: [RawUTF8: ToolStep] = [:]
@@ -159,9 +176,37 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent], reusing prev
         steps.removeAll()
     }
 
-    for event in events where event.affectsFeed {
+    func settle(_ index: Int, _ status: Skid_V1_ScopeStatus) {
+        if case .scopeCard(var card) = items[index].content {
+            card.status = status
+            items[index].content = .scopeCard(card)
+        }
+    }
+
+    for event in events where scopeID.isEmpty ? event.affectsRootFeed : event.affectsFeed {
         let seq = event.seq, time = event.tsUnixMs
+        if scopeID.isEmpty && event.scopeID.isEmpty && event.isAttention(isChild: isChild) { attentionSeq = seq }
+        if !scopeID.isEmpty && !event.scopeID.utf8.elementsEqual(scopeID.utf8) {
+            if event.scopeID.isEmpty, case .sessionExited = event.payload { finishWork(at: time) }
+            continue
+        }
         switch event.payload {
+        case .scopeLifecycle(let life):
+            let key = RawUTF8(event.scopeID)
+            if !scopeID.isEmpty {
+                if life.status != .running { finishWork(at: time) }
+            } else if life.status == .running {
+                if let i = scopes[key], case .scopeCard(var card) = items[i].content {
+                    card.label = life.label
+                    card.model = life.model
+                    items[i].content = .scopeCard(card)
+                } else {
+                    flush(at: time)
+                    scopes[key] = items.count
+                    let card = ScopeCard(scopeID: event.scopeID, label: life.label, model: life.model, status: .running)
+                    items.append(.init(id: seq, content: .scopeCard(card)))
+                }
+            } else if let i = scopes.removeValue(forKey: key) { settle(i, life.status) }
         case .toolCall(let tool):
             let key = event.itemID.isEmpty ? nil : RawUTF8(event.itemID)
             if let key, steps[key] != nil {
@@ -228,6 +273,8 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent], reusing prev
             flush(at: time)
             items.append(.init(id: seq, content: .error(error.message)))
         case .sessionExited(let exit):
+            for i in scopes.values { settle(i, exit.ok ? .cancelled : .failed) }
+            scopes.removeAll()
             finishWork(at: time)
             opened.removeAll()
             turnStart = nil
@@ -236,5 +283,5 @@ public func buildFeed(orderedEvents events: [Skid_V1_SessionEvent], reusing prev
         }
     }
     finishWork(at: nil)
-    return FeedProjection(items: items, prompts: prompts)
+    return FeedProjection(items: items, prompts: prompts, attentionSeq: attentionSeq)
 }

@@ -29,8 +29,7 @@ public enum SkidStoreEvent: Sendable {
 
 extension Skid_V1_SessionEvent {
     func isAttention(isChild: Bool) -> Bool {
-        guard scopeID.isEmpty else { return false }
-        return switch payload {
+        switch payload {
         case .error, .interactionOpened: true
         case .sessionExited(let exit): !isChild || !exit.ok
         case .message(let message): !isChild && message.role == .assistant
@@ -64,6 +63,7 @@ public struct MarkReadKey: Equatable, Sendable {
     @ObservationIgnored private(set) var streamSeq: Int64 = 0
     public private(set) var visitUnreadAnchor: Int64?
     public private(set) var selectedEvents: [Skid_V1_SessionEvent] = []
+    public private(set) var selectedEventsRevision = 0
     public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
     public private(set) var history = History.incomplete
     public private(set) var feed = FeedProjection()
@@ -77,24 +77,23 @@ public struct MarkReadKey: Equatable, Sendable {
     }
 
     public var selectedSession: Skid_V1_Session? { selectedSessionID.flatMap { sessions[$0] } }
-    public var waitingCount: Int { sessions.values.count { $0.pendingCard != nil } }
     public var sortedHosts: [Skid_V1_HostInfo] { hosts.values.sorted { $0.hostID.utf8.lexicographicallyPrecedes($1.hostID.utf8) } }
 
     public var unreadBelowCount: Int {
         guard let session = selectedSession, session.unread else { return 0 }
-        return feed.items.count { $0.id > session.readSeq && $0.isAttention }
+        return feed.items.count { $0.id > session.readSeq && $0.isAttention(isChild: !session.parentID.isEmpty) }
     }
 
     public var unreadDividerIndex: Int? {
-        guard history == .complete, let anchor = visitUnreadAnchor else { return nil }
-        return feed.items.firstIndex { $0.id > anchor && $0.isAttention }
+        guard history == .complete, let session = selectedSession, let anchor = visitUnreadAnchor else { return nil }
+        return feed.items.firstIndex { $0.id > anchor && $0.isAttention(isChild: !session.parentID.isEmpty) }
     }
 
     public func markReadKey(isTranscriptVisible: Bool, isNearBottom: Bool, pendingScrollToDivider: Bool) -> MarkReadKey {
         let session = selectedSession
         let readSeq = session?.readSeq ?? 0
         let eligible = connection == .connected && history == .complete && session?.unread == true &&
-            isTranscriptVisible && isNearBottom && !pendingScrollToDivider && (selectedEvents.last?.seq ?? 0) > readSeq
+            isTranscriptVisible && isNearBottom && !pendingScrollToDivider && feed.attentionSeq > readSeq
         return MarkReadKey(visitID: visitID, readSeq: readSeq, eligible: eligible)
     }
 
@@ -206,6 +205,12 @@ public struct MarkReadKey: Equatable, Sendable {
 
     private func receive(_ event: Skid_V1_SessionEvent) {
         let selected = event.sessionID == selectedSessionID
+        if !event.scopeID.isEmpty {
+            if event.message.partial { return }
+            streamSeq = event.seq
+            if selected, mergeSelectedEvents([event]) { onEvent(.stateChanged(partialsOnly: false)) }
+            return
+        }
         if case .message(let message) = event.payload, message.partial {
             if selected {
                 selectedPartials[message.role, default: ""] += message.text
@@ -215,7 +220,7 @@ public struct MarkReadKey: Equatable, Sendable {
         }
         streamSeq = event.seq
         let session = sessions[event.sessionID]
-        if event.isAttention(isChild: !(session?.parentID.isEmpty ?? true)), let session, event.seq > session.readSeq {
+        if let session, event.seq > session.readSeq, event.isAttention(isChild: !session.parentID.isEmpty) {
             sessions[event.sessionID]?.unread = true
         }
         let staleTurnEnd: Bool
@@ -253,7 +258,8 @@ public struct MarkReadKey: Equatable, Sendable {
     }
 
     private func validatedUnreadAnchor(_ anchor: Int64?) -> Int64? {
-        if let anchor, history == .complete, !feed.items.contains(where: { $0.id > anchor && $0.isAttention }) { return nil }
+        if let anchor, history == .complete, let session = selectedSession,
+           !feed.items.contains(where: { $0.id > anchor && $0.isAttention(isChild: !session.parentID.isEmpty) }) { return nil }
         return anchor
     }
 
@@ -333,9 +339,12 @@ public struct MarkReadKey: Equatable, Sendable {
         let upper = selectedEvents[lower...].firstIndex { $0.seq > last.seq } ?? selectedEvents.endIndex
         let old = selectedEvents[lower..<upper]
         guard !old.elementsEqual(page) else { return false }
-        let changed = !old.lazy.filter(\.affectsFeed).elementsEqual(page.lazy.filter(\.affectsFeed))
+        let changed = !old.lazy.filter(\.affectsRootFeed).elementsEqual(page.lazy.filter(\.affectsRootFeed))
         selectedEvents.replaceSubrange(lower..<upper, with: page)
-        if changed { feed = buildFeed(orderedEvents: selectedEvents, reusing: feed) }
+        selectedEventsRevision &+= 1
+        if changed {
+            feed = buildFeed(orderedEvents: selectedEvents, isChild: selectedSession?.parentID.isEmpty == false, reusing: feed)
+        }
         return true
     }
 }

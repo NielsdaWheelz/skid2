@@ -110,14 +110,14 @@ extension AppController: NSMenuItemValidation {
         case .next, .previous: return isFindOpen && findCount > 0
         case .close:
             if case .armedClose = overlay { return true }
-            return overlay == .none && store.connection == .connected && selectedSession?.isOpen == true
+            return inspectedScope == nil && overlay == .none && store.connection == .connected && selectedSession?.isOpen == true
         default: break
         }
         guard overlay == .none else { return false }
         switch command {
         case .child: return selectedSession?.isOpen == true && newDraft.buffer.delivery != .sending
-        case .stop: return cancellableTurn != nil
-        case .rename: return !showDiff && selectedSession?.isOpen == true
+        case .stop: return inspectedScope == nil && cancellableTurn != nil
+        case .rename: return inspectedScope == nil && !showDiff && selectedSession?.isOpen == true
         case .jump: return waitingCount > 0
         case .answer: return activeCard.map(canSubmitAnswer) == true
         case .first, .second, .third, .fourth:
