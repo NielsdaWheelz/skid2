@@ -254,20 +254,20 @@ extension AppController {
             }
             copy.label("\(id.prefix(8))…\(id.suffix(4))", 6, 0, 150, 26, 12, mono: true)
             let rollups = app.sessionList.rollups
-            let children = store.children(of: id).filter { rollups[$0.sessionID]?.hasLiveSubtree == true }
-            let siblings = s.parentID.isEmpty ? [] : store.children(of: s.parentID).filter { $0.sessionID != id && rollups[$0.sessionID]?.hasLiveSubtree == true }
+            let children = store.children(of: id).filter { rollups[$0.sessionID]?.membership != .settled }
+            let siblings = s.parentID.isEmpty ? [] : store.children(of: s.parentID).filter { $0.sessionID != id && rollups[$0.sessionID]?.membership != .settled }
             let parent = [store.sessions[s.parentID]].compactMap { $0 }
             if !children.isEmpty || !siblings.isEmpty || !parent.isEmpty { rule() }
             for (name, family) in [("parent", parent), ("children", children), ("siblings", siblings)] {
                 for (i, r) in family.enumerated() {
                     let line = row(i == 0 ? name : "")
-                    let badge = r.pendingCard.map { waitingWord(for: $0) } ?? (r.phase == .failed ? "failed" : "")
+                    let badge = r.isWaiting ? waitingWord(for: r.pendingInteractions.first(where: \.isBlocking)) : (r.phase == .failed ? "failed" : "")
                     line.button(r.displayTitle, 0, 2, badge.isEmpty ? 158 : 110, 22, fill: t.tint) { _ in app.selectSession(r.sessionID) }
                     if !badge.isEmpty {
-                        let bad = r.pendingCard == nil
+                        let bad = !r.isWaiting
                         line.box(116, 3, 60, 20, bad ? .clear : t.ink, border: bad ? t.bad : nil).label(badge, 0, 0, 60, 20, 11, 550, bad ? t.bad : t.paper, align: .center)
                     } else if r.phase == .working || r.phase == .starting { line.box(168, 18, 8, 2, t.good) }
-                    else if r.unread { line.box(170, 10, 6, 6, t.ink) }
+                    else if r.hasUnackedAttention { line.box(170, 10, 6, 6, t.ink) }
                 }
             }
         } else {

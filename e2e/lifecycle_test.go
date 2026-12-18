@@ -348,6 +348,12 @@ func exerciseMCP(t *testing.T, transport mcp.Transport, dir, parent, attach, del
 		if tool.Name == "spawn_session" && fmt.Sprint(tool.InputSchema.(map[string]any)["required"]) != "[host_id profile_key cwd]" {
 			t.Fatal(tool)
 		}
+		if tool.Name == "close" || tool.Name == "close_session" {
+			props := tool.InputSchema.(map[string]any)["properties"].(map[string]any)
+			if _, ok := props["ack_through_seq"]; ok {
+				t.Fatalf("%s unexpectedly exposed ack_through_seq: %v", tool.Name, props)
+			}
+		}
 	}
 	slices.Sort(names)
 	want := "answer_interaction cancel_turn close close_session delegate get_diff get_events get_quota list_sessions send_message spawn_session wait"

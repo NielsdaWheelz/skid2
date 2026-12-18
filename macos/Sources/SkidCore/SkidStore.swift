@@ -27,24 +27,8 @@ public enum SkidStoreEvent: Sendable {
     case hostUpdated(Skid_V1_HostInfo)
 }
 
-extension Skid_V1_SessionEvent {
-    func isAttention(isChild: Bool) -> Bool {
-        switch payload {
-        case .error, .interactionOpened: true
-        case .sessionExited(let exit): !isChild || !exit.ok
-        default: false
-        }
-    }
-}
-
 public enum History: Equatable, Sendable {
     case incomplete, loading(Task<Void, Never>), complete
-}
-
-public struct MarkReadKey: Equatable, Sendable {
-    public let visitID: Int
-    public let readSeq: Int64
-    public let eligible: Bool
 }
 
 @MainActor @Observable public final class SkidStore {
@@ -60,7 +44,6 @@ public struct MarkReadKey: Equatable, Sendable {
     public private(set) var selectedSessionID: String?
     public private(set) var visitID = 0
     @ObservationIgnored private(set) var streamSeq: Int64 = 0
-    public private(set) var visitUnreadAnchor: Int64?
     public private(set) var selectedEvents: [Skid_V1_SessionEvent] = []
     public private(set) var selectedEventsRevision = 0
     public private(set) var selectedPartials: [Skid_V1_MessageRole: String] = [:]
@@ -77,27 +60,6 @@ public struct MarkReadKey: Equatable, Sendable {
 
     public var selectedSession: Skid_V1_Session? { selectedSessionID.flatMap { sessions[$0] } }
     public var sortedHosts: [Skid_V1_HostInfo] { hosts.values.sorted { $0.hostID.utf8.lexicographicallyPrecedes($1.hostID.utf8) } }
-
-    public var unreadBelowCount: Int {
-        guard let session = selectedSession, session.unread else { return 0 }
-        return feed.unreadCount(after: session.readSeq, isChild: !session.parentID.isEmpty)
-    }
-
-    public var unreadDividerTarget: DividerTarget? {
-        guard history == .complete, let session = selectedSession, let anchor = visitUnreadAnchor else { return nil }
-        return feed.divider(after: anchor, isChild: !session.parentID.isEmpty)
-    }
-
-    public func markReadKey(isTranscriptVisible: Bool, isNearBottom: Bool, pendingScrollToDivider: Bool) -> MarkReadKey {
-        let session = selectedSession
-        let readSeq = session?.readSeq ?? 0
-        // A migrated root can still be unread from pre-v4 commentary.
-        let eligible = connection == .connected && history == .complete && session?.unread == true &&
-            isTranscriptVisible && isNearBottom && !pendingScrollToDivider &&
-            (feed.attentionSeq > readSeq || (session?.parentID.isEmpty == true &&
-                (selectedEvents.last(where: { $0.scopeID.isEmpty })?.seq ?? 0) > readSeq))
-        return MarkReadKey(visitID: visitID, readSeq: readSeq, eligible: eligible)
-    }
 
     public func children(of id: String) -> [Skid_V1_Session] {
         sessions.values.filter { $0.parentID == id }.sorted {
@@ -189,15 +151,6 @@ public struct MarkReadKey: Equatable, Sendable {
             sessions[session.sessionID] = session
             refoldIfChanged(from: oldSelected)
             onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: false))
-        case .readUpdated(let read):
-            if var session = sessions[read.sessionID] {
-                let oldSelected = selectedSession
-                let changed = session.unread != read.unread
-                session.readSeq = read.readSeq
-                session.unread = read.unread
-                sessions[read.sessionID] = session
-                if changed { onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: false)) }
-            }
         case .event(let event):
             receive(event)
             return nil
@@ -237,10 +190,6 @@ public struct MarkReadKey: Equatable, Sendable {
             sessions[event.sessionID]?.activeTurnID = ""
             sessions[event.sessionID]?.activeTurnStartedAtUnixMs = 0
         }
-        if let session, event.seq > session.readSeq,
-           (completedTurn && session.parentID.isEmpty) || event.isAttention(isChild: !session.parentID.isEmpty) {
-            sessions[event.sessionID]?.unread = true
-        }
         if selected {
             if !mergeSelectedEvents([event]) { refoldIfChanged(from: session) }
             switch event.payload {
@@ -265,27 +214,10 @@ public struct MarkReadKey: Equatable, Sendable {
         onEvent(.notice(SkidNotice(seq: event.seq, sessionID: event.sessionID, sessionTitle: session?.title ?? event.sessionID, kind: kind)))
     }
 
-    private var unreadAnchor: Int64? {
-        selectedSession.flatMap { $0.unread && $0.readSeq > 0 ? $0.readSeq : nil }
-    }
-
-    private func validatedUnreadAnchor(_ anchor: Int64?) -> Int64? {
-        if let anchor, history == .complete, feed.attentionSeq <= anchor { return nil }
-        return anchor
-    }
-
-    public func onTranscriptBecameVisible() {
-        let anchor = validatedUnreadAnchor(visitUnreadAnchor ?? unreadAnchor)
-        guard anchor != visitUnreadAnchor else { return }
-        visitUnreadAnchor = anchor
-        onEvent(.stateChanged(partialsOnly: false))
-    }
-
     private func clearSelection(to id: String?) {
         if case .loading(let task) = history { task.cancel() }
         selectedSessionID = id
         visitID &+= 1
-        visitUnreadAnchor = unreadAnchor
         history = .incomplete
         selectedEvents = []
         feed = TurnFeed()
@@ -319,7 +251,6 @@ public struct MarkReadKey: Equatable, Sendable {
                     let merged = mergeSelectedEvents(page.events)
                     guard page.hasMore_p, let next = page.events.first?.seq else {
                         history = .complete
-                        visitUnreadAnchor = validatedUnreadAnchor(visitUnreadAnchor)
                         onEvent(.stateChanged(partialsOnly: false))
                         return
                     }
@@ -364,7 +295,6 @@ public struct MarkReadKey: Equatable, Sendable {
     }
 
     private func refold() {
-        feed = fold(events: selectedEvents, activeTurnID: selectedSession?.activeTurnID ?? "",
-                    isChild: selectedSession?.parentID.isEmpty == false, reusing: feed)
+        feed = fold(events: selectedEvents, activeTurnID: selectedSession?.activeTurnID ?? "", reusing: feed)
     }
 }

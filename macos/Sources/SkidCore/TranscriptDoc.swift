@@ -60,7 +60,7 @@ public struct ProjectedFragment: Equatable, Sendable {
     public let style: TextStyle
     public let runs: [InlineRun]
     public let tableCells: [TableCell]
-    public let isWorking, isThought, hasDivider: Bool
+    public let isWorking, isThought: Bool
     public let excludedSearchRange: NSRange?
     public let box: BoxKind?
     public private(set) var margin: MarginKind?
@@ -120,20 +120,17 @@ private func livePartials(_ partials: [Skid_V1_MessageRole: String]) -> (thought
 }
 
 public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: String], pendingIDs: Set<RawUTF8>,
-                              openLedgers: Set<Seq>, includeClosedLedgers: Bool, divider: DividerTarget?,
+                              openLedgers: Set<Seq>, includeClosedLedgers: Bool,
                               nowMs: Int64, blockWidth: CGFloat, isFailed: Bool, isWakeable: Bool) -> [ProjectedFragment] {
     let (thoughtPartial, answerPartial, hasPartials) = livePartials(partials)
     var result: [ProjectedFragment] = []
-    var turnID: Seq?, target: DividerTarget?
+    var turnID: Seq?
     var gap: CGFloat = 0
 
     func emit(_ id: FragmentID, _ text: String = "\u{FFFC}", runs: [InlineRun] = [], cells: [TableCell] = [],
               style: TextStyle = .body, working: Bool = false, thought: Bool = false, box: BoxKind? = nil, margin: MarginKind? = nil,
               band: BandDescriptor? = nil, temp: Seq? = nil, excluded: NSRange? = nil) {
-        let divided: Bool
-        if case .partial = id { divided = false }
-        else { divided = target != nil && target == divider; target = nil }
-        var before = gap + (divided ? 28 : 0)
+        var before = gap
         if result.last?.box != nil { before += 10 }
         if box != nil { before += 10 }
         if case .code(let language) = box, !language.isEmpty { before += 14 }
@@ -142,7 +139,7 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
             else if standing != .idle { before += 20 }
         }
         result.append(.init(id: id, turnID: turnID, tempLedgerID: temp, text: text + "\n", style: style, runs: runs,
-                            tableCells: cells, isWorking: working, isThought: thought, hasDivider: divided,
+                            tableCells: cells, isWorking: working, isThought: thought,
                             excludedSearchRange: excluded, box: box, margin: margin, band: band,
                             topGap: result.isEmpty ? 0 : before))
         gap = 14
@@ -262,10 +259,8 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
         case .loose(let speech, let standing): prompt(speech, standing)
         case .scopeCard(let seq, let card): scope(seq, card)
         case .error(let seq, let message):
-            target = .row(seq)
             emit(.text(seq, 0), message, margin: .error)
         case .exit(let seq, let exit, let ms):
-            target = .row(seq)
             let last = index == feed.rows.count - 1, wake = last && isWakeable
             let date = Date(timeIntervalSince1970: Double(ms) / 1000)
             let stamp = (last && isFailed ? "failed " : "ended ") + date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
@@ -276,7 +271,6 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
             for speech in turn.prompt { prompt(speech, .idle) }
             let provisional = turn.provisionalAnswer
             for work in turn.work {
-                target = .work(turnID: turn.id, workID: work.id)
                 switch work {
                 case .beat(let beat):
                     let said = beat.said.dropLast(beat.closedMs == nil ? provisional.count : 0)
@@ -299,7 +293,6 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
             }
             if let end = turn.end.ms {
                 let answered = !turn.answer.isEmpty
-                target = answered ? .answer(turnID: turn.id) : .receipt(turnID: turn.id)
                 for speech in turn.answer { markdown(speech.id, working: false) }
                 let label = if case .stopped = turn.end { "stopped" } else { answered ? "" : "ended" }
                 let elapsed = formatElapsed(seconds: Int((end - turn.startMs) / 1000))
@@ -633,20 +626,18 @@ public func formatQuoteInReply(_ selected: String, existingDraft: String) -> Str
     return prefix + "> " + selected.replacingOccurrences(of: "\n", with: "\n> ") + "\n\n"
 }
 
-public enum TailPill: Equatable, Sendable { case live(String), unread(Int) }
-
 public func tailStatus(feed: TurnFeed, partials: [Skid_V1_MessageRole: String], pendingIDs: Set<RawUTF8>,
-                       nowMs: Int64, unreadCount: Int) -> TailPill? {
+                       nowMs: Int64) -> String? {
     let live = feed.liveTurn
     let hasPartials = livePartials(partials).hasPartials
-    guard live != nil || hasPartials else { return unreadCount > 0 ? .unread(unreadCount) : nil }
+    guard live != nil || hasPartials else { return nil }
     let work = live?.work ?? []
     for item in work {
         switch item {
-        case .plan(_, _, "plan"): return .live("plan")
+        case .plan(_, _, "plan"): return "plan"
         case .beat(let beat):
             for case .ask(let ask) in beat.deeds where ask.isPending(pendingIDs) {
-                return .live(waitingWord(for: ask.card))
+                return waitingWord(for: ask.card)
             }
         default: break
         }
@@ -654,15 +645,15 @@ public func tailStatus(feed: TurnFeed, partials: [Skid_V1_MessageRole: String], 
     for case .beat(let beat) in work {
         for deed in beat.deeds {
             if let label = deed.runningLabel(at: nowMs) {
-                return .live("\(label.object.isEmpty ? deed.verb : label.object) · \(label.duration)")
+                return "\(label.object.isEmpty ? deed.verb : label.object) · \(label.duration)"
             }
         }
     }
     for case .beat(let beat) in work.reversed() {
         if let speech = beat.said.last {
             let line = speech.text.drop(while: \.isWhitespace).prefix { !$0.isNewline }.trimmingCharacters(in: .whitespaces)
-            if !line.isEmpty { return .live(line) }
+            if !line.isEmpty { return line }
         }
     }
-    return .live("working")
+    return "working"
 }

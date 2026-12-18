@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     manual_title       TEXT NOT NULL DEFAULT '', -- non-empty overrides auto_title
     model              TEXT NOT NULL DEFAULT '',
     effort             TEXT NOT NULL DEFAULT '',
-    read_seq           INTEGER NOT NULL DEFAULT 0 CHECK(read_seq >= 0),
+    ack_seq            INTEGER NOT NULL DEFAULT 0 CHECK(ack_seq >= 0),
     end_reason         TEXT NOT NULL DEFAULT '',
     created_at_ms      INTEGER NOT NULL,
     updated_at_ms      INTEGER NOT NULL,
@@ -59,6 +59,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_events_worker_seq
     ON events(session_id, worker_seq)
     WHERE worker_seq IS NOT NULL;
 
+-- migrate: triggers
 -- Worker metadata and its ledger entry commit together. Hub title events describe a manual rename.
 CREATE TRIGGER IF NOT EXISTS apply_worker_metadata AFTER INSERT ON events
 WHEN NEW.worker_seq IS NOT NULL AND (NEW.kind IN ('native_id_bound', 'worktree_bound', 'title_updated')
@@ -69,7 +70,7 @@ BEGIN
         worktree_path = iif(NEW.kind = 'worktree_bound', coalesce(NEW.event_json->>'$.worktreeBound.worktreePath',''), worktree_path),
         auto_title = iif(NEW.kind = 'title_updated', coalesce(NEW.event_json->>'$.titleUpdated.title',''), auto_title),
         attention_seq = iif(NEW.kind = 'turn_lifecycle' AND NOT coalesce(NEW.event_json->>'$.turnLifecycle.started',0)
-                            AND active_turn = NEW.turn_id AND parent_id IS NULL, NEW.seq, attention_seq),
+                            AND active_turn = NEW.turn_id AND parent_id IS NULL AND client_launch_key IS NULL, NEW.seq, attention_seq),
         active_turn = CASE WHEN NEW.kind != 'turn_lifecycle' THEN active_turn
                            WHEN NEW.event_json->>'$.turnLifecycle.started' THEN NEW.turn_id
                            WHEN active_turn = NEW.turn_id THEN '' ELSE active_turn END,
@@ -83,14 +84,16 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS apply_session_metrics AFTER INSERT ON events
 WHEN NEW.kind = 'usage_updated'
-  OR (NEW.kind IN ('interaction_opened','error','session_exited') AND coalesce(NEW.event_json->>'$.scopeId','') = '')
+  OR (NEW.kind IN ('error','session_exited') AND coalesce(NEW.event_json->>'$.scopeId','') = '')
 BEGIN
     UPDATE sessions SET
-        attention_seq = iif(NEW.kind != 'usage_updated', NEW.seq, attention_seq),
+        attention_seq = iif(NEW.kind != 'usage_updated' AND client_launch_key IS NULL
+                            AND (NOT coalesce(NEW.event_json->>'$.sessionExited.ok',0)
+                                 OR (parent_id IS NULL AND lifecycle != 'closing')),
+                            NEW.seq, attention_seq),
         context_used = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextUsed' AS INTEGER),0)), context_used),
         context_size = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextSize' AS INTEGER),0)), context_size)
-    WHERE id = NEW.session_id
-      AND (NEW.kind != 'session_exited' OR parent_id IS NULL OR NOT coalesce(NEW.event_json->>'$.sessionExited.ok',0));
+    WHERE id = NEW.session_id;
 END;
 
 CREATE TABLE IF NOT EXISTS active_scopes (
@@ -138,7 +141,6 @@ BEGIN
     DELETE FROM active_scopes WHERE session_id = NEW.id;
 END;
 
--- migrate: launch keys
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sessions_launch_key ON sessions(client_launch_key);
 
 -- The lifecycle fence, current turn and blocking requests determine the public phase.
@@ -152,7 +154,7 @@ SELECT id, parent_id, host_id, client_launch_key, lifecycle, created_at_ms, json
     'activeTurnId',active_turn,'activeTurnStartedAtUnixMs',active_turn_started_ms,
     'contextUsed',context_used,'contextSize',context_size,
     'incarnation',coalesce((SELECT max(seq) FROM events WHERE session_id=state.id AND kind='session_exited'),0),
-    'readSeq',read_seq,'unread',json(iif(unread,'true','false')),'endReason',end_reason,
+    'attentionSeq',attention_seq,'ackSeq',ack_seq,'endReason',end_reason,
     'createdAtUnixMs',created_at_ms,'updatedAtUnixMs',updated_at_ms,
     'activeScopes',json((SELECT json_group_array(json_object('scopeId',a.scope_id,
                                 'label',coalesce(e.event_json->>'$.scopeLifecycle.label',''),
@@ -166,9 +168,8 @@ FROM (
     SELECT sessions.*,
         CASE WHEN lifecycle!='active' THEN lifecycle
              WHEN EXISTS(SELECT 1 FROM pending_interactions WHERE session_id=sessions.id AND is_blocking) THEN 'awaiting_interaction'
-             WHEN active_turn!='' THEN 'working' ELSE 'idle' END AS phase,
-        read_seq < attention_seq AS unread
+             WHEN active_turn!='' THEN 'working' ELSE 'idle' END AS phase
     FROM sessions
 ) AS state;
 
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;

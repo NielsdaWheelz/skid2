@@ -224,21 +224,15 @@ public struct Ask: Identifiable, Sendable {
     }
 }
 
-public enum DividerTarget: Equatable, Sendable {
-    case work(turnID: Seq, workID: Seq), answer(turnID: Seq), receipt(turnID: Seq), row(Seq)
-}
-
 public final class TurnFeed: Sendable {
     public let rows: [Row]
     public let blocks: [Seq: [PageBlock]]
     public let prompts: [(seq: Seq, text: String)]
-    public let attentionSeq: Seq
 
-    init(rows: [Row] = [], blocks: [Seq: [PageBlock]] = [:], prompts: [(Seq, String)] = [], attentionSeq: Seq = 0) {
+    init(rows: [Row] = [], blocks: [Seq: [PageBlock]] = [:], prompts: [(Seq, String)] = []) {
         self.rows = rows
         self.blocks = blocks
         self.prompts = prompts
-        self.attentionSeq = attentionSeq
     }
 
     public var liveTurn: Turn? {
@@ -277,58 +271,6 @@ public final class TurnFeed: Sendable {
         }
         return nil
     }
-
-    // Attention is counted once per row. Placement can precede that event, even in an earlier beat.
-    func unreadCount(after cursor: Seq, isChild: Bool) -> Int {
-        rows.count { row in
-            switch row {
-            case .turn(let turn):
-                if !isChild && !turn.implicit {
-                    switch turn.end {
-                    case .done(let s, _), .stopped(let s, _): if s > cursor { return true }
-                    default: break
-                    }
-                }
-                return turn.work.contains { ($0.attentionSeq ?? 0) > cursor }
-            case .error(let s, _): return s > cursor
-            case .exit(let s, let exit, _): return s > cursor && (!isChild || !exit.ok)
-            default: return false
-            }
-        }
-    }
-
-    func divider(after anchor: Seq, isChild: Bool) -> DividerTarget? {
-        for row in rows {
-            switch row {
-            case .turn(let turn):
-                for work in turn.work {
-                    var seq = work.attentionSeq
-                    if !isChild, case .beat(let beat) = work {
-                        let raw = max(beat.id, seq ?? beat.id)
-                        seq = min(raw, turn.end.seq ?? raw)
-                    }
-                    if let seq, seq > anchor { return .work(turnID: turn.id, workID: work.id) }
-                }
-                if !isChild, let s = turn.end.seq, s > anchor {
-                    return turn.answer.isEmpty ? .receipt(turnID: turn.id) : .answer(turnID: turn.id)
-                }
-            case .error(let s, _) where s > anchor: return .row(s)
-            case .exit(let s, let exit, _) where s > anchor && (!isChild || !exit.ok): return .row(s)
-            default: break
-            }
-        }
-        return nil
-    }
-}
-
-private extension Work {
-    var attentionSeq: Seq? {
-        switch self {
-        case .beat(let beat): beat.deeds.compactMap { if case .ask(let a) = $0 { a.id } else { nil } }.max()
-        case .error, .plan: id
-        default: nil
-        }
-    }
 }
 
 private enum ToolSlot {
@@ -341,9 +283,8 @@ private enum AskTarget {
 }
 
 public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scopeID: String = "",
-                 isChild: Bool = false, reusing previous: TurnFeed? = nil) -> TurnFeed {
+                 reusing previous: TurnFeed? = nil) -> TurnFeed {
     var rows: [Row] = [], blocks: [Seq: [PageBlock]] = [:], prompts: [(Seq, String)] = []
-    var attention: Seq = 0
     var open: Turn?
     var last: (seq: Seq, ms: Int64) = (0, 0)
     var currentIncarnation: Int64?
@@ -573,7 +514,6 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
         let seq = event.seq, ms = event.tsUnixMs, id = key(event.turnID)
         if scopeID.isEmpty {
             guard event.affectsRootFeed else { continue }
-            if event.isAttention(isChild: isChild) { attention = seq }
         } else if !event.scopeID.utf8.elementsEqual(scopeID.utf8) {
             guard event.scopeID.isEmpty, case .sessionExited = event.payload else { continue }
         } else if !event.affectsFeed { continue }
@@ -720,7 +660,6 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
 
         case .turnLifecycle(let life):
             guard let id, let turn = open, turn.turnID == nil || turn.turnID == id else { continue }
-            if scopeID.isEmpty && !turn.implicit && !isChild { attention = seq }
             settle(life.stopped ? .stopped(seq: seq, ms: ms) : .done(seq: seq, ms: ms))
             let ids = Set(life.took.compactMap(key))
             for id in ids { took[id] = turn.id }
@@ -750,5 +689,5 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
     if let turn = open, turn.implicit, turn.turnID == nil || turn.turnID != key(activeTurnID) { cut() }
     if let open { rows.append(.turn(open)) }
     rows += trail.map { .loose($0, open == nil ? .idle : .waiting) }
-    return TurnFeed(rows: rows, blocks: blocks, prompts: prompts, attentionSeq: attention)
+    return TurnFeed(rows: rows, blocks: blocks, prompts: prompts)
 }

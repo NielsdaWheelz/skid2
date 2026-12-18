@@ -190,12 +190,13 @@ func TestEventsAndReadCursor(t *testing.T) {
 		check(t, err)
 		equal(t, fresh, false)
 		equal(t, msg.Seq, seq)
-		for _, through := range []int64{seq + 1, seq - 1} {
-			read, unread, err := tx.MarkRead("a", through)
-			check(t, err)
-			equal(t, read, seq)
-			equal(t, unread, false)
-		}
+		acked, err := tx.AckSession("a", false, seq+1)
+		check(t, err)
+		equal(t, len(acked), 0)
+		s, err := tx.GetSession("a")
+		check(t, err)
+		equal(t, s.AttentionSeq, int64(0))
+		equal(t, s.AckSeq, int64(0))
 	})
 }
 
@@ -203,7 +204,9 @@ func TestTurnAttention(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "root", "")
 		create(t, tx, "child", "root")
-		turn := func(id, turn, scope string, started bool, worker int64, active string, unread bool) {
+		jq := &pb.StartSessionRequest{ClientLaunchKey: "jarvis-1", HostId: "h", ProfileKey: "p", Cwd: "/"}
+		check(t, tx.CreateSession("jarvis", jq, pb.Provider_PROVIDER_CODEX, ""))
+		turn := func(id, turn, scope string, started bool, worker int64, active string, needsAck bool) {
 			t.Helper()
 			e := &pb.SessionEvent{SessionId: id, WorkerSeq: worker, TurnId: turn, ScopeId: scope, TsUnixMs: 123,
 				Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: started}}}
@@ -211,7 +214,7 @@ func TestTurnAttention(t *testing.T) {
 			check(t, err)
 			s, err := tx.GetSession(id)
 			check(t, err)
-			equal(t, s.Unread, unread)
+			equal(t, s.AttentionSeq > s.AckSeq, needsAck)
 			equal(t, s.ActiveTurnId, active)
 			equal(t, s.ActiveTurnStartedAtUnixMs != 0, active != "")
 		}
@@ -221,12 +224,104 @@ func TestTurnAttention(t *testing.T) {
 		turn("root", "x", "scope", false, 4, "x", false)
 		turn("root", "", "", true, 5, "x", false)
 		turn("root", "x", "", false, 6, "", true)
-		_, _, err := tx.MarkRead("root", 6)
+		s, err := tx.GetSession("root")
 		check(t, err)
+		equal(t, s.AttentionSeq, int64(6))
+		acked, err := tx.AckSession("root", false, 999)
+		check(t, err)
+		equal(t, len(acked), 1)
+		s, err = tx.GetSession("root")
+		check(t, err)
+		equal(t, s.AckSeq, int64(6))
+		// Monotone: smaller through is a no-op.
+		acked, err = tx.AckSession("root", false, 3)
+		check(t, err)
+		equal(t, len(acked), 0)
 		turn("root", "x", "", false, 7, "", false)
 		turn("child", "x", "", true, 1, "x", false)
 		turn("child", "x", "", false, 2, "", false)
+		// Jarvis root never advances attention_seq.
+		turn("jarvis", "x", "", true, 1, "x", false)
+		turn("jarvis", "x", "", false, 2, "", false)
+		_, err = tx.AppendEvent(&pb.SessionEvent{SessionId: "jarvis", WorkerSeq: 3, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "err"}}})
+		check(t, err)
+		js, err := tx.GetSession("jarvis")
+		check(t, err)
+		equal(t, js.AttentionSeq, int64(0))
 	})
+}
+
+func TestClosingExitAndListSessionsUnacked(t *testing.T) {
+	st := database(t, ":memory:")
+	write(t, st, func(tx *Tx) {
+		create(t, tx, "closing-ok", "")
+		create(t, tx, "closing-fail", "")
+		create(t, tx, "unreq-ok", "")
+		create(t, tx, "child-ok", "unreq-ok")
+		_, err := tx.FenceSubtreeClosing("closing-ok", false)
+		check(t, err)
+		_, err = tx.FenceSubtreeClosing("closing-fail", false)
+		check(t, err)
+
+		// Intentional ok=1 exit while closing does NOT set attention_seq.
+		e1 := &pb.SessionEvent{SessionId: "closing-ok", WorkerSeq: 1, Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true}}}
+		_, err = tx.AppendEvent(e1)
+		check(t, err)
+		check(t, tx.FinishSession("closing-ok", pb.SessionPhase_SESSION_PHASE_ENDED, "closed"))
+		s, err := tx.GetSession("closing-ok")
+		check(t, err)
+		equal(t, s.AttentionSeq, int64(0))
+
+		// Hub-synthesized ok=0 exit while closing DOES set attention_seq.
+		e2 := &pb.SessionEvent{SessionId: "closing-fail", Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: false, Reason: "host offline"}}}
+		_, err = tx.AppendEvent(e2)
+		check(t, err)
+		check(t, tx.FinishSession("closing-fail", pb.SessionPhase_SESSION_PHASE_FAILED, "host offline"))
+		s, err = tx.GetSession("closing-fail")
+		check(t, err)
+		equal(t, s.AttentionSeq, e2.Seq)
+
+		// Child ok=1 while active does NOT set attention_seq.
+		e3 := &pb.SessionEvent{SessionId: "child-ok", WorkerSeq: 1, Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true}}}
+		_, err = tx.AppendEvent(e3)
+		check(t, err)
+		check(t, tx.FinishSession("child-ok", pb.SessionPhase_SESSION_PHASE_ENDED, "done"))
+		s, err = tx.GetSession("child-ok")
+		check(t, err)
+		equal(t, s.AttentionSeq, int64(0))
+
+		// Unrequested root ok=1 while active DOES set attention_seq.
+		e4 := &pb.SessionEvent{SessionId: "unreq-ok", WorkerSeq: 1, Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true}}}
+		_, err = tx.AppendEvent(e4)
+		check(t, err)
+		check(t, tx.FinishSession("unreq-ok", pb.SessionPhase_SESSION_PHASE_ENDED, "done"))
+		s, err = tx.GetSession("unreq-ok")
+		check(t, err)
+		equal(t, s.AttentionSeq, e4.Seq)
+
+		// Unacked terminal session older than ended_limit still appears when include_ended=true.
+		for i := range 3 {
+			id := "newer-" + string(rune('a'+i))
+			create(t, tx, id, "")
+			check(t, tx.FinishSession(id, pb.SessionPhase_SESSION_PHASE_ENDED, "done"))
+		}
+		_, err = tx.q.ExecContext(tx.ctx, `UPDATE sessions SET updated_at_ms = 1 WHERE id IN ('closing-fail','unreq-ok')`)
+		check(t, err)
+		_, err = tx.q.ExecContext(tx.ctx, `UPDATE sessions SET updated_at_ms = 9999999999999 WHERE id LIKE 'newer-%'`)
+		check(t, err)
+	})
+	rows, err := st.Read(t.Context()).ListSessions(true, 1)
+	check(t, err)
+	seen := map[string]bool{}
+	for _, s := range rows {
+		seen[s.SessionId] = true
+	}
+	equal(t, seen["closing-fail"], true)
+	equal(t, seen["unreq-ok"], true)
+	// include_ended=false returns zero terminal sessions when no live descendants exist.
+	liveOnly, err := st.Read(t.Context()).ListSessions(false, 10)
+	check(t, err)
+	equal(t, len(liveOnly), 0)
 }
 
 func TestPublicationOrderAndRollback(t *testing.T) {
@@ -285,7 +380,7 @@ func TestPublicationOrderAndRollback(t *testing.T) {
 	}
 }
 
-func TestUpgradeToV4(t *testing.T) {
+func TestUpgradeToV5(t *testing.T) {
 	seed := func(t *testing.T, ddl string) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "old.db")
@@ -296,10 +391,20 @@ func TestUpgradeToV4(t *testing.T) {
 		check(t, db.Close())
 		return path
 	}
-	v2 := schema + `
+	v4 := schema + `
 	DROP VIEW session_snapshots;
+	ALTER TABLE sessions RENAME COLUMN ack_seq TO read_seq;
+	CREATE VIEW session_snapshots AS SELECT id,parent_id,host_id,client_launch_key,lifecycle,created_at_ms,'{}' AS snapshot FROM sessions;
+	PRAGMA user_version=4;`
+	v3 := v4 + `PRAGMA user_version=3;`
+	v2 := v4 + `
+	DROP VIEW session_snapshots;
+	DROP TRIGGER apply_worker_metadata;
+	DROP TRIGGER apply_session_metrics;
 	DROP INDEX uq_sessions_launch_key;
 	ALTER TABLE sessions DROP COLUMN client_launch_key;
+	CREATE TRIGGER apply_worker_metadata AFTER INSERT ON events BEGIN SELECT 1; END;
+	CREATE TRIGGER apply_session_metrics AFTER INSERT ON events BEGIN SELECT 1; END;
 	CREATE VIEW session_snapshots AS SELECT id,host_id,lifecycle,created_at_ms,'{}' AS snapshot FROM sessions;
 	PRAGMA user_version=2;`
 	// Restore the old kind constraint, queue, cleanup trigger and snapshot shape.
@@ -341,7 +446,8 @@ func TestUpgradeToV4(t *testing.T) {
 		"missing view":      schema + "DROP VIEW session_snapshots;",
 		"extra table":       schema + "CREATE TABLE foreign_data(x);",
 		"v2 as v4":          v2 + "PRAGMA user_version=4;",
-		"future":            schema + "PRAGMA user_version=5;",
+		"v4 as v5":          v4 + "PRAGMA user_version=5;",
+		"future":            schema + "PRAGMA user_version=6;",
 		"negative":          schema + "PRAGMA user_version=-1;",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -364,9 +470,19 @@ func TestUpgradeToV4(t *testing.T) {
 		})
 	}
 
-	// Exercise both trigger replacements, even when the launch key already exists.
-	for name, ddl := range map[string]string{"v2": v2, "v3": schema + "PRAGMA user_version=3;"} {
+	// Exercise trigger replacements and attention normalization across v2, v3, and v4.
+	for name, ddl := range map[string]string{"v2": v2, "v3": v3, "v4": v4} {
 		t.Run(name, func(t *testing.T) {
+			extra := ""
+			if name != "v2" {
+				extra = `
+				INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,client_launch_key,attention_seq,created_at_ms,updated_at_ms)
+				VALUES ('j','h','codex','p','/','active','launch-1',99,1,1);
+				INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms) VALUES
+				('j',1,'t','turn_lifecycle','{"turnLifecycle":{"started":true}}',1),
+				('j',2,'t','turn_lifecycle','{"turnLifecycle":{}}',2),
+				('j',3,'','error','{"error":{"message":"err"}}',3);`
+			}
 			path := seed(t, ddl+`
 			DROP TRIGGER apply_worker_metadata;
 			DROP TRIGGER apply_session_metrics;
@@ -375,27 +491,35 @@ func TestUpgradeToV4(t *testing.T) {
 			BEGIN UPDATE sessions SET attention_seq=NEW.seq WHERE id=NEW.session_id; END;
 			INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,created_at_ms,updated_at_ms)
 			VALUES ('old','h','codex','p','/','active',1,1);
-			INSERT INTO events(session_id,kind,event_json,ts_ms) VALUES ('old','message','{"message":{"role":"MESSAGE_ROLE_ASSISTANT"}}',1);`)
+			INSERT INTO events(session_id,kind,event_json,ts_ms) VALUES
+			('old','message','{"message":{"role":"MESSAGE_ROLE_ASSISTANT"}}',1),
+			('old','interaction_opened','{"interactionOpened":{"sessionId":"old","providerRequestId":"q"}}',2);`+extra)
 			db := database(t, path)
 			version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
 			check(t, err)
-			equal(t, version, 4)
-			attention := func(want int) {
+			equal(t, version, 5)
+			attention := func(id string, want int) {
 				t.Helper()
-				got, err := value[int](db.db.QueryRow("SELECT attention_seq FROM sessions WHERE id='old'"))
+				got, err := value[int](db.db.QueryRow("SELECT attention_seq FROM sessions WHERE id=?", id))
 				check(t, err)
 				equal(t, got, want)
 			}
-			attention(1)
+			// Legacy commentary and interaction_opened normalize to 0 on v5 upgrade.
+			attention("old", 0)
+			if name != "v2" {
+				attention("j", 0)
+			}
 			_, err = db.db.Exec(`INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms) VALUES
 				('old',1,'t','turn_lifecycle','{"turnLifecycle":{"started":true}}',2),
 				('old',2,'t','message','{"message":{"role":"MESSAGE_ROLE_ASSISTANT"}}',3);`)
 			check(t, err)
-			attention(1)
+			attention("old", 0)
 			_, err = db.db.Exec(`INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms)
 				VALUES ('old',3,'t','turn_lifecycle','{"turnLifecycle":{}}',4);`)
 			check(t, err)
-			attention(4)
+			last, err := db.Read(t.Context()).LatestSeq()
+			check(t, err)
+			attention("old", int(last))
 		})
 	}
 
@@ -440,7 +564,7 @@ func TestUpgradeToV4(t *testing.T) {
 	db := database(t, path)
 	version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
 	check(t, err)
-	equal(t, version, 4)
+	equal(t, version, 5)
 	write(t, db, func(tx *Tx) {
 		create(t, tx, "human", "")
 		q := &pb.StartSessionRequest{ClientLaunchKey: "action", HostId: "h", ProfileKey: "p", Cwd: "/"}
@@ -479,16 +603,17 @@ func TestUpgradeToV4(t *testing.T) {
 	check(t, db.db.QueryRow(`SELECT user_version,(SELECT count(*) FROM pragma_foreign_key_check),
 		(SELECT count(*) FROM sqlite_schema WHERE name IN ('pending_reports','idx_pending_reports_target')),
 		(SELECT attention_seq FROM sessions WHERE id='child') FROM pragma_user_version`).Scan(&version, &violations, &retired, &attention))
-	equal(t, version, 4)
+	equal(t, version, 5)
 	equal(t, violations+retired, 0)
 	equal(t, attention, 7)
 	r := db.Read(t.Context())
 	child, err := r.GetSession("child")
 	check(t, err)
-	equal(t, child.Unread, false)
+	equal(t, child.AttentionSeq, int64(7))
+	equal(t, child.AckSeq, int64(7))
 	root, err := r.GetSession("root")
 	check(t, err)
-	equal(t, root.Unread, true)
+	equal(t, root.AttentionSeq, int64(0))
 	events, _, err := r.ListEvents("root", 0, 0, 1)
 	check(t, err)
 	equal(t, events[0].GetMessage().Role, pb.MessageRole_MESSAGE_ROLE_UNSPECIFIED)
@@ -507,7 +632,7 @@ func TestUpgradeToV4(t *testing.T) {
 		check(t, err)
 		child, err := tx.GetSession("child")
 		check(t, err)
-		equal(t, child.Unread, false)
+		equal(t, child.AttentionSeq > child.AckSeq, false)
 	})
 	s, err := restart(db, path, "root").Read(t.Context()).GetSession("root")
 	check(t, err)
@@ -609,7 +734,7 @@ func TestUpgradeToV4(t *testing.T) {
 	equal(t, ledger(db.db), before)
 	version, err = value[int](db.db.QueryRow("PRAGMA user_version"))
 	check(t, err)
-	equal(t, version, 4)
+	equal(t, version, 5)
 	r = db.Read(t.Context())
 	live, err := r.GetSession("live")
 	check(t, err)
@@ -617,10 +742,12 @@ func TestUpgradeToV4(t *testing.T) {
 	equal(t, live.ActiveTurnId, "turn")
 	equal(t, live.ActiveTurnStartedAtUnixMs, int64(44))
 	equal(t, live.PendingInteractions[0].GetPermission().ToolCallId, "call")
-	equal(t, live.Unread, true)
+	equal(t, live.AttentionSeq, int64(3))
+	equal(t, live.AckSeq, int64(3))
 	woken, err := r.GetSession("woken")
 	check(t, err)
-	equal(t, woken.Unread, true)
+	equal(t, woken.AttentionSeq, int64(16))
+	equal(t, woken.AckSeq, int64(0))
 	count, err := value[int](db.db.QueryRow("SELECT count(*) FROM pragma_table_info('events') WHERE name='item_id'"))
 	check(t, err)
 	equal(t, count, 0)
@@ -684,12 +811,12 @@ func TestReadTxSnapshot(t *testing.T) {
 		})
 		rows, err := r.ListSessions(false, 0)
 		check(t, err)
-		equal(t, rows[0].Unread, false)
+		equal(t, rows[0].AttentionSeq, int64(0))
 		return nil
 	}))
 	a, err := s.Read(t.Context()).GetSession("a")
 	check(t, err)
-	equal(t, a.Unread, true)
+	equal(t, a.AttentionSeq > a.AckSeq, true)
 }
 
 func TestQuarantineMemory(t *testing.T) {

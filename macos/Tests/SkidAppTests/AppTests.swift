@@ -134,9 +134,10 @@ private struct Stack: Decodable {
 
     try await wait { store.connection == .connected }
     controller.selectSession(stack.session_id)
-    try await wait { store.history == .complete && store.selectedSession?.unread == false }
+    try await wait { store.history == .complete }
     #expect(!window.transcript.pendingPlacement && window.transcript.isNearBottom)
-    #expect(store.selectedSession?.readSeq == store.selectedEvents.last?.seq)
+    // Viewing a session never clears attention (I4).
+    #expect(store.selectedSession?.hasUnackedAttention == true && store.selectedSession?.ackSeq == 0)
 
     let claude = try await start("claude")
     let permission = try #require(controller.activeCard?.interaction.permission)
@@ -201,7 +202,7 @@ private struct Stack: Decodable {
         try edit(.question(itemIndex: i, optionIndex: nil), text)
     }
     try command(.answer)
-    try await wait { store.sessions[agy]?.phase == .idle && store.sessions[agy]?.pendingCard == nil }
+    try await wait { store.sessions[agy]?.phase == .idle && store.sessions[agy]?.answerableCard == nil }
     try await wait { store.selectedSessionID == codex && store.history == .complete }
     let history = try await store.client.getEvents(.with { $0.sessionID = agy })
     #expect(history.events.contains { $0.message.role == .assistant && $0.message.text == "ok" })
@@ -263,13 +264,51 @@ private struct Stack: Decodable {
     controller.dismissOverlay()
     controller.exitDiff()
     try command(.close)
-    try #require(controller.overlay == .armedClose(includeChildren: true) && controller.selectedSession?.isOpen == true)
+    try #require(controller.overlay == .armedClose && controller.selectedSession?.isOpen == true)
     try command(.close)
     try await wait { store.sessions[claude]?.phase == .ended && store.sessions[agy]?.phase == .ended }
+    #expect(store.sessions[claude]?.hasUnackedAttention == false && store.sessions[agy]?.hasUnackedAttention == false)
     #expect(store.sessions[codex]?.isOpen == true && controller.overlay == .none)
 
+    // Armed close survives incarnation changes while canSettle holds, recomputes subtree max attention,
+    // disarms only on !canSettle, keeps terminal needs_me settleable, and omits "waiting " clock prefix on non-blocking asks.
+    controller.selectSession(stack.session_id)
+    try await wait { store.history == .complete }
+    let realSeed = try #require(store.sessions[stack.session_id])
+    var s = realSeed
+    s.phase = .working
+    s.activeTurnStartedAtUnixMs = Int64(Date().timeIntervalSince1970 * 1000) - 5_000
+    s.pendingInteractions = [.with { $0.sessionID = stack.session_id; $0.providerRequestID = "nb"; $0.isBlocking = false; $0.createdAtUnixMs = s.activeTurnStartedAtUnixMs; $0.question.items = [.with { $0.id = "q"; $0.prompt = "hi" }] }]
+    store.receive(.sessionUpsert(s))
+    controller.render()
+    #expect(controller.activeCard != nil && !window.dock.view.labels.contains { $0.hasPrefix("waiting ") })
+    var highChild = Skid_V1_Session.with { $0.sessionID = "synthetic-child"; $0.parentID = stack.session_id; $0.phase = .failed; $0.attentionSeq = realSeed.attentionSeq + 50 }
+    store.receive(.sessionUpsert(highChild))
+    #expect(controller.maxAttentionInSubtree(s, includeChildren: false) == s.attentionSeq)
+    #expect(controller.maxAttentionInSubtree(s, includeChildren: true) == highChild.attentionSeq)
+    highChild.ackSeq = highChild.attentionSeq
+    store.receive(.sessionUpsert(highChild))
+    try command(.close)
+    #expect(controller.overlay == .armedClose)
+    s.incarnation += 1
+    s.pendingInteractions = []
+    s.phase = .failed
+    s.attentionSeq = max(s.attentionSeq, 1)
+    s.ackSeq = 0
+    store.receive(.sessionUpsert(s))
+    #expect(controller.canSettle && controller.canRunCommand(.close) == true && controller.overlay == .armedClose)
+    s.ackSeq = s.attentionSeq
+    store.receive(.sessionUpsert(s))
+    #expect(!controller.canSettle && controller.overlay == .none)
+    // Restore real seed session (idle root with zero live children) and settle with one cmd-shift-. on real hub.
+    store.receive(.sessionUpsert(realSeed))
+    try command(.close)
+    try await wait { store.sessions[stack.session_id]?.phase == .ended && store.sessions[stack.session_id]?.hasUnackedAttention == false }
+    #expect(controller.overlay == .none)
+
     controller.selectSession(codex)
-    try await wait { store.history == .complete && store.selectedSession?.unread == false }
+    try await wait { store.history == .complete }
+    #expect(store.selectedSession?.hasUnackedAttention == true)
     try await viewportChanges(controller, store, codex)
     try gloss(controller, store, codex)
     try liveLedger(controller, store, codex)
@@ -336,16 +375,14 @@ private struct Stack: Decodable {
     #expect(try offset() == y)
     #expect(transcript.selectedPlainText() == "line 40")
 
-    var showsNew: Bool {
-        transcript.view.visibleViews.contains { ($0 as? NSButton)?.attributedTitle.string.hasPrefix("↓ 1 new") == true }
+    var showsTailPill: Bool {
+        transcript.view.visibleViews.contains { ($0 as? NSButton)?.attributedTitle.string == "⌘↓" }
     }
     store.mergeSelectedEvents([.with { $0.sessionID = id; $0.seq = base + 61; $0.error.message = "failed" }])
-    store.receive(.readUpdated(.with { $0.sessionID = id; $0.readSeq = base; $0.unread = true }))
-    try #require(showsNew && store.visitUnreadAnchor == nil && !transcript.pendingPlacement)
+    controller.render()
+    try #require(showsTailPill && !transcript.pendingPlacement)
     transcript.showFind("needle")
-    #expect(!showsNew && !transcript.isNearBottom && store.unreadBelowCount == 1)
-    transcript.becameVisible(store)
-    #expect(store.visitUnreadAnchor == base && !transcript.pendingPlacement)
+    #expect(!showsTailPill && !transcript.isNearBottom)
     func hit() throws -> NSRect {
         let rect = transcript.rect(try #require(transcript.activeRange))
         #expect(page.enclosingScrollView === port && rect.minY > 0 && rect.width <= controller.layout.blockW)
@@ -376,33 +413,16 @@ private struct Stack: Decodable {
     transcript.pill.performClick(nil)
     #expect(transcript.isNearBottom && transcript.pill.isHidden)
 
-    // The first unread answer starts with a table. The divider belongs above its first cell.
-    let table = message(63, "a | b\n--- | ---\n1 | 2")
+    // Short transcripts sit flush above the dock, and code language labels paint without glyphs in storage.
     let first = Skid_V1_SessionEvent.with { $0.seq = base + 62; $0.turnID = "new"; $0.turnLifecycle.started = true }
     let end = Skid_V1_SessionEvent.with { $0.seq = base + 64; $0.turnID = "new"; $0.turnLifecycle = .init() }
+    let table = message(63, "a | b\n--- | ---\n1 | 2")
     store.mergeSelectedEvents([.with { $0.seq = 1 }, first, table, end])
     controller.render()
-    let unread = try #require(transcript.fragments.first)
-    #expect(unread.range.location == 0 && unread.fragment.hasDivider && unread.fragment.tableCells.count == 4)
-    #expect(transcript.dividerY(unread, at: transcript.origin) >= 0 && transcript.origin.y + transcript.contentHeight == page.bounds.height - 12)
-    func rule(_ fragment: EmittedFragment) -> NSRect {
-        NSRect(x: transcript.origin.x + 180, y: transcript.dividerY(fragment, at: transcript.origin) + 8, width: 10, height: 1)
-    }
-    let atZero = rule(unread)
-    let ink = transcript.pixels(atZero)
-    try #require(ink.contains { $0 != 0 })
-    // I10 pins the visit boundary even after a read receipt. Repainting just the rule must keep it.
-    store.receive(.readUpdated(.with { $0.sessionID = id; $0.readSeq = end.seq }))
-    #expect(transcript.pixels(atZero) == ink)
-    store.mergeSelectedEvents([.with { $0.seq = base - 1; $0.message.role = .user; $0.message.text = "question" }])
-    controller.render()
-    let shifted = try #require(transcript.item(.text(table.seq, 0)))
-    #expect(shifted.fragment.hasDivider && shifted.range.location > 0)
-    #expect(try transcript.dividerY(shifted, at: transcript.origin) >= transcript.lineRect(.text(base - 1, 0)).maxY + 10)
+    let shortDoc = try #require(transcript.fragments.first)
+    #expect(shortDoc.range.location == 0 && shortDoc.fragment.tableCells.count == 4)
+    #expect(transcript.origin.y + transcript.contentHeight == page.bounds.height - 12)
 
-    #expect(transcript.pixels(rule(shifted)).contains { $0 != 0 })
-
-    // Neither the divider nor the language label contains a glyph in storage.
     let codeRow = message(65, "~~~swift\n" + String(repeating: "long\n", count: 48) + "~~~")
     var closed = end
     closed.seq = base + 66
@@ -410,17 +430,9 @@ private struct Stack: Decodable {
     page.needsDisplay = false
     controller.render()
     let block = try #require(transcript.item(.text(codeRow.seq, 0)))
-    try #require(block.fragment.hasDivider && page.needsDisplay)
-    let line = rule(block)
-    let label = NSRect(x: transcript.origin.x + transcript.width - 90, y: line.minY + 30, width: 76, height: 14)
-    #expect(transcript.pixels(line).contains { $0 != 0 })
+    let blockRect = transcript.rect(block.range)
+    let label = NSRect(x: transcript.origin.x + transcript.width - 90, y: blockRect.minY - 14, width: 76, height: 14)
     #expect(transcript.pixels(label) != transcript.pixels(label.offsetBy(dx: -100, dy: 0)))
-    // A readUpdated render after the target leaves history must erase the old rule.
-    page.needsDisplay = false
-    store.mergeSelectedEvents([.with { $0.seq = first.seq }, .with { $0.seq = closed.seq }])
-    store.receive(.readUpdated(.with { $0.sessionID = id; $0.readSeq = closed.seq }))
-    #expect(!transcript.fragments.contains { $0.fragment.hasDivider } && page.needsDisplay)
-    #expect(!transcript.pixels(line).contains { $0 != 0 })
 
     // Stay on the main actor so each new visit's history load remains pending.
     func pendingVisit() {
@@ -1050,6 +1062,7 @@ private struct Stack: Decodable {
     var permission = event(121, .interactionOpened(.with { $0.providerRequestID = "q"; $0.permission.summary = "waiting" }))
     permission.scopeID = "scope"
     permission.tsUnixMs = Int64(Date().timeIntervalSince1970 * 1000) - 25_000
+    session.phase = .awaitingInteraction
     session.pendingInteractions = [permission.interactionOpened]
     store.mergeSelectedEvents([permission])
     store.receive(.sessionUpsert(session))
@@ -1080,6 +1093,7 @@ private struct Stack: Decodable {
     NotificationCenter.default.removeObserver(edits)
     #expect(try permissionMark() > narrow && view.needsDisplay)
     #expect(page.pixels(margin) != startInk)
+    session.phase = .idle
     session.pendingInteractions = []
     store.receive(.sessionUpsert(session))
     c.dismissOverlay()

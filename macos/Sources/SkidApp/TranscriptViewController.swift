@@ -217,13 +217,6 @@ final class TranscriptTextView: NSTextView {
         pill.isHidden = true
     }
 
-    func becameVisible(_ store: SkidStore) {
-        let pending = pendingPlacement
-        if !controller.isFindOpen, store.visitUnreadAnchor == nil { pendingPlacement = true }
-        store.onTranscriptBecameVisible()
-        if store.visitUnreadAnchor == nil { pendingPlacement = pending }
-    }
-
     func partialsChanged() {
         guard root, partialTask == nil else { return }
         partialTask = Task { [weak self] in
@@ -245,7 +238,7 @@ final class TranscriptTextView: NSTextView {
         }
         return ceil(y)
     }
-    private var top: CGFloat { max(12, (fragments.first?.fragment.overhang ?? 0) + (fragments.first?.fragment.hasDivider == true ? 28 : 0)) }
+    private var top: CGFloat { max(12, fragments.first?.fragment.overhang ?? 0) }
     private var bottom: CGFloat { fragments.last?.fragment.box == nil ? 12 : 22 }
     var origin: NSPoint {
         guard !fragments.isEmpty else { return .zero }
@@ -297,7 +290,6 @@ final class TranscriptTextView: NSTextView {
     private func jump(_ y: CGFloat) {
         if root { pendingPlacement = false }
         textView.scroll(NSPoint(x: 0, y: y))
-        controller.reevaluateRead()
     }
     @objc func jumpToTail() { jump(textView.bounds.maxY) }
     func jumpToPlan(_ id: Seq) {
@@ -334,13 +326,14 @@ final class TranscriptTextView: NSTextView {
     }
     private func refreshPill(_ now: Int64) {
         pill.isHidden = true
-        guard root, !scroll.isHidden, !controller.isFindOpen, !isNearBottom,
-              let status = tailStatus(feed: feed, partials: partials, pendingIDs: pending, nowMs: now, unreadCount: store.unreadBelowCount) else { return }
-        let title = switch status { case .live(let s): s; case .unread(let n): "↓ \(n) new" }
-        pill.attributedTitle = NSAttributedString(string: title + "   ⌘↓", attributes: [.font: TypeStyle(12, 16).font, .foregroundColor: view.t.ink])
+        guard root, !scroll.isHidden, !controller.isFindOpen, !isNearBottom else { return }
+        let status = tailStatus(feed: feed, partials: partials, pendingIDs: pending, nowMs: now)
+        let needs = controller.selectedSession?.needsMe == true
+        let title = status.map { $0 + "   ⌘↓" } ?? "⌘↓"
+        pill.attributedTitle = NSAttributedString(string: title, attributes: [.font: TypeStyle(12, 16).font, .foregroundColor: needs ? view.t.paper : view.t.ink])
         let w = min(width, ceil(pill.attributedTitle.size().width) + 20)
         pill.frame = NSRect(x: origin.x + width - w, y: view.bounds.height - 24, width: w, height: 24)
-        pill.paint(view.t.paper.blended(withFraction: view.t.tokens.tint, of: view.t.ink)!)
+        pill.paint(needs ? view.t.ink : view.t.paper.blended(withFraction: view.t.tokens.tint, of: view.t.ink)!)
         pill.isHidden = false
     }
     private var beats: [Beat] { turns.flatMap { $0.work.compactMap { if case .beat(let b) = $0 { b } else { nil } } } }
@@ -372,7 +365,6 @@ final class TranscriptTextView: NSTextView {
         let preserve = !follow && !rootPending && restoring == nil && oldHeight > 0
         let (findAnchor, anchors) = preserve ? captureAnchors(at: oldOrigin) : (nil, [])
         let oldPen = penRect(at: oldOrigin), oldBrackets = brackets(at: oldOrigin)
-        let oldDivider = dividerRect(at: oldOrigin)
         scroll.onScroll = nil
         let changes: [Change]
         if let layout {
@@ -389,17 +381,13 @@ final class TranscriptTextView: NSTextView {
             textView.invalidateTextContainerOrigin()
             textView.needsDisplay = true
         } else {
-            let pen = penRect(at: newOrigin), divider = dividerRect(at: newOrigin), segments = brackets(at: newOrigin)
+            let pen = penRect(at: newOrigin), segments = brackets(at: newOrigin)
             if let oldPen, oldPen != pen { textView.setNeedsDisplay(oldPen) }
             if let pen, pen != oldPen || layout == nil { textView.setNeedsDisplay(pen) }
             for (a, b) in [(oldBrackets, segments), (segments, oldBrackets)] {
                 for (i, s) in a.enumerated() where !b.indices.contains(i) || b[i] != s {
                     textView.setNeedsDisplay(NSRect(x: newOrigin.x, y: s.top, width: 6, height: s.bottom - s.top))
                 }
-            }
-            if oldDivider != divider {
-                if let oldDivider { textView.setNeedsDisplay(oldDivider) }
-                if let divider { textView.setNeedsDisplay(divider) }
             }
             for (old, new) in changes { invalidate(old, new, at: newOrigin) }
         }
@@ -408,11 +396,8 @@ final class TranscriptTextView: NSTextView {
             textView.scroll(NSPoint(x: 0, y: rect(range).midY - height / 2))
         } else if let restoring { textView.scroll(NSPoint(x: 0, y: restoring)) }
         else if rootPending && visible {
-            if store.history == .complete {
-                let y = dividerRect(at: newOrigin).map { $0.minY - height / 3 }
-                textView.scroll(NSPoint(x: 0, y: y ?? textView.bounds.height))
-                pendingPlacement = false
-            } else if store.visitUnreadAnchor == nil { textView.scroll(NSPoint(x: 0, y: textView.bounds.height)) }
+            textView.scroll(NSPoint(x: 0, y: textView.bounds.height))
+            if store.history == .complete { pendingPlacement = false }
         } else if follow { textView.scroll(NSPoint(x: 0, y: textView.bounds.height)) }
         else {
             // I6, I9: sync checks fragment and range. Backfill can change just the disclosure key.
@@ -426,12 +411,10 @@ final class TranscriptTextView: NSTextView {
             }
         }
         refreshPill(now)
-        controller.reevaluateRead()
         scroll.onScroll = { [weak self] in
             guard let self else { return }
             if root { pendingPlacement = false }
             refreshPill(nowMs)
-            controller.reevaluateRead()
         }
     }
 
@@ -486,7 +469,7 @@ final class TranscriptTextView: NSTextView {
         else { (query, index) = ("", nil) }
         let session = root ? controller.selectedSession : nil
         let projected = projectTranscript(feed: feed, partials: partials, pendingIDs: pending, openLedgers: openLedgers,
-            includeClosedLedgers: !query.isEmpty, divider: root ? store.unreadDividerTarget : nil, nowMs: now, blockWidth: w,
+            includeClosedLedgers: !query.isEmpty, nowMs: now, blockWidth: w,
             isFailed: session?.phase == .failed, isWakeable: session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true)
         let found = findTranscriptMatches(in: projected, query: query)
         let previous = activeHit
@@ -764,11 +747,6 @@ extension TranscriptViewController {
         return NSRect(x: f.fragment.band == nil ? r.minX : p.x + 14, y: r.maxY - 6, width: 8, height: 2)
     }
 
-    func dividerY(_ f: EmittedFragment, at p: NSPoint) -> CGFloat { rect(f.range, at: p).minY - f.fragment.overhang - 28 }
-    private func dividerRect(at p: NSPoint) -> NSRect? {
-        fragments.first { $0.fragment.hasDivider }.map { NSRect(x: p.x, y: dividerY($0, at: p), width: width, height: 28) }
-    }
-
     func brackets(at p: NSPoint) -> [(top: CGFloat, bottom: CGFloat, settled: Bool)] {
         let settled = Set(fragments.compactMap { if case .band(.footer, let id) = $0.fragment.id { id } else { nil } })
         var segments: [(CGFloat, CGFloat, Bool)] = []
@@ -810,11 +788,6 @@ extension TranscriptViewController {
             let group = groupEnd.map { NSUnionRange(span, $0.range) } ?? span
             guard NSIntersectionRange(group, chars).length > 0 else { continue }
             let r = rect(span, at: origin), y = r.minY
-            if f.hasDivider {
-                let dy = dividerY(entry, at: origin)
-                label("new since you were here", NSRect(x: x + 14, y: dy, width: 148, height: 16), t.mid)
-                t.faint.setFill(); NSRect(x: x + 162, y: dy + 8, width: w - 176, height: 1).fill()
-            }
             if case .user(let standing) = f.box, case .text(_, let part) = f.id {
                 let left = x + (w < 600 ? 48 : 96)
                 if let last = groupEnd {

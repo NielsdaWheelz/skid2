@@ -441,7 +441,7 @@ final class TitleStripView: Panel {
             if let file = c.activeDiff.openFile {
                 let back = button("    transcript", x - 6, 8, 102, 24, fill: t.tint) { _ in c.exitDiff() }
                 back.icon(.back, 6, 6)
-                if s?.unread == true { back.box(90, 9, 6, 6, t.ink) }
+                if s?.hasUnackedAttention == true { back.box(90, 9, 6, 6, t.ink) }
                 let facts = NSMutableAttributedString()
                 func fact(_ value: String, _ color: NSColor) {
                     facts.append(NSAttributedString(string: value, attributes: [.foregroundColor: color, .font: TypeStyle(12, 16).font]))

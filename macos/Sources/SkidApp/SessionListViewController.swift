@@ -25,7 +25,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
     func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? { rows[row] }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         switch rows[row] {
-        case .session(let id, _, _, _): 28 + 24 * CGFloat(app.store?.sessions[id]?.activeScopes.count ?? 0)
+        case .session(let id, _, _): 28 + 24 * CGFloat(app.store?.sessions[id]?.activeScopes.count ?? 0)
         case .settledToggle: 44
         default: 28
         }
@@ -51,7 +51,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         let index = row(at: point)
         guard index >= 0 else { return }
         switch rows[index] {
-        case .session(let id, let depth, _, _):
+        case .session(let id, let depth, _):
             let rect = rect(ofRow: index)
             let scopes = app.store?.sessions[id]?.activeScopes ?? []
             for (i, scope) in scopes.enumerated() where pill(i, depth: depth, row: rect).contains(point) {
@@ -72,7 +72,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         guard rows.indices.contains(index) else { return [] }
         var id: String, depth: Int
         switch rows[index] {
-        case .session(let child, let d, _, _): id = app.store?.sessions[child]?.parentID ?? ""; depth = d
+        case .session(let child, let d, _): id = app.store?.sessions[child]?.parentID ?? ""; depth = d
         case .finishedToggle(let parent, let d, _, _): id = parent; depth = d
         default: return []
         }
@@ -113,7 +113,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         }
         let selected: Bool, highlighted: Bool
         switch rows[row] {
-        case .session(let id, _, _, _): selected = store.selectedSessionID == id; highlighted = app.highlightedID == id
+        case .session(let id, _, _): selected = store.selectedSessionID == id; highlighted = app.highlightedID == id
         case .blankDraft: selected = store.selectedSessionID == nil; highlighted = false
         default: selected = false; highlighted = false
         }
@@ -131,14 +131,15 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         let mark = NSRect(x: x, y: y + 11, width: 6, height: 6)
         let working = NSRect(x: x, y: y + 19, width: 8, height: 2)
         switch rows[row] {
-        case .session(let id, let depth, let matches, let stub):
+        case .session(let id, let depth, let matches):
             guard let s = store.sessions[id] else { return }
             let online = store.hosts[RawUTF8(s.hostID)]?.online == true
-            let live = app.sessionList.liveIDs.contains(id), failed = s.phase == .failed && live
+            let membership = app.sessionList.rollups[id]?.membership ?? .settled
+            let live = membership == .live, stub = membership == .stub, failed = s.phase == .failed && live
             if failed { word("!", x, 8, 13, 700, t.bad) }
             else if s.phase == .working || s.phase == .starting { fill(working, t.good) }
-            else if s.unread { fill(mark, t.ink) }
-            if let ask = s.pendingCard { trailing(waitingWord(for: ask), size: 11, tag: t.ink) }
+            else if s.hasUnackedAttention { fill(mark, t.ink) }
+            if s.isWaiting { trailing(waitingWord(for: s.answerableCard), size: 11, tag: t.ink) }
             else if failed { trailing("failed", size: 11, tag: t.bad) }
             else if !online { trailing("offline") }
             else if !app.isLocal(s.hostID) { trailing(s.hostID) }
@@ -149,7 +150,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
                 if !summary.isEmpty { trailing(summary, size: 11) }
             }
             let title = if selected, case .rename(let text, _) = app.overlay { text } else { s.displayTitle }
-            word(title, x + 16, end - x - 16, 13, selected || s.unread ? 550 : 400,
+            word(title, x + 16, end - x - 16, 13, selected || s.hasUnackedAttention ? 550 : 400,
                  stub ? t.mid.withAlphaComponent(0.7) : online && live ? t.ink : t.mid, matches)
             for (i, scope) in s.activeScopes.enumerated() {
                 let box = pill(i, depth: depth, row: rect)
@@ -246,7 +247,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         revealedID = target
         table.needsDisplay = true
         if let i = table.app.sessionList.rows.firstIndex(where: {
-            switch $0 { case .session(let id, _, _, _): id == target; case .blankDraft: target.isEmpty; default: false }
+            switch $0 { case .session(let id, _, _): id == target; case .blankDraft: target.isEmpty; default: false }
         }) { table.scrollRowToVisible(i) }
     }
 
@@ -255,7 +256,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         let rows = table.app.sessionList.rows, visible = scroll.documentVisibleRect, t = view.t
         if rows.isEmpty { list.label("no session matches", 30, 0, 226, 28, 13, 400, t.mid) }
         let asks = rows.indices.filter { i in
-            if case .session(let id, _, _, _) = rows[i] { table.app.store?.sessions[id]?.pendingCard != nil } else { false }
+            if case .session(let id, _, _) = rows[i] { table.app.store?.sessions[id]?.isWaiting == true } else { false }
         }
         for up in [true, false] {
             let outside = asks.filter { up ? table.rect(ofRow: $0).maxY <= visible.minY : table.rect(ofRow: $0).minY >= visible.maxY }

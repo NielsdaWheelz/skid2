@@ -322,7 +322,7 @@ private extension Panel {
             }
         }
         let seconds = Int(Date().timeIntervalSince1970 - Double(since) / 1000)
-        clock.stringValue = (card == nil ? "" : "waiting ") + formatElapsed(seconds: seconds)
+        clock.stringValue = (model.selectedSession?.isWaiting == true ? "waiting " : "") + formatElapsed(seconds: seconds)
     }
 
     @discardableResult func drag(_ inside: Bool) -> NSDragOperation {
@@ -351,10 +351,6 @@ private extension Panel {
         if let card {
             frame.put(card, t.bw, t.bw, w - 2 * t.bw, card.frame.height)
             top = card.render(model, store, clock, layout.H - 120 - composeH) + t.bw
-        } else if case .showMoreWaiting = model.postAnswerNav, let next = model.nextWaiting {
-            let title = "\(model.waitingCount) more waiting    \(next.displayTitle)   \(waitingWord(for: next.pendingCard))    ⌘J"
-            controls.button(title, 1, 1, w - 2, 32, weight: 550) { [model] _ in model.jumpWaiting() }
-            top = 33
         }
         let h = top + composeH
         view.put(frame, 0, 0, w, h).needsDisplay = true
@@ -411,7 +407,8 @@ private extension Panel {
     func status() {
         let w = line.bounds.width, t = line.t
         line.subviews = []
-        if case .armedClose(let children) = model.overlay {
+        if case .armedClose = model.overlay {
+            let children = model.selectedSession.map { (model.sessionList.rollups[$0.sessionID]?.liveManaged ?? 0) > 0 } == true
             let warning = [model.selectedSession?.hasActiveTurn == true ? "interrupts the active turn" : "", children ? "closes live children" : ""]
                 .filter { !$0.isEmpty }.joined(separator: " and ")
             let bar = line.box(0, 0, w, 16, t.ink)
@@ -457,8 +454,8 @@ private extension Panel {
             return "what should \(agent) do\(scope)?"
         }
         if model.activeDiff.openFile != nil { return "tell it what to change" }
-        if case .planExit = session.pendingCard?.kind { return "or say what to change" }
-        if session.pendingCard != nil { return "or tell it something else" }
+        if case .planExit = session.answerableCard?.kind { return "or say what to change" }
+        if session.answerableCard != nil { return "or tell it something else" }
         if session.isTerminal && isWakeCandidate(session, hosts: store.hosts) { return "wake it with a message" }
         if session.hasActiveTurn { return session.steersActiveTurn ? "interject" : "queue for the turn's end" }
         return "what next?"

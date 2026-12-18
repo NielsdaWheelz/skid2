@@ -64,8 +64,6 @@ const (
 	SkidServiceGetDiffProcedure = "/skid.v1.SkidService/GetDiff"
 	// SkidServiceGetQuotaProcedure is the fully-qualified name of the SkidService's GetQuota RPC.
 	SkidServiceGetQuotaProcedure = "/skid.v1.SkidService/GetQuota"
-	// SkidServiceMarkReadProcedure is the fully-qualified name of the SkidService's MarkRead RPC.
-	SkidServiceMarkReadProcedure = "/skid.v1.SkidService/MarkRead"
 	// WorkerServiceOpenCommandStreamProcedure is the fully-qualified name of the WorkerService's
 	// OpenCommandStream RPC.
 	WorkerServiceOpenCommandStreamProcedure = "/skid.v1.WorkerService/OpenCommandStream"
@@ -94,7 +92,6 @@ type SkidServiceClient interface {
 	GetEvents(context.Context, *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error)
 	GetDiff(context.Context, *connect.Request[v1.GetDiffRequest]) (*connect.Response[v1.GetDiffResponse], error)
 	GetQuota(context.Context, *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error)
-	MarkRead(context.Context, *connect.Request[v1.MarkReadRequest]) (*connect.Response[v1.MarkReadResponse], error)
 }
 
 // NewSkidServiceClient constructs a client for the skid.v1.SkidService service. By default, it uses
@@ -180,12 +177,6 @@ func NewSkidServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(skidServiceMethods.ByName("GetQuota")),
 			connect.WithClientOptions(opts...),
 		),
-		markRead: connect.NewClient[v1.MarkReadRequest, v1.MarkReadResponse](
-			httpClient,
-			baseURL+SkidServiceMarkReadProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("MarkRead")),
-			connect.WithClientOptions(opts...),
-		),
 	}
 }
 
@@ -203,7 +194,6 @@ type skidServiceClient struct {
 	getEvents         *connect.Client[v1.GetEventsRequest, v1.GetEventsResponse]
 	getDiff           *connect.Client[v1.GetDiffRequest, v1.GetDiffResponse]
 	getQuota          *connect.Client[v1.GetQuotaRequest, v1.GetQuotaResponse]
-	markRead          *connect.Client[v1.MarkReadRequest, v1.MarkReadResponse]
 }
 
 // GetSnapshot calls skid.v1.SkidService.GetSnapshot.
@@ -266,11 +256,6 @@ func (c *skidServiceClient) GetQuota(ctx context.Context, req *connect.Request[v
 	return c.getQuota.CallUnary(ctx, req)
 }
 
-// MarkRead calls skid.v1.SkidService.MarkRead.
-func (c *skidServiceClient) MarkRead(ctx context.Context, req *connect.Request[v1.MarkReadRequest]) (*connect.Response[v1.MarkReadResponse], error) {
-	return c.markRead.CallUnary(ctx, req)
-}
-
 // SkidServiceHandler is an implementation of the skid.v1.SkidService service.
 type SkidServiceHandler interface {
 	GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error)
@@ -285,7 +270,6 @@ type SkidServiceHandler interface {
 	GetEvents(context.Context, *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error)
 	GetDiff(context.Context, *connect.Request[v1.GetDiffRequest]) (*connect.Response[v1.GetDiffResponse], error)
 	GetQuota(context.Context, *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error)
-	MarkRead(context.Context, *connect.Request[v1.MarkReadRequest]) (*connect.Response[v1.MarkReadResponse], error)
 }
 
 // NewSkidServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -367,12 +351,6 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(skidServiceMethods.ByName("GetQuota")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceMarkReadHandler := connect.NewUnaryHandler(
-		SkidServiceMarkReadProcedure,
-		svc.MarkRead,
-		connect.WithSchema(skidServiceMethods.ByName("MarkRead")),
-		connect.WithHandlerOptions(opts...),
-	)
 	return "/skid.v1.SkidService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case SkidServiceGetSnapshotProcedure:
@@ -399,8 +377,6 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 			skidServiceGetDiffHandler.ServeHTTP(w, r)
 		case SkidServiceGetQuotaProcedure:
 			skidServiceGetQuotaHandler.ServeHTTP(w, r)
-		case SkidServiceMarkReadProcedure:
-			skidServiceMarkReadHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -456,10 +432,6 @@ func (UnimplementedSkidServiceHandler) GetDiff(context.Context, *connect.Request
 
 func (UnimplementedSkidServiceHandler) GetQuota(context.Context, *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetQuota is not implemented"))
-}
-
-func (UnimplementedSkidServiceHandler) MarkRead(context.Context, *connect.Request[v1.MarkReadRequest]) (*connect.Response[v1.MarkReadResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.MarkRead is not implemented"))
 }
 
 // WorkerServiceClient is a client for the skid.v1.WorkerService service.

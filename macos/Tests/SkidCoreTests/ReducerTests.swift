@@ -71,16 +71,19 @@ func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: St
 }
 
 @Test func waitingCycleAndClosingDescendants() {
-    var parent = Skid_V1_Session.with { $0.sessionID = "a"; $0.phase = .working; $0.pendingInteractions = [.init()] }
+    var parent = Skid_V1_Session.with { $0.sessionID = "a"; $0.phase = .awaitingInteraction; $0.pendingInteractions = [.with { $0.isBlocking = true }] }
     let child = Skid_V1_Session.with { $0.sessionID = "b"; $0.parentID = "a"; $0.phase = .ended }
-    let ask = Skid_V1_Session.with { $0.sessionID = "c"; $0.parentID = "b"; $0.phase = .idle; $0.pendingInteractions = [.init()] }
+    let ask = Skid_V1_Session.with { $0.sessionID = "c"; $0.parentID = "b"; $0.phase = .awaitingInteraction; $0.pendingInteractions = [.with { $0.isBlocking = true }] }
     let sessions = ["a": parent, "b": child, "c": ask]
     let list = buildSessionList(sessions: sessions)
     #expect(list.rollups["a"]?.liveManaged == 1 && list.rollups["c"]?.liveManaged == 0)
     #expect(list.waitingSessionOrder == ["a", "c"])
     parent.phase = .closing
-    #expect(parent.pendingCard == nil)
-    #expect(buildSessionList(sessions: ["a": parent, "c": ask]).waitingSessionOrder == ["c"])
+    #expect(parent.answerableCard == nil)
+    let closingTree = buildSessionList(sessions: ["a": parent, "b": child, "c": ask])
+    #expect(closingTree.waitingSessionOrder == ["c"])
+    #expect(closingTree.rollups["a"]?.membership == .stub && closingTree.rollups["b"]?.membership == .stub)
+    #expect(buildSessionList(sessions: ["a": parent, "c": ask]).waitingSessionOrder.isEmpty)
     let draft = jumpToWaiting(selectedSessionID: nil, nextID: "a", returnOrigin: .session("a"))
     #expect(draft == .draft(originID: "a"))
     #expect(reconcileReturnOrigin(draft, selectedSessionID: "c", sessions: ["c": ask]) == .draft(originID: nil))
@@ -170,7 +173,6 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
     let feed = fold(events: [start()] + blank + [end(4)])
     let turn = try #require(feed.turns.first)
     #expect(feed.blocks.isEmpty && turn.work.isEmpty && turn.answer.isEmpty)
-    #expect(feed.divider(after: 1, isChild: false) == .receipt(turnID: 1))
     let ms = try #require(turn.end.ms)
     #expect(formatElapsed(seconds: Int((ms - turn.startMs) / 1000)) == "0:03")
     let plan = event(2, .interactionOpened(.with { $0.providerRequestID = "p"; $0.planExit.planMarkdown = " \n " }))
@@ -225,12 +227,11 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
     let finished = [start(), end(2), call(3, "t", .completed), call(4, "", .completed, id: ""), end(5)]
     #expect(fold(events: finished).rows.count == 1)
     let feed = fold(events: finished + [start(6, "new"), call(7, "t", .failed), say(8), end(9), end(10, "")])
-    #expect(feed.turns.last?.end.isLive == true && feed.turns.last?.work.map(\.id) == [8] && feed.attentionSeq == 2)
+    #expect(feed.turns.last?.end.isLive == true && feed.turns.last?.work.map(\.id) == [8])
     #expect(fold(events: finished + [say(6)]).turns.last?.implicit == true)
     let orphan = [call(1, "x"), say(2), say(3, .thought, "")]
     #expect(fold(events: orphan, activeTurnID: "t").turns.first?.end == .live)
     #expect(fold(events: orphan + [end(4)]).turns.first?.end == .done(seq: 4, ms: 4000))
-    #expect(fold(events: orphan + [end(4)]).attentionSeq == 0)
     let cut = try #require(fold(events: orphan + [start(5)]).turns.first)
     #expect(cut.end == .cut(seq: 2, ms: 2000) && cut.beats.first?.tools.first?.endMs == 2000)
     let anonymous = say(1, id: "")
@@ -238,7 +239,7 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
     #expect(fold(events: [anonymous, end(2)]).turns.first?.end == .done(seq: 2, ms: 2000))
     let intact = fold(events: [start(1, "t1"), say(2, .assistant, "ok", id: "t1"), start(3, ""), end(4, "t1")])
     #expect(intact.turns.map(\.end) == [.done(seq: 4, ms: 4000)] && intact.turns.first?.turnID == RawUTF8("t1"))
-    #expect(intact.turns.first?.answerMarkdown == "ok" && intact.attentionSeq == 4)
+    #expect(intact.turns.first?.answerMarkdown == "ok")
     #expect(fold(events: [start(), start(2, "u")]).turns.map(\.end) == [.cut(seq: 2, ms: 2000), .live])
 }
 
@@ -441,7 +442,7 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
                   event(7, .scopeLifecycle(.with { $0.label = "renamed"; $0.status = .running }), scope: "s"),
                   event(8, .error(.init()), scope: "a"), event(9, .interactionOpened(.init()), scope: "a")]
     let feed = fold(events: events)
-    #expect(feed.rows.count == 2 && feed.turns.first?.work.map(\.id) == [3, 4] && feed.attentionSeq == 0)
+    #expect(feed.rows.count == 2 && feed.turns.first?.work.map(\.id) == [3, 4])
     #expect(feed.scopeCard(id: "s")?.label == "renamed" && feed.scopeCard(id: "a")?.model == "small")
     #expect(feed.turns.first?.beats.first?.closedMs == 4000 && feed.blocks.isEmpty)
     let scoped = fold(events: events, activeTurnID: "t", scopeID: "s")
@@ -454,7 +455,7 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
     let resumed = fold(events: reopened, activeTurnID: "t", scopeID: "s")
     #expect(resumed.turns.map(\.id) == [5, 12] && resumed.turns.last?.openBeat?.tools.first?.id == 12)
     let ended = fold(events: closed, scopeID: "s", reusing: scoped)
-    #expect(ended.turns.first?.beats.first?.tools.first?.endMs == 10000 && ended.attentionSeq == 0)
+    #expect(ended.turns.first?.beats.first?.tools.first?.endMs == 10000)
     let exit = events + [event(10, .sessionExited(.with { $0.ok = ok }))]
     let root = fold(events: exit)
     for key in ["a", "s"] { #expect(root.scopeCard(id: key)?.status == (ok ? .cancelled : .failed)) }
@@ -503,32 +504,11 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
     var events = [event(1, .sessionExited(.init())), start(2), ask(3), user(4), resolve(5), end(6)]
     for i in [1, 2, 4, 5] { events[i].incarnation = 1 }
     let feed = fold(events: events + [event(7, .error(.init()))])
-    #expect(feed.turns.map(\.end) == [.done(seq: 6, ms: 6000)] && feed.attentionSeq == 6)
+    #expect(feed.turns.map(\.end) == [.done(seq: 6, ms: 6000)])
     #expect(feed.turns.first?.prompt.isEmpty == true && feed.turns.first?.beats.first?.asks.first?.status == .accepted)
     #expect(feed.prompts.map(\.text) == ["u4"] && feed.loose.map(\.0.id) == [4] && feed.loose.first?.1 == .idle)
     events[4].payload = .sessionExited(.init())
     #expect(fold(events: events).turns.first?.beats.first?.asks.first?.status == .expired)
-}
-
-@Test func dividerNeverSplitsBeatsOrDoubleCountsAttention() {
-    let events = [start(), say(2), call(3), ask(4), say(5, .assistant), event(6, .error(.init())),
-                  say(7, .assistant), end(8), event(9, .error(.init())), event(10, .sessionExited(.with { $0.ok = true }))]
-    for child in [false, true] {
-        let feed = fold(events: events, isChild: child)
-        #expect(feed.divider(after: 3, isChild: child) == .work(turnID: 1, workID: 2))
-        #expect(feed.divider(after: 4, isChild: child) == .work(turnID: 1, workID: child ? 6 : 5))
-        #expect(feed.divider(after: 7, isChild: child) == (child ? .row(9) : .answer(turnID: 1)))
-        #expect(feed.unreadCount(after: 1, isChild: child) == (child ? 2 : 3))
-        #expect(feed.unreadCount(after: 6, isChild: child) == (child ? 1 : 3))
-        #expect(feed.attentionSeq == (child ? 9 : 10))
-    }
-    let late = fold(events: [start(), ask(2), call(3, "c"), end(4), resolve(5)])
-    #expect(late.divider(after: 4, isChild: false) == nil && late.attentionSeq == 4)
-    let receipt = fold(events: [start(), end(2, stopped: true)])
-    #expect(receipt.divider(after: 1, isChild: false) == .receipt(turnID: 1))
-    #expect(receipt.unreadCount(after: 1, isChild: false) == 1 && receipt.unreadCount(after: 1, isChild: true) == 0)
-    let plan = fold(events: [event(1, .interactionOpened(.with { $0.planExit.planMarkdown = "text" }))], isChild: true)
-    #expect(plan.unreadCount(after: 0, isChild: true) == 1 && plan.attentionSeq == 1)
 }
 
 private func tool(_ name: String, _ object: String = "", _ state: ToolState = .done, _ end: Int64 = 1000,

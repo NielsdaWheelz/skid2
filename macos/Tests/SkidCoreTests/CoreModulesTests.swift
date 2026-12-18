@@ -232,44 +232,52 @@ private func file(_ path: String, _ status: String, deleted: Bool = false, dir: 
     #expect(patch.additions == 2 && patch.deletions == 1)
 }
 
-private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String = "", unread: Bool = false,
-                     asks: Bool = false, title: String = "", created: Int64 = 0, updated: Int64 = 0) -> Skid_V1_Session {
+private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String = "", attention: Int64 = 0, ack: Int64 = 0,
+                     asks: Bool = false, title: String = "", created: Int64 = 0, updated: Int64 = 0, launchKey: String = "") -> Skid_V1_Session {
     .with {
-        $0.sessionID = id; $0.phase = phase; $0.parentID = parent; $0.unread = unread
-        $0.title = title; $0.createdAtUnixMs = created; $0.updatedAtUnixMs = updated
-        if asks { $0.pendingInteractions = [.init()] }
+        $0.sessionID = id; $0.phase = phase; $0.parentID = parent; $0.attentionSeq = attention; $0.ackSeq = ack
+        $0.title = title; $0.createdAtUnixMs = created; $0.updatedAtUnixMs = updated; $0.clientLaunchKey = launchKey
+        if asks { $0.pendingInteractions = [.with { $0.isBlocking = (phase == .awaitingInteraction) }] }
     }
 }
 
+private func liveSet(_ list: SessionListProjection) -> Set<String> {
+    Set(list.rollups.compactMap { $0.value.membership == .live ? $0.key : nil })
+}
+
 @Test func pinBeforeClosure() {
-    let orphan = ["child": session("child", .ended, parent: "gone", unread: true)]
-    #expect(buildSessionList(sessions: orphan, selectedSessionID: "gone", pinnedInLiveList: true).liveIDs.isEmpty)
+    let orphan = ["child": session("child", .ended, parent: "gone", attention: 5)]
+    #expect(buildSessionList(sessions: orphan, selectedSessionID: "gone", pinnedInLiveList: true).rows == [.blankDraft])
     for phase in [Skid_V1_SessionPhase.failed, .working] {
         var sessions = [
-            "a": session("a", phase, unread: true), "b": session("b", .ended, parent: "a", unread: true),
-            "c": session("c", .ended, parent: "b", unread: true), "d": session("d", .ended, parent: "c", unread: true),
+            "a": session("a", phase, attention: 5), "b": session("b", .ended, parent: "a", attention: 5),
+            "c": session("c", .ended, parent: "b", attention: 5), "d": session("d", .ended, parent: "c", attention: 5),
             "e": session("e", .ended),
         ]
-        let base = buildSessionList(sessions: sessions).liveIDs
+        let base = liveSet(buildSessionList(sessions: sessions))
         #expect(base == ["a", "b", "c", "d"])
         for id in sessions.keys {
-            #expect(buildSessionList(sessions: sessions, selectedSessionID: id).liveIDs == base)
+            #expect(liveSet(buildSessionList(sessions: sessions, selectedSessionID: id)) == base)
         }
         let pinned = base.contains("a")
-        sessions["a"]?.unread = false
+        sessions["a"]?.ackSeq = 5
         if phase == .working { sessions["a"]?.phase = .ended }
         let visit = buildSessionList(sessions: sessions, selectedSessionID: "a", pinnedInLiveList: pinned)
-        #expect(visit.liveIDs == base)
+        #expect(liveSet(visit) == base)
         #expect(visit.rows.contains(.session(id: "d", depth: 3, matches: [])))
-        #expect(buildSessionList(sessions: sessions, selectedSessionID: "e").liveIDs.isEmpty)
+        // Pin preserves selected root even when descendants are settled too.
+        for id in ["b", "c", "d"] { sessions[id]?.ackSeq = 5 }
+        let pinnedAlone = buildSessionList(sessions: sessions, selectedSessionID: "a", pinnedInLiveList: true)
+        #expect(liveSet(pinnedAlone) == ["a"])
+        #expect(liveSet(buildSessionList(sessions: sessions, selectedSessionID: "e")).isEmpty)
     }
 }
 
 @Test func treeFoldsFilteringAndWaiting() {
     let sessions = [
-        "a": session("a", .working, asks: true, created: 2),
+        "a": session("a", .awaitingInteraction, asks: true, created: 2),
         "b": session("b", .idle, created: 1),
-        "c": session("c", .working, parent: "b", asks: true, title: "𝄞Re re"),
+        "c": session("c", .working, parent: "b", asks: true, title: "𝄞Re re"), // non-blocking ask: not waiting
         "d": session("d", .closing, parent: "b", asks: true),
         "e": session("e", .ended, parent: "b", title: "ready"),
         "f": session("f", .ended, updated: 3),
@@ -278,15 +286,25 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
         "i": session("i", .awaitingInteraction, parent: "g", asks: true, created: 2),
     ]
     let view = buildSessionList(sessions: sessions)
+    #expect(view.rollups["g"]?.membership == .stub)
+    #expect(view.rollups["i"]?.membership == .live)
+    #expect(view.rollups["f"]?.membership == .settled)
     #expect(view.rows == [
-        .session(id: "g", depth: 0, matches: [], isAncestorStub: true),
+        .session(id: "g", depth: 0, matches: []),
         .session(id: "i", depth: 1, matches: []),
         .session(id: "b", depth: 0, matches: []), .session(id: "c", depth: 1, matches: []),
-        .session(id: "d", depth: 1, matches: []), .finishedToggle(parentID: "b", depth: 1, count: 1, expanded: false),
+        .finishedToggle(parentID: "b", depth: 1, count: 2, expanded: false),
         .session(id: "a", depth: 0, matches: []), .blankDraft, .settledToggle(count: 2, expanded: false),
     ])
-    #expect(view.waitingSessionOrder == ["i", "c", "a"])
+    // Only phase == .awaitingInteraction enters waitingSessionOrder (I2); non-blocking ask on c stays answerable in dock.
+    #expect(view.waitingSessionOrder == ["i", "a"])
+    #expect(sessions["c"]?.isWaiting == false && sessions["c"]?.answerableCard != nil)
+    #expect(sessions["d"]?.isWaiting == false && sessions["d"]?.answerableCard == nil)
+    // Jarvis-owned non-blocking or blocking interaction is never waiting or answerable by macOS.
+    let jarvis = session("j", .awaitingInteraction, asks: true, launchKey: "jarvis-1")
+    #expect(jarvis.isHumanOwned == false && jarvis.isWaiting == false && jarvis.answerableCard == nil)
     let expanded = buildSessionList(sessions: sessions, expandedFinishedParents: ["b"], showSettled: true)
+    #expect(expanded.rows[5] == .session(id: "d", depth: 1, matches: []))
     #expect(expanded.rows[6] == .session(id: "e", depth: 1, matches: []))
     #expect(Array(expanded.rows.suffix(2)) == ["h", "f"].map { .session(id: $0, depth: 0, matches: []) })
     for (id, depth) in [("e", 1), ("f", 0)] {
@@ -307,37 +325,38 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
         "a": session("a", .working),
         "b": session("b", .ended, parent: "a"),
         "c": session("c", .awaitingInteraction, parent: "b", asks: true),
-        "d": session("d", .failed, parent: "c", unread: true),
-        "e": session("e", .ended, parent: "b", unread: true),
+        "d": session("d", .failed, parent: "c", attention: 5),
+        "e": session("e", .ended, parent: "b"),
     ]
     sessions["a"]?.activeScopes = [.init()]
     sessions["c"]?.activeScopes = [.init(), .init()]
-    let list = buildSessionList(sessions: sessions, selectedSessionID: "b", pinnedInLiveList: true)
+    let list = buildSessionList(sessions: sessions, selectedSessionID: "b", pinnedInLiveList: false)
     #expect(list.rows == [
         .session(id: "a", depth: 0, matches: []),
-        .session(id: "b", depth: 1, matches: [], isAncestorStub: true),
+        .session(id: "b", depth: 1, matches: []),
         .session(id: "c", depth: 2, matches: []),
         .session(id: "d", depth: 3, matches: []),
         .finishedToggle(parentID: "b", depth: 2, count: 1, expanded: false), .blankDraft,
     ])
-    #expect(list.liveIDs == ["a", "c", "d"])
-    #expect(list.rollups["b"]?.hasLiveSubtree == true)
+    #expect(liveSet(list) == ["a", "c", "d"])
+    #expect(list.rollups["b"]?.membership == .stub)
     let total = try #require(list.rollups["a"])
     #expect(total.liveManaged == 1 && total.liveNative == 3 && total.waiting == 1 && total.failed == 1)
     #expect(list.waitingSessionOrder == ["c"])
     #expect(buildSessionList(sessions: sessions, filterQuery: "absent").waitingSessionOrder == ["c"])
     sessions["c"]?.phase = .ended
-    sessions["d"]?.unread = false
-    #expect(buildSessionList(sessions: sessions, selectedSessionID: "b", pinnedInLiveList: list.liveIDs.contains("b")).liveIDs == ["a"])
+    sessions["d"]?.ackSeq = 5
+    #expect(liveSet(buildSessionList(sessions: sessions, selectedSessionID: "b", pinnedInLiveList: list.rollups["b"]?.membership == .live)) == ["a"])
 }
 
-@Test func deepUnreadChainAndSettledFamily() {
-    var sessions = ["0": session("0", .working, parent: "missing")]
-    for i in 1...8 { sessions[String(i)] = session(String(i), .ended, parent: String(i - 1), unread: true) }
+@Test func deepUnackedChainAndSettledFamily() {
+    var sessions = ["0": session("0", .working)]
+    for i in 1...8 { sessions[String(i)] = session(String(i), .ended, parent: String(i - 1), attention: 5) }
     let nested = (0...8).map { SessionListRow.session(id: String($0), depth: $0, matches: []) }
     let live = buildSessionList(sessions: sessions)
-    #expect(live.rows == nested + [.blankDraft] && live.liveIDs == Set(sessions.keys))
+    #expect(live.rows == nested + [.blankDraft] && liveSet(live) == Set(sessions.keys))
     sessions["0"]?.phase = .ended
+    for i in 1...8 { sessions[String(i)]?.ackSeq = 5 }
     #expect(buildSessionList(sessions: sessions).rows == [.blankDraft, .settledToggle(count: 1, expanded: false)])
     #expect(buildSessionList(sessions: sessions, showSettled: true).rows == [.blankDraft, .settledToggle(count: 1, expanded: true)] + nested)
     #expect(buildSessionList(sessions: sessions, selectedSessionID: "8").rows == [.blankDraft, .settledToggle(count: 1, expanded: false)] + nested)
@@ -756,10 +775,10 @@ private func session(_ id: String, _ phase: Skid_V1_SessionPhase, parent: String
 }
 
 private func project(_ feed: TurnFeed, partials: [Skid_V1_MessageRole: String] = [:], pending: Set<RawUTF8> = [],
-                     open: Set<Seq> = [], closed: Bool = false, divider: DividerTarget? = nil, now: Int64 = 7000,
+                     open: Set<Seq> = [], closed: Bool = false, now: Int64 = 7000,
                      failed: Bool = false, wakeable: Bool = false) -> [ProjectedFragment] {
     projectTranscript(feed: feed, partials: partials, pendingIDs: pending, openLedgers: open,
-                      includeClosedLedgers: closed, divider: divider, nowMs: now, blockWidth: 324,
+                      includeClosedLedgers: closed, nowMs: now, blockWidth: 324,
                       isFailed: failed, isWakeable: wakeable)
 }
 
@@ -826,18 +845,14 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
     #expect(streaming.filter(\.isThought).map(\.text) == ["T\n", "t\n"])
     #expect(streaming.last?.box == .user(.waiting) && streaming.last?.turnID == nil)
     #expect(streaming.dropLast().allSatisfy { $0.turnID == 1 && $0.text.hasSuffix("\n") })
-    let onlyAnswer = fold(events: [start(), say(2, .assistant, "B")])
-    let divided = project(onlyAnswer, partials: [.thought: "t"], divider: .work(turnID: 1, workID: 2))
-    #expect(divided.filter(\.hasDivider).map(\.id) == [.text(2, 0)])
-    let settled = project(fold(events: events + [end(6)]), divider: .answer(turnID: 1))
-    #expect(settled.filter(\.hasDivider).map(\.id) == [.text(4, 0)])
+    let settled = project(fold(events: events + [end(6)]))
     #expect(settled.last?.id == .band(.footer, 1))
     #expect(settled.last?.band == .footer(label: "", elapsed: "0:05", hasAnswer: true))
     #expect(clipboard(project(live)) == "A\nT\nB\nb\nC")
     #expect(clipboard(project(live)) == clipboard(settled))
-    let stopped = project(fold(events: events + [end(6, stopped: true)]), divider: .receipt(turnID: 1))
+    let stopped = project(fold(events: events + [end(6, stopped: true)]))
     #expect(stopped.last?.band == .footer(label: "stopped", elapsed: "0:05", hasAnswer: false))
-    #expect(stopped.last?.hasDivider == true && stopped.dropLast().allSatisfy { $0.isWorking })
+    #expect(stopped.dropLast().allSatisfy { $0.isWorking })
     #expect(project(fold(events: [start()])).first?.band == .liveAnchor)
     #expect(project(fold(events: []), partials: [.assistant: "a", .thought: "t"]).map(\.id) == [.partial(.thought), .partial(.assistant)])
 }
@@ -879,25 +894,22 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
     let scope = event(4, .scopeLifecycle(.with { $0.status = .running; $0.label = "worker"; $0.model = "small" }), scope: "s")
     let events = [start(), prompt, plan, scope, event(5, .error(.with { $0.message = "oops" }))]
     let live = fold(events: events)
-    let doc = project(live, pending: [RawUTF8("p")], divider: .work(turnID: 1, workID: 3))
+    let doc = project(live, pending: [RawUTF8("p")])
     #expect(doc.map(\.id) == [.text(2, -1), .text(2, 0), .text(2, 1), .text(3, -1), .text(3, 0), .text(3, 1),
                              .band(.scope, 4), .text(5, 0)])
     #expect(doc.prefix(3).allSatisfy { $0.box == .user(.idle) })
     #expect(doc.dropFirst(3).allSatisfy { $0.isWorking })
-    #expect(doc.filter(\.hasDivider).map(\.text) == ["plan\n"])
-    #expect(doc.prefix(4).map(\.topGap) == [0, 4, 6, 58])
-    #expect(doc[3].topGap == project(live)[3].topGap + 28)
+    #expect(doc.prefix(4).map(\.topGap) == [0, 4, 6, 30])
     #expect(doc[3...5].map(\.style) == [.meta, .heading, .body])
     #expect(doc[6].band == .scope(id: "s", title: "worker · small", status: .running))
     #expect(doc[7].margin == .error)
     #expect(clipboard(doc) == "old\nbody\nnotes\nplan\ntitle\n– go\noops")
     let failed = project(fold(events: events + [event(6, .sessionExited(.with { $0.reason = "closed" }))]),
-                         divider: .row(6), failed: true, wakeable: true)
+                         failed: true, wakeable: true)
     #expect(failed[6].band != doc[6].band && failed.last?.text == "closed\n")
-    #expect(failed.last?.hasDivider == true)
     guard case .exit(let stamp, true) = failed.last?.margin else { Issue.record(); return }
     #expect(stamp.hasPrefix("failed "))
-    #expect(tailStatus(feed: live, partials: [:], pendingIDs: [RawUTF8("p")], nowMs: 7000, unreadCount: 2) == .live("plan"))
+    #expect(tailStatus(feed: live, partials: [:], pendingIDs: [RawUTF8("p")], nowMs: 7000) == "plan")
 }
 
 @Test func transcriptStylesAndBoxGaps() {
@@ -998,7 +1010,7 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
     let live = fold(events: events + [start(3, "next")])
     #expect(project(done, partials: empty) == project(done))
     #expect(project(live, partials: empty).last?.band == .liveAnchor)
-    #expect(tailStatus(feed: done, partials: empty, pendingIDs: [], nowMs: 7000, unreadCount: 1) == .unread(1))
+    #expect(tailStatus(feed: done, partials: empty, pendingIDs: [], nowMs: 7000) == nil)
     let early: [Skid_V1_MessageRole: String] = [.thought: "", .assistant: "hi"]
     #expect(project(done, partials: early).map(\.topGap) == [0, 28])
     #expect(project(live, partials: early).map(\.topGap) == [0, 28])
@@ -1012,37 +1024,36 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
     for id in ["p", ""] {
         let plan = event(2, .interactionOpened(.with { $0.providerRequestID = id; $0.planExit.planMarkdown = "draft" }))
         let feed = fold(events: [start(), plan])
-        #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 7000, unreadCount: 0) == .live("plan"))
+        #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 7000) == "plan")
         #expect(project(feed).last?.band == .liveAnchor)
         #expect((project(feed, pending: [RawUTF8(id)]).last?.band == .liveAnchor) == id.isEmpty)
     }
 }
 
 @Test func transcriptPillSkipsBlankNarration() {
-    func pill(_ texts: [String]) -> TailPill? {
+    func pill(_ texts: [String]) -> String? {
         let events = texts.enumerated().map { i, text in say(Seq(i + 2), .assistant, text) }
-        return tailStatus(feed: fold(events: [start()] + events), partials: [:], pendingIDs: [], nowMs: 7000, unreadCount: 0)
+        return tailStatus(feed: fold(events: [start()] + events), partials: [:], pendingIDs: [], nowMs: 7000)
     }
-    #expect(pill(["\n"]) == .live("working"))
-    #expect(pill(["first", "\n\t \n"]) == .live("first"))
-    #expect(pill(["first", "   \n  actual \t\nlast"]) == .live("actual"))
+    #expect(pill(["\n"]) == "working")
+    #expect(pill(["first", "\n\t \n"]) == "first")
+    #expect(pill(["first", "   \n  actual \t\nlast"]) == "actual")
 }
 
 @Test func transcriptPillPriority() {
     var tool = call(3, "c")
     let unnamed = fold(events: [start(), tool])
-    #expect(tailStatus(feed: unnamed, partials: [:], pendingIDs: [], nowMs: 6000, unreadCount: 0) == .live("read · 3s"))
+    #expect(tailStatus(feed: unnamed, partials: [:], pendingIDs: [], nowMs: 6000) == "read · 3s")
     tool.toolCall.summary = "file"
     let events = [start(), say(2, .assistant, "first\nsecond"), tool]
     let feed = fold(events: events)
-    #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 5999, unreadCount: 9) == .live("first"))
-    #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 6000, unreadCount: 9) == .live("file · 3s"))
+    #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 5999) == "first")
+    #expect(tailStatus(feed: feed, partials: [:], pendingIDs: [], nowMs: 6000) == "file · 3s")
     let pending = fold(events: events + [ask(4, "another")])
-    #expect(tailStatus(feed: pending, partials: [:], pendingIDs: [RawUTF8("q")], nowMs: 7000, unreadCount: 9) == .live("allow?"))
+    #expect(tailStatus(feed: pending, partials: [:], pendingIDs: [RawUTF8("q")], nowMs: 7000) == "allow?")
     let done = fold(events: events + [end(7)])
-    #expect(tailStatus(feed: done, partials: [.assistant: "a"], pendingIDs: [], nowMs: 7000, unreadCount: 9) == .live("working"))
-    #expect(tailStatus(feed: done, partials: [:], pendingIDs: [], nowMs: 7000, unreadCount: 9) == .unread(9))
-    #expect(tailStatus(feed: done, partials: [:], pendingIDs: [], nowMs: 7000, unreadCount: 0) == nil)
+    #expect(tailStatus(feed: done, partials: [.assistant: "a"], pendingIDs: [], nowMs: 7000) == "working")
+    #expect(tailStatus(feed: done, partials: [:], pendingIDs: [], nowMs: 7000) == nil)
 }
 
 @Test func transcriptSearchLatency() {

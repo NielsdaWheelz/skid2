@@ -103,12 +103,16 @@ func initialize(db *sql.DB) error {
 		return err
 	}
 	fresh := version == 0 && objects == 0
-	if version < 0 || version > 4 || (!fresh && !valid) {
+	if version < 0 || version > 5 || (!fresh && !valid) {
 		return errors.New("incompatible skid database")
 	}
 	if !fresh {
+		ackCol := "s.read_seq"
+		if version >= 5 {
+			ackCol = "s.ack_seq"
+		}
 		probe := `SELECT s.id,s.parent_id,s.host_id,s.provider,s.profile_key,s.native_id,s.cwd,s.worktree_path,
-			s.lifecycle,s.active_turn,s.auto_title,s.manual_title,s.model,s.effort,s.read_seq,s.end_reason,s.created_at_ms,s.updated_at_ms,
+			s.lifecycle,s.active_turn,s.auto_title,s.manual_title,s.model,s.effort,` + ackCol + `,s.end_reason,s.created_at_ms,s.updated_at_ms,
 			e.seq,e.session_id,e.worker_seq,e.turn_id,e.kind,e.event_json,e.ts_ms,
 			i.session_id,i.provider_request_id,i.is_blocking,i.payload_json,i.created_at_ms
 			FROM sessions s, events e, pending_interactions i LIMIT 0;`
@@ -130,7 +134,7 @@ func initialize(db *sql.DB) error {
 			return err
 		}
 	}
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 4 {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 5 {
 		return err
 	}
 	tx, err := db.Begin() // _txlock=immediate
@@ -140,30 +144,25 @@ func initialize(db *sql.DB) error {
 	defer func() { _ = tx.Rollback() }()
 	ddl := schema
 	if !fresh {
-		ddl = ""
+		tables, rest, _ := strings.Cut(schema, "-- migrate: restore events")
+		eventIndexes, projections, _ := strings.Cut(rest, "-- migrate: triggers")
+		ddl = `DROP VIEW IF EXISTS session_snapshots;
+			DROP TRIGGER IF EXISTS apply_worker_metadata;
+			DROP TRIGGER IF EXISTS apply_session_metrics;`
 		if version == 0 {
 			ddl += upgradeV0
 		}
-		tables, rest, _ := strings.Cut(schema, "-- migrate: restore events")
-		projections, snapshots, _ := strings.Cut(rest, "-- migrate: launch keys")
 		if version < 2 {
 			ddl += `DROP TRIGGER IF EXISTS clear_finished_requests;
 			DROP TABLE pending_reports;
 			ALTER TABLE events RENAME TO old_events;` + tables + `
 			INSERT INTO events SELECT seq,session_id,worker_seq,turn_id,kind,event_json,ts_ms FROM old_events;
-			DROP TABLE old_events;` + projections + `
-			UPDATE sessions SET attention_seq = coalesce((SELECT max(seq) FROM events WHERE session_id=sessions.id
-				AND coalesce(event_json->>'$.scopeId','')='' AND (kind IN ('interaction_opened','error')
-				OR (kind='session_exited' AND NOT coalesce(event_json->>'$.sessionExited.ok',0)))),0)
-			WHERE parent_id IS NOT NULL;`
-		} else {
-			ddl += `DROP TRIGGER IF EXISTS apply_worker_metadata;
-			DROP TRIGGER IF EXISTS apply_session_metrics;` + projections
+			DROP TABLE old_events;`
 		}
 		if version < 3 {
-			ddl = "DROP VIEW IF EXISTS session_snapshots;" + ddl + "ALTER TABLE sessions ADD COLUMN client_launch_key TEXT;"
+			ddl += "ALTER TABLE sessions ADD COLUMN client_launch_key TEXT;"
 		}
-		ddl += snapshots
+		ddl += "ALTER TABLE sessions RENAME COLUMN read_seq TO ack_seq;" + eventIndexes + normalizeAttention + projections
 	}
 	if _, err := tx.Exec(ddl); err != nil {
 		return err
@@ -190,24 +189,32 @@ ALTER TABLE sessions ADD COLUMN attention_seq INTEGER NOT NULL DEFAULT 0 CHECK(a
 ALTER TABLE sessions ADD COLUMN context_used INTEGER NOT NULL DEFAULT 0 CHECK(context_used >= 0);
 ALTER TABLE sessions ADD COLUMN context_size INTEGER NOT NULL DEFAULT 0 CHECK(context_size >= 0);
 UPDATE sessions SET
-	attention_seq = coalesce((SELECT max(e.seq) FROM events e WHERE e.session_id=sessions.id
-		AND coalesce(e.event_json->>'$.scopeId','')='' AND (
-		e.kind IN ('interaction_opened','error','session_exited') OR
-		(e.worker_seq IS NOT NULL AND e.kind='turn_lifecycle' AND e.turn_id!=''
-		 AND NOT coalesce(e.event_json->>'$.turnLifecycle.started',0)
-		 AND (SELECT s.kind='turn_lifecycle' AND s.turn_id=e.turn_id AND coalesce(s.event_json->>'$.turnLifecycle.started',0)
-		      FROM events s WHERE s.session_id=e.session_id AND s.seq<e.seq AND (
-		          s.kind='session_exited' OR
-		          (s.worker_seq IS NOT NULL AND s.kind='turn_lifecycle' AND s.turn_id!=''
-		           AND coalesce(s.event_json->>'$.scopeId','')=''
-		           AND (coalesce(s.event_json->>'$.turnLifecycle.started',0) OR s.turn_id=e.turn_id)))
-		      ORDER BY s.seq DESC LIMIT 1)))),0),
 	context_used = max(0,coalesce((SELECT CAST(event_json->>'$.usageUpdated.contextUsed' AS INTEGER)` + usageWindow + `),0)),
 	context_size = max(0,coalesce((SELECT CAST(event_json->>'$.usageUpdated.contextSize' AS INTEGER)` + usageWindow + `),0));
 UPDATE sessions SET active_turn_started_ms = max(0,coalesce((SELECT ts_ms FROM events
 	WHERE session_id=sessions.id AND kind='turn_lifecycle' AND turn_id=sessions.active_turn
 	AND seq > ` + incarnation + ` AND event_json->>'$.turnLifecycle.started'
 	ORDER BY seq DESC LIMIT 1),0)) WHERE active_turn != '';`
+
+const normalizeAttention = `
+UPDATE sessions SET attention_seq = iif(client_launch_key IS NOT NULL, 0, coalesce((
+	SELECT max(e.seq) FROM events e WHERE e.session_id = sessions.id
+	  AND coalesce(e.event_json->>'$.scopeId','') = ''
+	  AND (
+	    e.kind = 'error'
+	    OR (e.kind = 'session_exited' AND NOT coalesce(e.event_json->>'$.sessionExited.ok', 0))
+	    OR (sessions.parent_id IS NULL
+	        AND e.worker_seq IS NOT NULL AND e.kind = 'turn_lifecycle'
+	        AND NOT coalesce(e.event_json->>'$.turnLifecycle.started', 0)
+	        AND (SELECT s.turn_id = e.turn_id AND s.event_json->>'$.turnLifecycle.started'
+	             FROM events s WHERE s.session_id = e.session_id AND s.seq < e.seq AND (
+	                 s.kind = 'session_exited'
+	                 OR (s.worker_seq IS NOT NULL AND s.kind = 'turn_lifecycle' AND s.turn_id != ''
+	                     AND coalesce(s.event_json->>'$.scopeId','') = ''
+	                     AND (s.event_json->>'$.turnLifecycle.started' OR s.turn_id = e.turn_id)))
+	             ORDER BY s.seq DESC LIMIT 1))
+	  )
+), 0));`
 
 func (s *Store) Close() error { return s.db.Close() }
 
@@ -367,8 +374,8 @@ JOIN session_snapshots USING(id) ORDER BY depth,id`
 
 func (r Reader) ListSessions(includeEnded bool, endedLimit int) ([]*pb.Session, error) {
 	return list(r, decodeSession, `WITH RECURSIVE selected(id) AS (
-		SELECT id FROM sessions WHERE `+live+` OR (? AND id IN (
-			SELECT id FROM sessions WHERE lifecycle IN ('ended','failed') ORDER BY updated_at_ms DESC,id LIMIT ?))
+		SELECT id FROM sessions WHERE `+live+` OR (? AND (ack_seq < attention_seq OR id IN (
+			SELECT id FROM sessions WHERE lifecycle IN ('ended','failed') ORDER BY updated_at_ms DESC,id LIMIT ?)))
 		`+orderedSessions, includeEnded, max(0, endedLimit), true)
 }
 
@@ -467,10 +474,12 @@ func (t *Tx) SetManualTitle(id, manual string) (*pb.Session, error) {
 	return t.updateSession(id, "manual_title=?2", manual)
 }
 
-func (t *Tx) MarkRead(id string, through int64) (readSeq int64, unread bool, err error) {
-	err = t.q.QueryRowContext(t.ctx, `UPDATE sessions SET read_seq=max(read_seq,min(?,(SELECT coalesce(max(seq),0) FROM events)))
-		WHERE id=?2 RETURNING read_seq,read_seq < attention_seq`, through, id).Scan(&readSeq, &unread)
-	return readSeq, unread, normalize(err)
+func (t *Tx) AckSession(id string, includeChildren bool, through int64) ([]string, error) {
+	return list(t.Reader, value[string], tree+`UPDATE sessions
+		SET ack_seq = min(attention_seq, ?2)
+		WHERE ack_seq < min(attention_seq, ?2)
+		  AND (id = ?1 OR (?3 AND id IN tree))
+		RETURNING id`, id, through, includeChildren)
 }
 
 func (t *Tx) FenceSubtreeClosing(id string, includeChildren bool) ([]string, error) {

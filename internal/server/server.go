@@ -184,6 +184,11 @@ func newHandler(h *hub.Hub, allowed []string, whoIs func(context.Context, string
 	})
 }
 
+type CloseInput struct {
+	SessionID       string `json:"session_id"`
+	IncludeChildren bool   `json:"include_children,omitempty"`
+}
+
 type AnswerInput struct {
 	SessionID          string              `json:"session_id"`
 	ProviderRequestID  string              `json:"provider_request_id"`
@@ -289,7 +294,9 @@ func (a *Agent) MCPServer() *mcp.Server {
 		return a.Msg.Send(ctx, h.AnswerInteraction)
 	}, "session_id", "provider_request_id")
 	addTool(s, "cancel_turn", "interrupt the current turn", h.CancelTurn, "session_id")
-	addTool(s, "close_session", "close a session and optionally its children", h.CloseSession, "session_id")
+	addTool(s, "close_session", "close a session and optionally its children", func(ctx context.Context, q *connect.Request[CloseInput]) (*connect.Response[pb.CloseSessionResponse], error) {
+		return h.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: q.Msg.SessionID, IncludeChildren: q.Msg.IncludeChildren}))
+	}, "session_id")
 	addTool(s, "get_quota", "read profile quotas", h.GetQuota)
 	addTool(s, "get_diff", "read the diff for a session's working directory", h.GetDiff, "session_id")
 	return s
@@ -622,17 +629,17 @@ func (a *Agent) addTools(s *mcp.Server) {
 			out, err := a.WaitChildren(ctx, in.SessionIDs, in.WaitAll == nil || *in.WaitAll, timeout)
 			return nil, out, err
 		})
-	addTool(s, "close", "close a descendant and optionally its subtree", func(ctx context.Context, q *connect.Request[pb.CloseSessionRequest]) (*connect.Response[pb.CloseSessionResponse], error) {
+	addTool(s, "close", "close a descendant and optionally its subtree", func(ctx context.Context, q *connect.Request[CloseInput]) (*connect.Response[pb.CloseSessionResponse], error) {
 		res, err := a.Client.GetSnapshot(ctx, connect.NewRequest(fullSnapshot()))
 		if err != nil {
 			return nil, err
 		}
-		for child := session(res.Msg, q.Msg.SessionId); child != nil; child = session(res.Msg, child.ParentId) {
+		for child := session(res.Msg, q.Msg.SessionID); child != nil; child = session(res.Msg, child.ParentId) {
 			if child.ParentId == a.ParentID {
-				return a.Client.CloseSession(ctx, q)
+				return a.Client.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: q.Msg.SessionID, IncludeChildren: q.Msg.IncludeChildren}))
 			}
 		}
-		return nil, fmt.Errorf("%q is not a descendant", q.Msg.SessionId)
+		return nil, fmt.Errorf("%q is not a descendant", q.Msg.SessionID)
 	}, "session_id")
 
 	// The SDK returns a fresh list of shared tool pointers. Only edit a copy.

@@ -198,7 +198,7 @@ func (h *Hub) setOwner(id, host string, inc, minSeq int64) {
 }
 
 func (h *Hub) broadcast(u *update) {
-	id := cmp.Or(u.GetEvent().GetSessionId(), u.GetSessionUpsert().GetSessionId(), u.GetReadUpdated().GetSessionId())
+	id := cmp.Or(u.GetEvent().GetSessionId(), u.GetSessionUpsert().GetSessionId())
 	seq := u.GetEvent().GetSeq()
 	if s := u.GetSessionUpsert(); s != nil {
 		if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
@@ -495,16 +495,6 @@ func (h *Hub) GetEvents(ctx context.Context, req *connect.Request[pb.GetEventsRe
 	q := req.Msg
 	events, more, err := h.st.Read(ctx).ListEvents(q.SessionId, q.AfterSeq, q.BeforeSeq, cmp.Or(q.Limit, 128))
 	return connect.NewResponse(&pb.GetEventsResponse{Events: events, HasMore: more}), mapped(err)
-}
-
-func (h *Hub) MarkRead(ctx context.Context, req *connect.Request[pb.MarkReadRequest]) (*connect.Response[pb.MarkReadResponse], error) {
-	q := req.Msg
-	err := h.writeOwned(ctx, q.SessionId, false, func(c *change) error {
-		seq, unread, err := c.Tx.MarkRead(q.SessionId, q.ThroughSeq)
-		c.emit(&update{Update: &pb.SubscribeEventsResponse_ReadUpdated{ReadUpdated: &pb.ReadCursorUpdate{SessionId: q.SessionId, ReadSeq: seq, Unread: unread}}})
-		return err
-	})
-	return connect.NewResponse(&pb.MarkReadResponse{}), mapped(err)
 }
 
 func message(s *pb.Session, turn string, m *pb.MessageEvent) *pb.SessionEvent {
@@ -858,7 +848,7 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 	}
 	id := input.SessionId
 	var w *receipt
-	var inc int64
+	var inc, preSendAttention int64
 	var existing *pb.Session
 	starting := create != nil
 	timeout := 12 * time.Second
@@ -883,6 +873,7 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 				return err
 			}
 			inc = s.Incarnation
+			preSendAttention = s.AttentionSeq
 			switch s.Phase {
 			case pb.SessionPhase_SESSION_PHASE_STARTING:
 				return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "session is starting")
@@ -950,11 +941,15 @@ func (h *Hub) submit(ctx context.Context, input *pb.SendInputCommand, create *pb
 			if s.Incarnation != inc || s.Phase >= pb.SessionPhase_SESSION_PHASE_CLOSING {
 				return nil
 			}
+			acked, err := c.AckSession(id, false, preSendAttention)
+			if err != nil {
+				return err
+			}
 			changed, err := c.UpdateModelEffort(id, input.Model, input.Effort)
 			if err != nil {
 				return err
 			}
-			if changed || starting {
+			if changed || starting || len(acked) != 0 {
 				c.dirty[id] = struct{}{}
 			}
 			if starting {
@@ -1065,6 +1060,13 @@ func (h *Hub) closeSession(ctx context.Context, q *pb.CloseSessionRequest, jarvi
 		ids, err := c.FenceSubtreeClosing(q.SessionId, q.IncludeChildren)
 		if err != nil {
 			return err
+		}
+		acked, err := c.AckSession(q.SessionId, q.IncludeChildren, q.AckThroughSeq)
+		if err != nil {
+			return err
+		}
+		for _, aid := range acked {
+			c.dirty[aid] = struct{}{}
 		}
 		out.ClosingSessionIds = ids
 		for _, id := range ids {

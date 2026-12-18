@@ -114,9 +114,7 @@ extension AppController: NSMenuItemValidation {
             return (overlay == .none || isFindOpen) && !showDiff && canCompose && activeBuffer.delivery != .sending &&
                 !mainWindow.transcript.selectedPlainText().isEmpty
         case .next, .previous: return isFindOpen && findCount > 0
-        case .close:
-            if case .armedClose = overlay { return true }
-            return inspectedScope == nil && overlay == .none && store.connection == .connected && selectedSession?.isOpen == true
+        case .close: return canSettle
         default: break
         }
         guard overlay == .none else { return false }

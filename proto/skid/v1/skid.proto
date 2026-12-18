@@ -24,7 +24,6 @@ service SkidService {
   rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
   rpc GetDiff(GetDiffRequest) returns (GetDiffResponse);
   rpc GetQuota(GetQuotaRequest) returns (GetQuotaResponse);
-  rpc MarkRead(MarkReadRequest) returns (MarkReadResponse);
 }
 
 // ============================================================================
@@ -167,8 +166,8 @@ message Session {
   reserved "manual_titled";
   string model = 13;
   string effort = 14;
-  bool unread = 15;
-  int64 read_seq = 16;
+  reserved 15, 16;
+  reserved "unread", "read_seq";
   int64 created_at_unix_ms = 21;
   int64 updated_at_unix_ms = 22;
   repeated Interaction pending_interactions = 23;
@@ -180,6 +179,8 @@ message Session {
   int64 context_size = 29;
   repeated ActiveScope active_scopes = 30;
   string client_launch_key = 31;
+  int64 attention_seq = 32;
+  int64 ack_seq = 33;
 }
 
 message ActiveScope {
@@ -408,24 +409,19 @@ message SubscribeEventsRequest {
   GetSnapshotRequest snapshot = 5; // send a snapshot then live updates, ignoring after_seq
 }
 
-message ReadCursorUpdate {
-  string session_id = 1;
-  int64 read_seq = 2;
-  bool unread = 3;
-}
-
 message ResyncRequired {
   int64 latest_seq = 1;
   string reason = 2;
 }
 
 message SubscribeEventsResponse {
+  reserved 6;
+  reserved "read_updated";
   oneof update {
     SessionEvent event = 1;
     Session session_upsert = 2;
     HostInfo host_updated = 3;
     ProfileQuota quota_updated = 4;
-    ReadCursorUpdate read_updated = 6;
     ResyncRequired resync_required = 7;
     GetSnapshotResponse snapshot = 8;
   }
@@ -505,6 +501,7 @@ message CancelTurnResponse {}
 message CloseSessionRequest {
   string session_id = 1;
   bool include_children = 2;
+  int64 ack_through_seq = 3; // 0 = close only
 }
 
 message CloseSessionResponse {
@@ -555,16 +552,6 @@ message GetQuotaRequest {}
 
 message GetQuotaResponse {
   repeated ProfileQuota quotas = 1;
-}
-
-message MarkReadRequest {
-  string session_id = 1;
-  int64 through_seq = 2;
-}
-
-message MarkReadResponse {
-  reserved 1;
-  reserved "read_seq";
 }
 
 // ============================================================================

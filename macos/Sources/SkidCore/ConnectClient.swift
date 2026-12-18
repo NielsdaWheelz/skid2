@@ -72,7 +72,6 @@ public final class SkidClient: Sendable {
     public func closeSession(_ req: Skid_V1_CloseSessionRequest) async throws -> Skid_V1_CloseSessionResponse { try await unary("CloseSession", req) }
     public func getEvents(_ req: Skid_V1_GetEventsRequest) async throws -> Skid_V1_GetEventsResponse { try await unary("GetEvents", req) }
     public func getDiff(_ req: Skid_V1_GetDiffRequest) async throws -> Skid_V1_GetDiffResponse { try await unary("GetDiff", req) }
-    public func markRead(_ req: Skid_V1_MarkReadRequest) async throws -> Skid_V1_MarkReadResponse { try await unary("MarkRead", req) }
 
     private func subscriptionRequest(_ req: Skid_V1_SubscribeEventsRequest) throws -> URLRequest {
         var request = request("SubscribeEvents", contentType: "application/connect+proto", timeout: Self.streamTimeout)

@@ -408,6 +408,10 @@ func TestAgentTools(t *testing.T) {
 		if len(list.Tools) != 3 || list.Tools[0].Name != "close" || list.Tools[1].Name != "delegate" || list.Tools[2].Name != "wait" {
 			t.Fatal(list.Tools)
 		}
+		raw, err := json.Marshal(list.Tools[0].InputSchema)
+		if err != nil || strings.Contains(string(raw), "ack_through_seq") || !strings.Contains(string(raw), "session_id") || !strings.Contains(string(raw), "include_children") {
+			t.Fatalf("bad close schema: %s (%v)", raw, err)
+		}
 		return list.Tools[1].Description
 	}
 	before := description()
@@ -802,8 +806,6 @@ func TestJarvisSocket(t *testing.T) {
 	_, err = admin.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Text: "deny"}))
 	want(err, connect.CodePermissionDenied)
 	_, err = admin.AnswerInteraction(ctx, connect.NewRequest(&pb.AnswerInteractionRequest{SessionId: id, Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}}}))
-	want(err, connect.CodePermissionDenied)
-	_, err = admin.MarkRead(ctx, connect.NewRequest(&pb.MarkReadRequest{SessionId: id, ThroughSeq: 1}))
 	want(err, connect.CodePermissionDenied)
 	_, err = admin.RenameSession(ctx, connect.NewRequest(&pb.RenameSessionRequest{SessionId: id, ManualTitle: "deny"}))
 	want(err, connect.CodePermissionDenied)

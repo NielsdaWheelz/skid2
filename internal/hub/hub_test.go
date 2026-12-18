@@ -318,10 +318,8 @@ func TestReplayToLiveWatermark(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || !slices.Equal(seqs, []int64{2, 0, 3, 4}) {
 		t.Fatal("lost or duplicated updates across watermark", seqs, err)
 	}
-	last := seqs[len(seqs)-1]
-	_, e := call(h.MarkRead, t.Context(), &pb.MarkReadRequest{SessionId: id, ThroughSeq: last + 999})
-	if s := p.session(id); e != nil || s.ReadSeq != last || s.Unread {
-		t.Fatal(s, e)
+	if s := p.session(id); s.AttentionSeq != 0 || s.AckSeq != 0 {
+		t.Fatal(s)
 	}
 }
 
@@ -350,7 +348,10 @@ func TestPartialWhileWriterBusy(t *testing.T) {
 	check(t, err)
 	busy, done := make(chan struct{}), make(chan error, 1)
 	writer := beginContext{ctx, sync.OnceFunc(func() { close(busy) })}
-	go func() { _, err := call(h.MarkRead, writer, &pb.MarkReadRequest{SessionId: id}); done <- err }()
+	go func() {
+		_, err := call(h.RenameSession, writer, &pb.RenameSessionRequest{SessionId: id, ManualTitle: "renamed"})
+		done <- err
+	}()
 	defer func() {
 		_ = tx.Rollback()
 		if err := <-done; err != nil {
@@ -582,7 +583,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 			t.Fatal("expected lifecycle and upsert")
 		}
 		s := (<-sub).GetSessionUpsert()
-		if !proto.Equal(s, p.session(child)) || s.Unread {
+		if !proto.Equal(s, p.session(child)) || s.AttentionSeq > s.AckSeq {
 			t.Fatal(s)
 		}
 		if status == pb.ScopeStatus_SCOPE_STATUS_RUNNING {
@@ -600,7 +601,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 3, ScopeId: "s", Payload: reply})
 	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 4, ScopeId: "s", Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
 	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 5, Payload: reply})
-	if len(sub) != 3 || (<-sub).GetEvent().GetScopeId() != "s" || (<-sub).GetEvent().GetToolCall() == nil || (<-sub).GetEvent().GetMessage() == nil || p.session(child).Unread {
+	if len(sub) != 3 || (<-sub).GetEvent().GetScopeId() != "s" || (<-sub).GetEvent().GetToolCall() == nil || (<-sub).GetEvent().GetMessage() == nil || p.session(child).AttentionSeq > p.session(child).AckSeq {
 		t.Fatal("history dirtied child")
 	}
 	scope(6, pb.ScopeStatus_SCOPE_STATUS_COMPLETED, "")
@@ -618,7 +619,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 	exit := exitEvent(child, false, "signal SIGTERM")
 	exit.WorkerSeq = 12
 	p.event(exit)
-	if s := p.session(child); s.Unread || s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || len(s.ActiveScopes) != 0 {
+	if s := p.session(child); s.AttentionSeq > s.AckSeq || s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || len(s.ActiveScopes) != 0 {
 		t.Fatal(s)
 	}
 	rows, err := call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: child, AfterSeq: exit.Seq - 1})
@@ -629,21 +630,27 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 	i := &pb.Interaction{SessionId: other, ProviderRequestId: "q", Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
 	failed := exitEvent(other, false, "crash")
 	failed.WorkerSeq = 3
-	for _, e := range []*pb.SessionEvent{
-		{SessionId: other, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}},
-		{SessionId: other, WorkerSeq: 2, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "oops"}}},
-		failed,
-	} {
-		p.event(e)
-		if !p.session(other).Unread {
-			t.Fatal("missing attention", e)
-		}
-		if _, err := call(h.MarkRead, ctx, &pb.MarkReadRequest{SessionId: other, ThroughSeq: e.Seq}); err != nil || p.session(other).Unread {
-			t.Fatal("cursor did not clear attention", err)
-		}
+	p.event(&pb.SessionEvent{SessionId: other, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
+	if s := p.session(other); s.AttentionSeq != 0 {
+		t.Fatal("interaction advanced attention_seq", s)
+	}
+	errEv := &pb.SessionEvent{SessionId: other, WorkerSeq: 2, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "oops"}}}
+	p.event(errEv)
+	if s := p.session(other); s.AttentionSeq != errEv.Seq || s.AckSeq != 0 {
+		t.Fatal("missing error attention", s)
+	}
+	p.event(failed)
+	if s := p.session(other); s.AttentionSeq != failed.Seq || s.AckSeq != 0 {
+		t.Fatal("missing failed exit attention", s)
+	}
+	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: other, AckThroughSeq: failed.Seq}); err != nil {
+		t.Fatal("settle failed", err)
+	}
+	if s := p.session(other); s.AckSeq != failed.Seq || s.AttentionSeq > s.AckSeq {
+		t.Fatal("settle did not ack", s)
 	}
 	rows, err = call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: root})
-	if err != nil || len(rows.Events) != 0 || p.session(root).Unread {
+	if err != nil || len(rows.Events) != 0 || p.session(root).AttentionSeq > p.session(root).AckSeq {
 		t.Fatal("child exit changed parent", rows, err)
 	}
 	for len(sub) > 0 {
@@ -654,7 +661,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 1, ScopeId: "s", Payload: reply})
 	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 2, ScopeId: "s", Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
 	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 3, ScopeId: "s", Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{}}})
-	if len(sub) != 3 || (<-sub).GetEvent().GetMessage() == nil || (<-sub).GetEvent().GetToolCall() == nil || (<-sub).GetEvent().GetError() == nil || p.session(root).Unread {
+	if len(sub) != 3 || (<-sub).GetEvent().GetMessage() == nil || (<-sub).GetEvent().GetToolCall() == nil || (<-sub).GetEvent().GetError() == nil || p.session(root).AttentionSeq > p.session(root).AckSeq {
 		t.Fatal("scoped history dirtied root")
 	}
 	blocking := &pb.Interaction{SessionId: root, ProviderRequestId: "q", IsBlocking: true, Kind: i.Kind}
@@ -662,7 +669,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 	if len(sub) != 2 || (<-sub).GetEvent().GetInteractionOpened() == nil {
 		t.Fatal("expected scoped interaction and upsert")
 	}
-	if s := (<-sub).GetSessionUpsert(); s.GetSessionId() != root || s.Phase != pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION || s.Unread || !proto.Equal(pending(s, "q"), blocking) {
+	if s := (<-sub).GetSessionUpsert(); s.GetSessionId() != root || s.Phase != pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION || s.AttentionSeq > s.AckSeq || !proto.Equal(pending(s, "q"), blocking) {
 		t.Fatal("missing blocking interaction", s)
 	}
 	resolved := &pb.InteractionResolvedEvent{ProviderRequestId: "q", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED}
@@ -670,7 +677,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 	if len(sub) != 2 || (<-sub).GetEvent().GetInteractionResolved() == nil {
 		t.Fatal("expected scoped resolution and upsert")
 	}
-	if s := (<-sub).GetSessionUpsert(); s.GetSessionId() != root || s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || s.Unread || len(s.PendingInteractions) != 0 {
+	if s := (<-sub).GetSessionUpsert(); s.GetSessionId() != root || s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || s.AttentionSeq > s.AckSeq || len(s.PendingInteractions) != 0 {
 		t.Fatal("scoped interaction survived resolution", s)
 	}
 }
@@ -930,10 +937,10 @@ func TestClosePreservesObservedExit(t *testing.T) {
 	p.result(&pb.ReportCommandResultRequest{CommandId: "stop:" + child + ":0"})
 	drop()
 	registerHost(t, h, "a", "2")
-	if s := p.session(child); s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || s.EndReason != "signal SIGTERM" {
+	if s := p.session(child); s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || s.EndReason != "signal SIGTERM" || s.AttentionSeq != 0 {
 		t.Fatal(s)
 	}
-	if s := p.session(parent); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason != "worker disconnected" {
+	if s := p.session(parent); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason != "worker disconnected" || s.AttentionSeq == 0 || s.AckSeq != 0 {
 		t.Fatal(s)
 	}
 }
@@ -1030,7 +1037,7 @@ func TestPartialSequenceFence(t *testing.T) {
 	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 5, Payload: &pb.SessionEvent_Message{
 		Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Text: "working"}}})
 	p.event(delta(4))
-	if len(sub) != 1 || (<-sub).GetEvent().GetWorkerSeq() != 5 || p.session(id).Unread {
+	if len(sub) != 1 || (<-sub).GetEvent().GetWorkerSeq() != 5 || p.session(id).AttentionSeq > p.session(id).AckSeq {
 		t.Fatal("commentary dirtied the root or a delayed partial survived")
 	}
 
@@ -1183,8 +1190,8 @@ func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 			t.Fatal("bad snapshot after run", u)
 		}
 	}
-	if !p.session(id).Unread || p.latestSeq() != 5 {
-		t.Fatal("lost attention or committed rejected event")
+	if p.session(id).AttentionSeq != 0 || p.latestSeq() != 5 {
+		t.Fatal("unexpected attention or committed rejected event")
 	}
 	// The exit is already queued when the last write fails.
 	if _, err := db.Exec(`CREATE TRIGGER reject_exit BEFORE UPDATE OF lifecycle ON sessions
@@ -1294,5 +1301,138 @@ func TestClosingBeforeReceipt(t *testing.T) {
 	rows, _, err := h.st.Read(ctx).ListEvents(id, 0, 0, 2)
 	if err != nil || s.Phase != pb.SessionPhase_SESSION_PHASE_CLOSING || s.Model != "" || len(rows) != 1 || rows[0].GetMessage().GetText() != "accepted" {
 		t.Fatal(s, rows, err)
+	}
+}
+
+func TestAttentionAndSettlement(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, _ := registerHost(t, h, "a", "1")
+	root := p.start("", "root")
+
+	// Turn completion sets attention_seq on human root.
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 1, TurnId: "t1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
+	end1 := &pb.SessionEvent{SessionId: root, WorkerSeq: 2, TurnId: "t1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: false}}}
+	p.event(end1)
+	if s := p.session(root); s.AttentionSeq != end1.Seq || s.AckSeq != 0 {
+		t.Fatal("missing turn attention", s)
+	}
+
+	// Fast error racing SendMessage receipt is NOT swallowed by preSendAttention ack.
+	cmd, done := p.send(&pb.SendMessageRequest{SessionId: root, Text: "next"})
+	errEv := &pb.SessionEvent{SessionId: root, WorkerSeq: 3, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "fast fail"}}}
+	p.event(errEv)
+	p.ack(cmd, done)
+	if s := p.session(root); s.AckSeq != end1.Seq || s.AttentionSeq != errEv.Seq {
+		t.Fatal("send receipt swallowed post-dispatch error", s)
+	}
+
+	// Late send receipt after close must NOT advance ack_seq.
+	cmd2, done2 := p.send(&pb.SendMessageRequest{SessionId: root, Text: "late"})
+	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: root}); err != nil {
+		t.Fatal(err)
+	}
+	next(t, p.commands) // drain stop_session for root
+	p.ack(cmd2, done2)
+	if s := p.session(root); s.AckSeq != end1.Seq {
+		t.Fatal("receipt after close advanced ack_seq", s)
+	}
+
+	// Subtree settle: HAS_CHILDREN rollback preserves ack_seq; include_children dirties unacked failed child
+	// while leaving already-settled (attention_seq == 0) child untouched.
+	parent := p.start("", "parent")
+	liveChild := p.start(parent, "live-child")
+	failedChild := p.start(parent, "failed-child")
+	cleanChild := p.start(parent, "clean-child")
+	p.event(&pb.SessionEvent{SessionId: parent, WorkerSeq: 1, TurnId: "p1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
+	pEnd := &pb.SessionEvent{SessionId: parent, WorkerSeq: 2, TurnId: "p1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: false}}}
+	p.event(pEnd)
+	fExit := exitEvent(failedChild, false, "boom")
+	fExit.WorkerSeq = 1
+	p.event(fExit)
+	cExit := exitEvent(cleanChild, true, "done")
+	cExit.WorkerSeq = 1
+	p.event(cExit)
+
+	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: parent, IncludeChildren: false, AckThroughSeq: fExit.Seq}); err == nil {
+		t.Fatal("expected HAS_CHILDREN refusal")
+	}
+	if s := p.session(parent); s.AckSeq != 0 {
+		t.Fatal("HAS_CHILDREN refusal mutated ack_seq", s)
+	}
+
+	sub := make(chan *update, 16)
+	h.mu.Lock()
+	h.subs[sub] = &pb.SubscribeEventsRequest{}
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.subs, sub)
+		h.mu.Unlock()
+	}()
+	out, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: parent, IncludeChildren: true, AckThroughSeq: fExit.Seq})
+	check(t, err)
+	if len(out.ClosingSessionIds) != 2 {
+		t.Fatalf("expected only live parent + live child in ClosingSessionIds, got %v", out.ClosingSessionIds)
+	}
+	next(t, p.commands)
+	next(t, p.commands)
+	dirtied := map[string]bool{}
+	for len(sub) > 0 {
+		if s := (<-sub).GetSessionUpsert(); s != nil {
+			dirtied[s.SessionId] = true
+		}
+	}
+	if !dirtied[parent] || !dirtied[liveChild] || !dirtied[failedChild] || dirtied[cleanChild] {
+		t.Fatalf("unexpected dirty set on subtree settle: %v", dirtied)
+	}
+	if s := p.session(parent); s.AckSeq != pEnd.Seq {
+		t.Fatal("parent ack mismatch", s)
+	}
+	if s := p.session(failedChild); s.AckSeq != fExit.Seq {
+		t.Fatal("failed child ack mismatch", s)
+	}
+	if s := p.session(cleanChild); s.AckSeq != 0 || s.AttentionSeq != 0 {
+		t.Fatal("clean child mutated", s)
+	}
+
+	// Wake-path receipt ack: failed wake leaves ack_seq untouched; succeeded wake advances ack_seq to preSendAttention.
+	wake := p.start("", "wake")
+	p.event(&pb.SessionEvent{SessionId: wake, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "n-wake"}}})
+	wExit := exitEvent(wake, false, "crash")
+	wExit.WorkerSeq = 2
+	p.event(wExit)
+	if s := p.session(wake); s.AttentionSeq != wExit.Seq || s.AckSeq != 0 {
+		t.Fatal("failed wake seed mismatch", s)
+	}
+	wCmd, wDone := p.send(&pb.SendMessageRequest{SessionId: wake, Text: "retry 1"})
+	p.result(&pb.ReportCommandResultRequest{CommandId: wCmd.CommandId, ErrorCode: pb.RefusalCode_REFUSAL_CODE_INTERNAL, ErrorMessage: "spawn failed"})
+	if err := <-wDone; err == nil {
+		t.Fatal("expected failed wake")
+	}
+	next(t, p.commands) // drain stop_session enqueued by failed wake cleanup
+	failedWakeSeq := p.session(wake).AttentionSeq
+	if s := p.session(wake); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.AckSeq != 0 || failedWakeSeq <= wExit.Seq {
+		t.Fatal("failed wake mutated ack_seq or missed exit attention", s)
+	}
+	wCmd2, wDone2 := p.send(&pb.SendMessageRequest{SessionId: wake, Text: "retry 2"})
+	p.ack(wCmd2, wDone2)
+	if s := p.session(wake); s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || s.AckSeq != failedWakeSeq {
+		t.Fatal("succeeded wake did not ack preSendAttention", s)
+	}
+
+	// Jarvis CloseSession cannot advance acks (attention_seq is always 0).
+	j := Jarvis{Hub: h}
+	go func() {
+		cmd := next(t, p.commands)
+		_, _ = call(h.ReportCommandResult, ctx, &pb.ReportCommandResultRequest{HostId: "a", WorkerBootId: "1", CommandId: cmd.CommandId})
+	}()
+	started, err := j.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/", ClientLaunchKey: "k1"}))
+	check(t, err)
+	jid := started.Msg.Session.SessionId
+	p.event(&pb.SessionEvent{SessionId: jid, WorkerSeq: 1, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "err"}}})
+	_, err = j.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: jid, AckThroughSeq: 999}))
+	check(t, err)
+	if s := p.session(jid); s.AttentionSeq != 0 || s.AckSeq != 0 {
+		t.Fatal("jarvis attention/ack non-zero", s)
 	}
 }

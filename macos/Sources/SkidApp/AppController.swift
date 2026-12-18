@@ -6,7 +6,7 @@ enum OverlayMode: Equatable {
     case finder(query: String, highlightedID: String?)
     case find(query: String, activeIndex: Int?)
     case rename(text: String, original: String)
-    case armedClose(includeChildren: Bool)
+    case armedClose
 }
 
 enum StatusNotice: Equatable {
@@ -20,7 +20,6 @@ enum FocusTarget: Hashable {
     case hub, composer, question(itemIndex: Int, optionIndex: Int?), manifest(ManifestField), finder, title
 }
 
-enum PostAnswerNav: Equatable { case none, armed(ObjectIdentifier), showMoreWaiting }
 enum DiffLoad<Value> { case loading, loaded(Value), failed(String) }
 
 struct ActiveDiffState {
@@ -50,8 +49,7 @@ struct SessionComposer {
     var hubURL = (ProcessInfo.processInfo.environment["SKID_HUB_URL"] ?? UserDefaults.standard.string(forKey: "hubURL") ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
     private(set) var store: SkidStore?
-    private var runTask, diffTask, markReadTask: Task<Void, Never>?
-    private var readKey: MarkReadKey?
+    private var runTask, diffTask: Task<Void, Never>?
     private var rendering = false
     var attachmentReadTail: Task<Void, Never>?
     let notifications = NotificationController()
@@ -79,16 +77,23 @@ struct SessionComposer {
     var newDraft = NewSessionComposer() { didSet { pendingStartedID = nil } }
     var sessionDrafts: [String: SessionComposer] = [:]
     private(set) var interactions: [String: InteractionDraft] = [:]
-    private(set) var postAnswerNav = PostAnswerNav.none
 
     var selectedSession: Skid_V1_Session? { store?.selectedSession }
     var highlightedID: String? { if case .finder(_, let id) = overlay { id } else { nil } }
     var finderQuery: String? { if case .finder(let query, _) = overlay { query } else { nil } }
     var showDiff: Bool { activeDiff.openFile != nil }
-    private(set) var isTranscriptVisible = false
+    var isTranscriptVisible: Bool { isMainWindowKey && !showDiff }
     var waitingCount: Int { sessionList.waitingSessionOrder.count }
     var activeCard: InteractionDraft? {
-        inspectedScope == nil ? selectedSession?.pendingCard.flatMap { interactions[interactionKey($0)] } : nil
+        inspectedScope == nil ? selectedSession?.answerableCard.flatMap { interactions[interactionKey($0)] } : nil
+    }
+    var canSettle: Bool {
+        guard let store, store.connection == .connected, inspectedScope == nil else { return false }
+        switch overlay {
+        case .none, .armedClose: break
+        default: return false
+        }
+        return selectedSession.map { $0.isHumanOwned && ($0.isOpen || $0.needsMe) } == true
     }
     var draftTitle: String {
         let words = sanitizeTitleInput(newDraft.buffer.text.replacingOccurrences(of: "\n", with: " "))
@@ -152,9 +157,6 @@ struct SessionComposer {
         runTask = nil
         attachmentReadTail?.cancel()
         attachmentReadTail = nil
-        markReadTask?.cancel()
-        markReadTask = nil
-        readKey = nil
         resetDiff()
         endVisit()
         overlay = .none
@@ -193,42 +195,11 @@ struct SessionComposer {
                                   fold(events: store.selectedEvents, activeTurnID: active.raw, scopeID: scope.id, reusing: scope.feed))
             }
         }
-        let wasVisible = isTranscriptVisible
-        isTranscriptVisible = isMainWindowKey && !showDiff
         guard !rendering else { return }
         rendering = true
         defer { rendering = false }
-        if !wasVisible && isTranscriptVisible && inspectedScope == nil && restoringRootY == nil, let store {
-            mainWindow.transcript.becameVisible(store)
-        }
         normalizeFocus()
         mainWindow.render(restoringRootY: restoringRootY, revealFind: revealFind)
-    }
-
-    private var eligibility: MarkReadKey? {
-        let page = mainWindow.transcript
-        return store?.markReadKey(isTranscriptVisible: isTranscriptVisible && inspectedScope == nil, isNearBottom: page.isNearBottom,
-                                  pendingScrollToDivider: page.pendingPlacement)
-    }
-    func reevaluateRead() {
-        let key = eligibility
-        guard readKey != key else { return }
-        markReadTask?.cancel()
-        readKey = key
-        guard let key, key.eligible, let store, let id = store.selectedSessionID else { return }
-        markReadTask = Task {
-            var delay = Duration.milliseconds(500)
-            while !Task.isCancelled, eligibility == key, let tail = store.selectedEvents.last?.seq {
-                do {
-                    _ = try await store.client.markRead(.with { $0.sessionID = id; $0.throughSeq = tail })
-                    return
-                } catch SkidError.refusal { return }
-                catch {
-                    try? await Task.sleep(for: delay)
-                    delay = min(delay * 2, .seconds(5))
-                }
-            }
-        }
     }
 
     func setOverlay(_ mode: OverlayMode) {
@@ -266,26 +237,21 @@ struct SessionComposer {
                 if case .find = overlay { setOverlay(.none) }
             } else if snapshot { invalidateDiff() }
 
-            let replaced = session?.isOpen != true || old?.incarnation != session?.incarnation
-            if replaced {
-                switch overlay {
-                case .rename, .armedClose: setOverlay(.none)
-                default: break
-                }
+            if (session?.isOpen != true || old?.incarnation != session?.incarnation), case .rename = overlay {
+                setOverlay(.none)
             }
-            if case .question = focus, session?.pendingCard.map(interactionKey) != old?.pendingCard.map(interactionKey) { focusComposer() }
+            if case .armedClose = overlay, !canSettle { setOverlay(.none) }
+            if case .question = focus, session?.answerableCard.map(interactionKey) != old?.answerableCard.map(interactionKey) { focusComposer() }
             var pending = [String: InteractionDraft]()
             for s in store.sessions.values where s.isOpen {
                 for card in s.pendingInteractions {
                     let key = interactionKey(card)
-                    if interactions[key] == nil && s.sessionID == store.selectedSessionID { postAnswerNav = .none }
                     pending[key] = interactions[key] ?? InteractionDraft(interaction: card)
                 }
             }
             interactions = pending
             expandedFinishedParents = expandedFinishedParents.filter { store.sessions[$0] != nil }
             rebuildList()
-            if replaced || (postAnswerNav == .showMoreWaiting && waitingCount == 0) { postAnswerNav = .none }
             notifications.syncSessions(waiting: waitingCount, pending: Set(pending.keys))
             returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)
             if let pid = pendingStartedID, store.sessions[pid] != nil { selectSession(pid) }
@@ -294,7 +260,7 @@ struct SessionComposer {
 
     func rebuildList() { project(store?.selectedSessionID) }
     private func project(_ id: String?) {
-        let pin = id == store?.selectedSessionID && id.map(sessionList.liveIDs.contains) == true
+        let pin = id == store?.selectedSessionID && id.flatMap { sessionList.rollups[$0]?.membership } == .live
         sessionList = buildSessionList(sessions: store?.sessions ?? [:], selectedSessionID: id, pinnedInLiveList: pin,
                                        expandedFinishedParents: expandedFinishedParents, showSettled: showSettled, filterQuery: finderQuery ?? "")
         if case .finder(let query, let id?) = overlay, !listedIDs.contains(id) {
@@ -302,7 +268,7 @@ struct SessionComposer {
         }
     }
     var listedIDs: [String] {
-        sessionList.rows.compactMap { if case .session(let id, _, _, _) = $0 { id } else { nil } }
+        sessionList.rows.compactMap { if case .session(let id, _, _) = $0 { id } else { nil } }
     }
 
     private func discardMarkedText() {
@@ -337,7 +303,6 @@ struct SessionComposer {
         inspectedScope = nil
         discardMarkedText()
         mainWindow.dock.editor.undoManager?.removeAllActions()
-        postAnswerNav = .none
     }
     func selectSession(_ id: String?, origin: ReturnOrigin? = nil) {
         guard let store, id == nil || id.flatMap({ store.sessions[$0] }) != nil else { return }
@@ -379,7 +344,7 @@ struct SessionComposer {
         guard let next = nextWaiting else { return }
         let origin = jumpToWaiting(selectedSessionID: store?.selectedSessionID, nextID: next.sessionID, returnOrigin: returnOrigin)
         selectSession(next.sessionID, origin: origin)
-        if case .question(let prompt) = next.pendingCard?.kind, let first = prompt.items.first, !hasCollidingItemIDs(prompt) {
+        if case .question(let prompt) = next.answerableCard?.kind, let first = prompt.items.first, !hasCollidingItemIDs(prompt) {
             focus = .question(itemIndex: 0, optionIndex: first.options.isEmpty ? nil : 0)
             render()
         }
@@ -552,21 +517,21 @@ extension AppController {
         }
         if optionIndex == nil { focusComposer() }
         draft.delivery = cancel ? .cancelling : .sending(optionIndex: optionIndex)
-        postAnswerNav = .armed(ObjectIdentifier(draft))
+        let visit = store.visitID
         render()
         Task {
             do {
                 _ = try await store.client.answerInteraction(request)
-                guard self.store === store, postAnswerNav == .armed(ObjectIdentifier(draft)) else { return }
-                postAnswerNav = .none
-                guard selectedSession?.pendingInteractions.contains(where: { interactionKey($0) != interactionKey(card) }) != true else { return }
-                if sessionList.waitingSessionOrder.contains(where: { $0 != card.sessionID }) {
-                    postAnswerNav = .showMoreWaiting
-                } else if returnOrigin != nil && overlay == .none { goBack() }
+                guard self.store === store else { return }
+                if store.visitID == visit, overlay == .none,
+                   selectedSession?.pendingInteractions.contains(where: { interactionKey($0) != interactionKey(card) }) != true,
+                   !sessionList.waitingSessionOrder.contains(where: { $0 != card.sessionID }),
+                   returnOrigin != nil {
+                    goBack()
+                }
             } catch {
                 guard self.store === store else { return }
                 draft.delivery = .failed(classifyAnswerError(error, hostID: session.hostID))
-                if postAnswerNav == .armed(ObjectIdentifier(draft)) { postAnswerNav = .none }
             }
             render()
         }
@@ -588,15 +553,40 @@ extension AppController {
         if shouldCommitRename(text: text, original: original) { control(.rename(sanitizeTitleInput(text))) }
     }
 
+    func maxAttentionInSubtree(_ session: Skid_V1_Session, includeChildren: Bool) -> Int64 {
+        guard includeChildren, let store else { return session.attentionSeq }
+        var best = session.attentionSeq
+        var stack = [session.sessionID]
+        while let id = stack.popLast() {
+            for child in store.children(of: id) {
+                best = max(best, child.attentionSeq)
+                stack.append(child.sessionID)
+            }
+        }
+        return best
+    }
+
     func closeSession() {
-        guard let s = selectedSession else { return }
-        if case .armedClose(let children) = overlay {
-            disarmClose()
-            control(.close(children))
-        } else {
-            let children = (sessionList.rollups[s.sessionID]?.liveManaged ?? 0) > 0
-            if s.phase == .idle && !children { control(.close(false)) }
-            else { setOverlay(.armedClose(includeChildren: children)); render() }
+        guard let store, let s = selectedSession, canSettle else { return }
+        let liveChildren = (sessionList.rollups[s.sessionID]?.liveManaged ?? 0) > 0
+        if overlay != .armedClose && (liveChildren || (s.phase != .idle && !s.isTerminal)) {
+            setOverlay(.armedClose)
+            render()
+            return
+        }
+        disarmClose()
+        let id = s.sessionID, ack = maxAttentionInSubtree(s, includeChildren: liveChildren)
+        Task {
+            do {
+                _ = try await store.client.closeSession(.with {
+                    $0.sessionID = id
+                    $0.includeChildren = liveChildren
+                    $0.ackThroughSeq = ack
+                })
+            } catch {
+                guard self.store === store else { return }
+                statusNotice = .error(error.localizedDescription)
+            }
         }
     }
 
@@ -607,7 +597,7 @@ extension AppController {
 
     func cancelTurn() { if let turn = cancellableTurn { control(.cancel(turn)) } }
 
-    private enum Control { case rename(String), close(Bool), cancel(String) }
+    private enum Control { case rename(String), cancel(String) }
     private func control(_ action: Control) {
         guard let store, let s = selectedSession, s.isOpen else { return }
         let id = s.sessionID
@@ -615,17 +605,11 @@ extension AppController {
             do {
                 switch action {
                 case .rename(let title): _ = try await store.client.renameSession(.with { $0.sessionID = id; $0.manualTitle = title })
-                case .close(let children): _ = try await store.client.closeSession(.with { $0.sessionID = id; $0.includeChildren = children })
                 case .cancel(let turn): _ = try await store.client.cancelTurn(.with { $0.sessionID = id; $0.turnID = turn })
                 }
             } catch {
                 guard self.store === store else { return }
-                if case .close(false) = action, case SkidError.refusal(.hasChildren, _) = error,
-                   store.selectedSessionID == id, store.sessions[id]?.isOpen == true,
-                   store.sessions[id]?.incarnation == s.incarnation, isMainWindowKey, overlay == .none, inspectedScope == nil {
-                    setOverlay(.armedClose(includeChildren: true))
-                    render()
-                } else { statusNotice = .error(error.localizedDescription) }
+                statusNotice = .error(error.localizedDescription)
             }
         }
     }
