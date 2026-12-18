@@ -29,6 +29,12 @@ struct ActiveDiffState {
 
 struct NewSessionComposer { var buffer = ComposerBuffer(), manifest = DraftManifest() }
 
+struct SavedPosition: Equatable {
+    enum Target: Equatable { case tail, fragment(FragmentID, Double) }
+    let epoch: Int64
+    let target: Target
+}
+
 struct SessionComposer {
     var buffer = ComposerBuffer()
     var stagedModel = "", stagedEffort = ""
@@ -69,7 +75,8 @@ struct SessionComposer {
     private(set) var overlay = OverlayMode.none
     private(set) var sessionList = buildSessionList(sessions: [:]) { didSet { mainWindow.sessions.reload() } }
     private(set) var activeDiff = ActiveDiffState()
-    private(set) var inspectedScope: (id: String, rootScrollY: CGFloat, eventCount: Int, active: RawUTF8, feed: TurnFeed)?
+    private(set) var inspectedScope: RawUTF8?
+    private(set) var savedPositions: [String: SavedPosition] = [:]
     private(set) var returnOrigin: ReturnOrigin?
     private var pendingStartedID: String?
     var leftWanted = true, rightWanted = true, narrowPane = NarrowPane.auto, draftManifestForced = false
@@ -82,7 +89,6 @@ struct SessionComposer {
     var highlightedID: String? { if case .finder(_, let id) = overlay { id } else { nil } }
     var finderQuery: String? { if case .finder(let query, _) = overlay { query } else { nil } }
     var showDiff: Bool { activeDiff.openFile != nil }
-    var isTranscriptVisible: Bool { isMainWindowKey && !showDiff }
     var waitingCount: Int { sessionList.waitingSessionOrder.count }
     var activeCard: InteractionDraft? {
         inspectedScope == nil ? selectedSession?.answerableCard.flatMap { interactions[interactionKey($0)] } : nil
@@ -100,7 +106,10 @@ struct SessionComposer {
         return words.isEmpty ? "new session" : words
     }
     var isFindOpen: Bool { if case .find = overlay { true } else { false } }
-    var findCount: Int { showDiff ? mainWindow.diff.findCount : mainWindow.transcript.findCount }
+    var findCount: Int {
+        guard case .find(let query, _) = overlay, !query.isEmpty else { return 0 }
+        return showDiff ? mainWindow.diff.findCount(forQuery: query) : mainWindow.transcript.findCount(forQuery: query)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         notifications.start(controller: self)
@@ -159,6 +168,8 @@ struct SessionComposer {
         attachmentReadTail = nil
         resetDiff()
         endVisit()
+        savedPositions = [:]
+        mainWindow.transcript.reset()
         overlay = .none
         store = nil
         newDraft = NewSessionComposer()
@@ -187,19 +198,12 @@ struct SessionComposer {
         }
     }
 
-    func render(restoringRootY: CGFloat? = nil, revealFind: Bool = false) {
-        if let scope = inspectedScope, let store {
-            let active = RawUTF8(selectedSession?.activeTurnID ?? "")
-            if scope.eventCount != store.selectedEvents.count || scope.active != active {
-                inspectedScope = (scope.id, scope.rootScrollY, store.selectedEvents.count, active,
-                                  fold(events: store.selectedEvents, activeTurnID: active.raw, scopeID: scope.id, reusing: scope.feed))
-            }
-        }
+    func render(nav: SurfaceNav? = nil) {
         guard !rendering else { return }
         rendering = true
         defer { rendering = false }
         normalizeFocus()
-        mainWindow.render(restoringRootY: restoringRootY, revealFind: revealFind)
+        mainWindow.render(nav: nav)
     }
 
     func resumeFindBackfill() {
@@ -244,7 +248,10 @@ struct SessionComposer {
         case .sessionsChanged(let old, let snapshot):
             let session = selectedSession
             if old.map({ RawUTF8($0.effectiveDir) }) != session.map({ RawUTF8($0.effectiveDir) }) {
-                if session == nil { endVisit() }
+                if session == nil {
+                    if let old { captureSavedPositionIfMatching(sessionID: old.sessionID, departingVisitID: store.visitID &- 1) }
+                    endVisit()
+                }
                 resetDiff()
                 invalidateDiff()
                 if case .find = overlay { setOverlay(.none) }
@@ -293,28 +300,53 @@ struct SessionComposer {
         }
     }
     func inspectScope(_ id: String) {
+        let key = RawUTF8(id)
+        guard inspectedScope != key else { return }
         commitRename()
         setOverlay(.none)
-        let active = RawUTF8(selectedSession?.activeTurnID ?? ""), store = store!
         mainWindow.transcript.clearSelection()
-        inspectedScope = (id, inspectedScope?.rootScrollY ?? mainWindow.transcript.scrollY, store.selectedEvents.count, active,
-                          fold(events: store.selectedEvents, activeTurnID: active.raw, scopeID: id))
+        inspectedScope = key
         if showDiff { exitDiff() }
         else { focusComposer(); render() }
-        mainWindow.transcript.jumpToTail()
     }
 
     func exitScope() {
-        guard let scope = inspectedScope else { return }
+        guard inspectedScope != nil else { return }
         inspectedScope = nil
         mainWindow.transcript.clearSelection()
         statusNotice = nil
-        render(restoringRootY: mainWindow.transcript.pendingPlacement ? nil : scope.rootScrollY)
         focusComposer()
+        render()
+    }
+
+    func computeInitialPlacement(for session: Skid_V1_Session) -> InitialPlacement {
+        if let saved = savedPositions[session.sessionID], saved.epoch >= session.attentionSeq {
+            switch saved.target {
+            case .tail: return .tail
+            case .fragment(let id, let frac): return .saved(fragmentID: id, offsetFraction: frac)
+            }
+        }
+        if session.isWaiting { return .tail }
+        if session.needsMe { return .attention(seq: session.attentionSeq) }
+        return .tail
+    }
+
+    private func captureSavedPositionIfMatching(sessionID: String, departingVisitID: Int) {
+        let root = mainWindow.transcript.root
+        guard root.displayedVisitID == departingVisitID else { return }
+        savedPositions[sessionID] = root.captureSavedPosition()
+    }
+
+    func jumpToPlan(_ requestID: String) {
+        let root = mainWindow.transcript.root
+        guard !root.scroll.isNativeMotionActive, !mainWindow.diff.scroll.isNativeMotionActive,
+              showDiff || !root.scroll.isHidden,
+              let plan = root.targetFeed.latestOpenPlan(requestID: requestID) else { return }
+        if showDiff { exitDiff(explicitRootNav: .plan(plan.id)) }
+        else { mainWindow.transcript.reconcileRoot(nav: .plan(plan.id)) }
     }
 
     private func endVisit() {
-        mainWindow.transcript.reset()
         inspectedScope = nil
         discardMarkedText()
         mainWindow.dock.editor.undoManager?.removeAllActions()
@@ -328,13 +360,18 @@ struct SessionComposer {
         returnOrigin = origin
         draftManifestForced = id == nil && (draftManifestForced || !layout.rightOpen)
         if id != store.selectedSessionID {
+            if let oldID = store.selectedSessionID {
+                captureSavedPositionIfMatching(sessionID: oldID, departingVisitID: store.visitID)
+            }
             endVisit()
             overlay = .none
             resetDiff()
             project(id)
             focus = .composer
-            store.selectSession(id)
+            let placement = id.flatMap { store.sessions[$0] }.map(computeInitialPlacement) ?? .tail
+            store.selectSession(id, initialPlacement: placement)
             invalidateDiff()
+            render()
         } else if inspectedScope != nil {
             setOverlay(.none)
             exitScope()
@@ -386,12 +423,12 @@ struct SessionComposer {
         invalidateDiff()
         render()
     }
-    func exitDiff() {
+    func exitDiff(explicitRootNav: SurfaceNav? = nil) {
         resetDiff()
         focusComposer()
         invalidateDiff()
         resumeFindBackfill()
-        render()
+        render(nav: explicitRootNav)
     }
     func refreshDiff() { activeDiff.openFile?.load = .loading; invalidateDiff(); render() }
     func invalidateDiff() {
@@ -417,6 +454,18 @@ struct SessionComposer {
             render()
         }
     }
+
+    #if DEBUG
+    func attachTestStore(_ client: SkidClient) -> SkidStore {
+        let store = SkidStore(client: client, reconnectDelay: .seconds(60)) { [weak self] in self?.onEvent($0) }
+        self.store = store
+        return store
+    }
+    func setTestDiffLoaded(_ path: RawUTF8, _ patch: ParsedDiff) {
+        activeDiff.openFile = (path, .loaded(patch))
+        render()
+    }
+    #endif
 }
 
 extension AppController {

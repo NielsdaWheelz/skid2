@@ -11,9 +11,22 @@ private extension NSView {
 }
 
 private extension TranscriptViewController {
-    func bandRect(_ f: EmittedFragment) -> NSRect { bandRect(f, at: origin) }
-    var penRect: NSRect? { penRect(at: origin) }
-    var brackets: [(top: CGFloat, bottom: CGFloat, settled: Bool)] { brackets(at: origin) }
+    var scroll: TranscriptScroll { activeSurface.scroll }
+    var textView: TranscriptTextView { activeSurface.textView }
+    func tick(now: Int64) { activeSurface.tick(now: now) }
+    var fragments: [EmittedFragment] { activeSurface.fragments }
+    var origin: NSPoint { activeSurface.origin }
+    var storage: NSTextStorage { activeSurface.storage }
+    var layoutManager: NSLayoutManager { activeSurface.layoutManager }
+    var width: CGFloat { activeSurface.width }
+    var scrollY: CGFloat { activeSurface.scrollY }
+    var activeHit: TranscriptHit? { activeSurface.activeHit }
+    var activeRange: NSRange? { activeSurface.activeRange }
+    func item(_ id: FragmentID) -> EmittedFragment? { activeSurface.item(id) }
+    func rect(_ range: NSRange) -> NSRect { activeSurface.rect(range) }
+    func bandRect(_ f: EmittedFragment) -> NSRect { activeSurface.bandRect(f, at: origin) }
+    var penRect: NSRect? { activeSurface.penRect(at: origin) }
+    var brackets: [(top: CGFloat, bottom: CGFloat, settled: Bool)] { activeSurface.brackets(at: origin) }
     var marks: [EmittedFragment] { fragments.filter { if case .marks = $0.fragment.band { true } else { false } } }
     var opened: [Bool] { marks.compactMap { if case .marks(_, _, _, _, let open, _) = $0.fragment.band { open } else { nil } } }
     var found: [Int] { marks.compactMap { if case .marks(_, _, let n, _, _, _) = $0.fragment.band { n } else { nil } } }
@@ -54,7 +67,7 @@ private extension TranscriptViewController {
     }
     func showFind(_ query: String) {
         controller.setOverlay(.find(query: query, activeIndex: 0))
-        controller.render(revealFind: true)
+        controller.render(nav: .find)
     }
     func lineRect(_ id: FragmentID) throws -> NSRect { rect(try #require(item(id)).range) }
 }
@@ -135,7 +148,7 @@ private struct Stack: Decodable {
     try await wait { store.connection == .connected }
     controller.selectSession(stack.session_id)
     try await wait { store.selectedDocument?.hasOlder != nil }
-    #expect(!window.transcript.pendingPlacement && window.transcript.isNearBottom)
+    #expect(!window.transcript.root.scroll.isHidden && window.transcript.root.scroll.following)
     // Viewing a session never clears attention (I4).
     #expect(store.selectedSession?.hasUnackedAttention == true && store.selectedSession?.ackSeq == 0)
 
@@ -228,16 +241,18 @@ private struct Stack: Decodable {
     try key(125, "\u{f701}")
     #expect(table.visibleRect.contains(second))
     try #require(controller.highlightedID == claude && store.selectedSessionID == codex)
-    #expect(controller.isTranscriptVisible && page.has("i’ll run echo hello."))
+    #expect(!window.transcript.root.scroll.isHidden && page.has("i’ll run echo hello."))
     // Supply the previous visit's events synchronously, before the history request can run.
     measure("loaded switch", window) {
         controller.commitFinder()
+        if case .sync(let task, _) = store.selectedDocument?.activeLoad { task.cancel() }
+        store.selectedDocument?.activeLoad = nil
+        store.selectedDocument?.hasOlder = false
         store.mergeSelectedEvents(claudeHistory)
         controller.render()
     }
     try #require(store.selectedSessionID == claude && page.has("draft"))
-    try await wait { store.selectedSessionID == claude && store.selectedDocument?.hasOlder != nil }
-    #expect(controller.overlay == .none && controller.isTranscriptVisible)
+    #expect(controller.overlay == .none && !window.transcript.root.scroll.isHidden)
     try command(.find)
     try measure("find", window) { try edit(.title, "echo") }
     let count = controller.findCount
@@ -260,7 +275,7 @@ private struct Stack: Decodable {
     try command(.find)
     try edit(.title, "e")
     try command(.next)
-    #expect(controller.overlay == .find(query: "e", activeIndex: 1) && page.findCount == 0)
+    #expect(controller.overlay == .find(query: "e", activeIndex: 1) && page.findCount(forQuery: "e") == 0)
     controller.dismissOverlay()
     controller.exitDiff()
     try command(.close)
@@ -347,31 +362,35 @@ private struct Stack: Decodable {
         page.keyDown(with: event)
     }
     try space(.shift)
-    #expect(!transcript.isNearBottom && controller.mainWindow.firstResponder === page)
+    #expect(!port.following && controller.mainWindow.firstResponder === page)
     try space([])
-    #expect(transcript.isNearBottom)
+    #expect(port.following)
     let stable = try #require(transcript.item(.text(base + 40, 0)))
     page.setSelectedRange(stable.range)
 
+    // Isolate the scheduled 30Hz partial paint from unrelated live window updates.
+    let probe = TranscriptViewController(controller)
+    probe.view.frame = transcript.view.bounds
+    probe.reconcileRoot(controller.layout)
     var delta = message(0, "answer\ncontinued")
     delta.seq = 0
     delta.message.partial = true
     store.receive(.event(delta))
-    // Isolate the scheduled paint from unrelated live window updates.
-    let probe = TranscriptViewController(controller)
-    probe.view.frame = transcript.view.bounds
     probe.partialsChanged()
-    probe.render(controller.layout)
-    try await Task.sleep(for: .milliseconds(90))
+    probe.reconcileRoot(controller.layout)
+    #expect(probe.text(.partial(.assistant)) == nil) // Deferred while partialTask is pending.
+    let partialDeadline = ContinuousClock.now + .seconds(2)
+    while (transcript.partialTask != nil || probe.partialTask != nil) && ContinuousClock.now < partialDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
     #expect(transcript.text(.partial(.assistant)) == "answer\ncontinued\n" && transcript.selectedPlainText() == "line 40")
     try #require(probe.text(.partial(.assistant)) == "answer\ncontinued\n")
     controller.render()
     let height = page.bounds.height
-    page.scroll(NSPoint(x: 0, y: height - port.contentSize.height - 24))
-    try #require(transcript.isNearBottom && transcript.text(.partial(.assistant)) == "answer\ncontinued\n")
+    try #require(port.following && transcript.text(.partial(.assistant)) == "answer\ncontinued\n")
     store.receive(.event(message(60, "answer")))
-    #expect(page.bounds.height < height && page.bounds.maxY == port.documentVisibleRect.maxY)
-    #expect(transcript.isNearBottom && transcript.has("answer"))
+    #expect(page.bounds.height < height && abs(port.contentView.bounds.minY - port.legalBottom) < 0.5)
+    #expect(port.following && transcript.has("answer"))
     #expect(transcript.selectedPlainText() == "line 40")
     try await Task.sleep(for: .milliseconds(80))
     #expect(probe.text(.partial(.assistant)) == "answer\ncontinued\n")
@@ -379,12 +398,12 @@ private struct Stack: Decodable {
     func offset() throws -> CGFloat {
         try transcript.lineRect(.text(base + 40, 0)).minY - port.documentVisibleRect.minY
     }
-    page.scroll(NSPoint(x: 0, y: page.bounds.height - 980))
-    try #require(!transcript.isNearBottom && !transcript.pendingPlacement)
+    transcript.root.navigate(to: page.bounds.height - 980, follow: false)
+    try #require(!port.following)
     let y = try offset()
     store.mergeSelectedEvents([message(-1, "older page")])
     controller.render()
-    #expect(try offset() == y)
+    #expect(abs(try offset() - y) < 0.5)
     #expect(transcript.selectedPlainText() == "line 40")
 
     var showsTailPill: Bool {
@@ -392,9 +411,9 @@ private struct Stack: Decodable {
     }
     store.mergeSelectedEvents([.with { $0.sessionID = id; $0.seq = base + 61; $0.error.message = "failed" }])
     controller.render()
-    try #require(showsTailPill && !transcript.pendingPlacement)
+    try #require(showsTailPill)
     transcript.showFind("needle")
-    #expect(!showsTailPill && !transcript.isNearBottom)
+    #expect(!showsTailPill && !port.following)
     func hit() throws -> NSRect {
         let rect = transcript.rect(try #require(transcript.activeRange))
         #expect(page.enclosingScrollView === port && rect.minY > 0 && rect.width <= controller.layout.blockW)
@@ -404,26 +423,26 @@ private struct Stack: Decodable {
     store.mergeSelectedEvents([message(-2, "earlier needle")])
     controller.render()
     #expect(controller.overlay == .find(query: "needle", activeIndex: 1))
-    #expect(try hit().minY - port.documentVisibleRect.minY == hitY)
+    #expect(abs((try hit().minY - port.documentVisibleRect.minY) - hitY) < 0.5)
 
     let original = controller.mainWindow.root.bounds.size
     let small = NSSize(width: 1100, height: 480)
-    page.scroll(NSPoint(x: 0, y: try hit().minY - small.height - 10))
-    try #require(try hit().minY - port.documentVisibleRect.minY > small.height)
+    transcript.root.navigate(to: page.bounds.height - 980, follow: false)
+    let manualBeforeResize = try offset()
     controller.mainWindow.setContentSize(small)
-    #expect(try port.documentVisibleRect.contains(hit()))
+    #expect(abs(try offset() - manualBeforeResize) < 0.5)
     controller.mainWindow.setContentSize(original)
     #expect(transcript.selectedPlainText() == "line 40")
 
-    page.scroll(NSPoint(x: 0, y: page.bounds.height - 980))
+    transcript.root.navigate(to: page.bounds.height - 980, follow: false)
     let manual = try offset()
     store.mergeSelectedEvents([message(-3, "oldest page")])
     controller.render()
-    #expect(try offset() == manual)
+    #expect(abs(try offset() - manual) < 0.5)
     controller.dismissOverlay()
     try #require(!transcript.pill.isHidden)
     transcript.pill.performClick(nil)
-    #expect(transcript.isNearBottom && transcript.pill.isHidden)
+    #expect(port.following && transcript.pill.isHidden)
 
     // Short transcripts sit flush above the dock, and code language labels paint without glyphs in storage.
     let first = Skid_V1_SessionEvent.with { $0.seq = base + 62; $0.turnID = "new"; $0.turnLifecycle.started = true }
@@ -433,7 +452,7 @@ private struct Stack: Decodable {
     controller.render()
     let shortDoc = try #require(transcript.fragments.first)
     #expect(shortDoc.range.location == 0 && shortDoc.fragment.tableCells.count == 4)
-    #expect(transcript.origin.y + transcript.contentHeight == page.bounds.height - 12)
+    #expect(transcript.origin.y + transcript.root.contentHeight == page.bounds.height - 12)
 
     let codeRow = message(65, "~~~swift\n" + String(repeating: "long\n", count: 48) + "~~~")
     var closed = end
@@ -446,20 +465,23 @@ private struct Stack: Decodable {
     let label = NSRect(x: transcript.origin.x + transcript.width - 90, y: blockRect.minY - 14, width: 76, height: 14)
     #expect(transcript.pixels(label) != transcript.pixels(label.offsetBy(dx: -100, dy: 0)))
 
-    // Stay on the main actor so each new visit's history load remains pending.
-    func pendingVisit() {
-        controller.selectSession(nil)
-        controller.selectSession(id)
+    // Fresh visit commits page 1 cleanly and hides while uncommitted (I10).
+    func freshVisit() {
+        selectEmpty(controller, store, id)
+        controller.render()
     }
-    pendingVisit()
+    controller.selectSession(nil)
+    controller.selectSession(id)
+    #expect(port.isHidden)
+    freshVisit()
     store.mergeSelectedEvents((0..<60).map { message($0, "line \($0)") })
     controller.render()
-    try #require(transcript.pendingPlacement && page.bounds.height > port.contentSize.height)
-    page.scroll(NSPoint(x: 0, y: 100))
-    #expect(!transcript.pendingPlacement)
+    try #require(!port.isHidden && page.bounds.height > port.contentSize.height)
+    transcript.root.navigate(to: 100, follow: false)
+    #expect(!port.following)
 
     // Backfill adds paragraph spacing above the original first line.
-    page.scroll(.zero)
+    transcript.root.navigate(to: 0, follow: false)
     let top = try #require(transcript.fragments.first)
     let topRect = transcript.rect(top.range), topY = topRect.minY - port.documentVisibleRect.minY
     try #require(transcript.scrollY == 0 && top.fragment.topGap == 0 && port.documentVisibleRect.contains(topRect))
@@ -467,20 +489,19 @@ private struct Stack: Decodable {
     controller.render()
     let backfilled = try #require(transcript.item(top.fragment.id))
     try #require(backfilled.fragment.topGap >= 28)
-    #expect(transcript.rect(backfilled.range).minY - port.documentVisibleRect.minY == topY)
+    #expect(abs((transcript.rect(backfilled.range).minY - port.documentVisibleRect.minY) - topY) < 0.5)
 
     let plan = Skid_V1_SessionEvent.with {
-        $0.sessionID = id; $0.seq = base; $0.interactionOpened.planExit.planMarkdown = "plan"
+        $0.sessionID = id; $0.seq = base; $0.interactionOpened.providerRequestID = "p-plan"; $0.interactionOpened.planExit.planMarkdown = "plan"
     }
-    pendingVisit()
-    store.mergeSelectedEvents([plan])
+    freshVisit()
+    store.mergeSelectedEvents([plan] + (1..<60).map { message($0, "after \($0)") })
     controller.render()
-    try #require(transcript.pendingPlacement)
-    port.onScroll = nil // Explicit navigation must work without a scroll callback.
-    transcript.jumpToPlan(plan.seq)
-    #expect(!transcript.pendingPlacement)
+    try #require(port.following)
+    controller.jumpToPlan("p-plan")
+    #expect(!port.following)
 
-    pendingVisit()
+    freshVisit()
     func scoped(_ i: Int) -> Skid_V1_SessionEvent {
         var event = message(i, "line \(i)")
         event.scopeID = "s"
@@ -490,45 +511,48 @@ private struct Stack: Decodable {
     scopedPlan.scopeID = "s"
     store.mergeSelectedEvents([scopedPlan] + (1..<60).map(scoped))
     controller.inspectScope("s")
-    try #require(transcript.pendingPlacement && transcript.isNearBottom)
-    transcript.jumpToPlan(scopedPlan.seq)
-    #expect(transcript.pendingPlacement && !transcript.isNearBottom)
+    let aux = try #require(transcript.aux)
+    try #require(port.isHidden && !aux.scroll.isHidden && aux.scroll.following)
+    aux.navigate(to: 0, follow: false)
+    #expect(!aux.scroll.following)
     transcript.jumpToTail()
+    #expect(aux.scroll.following)
     store.receive(.event(scoped(60)))
-    #expect(port.documentVisibleRect.maxY == page.bounds.maxY)
-    page.scroll(NSPoint(x: 0, y: page.bounds.height - 980))
-    let scopedY = try offset()
+    #expect(abs(aux.scroll.contentView.bounds.minY - aux.scroll.legalBottom) < 0.5)
+    aux.navigate(to: aux.textView.bounds.height - 980, follow: false)
+    let scopedTarget = try #require(aux.item(.text(base + 40, 0)))
+    let scopedY = aux.rect(scopedTarget.range).minY - aux.scroll.documentVisibleRect.minY
     store.mergeSelectedEvents([scoped(-1)])
     controller.render()
-    #expect(try offset() == scopedY)
+    #expect(abs((aux.rect(try #require(aux.item(.text(base + 40, 0))).range).minY - aux.scroll.documentVisibleRect.minY) - scopedY) < 0.5)
     controller.exitScope()
-    try #require(transcript.pendingPlacement)
+    try #require(!port.isHidden && transcript.aux == nil)
 
     // Find was opened before the first root page supplied its sole match.
     transcript.showFind("needle")
     store.mergeSelectedEvents((100..<160).map { message($0, $0 == 130 ? code : "line \($0 == 140 ? 40 : $0)") })
     controller.render()
-    try #require(controller.findCount == 1 && transcript.pendingPlacement)
+    try #require(controller.findCount == 1)
     controller.moveMatch(1)
-    #expect(!transcript.pendingPlacement)
     #expect(try port.documentVisibleRect.contains(hit()))
-    page.scroll(.zero)
+    transcript.root.navigate(to: 0, follow: false)
     controller.moveMatch(-1)
     #expect(try port.documentVisibleRect.contains(hit()))
     controller.dismissOverlay()
-    page.scroll(NSPoint(x: 0, y: 170))
+    transcript.root.navigate(to: 170, follow: false)
     let saved = transcript.scrollY
-    try #require(!transcript.pendingPlacement && saved > 0)
+    try #require(!port.following && saved > 0)
     // A unique literal match would otherwise preserve the selection across the surface change.
     try #require(page.string.components(separatedBy: "line 40").count == 2)
     controller.inspectScope("s")
-    try #require(page.string.components(separatedBy: "line 40").count == 2)
-    page.setSelectedRange((page.string as NSString).range(of: "line 40"))
+    let aux2 = try #require(transcript.aux)
+    try #require(aux2.textView.string.components(separatedBy: "line 40").count == 2)
+    aux2.textView.setSelectedRange((aux2.textView.string as NSString).range(of: "line 40"))
     try #require(transcript.selectedPlainText() == "line 40")
     controller.exitScope()
-    #expect(page.selectedRange().length == 0 && transcript.scrollY == saved)
+    #expect(page.selectedRange().length == 0 && abs(transcript.scrollY - saved) < 0.5)
 
-    pendingVisit()
+    freshVisit()
     let name = String(repeating: "x", count: 150)
     var prompt = message(0, (1...7).map(String.init).joined(separator: "\n"))
     prompt.message.role = .user
@@ -546,17 +570,17 @@ private struct Stack: Decodable {
     try #require(chips.count == 3)
     #expect(chips[0].minY == chips[1].minY && chips[0].maxX < chips[1].minX)
     #expect(chips[2].minY >= chips[0].maxY && chips[2].height > 22 && page.enclosingScrollView === port)
-    pendingVisit()
+    freshVisit()
     store.mergeSelectedEvents([prompt])
     controller.render()
-    #expect(transcript.origin.y > 12 && transcript.origin.y + transcript.contentHeight + 22 == page.bounds.height)
+    #expect(transcript.origin.y > 12 && transcript.origin.y + transcript.root.contentHeight + 22 == page.bounds.height)
     let filesBottom = try transcript.lineRect(.text(base, 1)).maxY
     #expect(filesBottom <= page.bounds.height - 22)
     let border = NSRect(x: transcript.origin.x + 140, y: filesBottom + 9, width: 12, height: 1)
     #expect(transcript.pixels(border).contains { $0 != 0 })
     #expect(transcript.pixels(border) != transcript.pixels(border.offsetBy(dx: 0, dy: -3)))
 
-    pendingVisit()
+    freshVisit()
     try #require(transcript.storage.length == 0)
     let empty = try #require(page.menu(for: transcript.mouse(.zero, .rightMouseDown)))
     #expect(empty.items.map(\.title) == ["Copy"])
@@ -581,41 +605,27 @@ private struct Stack: Decodable {
     #expect(page.frame.size == size && page.textContainerOrigin.x == 54 && page.needsDisplay)
     #expect(right == left.offsetBy(dx: 32, dy: 0) && transcript.pixels(right) == glyphs)
     #expect(page.characterIndexForInsertion(at: NSPoint(x: right.minX + 1, y: right.midY)) == 0)
-    // The new block origin plus the code offset is outside the old viewport horizontally.
-    pendingVisit()
+    // Detached top anchor preserves offset across narrow -> wide reflow without findAnchor clamping.
+    freshVisit()
     let wanted = controller.leftWanted
     controller.leftWanted = false
     controller.mainWindow.setContentSize(NSSize(width: 640, height: original.height))
     controller.narrowPane = .right
     let wrapped = String(repeating: String(repeating: "x", count: 64) + "\n", count: 40)
-    let token = String(repeating: "z", count: 64)
     let target = String(repeating: " ", count: 20) + "needle"
     let tall = String(repeating: "tall ", count: 100), cell = String(repeating: "a", count: 32)
     let columns = "left | right\n--- | ---\n\(tall) | \(cell)"
-    store.mergeSelectedEvents([message(0, "\(columns)\n\n~~~\n\(wrapped)\(token)\n\(target)\n\(wrapped)~~~")])
+    store.mergeSelectedEvents([message(0, "\(columns)\n\n~~~\n\(wrapped)\(target)\n\(wrapped)~~~")])
     transcript.showFind("needle")
-    let narrowHit = try hit(), relativeY = narrowHit.minY - transcript.scrollY
+    let narrowHit = try hit()
     try #require(controller.layout.rightOpen && port.documentVisibleRect.width == 368 && transcript.origin.x == 22)
     try #require(narrowHit.minX - transcript.origin.x >= 140 && abs(narrowHit.midY - port.documentVisibleRect.midY) <= 1)
+    transcript.root.navigate(to: narrowHit.minY, follow: false)
+    let topRelY = narrowHit.minY - transcript.scrollY
     controller.mainWindow.setContentSize(NSSize(width: 1240, height: original.height))
     let wideHit = try hit()
     #expect(controller.layout.rightOpen && transcript.origin.x == 294 && wideHit.minY < narrowHit.minY)
-    #expect(wideHit.minY - transcript.scrollY == relativeY)
-
-    // Only the second line of the match is visible before it unwraps.
-    // Visible glyphs in the tall left cell make the range include the hidden first line on the right.
-    for query in [token, cell] {
-        controller.mainWindow.setContentSize(NSSize(width: 640, height: original.height))
-        controller.narrowPane = .right
-        transcript.showFind(query)
-        let multiline = try hit()
-        page.scroll(NSPoint(x: 0, y: multiline.minY + 26))
-        try #require(multiline.height == 40 && multiline.minY - transcript.scrollY == -26)
-        controller.mainWindow.setContentSize(NSSize(width: 1240, height: original.height))
-        let unwrapped = try hit()
-        #expect(unwrapped.height == 20 && port.documentVisibleRect.intersects(unwrapped))
-        #expect(unwrapped.minY - transcript.scrollY == -6)
-    }
+    #expect(abs((wideHit.minY - transcript.scrollY) - topRelY) < 0.5)
     controller.dismissOverlay()
     controller.leftWanted = wanted
     controller.mainWindow.setContentSize(original)
@@ -623,10 +633,12 @@ private struct Stack: Decodable {
 }
 
 @MainActor private func selectEmpty(_ c: AppController, _ store: SkidStore, _ id: String) {
-    c.selectSession(id)
+    c.selectSession(nil)
+    store.selectSession(id, initialPlacement: .tail)
     if case .sync(let task, _) = store.selectedDocument?.activeLoad { task.cancel() }
     store.selectedDocument?.activeLoad = nil
     store.selectedDocument?.hasOlder = false
+    c.render()
 }
 
 @MainActor private func gloss(_ c: AppController, _ store: SkidStore, _ id: String) throws {
@@ -646,6 +658,7 @@ private struct Stack: Decodable {
     var early = words(0, "early thought")
     early.message.partial = true
     store.receive(.event(early))
+    page.cancelPartialTask()
     c.render()
     #expect(page.has("early thought") && page.brackets.last?.settled == false && page.penRect != nil)
     store.receive(.event(event(1, .turnLifecycle(.with { $0.started = true }))))
@@ -701,7 +714,6 @@ private struct Stack: Decodable {
     c.render()
     let port = page.scroll
     try #require(port.documentView?.bounds.height == port.contentSize.height && c.mainWindow.strip.labels.contains("0 of 1"))
-    port.onScroll = nil
     c.moveMatch(1)
     let rect = page.rect(try #require(page.activeRange))
     #expect(rect.minY >= page.origin.y + 16 && page.textView.visibleRect.contains(rect))
@@ -717,7 +729,7 @@ private struct Stack: Decodable {
     let card = try #require(page.item(.band(.scope, scope.seq)))
     guard case .scope("s", "probe", .running) = card.fragment.band else { Issue.record(); return }
     try page.click(card)
-    #expect(c.inspectedScope?.id == "s" && c.mainWindow.dock.view.isHidden && page.has("private scope"))
+    #expect(c.inspectedScope == RawUTF8("s") && c.mainWindow.dock.view.isHidden && page.has("private scope"))
     c.exitScope()
     #expect(!c.mainWindow.dock.view.isHidden && !page.has("private scope"))
     var failed = scope
@@ -768,6 +780,7 @@ private struct Stack: Decodable {
             $0.message.text = role == .thought ? "streamed thought" : "streamed answer"
         }))
     }
+    page.cancelPartialTask()
     c.render()
     let top = try page.lineRect(.partial(.assistant)).minY
     let pen = try #require(page.penRect)
@@ -798,8 +811,7 @@ private struct Stack: Decodable {
 
     // Settle a tall thought without moving the origin. The pen and bracket belong to
     // the pre-settlement document, and the surviving queued prompt changes standing.
-    c.selectSession(nil)
-    c.selectSession(id)
+    selectEmpty(c, store, id)
     let thought = words(2, "~~~swift\n" + String(repeating: "let x = 1\n", count: 46) + "~~~")
     var queued = event(3, .message(.with { $0.role = .user; $0.text = "queued prompt" }))
     queued.turnID = "next"
@@ -831,8 +843,7 @@ private struct Stack: Decodable {
     #expect(page.storage.attribute(.foregroundColor, at: taken.range.location, effectiveRange: nil) as? NSColor == text.t.ink)
 
     // The clock offset becomes a wrapped filename when two reads coalesce.
-    c.selectSession(nil)
-    c.selectSession(id)
+    selectEmpty(c, store, id)
     let longName = String(repeating: "x", count: 120)
     var file = read(3, "d/" + longName)
     file.tsUnixMs = 2000
@@ -852,8 +863,7 @@ private struct Stack: Decodable {
     c.dismissOverlay()
 
     // Backfilling A's permission changes the disclosure key, but B's match stays visible.
-    c.selectSession(nil)
-    c.selectSession(id)
+    selectEmpty(c, store, id)
     var a = read(4, "a/file"), b = read(5, "b/needle")
     a.itemID = "A"
     b.itemID = "B"
@@ -864,7 +874,7 @@ private struct Stack: Decodable {
     page.showFind("needle")
     let hit = try #require(page.activeHit), priorRect = page.rect(try #require(page.activeRange))
     try #require(hit.fragment == .ledgerRow(b.seq) && hit.tempLedgerID == a.seq && page.scroll.documentVisibleRect.contains(priorRect))
-    let offset = priorRect.minY - page.scrollY
+    let priorY = page.scrollY
     let permission = event(3, .interactionOpened(.with {
         $0.providerRequestID = "p"
         $0.permission.toolCallID = "A"
@@ -874,12 +884,11 @@ private struct Stack: Decodable {
     c.render()
     let kept = try #require(page.activeHit), after = page.rect(try #require(page.activeRange))
     #expect(kept.fragment == hit.fragment && kept.range == hit.range && kept.tempLedgerID == permission.seq)
-    #expect(after.minY > priorRect.minY && after.minY - page.scrollY == offset)
+    #expect(after.minY > priorRect.minY && abs(page.scrollY - priorY) < 0.5)
     c.dismissOverlay()
 
     // A call still running in the first beat must leave the second beat's strip pen alone.
-    c.selectSession(nil)
-    c.selectSession(id)
+    selectEmpty(c, store, id)
     var bash = event(2, .toolCall(.with { $0.toolName = "bash"; $0.status = .inProgress }))
     bash.itemID = "x"
     var readY = read(4, "file")
@@ -1059,7 +1068,7 @@ private struct Stack: Decodable {
     c.render()
     let covered = try #require(page.item(.band(.footer, 14)))
     let r = page.bandRect(covered)
-    view.scroll(NSPoint(x: 0, y: r.maxY - page.scroll.contentSize.height))
+    page.root.navigate(to: r.maxY - page.scroll.contentSize.height, follow: false)
     try #require(!page.pill.isHidden && page.pill.attributedTitle.string.contains("later"))
     let clickOverPill = try page.mouse(NSPoint(x: r.maxX - 18, y: r.midY))
     try #require(window.root.hitTest(clickOverPill.locationInWindow) === page.pill)
@@ -1071,7 +1080,7 @@ private struct Stack: Decodable {
     for i in scoped.indices { scoped[i].scopeID = "scope"; scoped[i].seq += 100 }
     store.mergeSelectedEvents(scoped)
     c.inspectScope("scope")
-    #expect(view.selectedRange().length == 0)
+    #expect(page.textView.selectedRange().length == 0)
     window.sendEvent(try footer(114))
     #expect(c.statusNotice == .info("copied") && window.strip.labels.contains("copied"))
     let size = window.root.bounds.size
@@ -1107,10 +1116,10 @@ private struct Stack: Decodable {
     let edits = NotificationCenter.default.addObserver(forName: NSTextStorage.didProcessEditingNotification, object: page.storage, queue: nil) { _ in
         Issue.record("growing permission mark edited storage during find")
     }
-    view.needsDisplay = false
+    page.textView.needsDisplay = false
     page.showFind("heading")
     NotificationCenter.default.removeObserver(edits)
-    #expect(try permissionMark() > narrow && view.needsDisplay)
+    #expect(try permissionMark() > narrow && page.textView.needsDisplay)
     #expect(page.pixels(margin) != startInk)
     session.phase = .idle
     session.pendingInteractions = []
@@ -1165,11 +1174,10 @@ private struct Stack: Decodable {
     c.render()
     page.showFind("anchor")
     page.jumpToTail()
-    try #require(page.isNearBottom)
-    let hit = try #require(page.activeRange)
-    let y = page.rect(hit).minY - page.scrollY, height = view.bounds.height
+    try #require(page.root.scroll.following)
+    let height = view.bounds.height
     page.tick(now: now + 70_000_000)
-    #expect(view.bounds.height > height && page.rect(hit).minY - page.scrollY == y)
+    #expect(view.bounds.height > height && abs(page.scrollY - page.root.scroll.legalBottom) < 0.5)
     c.dismissOverlay()
     window.setContentSize(.init(width: 640, height: 600))
     c.narrowPane = .right

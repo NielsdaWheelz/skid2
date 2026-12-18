@@ -71,12 +71,15 @@ extension AppController {
 
     func moveMatch(_ delta: Int) {
         guard case .find(let query, let index) = overlay else { return }
+        let activeScroll = showDiff ? mainWindow.diff.scroll : mainWindow.transcript.activeSurface.scroll
+        guard !activeScroll.isNativeMotionActive else { return }
         let n = findCount
         guard n > 0 else { return }
-        let current = showDiff ? (index ?? 0) : index
-        let next = current.map { ($0 + n + delta) % n } ?? (delta > 0 ? 0 : n - 1)
+        let next = index.map { ($0 + n + delta) % n } ?? (delta > 0 ? 0 : n - 1)
         setOverlay(.find(query: query, activeIndex: next))
-        render(revealFind: !showDiff)
+        if showDiff { mainWindow.diff.render(self, revealActive: true) }
+        else { mainWindow.transcript.reconcileFind() }
+        mainWindow.strip.render(self, layout)
     }
 }
 
@@ -90,7 +93,7 @@ final class MainWindowController: NSWindow {
     let root = WindowContent(), strip = TitleStripView(), connect = ConnectView()
     let sessions: SessionListViewController, manifest: ManifestViewController
     let column: DropColumn, dock: ComposerDockViewController, transcript: TranscriptViewController
-    let diff = DiffViewController()
+    let diff: DiffViewController
 
     init(_ controller: AppController) {
         self.controller = controller
@@ -99,6 +102,7 @@ final class MainWindowController: NSWindow {
         transcript = TranscriptViewController(controller)
         dock = ComposerDockViewController(controller)
         column = DropColumn(controller)
+        diff = DiffViewController(controller)
         super.init(contentRect: .init(x: 0, y: 0, width: 1240, height: 780),
                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
@@ -152,12 +156,19 @@ final class MainWindowController: NSWindow {
                           event.locationInWindow.y < contentLayoutRect.height - 40 {
                     controller.dismissOverlay()
                     return
-                } else if event.type == .leftMouseDown, !transcript.scroll.isHidden,
-                          root.hitTest(event.locationInWindow) === transcript.textView,
+                } else if event.type == .leftMouseDown, !transcript.activeSurface.scroll.isHidden,
+                          root.hitTest(event.locationInWindow) === transcript.activeSurface.textView,
                           transcript.quietClick(at: event.locationInWindow) { return }
             }
         }
         super.sendEvent(event)
+        if event.type == .scrollWheel,
+           event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) {
+            for scroll in [transcript.root.scroll, transcript.aux?.scroll, diff.scroll].compactMap({ $0 })
+            where !scroll.isHiddenOrHasHiddenAncestor {
+                scroll.endMomentum()
+            }
+        }
         if event.type == .leftMouseDown,
            let field = controller.fields.first(where: { $0.value.currentEditor() != nil }),
            controller.focus != field.key {
@@ -166,7 +177,7 @@ final class MainWindowController: NSWindow {
         }
     }
 
-    func render(restoringRootY: CGFloat? = nil, revealFind: Bool = false) {
+    func render(nav: SurfaceNav? = nil) {
         let c = controller, l = c.layout, h = l.H - 40
         root.paint(root.t.paper)
         c.fields.removeAll()
@@ -181,7 +192,7 @@ final class MainWindowController: NSWindow {
             if l.leftOpen { root.put(sessions.view, 0, 40, 272, h); sessions.render(store) }
             if l.rightOpen { root.put(manifest.view, l.W - 272, 40, 272, h); manifest.render(store) }
             root.put(column, l.L, 40, l.freeW, h)
-            renderColumn(store, l, restoringRootY: restoringRootY, revealFind: revealFind)
+            renderColumn(store, l, nav: nav)
         } else {
             connect.frame = root.bounds
             connect.render(c, l)
@@ -196,20 +207,21 @@ final class MainWindowController: NSWindow {
         }
     }
 
-    func renderColumn(_ store: SkidStore, _ l: PageShellLayout, restoringRootY: CGFloat? = nil, revealFind: Bool = false) {
+    func renderColumn(_ store: SkidStore, _ l: PageShellLayout, nav: SurfaceNav? = nil) {
         let c = controller, h = column.bounds.height
         if c.inspectedScope != nil { column.unregisterDraggedTypes() }
         else if dock.view.isHidden { column.registerForDraggedTypes([.fileURL]) }
         dock.view.isHidden = c.inspectedScope != nil
         let dockH = dock.view.isHidden ? 0 : dock.render(store, l)
-        let shifted = dock.view.frame.minX != l.blockX - l.L
         column.put(dock.view, l.blockX - l.L, h - dockH, l.blockW, dockH)
         column.put(transcript.view, 0, 0, l.freeW, h - dockH)
-        transcript.render(l, restoringRootY: restoringRootY, revealFind: revealFind, columnShifted: shifted)
+        transcript.reconcile(l, nav: nav)
         diff.view.isHidden = !c.showDiff
-        if c.activeDiff.openFile != nil {
+        if c.showDiff {
             column.put(diff.view, l.blockX - l.L, 0, l.blockW, h - dockH)
-            diff.render(c)
+            diff.render(c, revealActive: nav == .find)
+        } else {
+            diff.scroll.isHidden = true
         }
     }
 }
@@ -307,6 +319,10 @@ extension AppController: NSTextFieldDelegate {
             return true
         }
         guard !mainWindow.editing, flags.intersection([.control, .command]).isEmpty else { return false }
+        if flags.isEmpty && !showDiff && (overlay == .none || isFindOpen) && (event.keyCode == 115 || event.keyCode == 119) {
+            mainWindow.transcript.navigateEdge(end: event.keyCode == 119)
+            return true
+        }
         if case .manifest(let field) = focus, manifestFields.contains(field), manifestKey(event, field) { return true }
         if case .question = focus, questionKey(event) { return true }
         if focus == .title && (event.keyCode == 36 || event.keyCode == 49), canRunCommand(.rename) { run(.rename); return true }
@@ -344,7 +360,17 @@ extension AppController: NSTextFieldDelegate {
         case .finder: setOverlay(.finder(query: value, highlightedID: highlightedID))
         case .title:
             if case .rename(_, let original) = overlay { setOverlay(.rename(text: value, original: original)) }
-            else { setOverlay(.find(query: value, activeIndex: 0)); render(revealFind: true); return }
+            else {
+                let activeScroll = showDiff ? mainWindow.diff.scroll : mainWindow.transcript.activeSurface.scroll
+                if activeScroll.isNativeMotionActive {
+                    setOverlay(.find(query: value, activeIndex: nil))
+                    mainWindow.strip.render(self, layout)
+                } else {
+                    setOverlay(.find(query: value, activeIndex: 0))
+                    render(nav: .find)
+                }
+                return
+            }
         case .manifest(.dir): newDraft.manifest.cwd = value
         case .question(let i, _): editAnswer(i, value)
         default: return
@@ -429,7 +455,7 @@ final class TitleStripView: Panel {
         case .find(let q, let index):
             put(field, x, 10, right - x - countW - 4, 20)
             c.bind(field, .title, q, prompt: "find in session")
-            let active = c.showDiff ? (index ?? 0) : index
+            let active = index
             label("\(n > 0 ? active.map { $0 % n + 1 } ?? 0 : 0) of \(n)", right - countW, 8, countW, 24, 12, 400, t.mid, align: .right)
             button("esc", end - 26, 8, 26, 24, size: 11, color: t.mid) { _ in c.dismissOverlay() }
         case .rename(let value, _):
@@ -473,9 +499,9 @@ final class TitleStripView: Panel {
                 x += w + 10
             }
             if let scope = c.inspectedScope {
-                let card = store.feed.scopeCard(id: scope.id)
-                let active = s.activeScopes.first { $0.scopeID.utf8.elementsEqual(scope.id.utf8) }
-                let label = [active?.label, card?.label].compactMap { $0 }.first { !$0.isEmpty } ?? scope.id
+                let card = store.feed.scopeCard(id: scope.raw)
+                let active = s.activeScopes.first { RawUTF8($0.scopeID) == scope }
+                let label = [active?.label, card?.label].compactMap { $0 }.first { !$0.isEmpty } ?? scope.raw
                 let model = [active?.model, card?.model].compactMap { $0 }.first { !$0.isEmpty } ?? ""
                 let title = "← \(s.displayTitle) · native \(providerName(s.provider)) · \(scopeTitle(label, model))"
                 button(title, x, 8, right - x, 24, size: 12, fill: t.tint, help: title) { _ in c.exitScope() }

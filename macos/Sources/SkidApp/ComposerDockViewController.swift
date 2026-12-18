@@ -292,6 +292,7 @@ private extension Panel {
         let scroll = put(Scroll(), x, y, w, h), doc = Panel()
         scroll.hasVerticalScroller = false
         scroll.hasHorizontalScroller = true
+        scroll.verticalScrollElasticity = .none
         scroll.scrollerStyle = .overlay
         scroll.documentView = doc
         doc.setFrameSize(NSSize(width: w, height: h))
@@ -544,7 +545,7 @@ private final class InteractionCardView: Panel {
         var target: NSRect?
         let plan = if case .planExit = card.kind { true } else { false }
         let hasLoadedPage = store.selectedDocument?.hasOlder != nil
-        let latestPlan = plan && hasLoadedPage ? store.feed.latestOpenPlan(requestID: card.providerRequestID) : nil
+        let latestPlan = plan && hasLoadedPage ? model.mainWindow.transcript.root.targetFeed.latestOpenPlan(requestID: card.providerRequestID) : nil
         let inlinePlan = plan && hasLoadedPage && latestPlan == nil && !card.planExit.planMarkdown.allSatisfy(\.isWhitespace)
         let prompt = card.question, collision = hasCollidingItemIDs(prompt)
         if !plan {
@@ -667,8 +668,7 @@ private final class InteractionCardView: Panel {
                 let width = end - 172 - (full ? 168 : 0)
                 if pending.isEmpty, let latestPlan, !latestPlan.isLast {
                     buttons.button("ready · jump to plan", 52, 0, width, 32) { _ in
-                        if model.showDiff { model.exitDiff() }
-                        model.mainWindow.transcript.jumpToPlan(latestPlan.id)
+                        model.jumpToPlan(card.providerRequestID)
                     }
                 } else {
                     let text = latestPlan != nil ? "ready. it is the last thing in the transcript." :

@@ -41,6 +41,16 @@ private extension BandDescriptor {
     }
 }
 
+enum SurfaceNav: Equatable {
+    case plan(Seq), find
+}
+
+struct SurfaceChrome: Equatable {
+    let pendingIDs: Set<RawUTF8>
+    let isFailed: Bool
+    let isWakeable: Bool
+}
+
 // I3, I7: TextKit can measure during an edit, before the new fragment ranges exist.
 final class BandAttachment: NSTextAttachmentCell {
     nonisolated let size: NSSize
@@ -58,8 +68,8 @@ final class BandAttachment: NSTextAttachmentCell {
 }
 
 final class TranscriptTextView: NSTextView {
-    var owner: TranscriptViewController { delegate as! TranscriptViewController }
-    override var textContainerOrigin: NSPoint { (delegate as? TranscriptViewController)?.origin ?? .zero }
+    var owner: TranscriptSurface { delegate as! TranscriptSurface }
+    override var textContainerOrigin: NSPoint { (delegate as? TranscriptSurface)?.origin ?? .zero }
     // I3, I7, I9: a dirty divider or border can lie entirely outside the glyphs.
     override func draw(_ dirtyRect: NSRect) {
         let origin = textContainerOrigin
@@ -77,6 +87,10 @@ final class TranscriptTextView: NSTextView {
         owner.clearFocus() // I11: a question can own focus while this is already first responder.
         super.mouseDown(with: event)
     }
+    override func scrollPageUp(_ sender: Any?) { owner.navigatePage(down: false) }
+    override func scrollPageDown(_ sender: Any?) { owner.navigatePage(down: true) }
+    override func scrollToBeginningOfDocument(_ sender: Any?) { owner.navigate(to: 0, follow: false) }
+    override func scrollToEndOfDocument(_ sender: Any?) { owner.navigate(to: owner.scroll.legalBottom, follow: true) }
     override func keyDown(with event: NSEvent) {
         if event.characters == " " {
             switch event.modifierFlags.intersection([.shift, .command, .option, .control]) {
@@ -122,20 +136,35 @@ final class TranscriptTextView: NSTextView {
     }
 }
 
-@MainActor final class TranscriptViewController: NSObject, NSTextViewDelegate {
-    unowned let controller: AppController
-    let view = Panel(), scroll = Scroll(), pill = NSButton()
-    let textView = TranscriptTextView(usingTextLayoutManager: false)
-    private var partialTask: Task<Void, Never>? // I8: coalesce bursts between full renders.
-    private var timer: Timer? // I7: clocks advance without wire events.
-    private(set) var pendingPlacement = true // I9, I10: wait for complete root history.
-    private var openLedgers: Set<Seq> = [] // I7: manual disclosure across backfill.
-    private(set) var fragments: [EmittedFragment] = [] // I3–I5: storage provenance and old coordinates.
-    private var matches: [TranscriptHit] = [] // I6: recover hit identity before passive reindexing.
-    isolated deinit { timer?.invalidate() }
+private enum DetachedAnchor {
+    case durable(id: FragmentID, charOffset: Int, offsetFromTop: CGFloat)
+    case partial(role: Skid_V1_MessageRole, charOffset: Int, raw: String, afterEventSeq: Seq, offsetFromTop: CGFloat)
+}
 
-    init(_ controller: AppController) {
+@MainActor final class TranscriptSurface: NSObject, NSTextViewDelegate {
+    unowned let controller: AppController
+    unowned let host: TranscriptViewController
+    let scopeID: RawUTF8?
+    let scroll = TranscriptScroll()
+    let textView = TranscriptTextView(usingTextLayoutManager: false)
+
+    private(set) var displayedVisitID: Int?
+    private(set) var displayedFeed = fold(events: [])
+    private(set) var displayedScopeSig: (eventCount: Int, activeTurn: RawUTF8)?
+    private(set) var displayedPartials: [Skid_V1_MessageRole: String] = [:]
+    private(set) var displayedPartialGen = 0
+    private(set) var displayedChrome = SurfaceChrome(pendingIDs: [], isFailed: false, isWakeable: false)
+    private(set) var displayedBlockX: CGFloat = 0
+    private(set) var origin: NSPoint = .zero
+    private(set) var fragments: [EmittedFragment] = []
+    private(set) var matches: [TranscriptHit] = []
+    private(set) var appliedFind: (open: Bool, query: String, index: Int?) = (false, "", nil)
+    private(set) var openLedgers: Set<Seq> = []
+
+    init(controller: AppController, host: TranscriptViewController, scopeID: RawUTF8?) {
         self.controller = controller
+        self.host = host
+        self.scopeID = scopeID
         super.init()
         layoutManager.allowsNonContiguousLayout = false
         container.lineFragmentPadding = 0
@@ -150,32 +179,41 @@ final class TranscriptTextView: NSTextView {
         textView.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         textView.delegate = self
         scroll.autoresizingMask = []
+        scroll.isHidden = true
         scroll.documentView = textView
-        pill.isHidden = true
-        pill.target = self
-        pill.action = #selector(jumpToTail)
-        pill.isBordered = false
-        pill.lineBreakMode = .byTruncatingMiddle
-        view.subviews = [scroll, pill]
+        scroll.onMotionSettled = { [weak self] in
+            guard let self else { return }
+            self.host.motionSettled(for: self)
+        }
+        if scopeID == nil {
+            scroll.onFollowingChanged = { [weak self] in
+                guard let self else { return }
+                self.host.refreshPill(self.nowMs)
+            }
+            scroll.onLiveScrollNearTop = { [weak self] in
+                guard let self, let store = self.controller.store,
+                      self.displayedVisitID == store.visitID, store.selectedDocument?.hasOlder == true else { return }
+                let visit = store.visitID
+                Task { _ = await store.loadOlder(forVisit: visit) }
+            }
+        }
     }
 
+    var isRoot: Bool { scopeID == nil }
     var layoutManager: NSLayoutManager { textView.layoutManager! }
     var container: NSTextContainer { textView.textContainer! }
     var storage: NSTextStorage { textView.textStorage! }
     var width: CGFloat { container.size.width }
     var scrollY: CGFloat { scroll.contentView.bounds.minY }
-    var isNearBottom: Bool { textView.bounds.maxY - scroll.documentVisibleRect.maxY <= 24 }
-    var findCount: Int { matches.count }
-    var activeHit: TranscriptHit? {
-        guard !controller.showDiff, case .find(_, let i?) = controller.overlay, matches.indices.contains(i) else { return nil }
-        return matches[i]
+    var isExposedForCurrentVisit: Bool { !scroll.isHidden && displayedVisitID == controller.store?.visitID }
+    var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    var targetFeed: TurnFeed {
+        guard let store = controller.store else { return displayedFeed }
+        let holdDocument = store.connection != .connected || store.isSyncing
+        return (displayedVisitID == store.visitID && holdDocument) ? displayedFeed : store.feed
     }
-    private var store: SkidStore { controller.store! }
-    private var root: Bool { controller.inspectedScope == nil }
-    var feed: TurnFeed { controller.inspectedScope?.feed ?? store.feed }
-    private var partials: [Skid_V1_MessageRole: String] { root ? store.selectedPartials : [:] }
-    private var pending: Set<RawUTF8> { Set((controller.selectedSession?.pendingInteractions ?? []).map { RawUTF8($0.providerRequestID) }) }
-    private var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
     func fragment(at i: Int) -> EmittedFragment? { fragments.first { NSLocationInRange(i, $0.range) } }
     func item(_ id: FragmentID) -> EmittedFragment? { fragments.first { $0.fragment.id == id } }
     private var selection: [NSRange] { textView.selectedRanges.map(\.rangeValue) }
@@ -183,11 +221,33 @@ final class TranscriptTextView: NSTextView {
     func clearFocus() {
         if controller.focus != nil { controller.focus = nil; controller.render() }
     }
-    func selectedPlainText() -> String {
-        serializeClipboard(storageText: storage.string as NSString, ranges: selection, fragments: fragments)
+
+    // Internal reconciliation helpers read displayedFeed directly (no !scroll.isHidden gate).
+    private var turns: [Turn] { displayedFeed.rows.compactMap { if case .turn(let t) = $0 { t } else { nil } } }
+    private var beats: [Beat] { turns.flatMap { $0.work.compactMap { if case .beat(let b) = $0 { b } else { nil } } } }
+
+    var activeHit: TranscriptHit? {
+        guard appliedFind.open, let i = appliedFind.index, matches.indices.contains(i) else { return nil }
+        return matches[i]
     }
-    private var turns: [Turn] { feed.rows.compactMap { if case .turn(let t) = $0 { t } else { nil } } }
+    var activeRange: NSRange? {
+        guard let hit = activeHit, let f = item(hit.fragment) else { return nil }
+        return hit.range.at(f.range.location)
+    }
+    var hasLiveClock: Bool {
+        let ids = displayedChrome.pendingIDs
+        return displayedFeed.liveTurn != nil || displayedPartials.values.contains { !$0.isEmpty } ||
+            beats.contains { $0.deeds.contains { $0.active(pendingIDs: ids) } }
+    }
+
+    // External surface commands read displayedFeed and reject hidden/mismatched visits.
+    func selectedPlainText() -> String {
+        guard isExposedForCurrentVisit else { return "" }
+        return serializeClipboard(storageText: storage.string as NSString, ranges: selection, fragments: fragments)
+    }
+
     var copyableTurn: Turn? {
+        guard isExposedForCurrentVisit else { return nil }
         if textView.window?.firstResponder === textView {
             let ranges = selection
             let ids = Set(fragments.compactMap { f in ranges.contains { NSIntersectionRange($0, f.range).length > 0 } ? f.fragment.turnID : nil })
@@ -195,35 +255,20 @@ final class TranscriptTextView: NSTextView {
         }
         return turns.last { !$0.saidMarkdown.isEmpty }
     }
+
+    func findCount(forQuery query: String) -> Int {
+        guard isExposedForCurrentVisit, appliedFind.open, !query.isEmpty, appliedFind.query == query else { return 0 }
+        return matches.count
+    }
+
     func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
         guard let url = link as? URL, sessionLink(url) else { return false }
         controller.selectSession(url.lastPathComponent)
         return true
     }
-    func sessionLink(_ url: URL) -> Bool { (url.scheme == nil || url.scheme == "skid") && store.sessions[url.lastPathComponent] != nil }
 
-    func reset() {
-        scroll.onScroll = nil
-        partialTask?.cancel()
-        partialTask = nil
-        timer?.invalidate()
-        timer = nil
-        pendingPlacement = true
-        openLedgers.removeAll()
-        clearSelection()
-        fragments.removeAll()
-        matches.removeAll()
-        storage.deleteCharacters(in: NSRange(location: 0, length: storage.length))
-        pill.isHidden = true
-    }
-
-    func partialsChanged() {
-        guard root, partialTask == nil else { return }
-        partialTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.0 / 30))
-            guard let self, !Task.isCancelled else { return }
-            render(controller.layout)
-        }
+    func sessionLink(_ url: URL) -> Bool {
+        (url.scheme == nil || url.scheme == "skid") && controller.store?.sessions[url.lastPathComponent] != nil
     }
 
     // I9: the empty clock's last line can end above a wrapped object in the same row.
@@ -234,17 +279,19 @@ final class TranscriptTextView: NSTextView {
         let cells = last.fragment.tableCells
         for cell in cells.reversed().prefix(while: { $0.row == cells.last!.row }) {
             let g = lm.glyphIndexForCharacter(at: last.range.location + NSMaxRange(cell.range) - 1)
-            y = max(y, lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil).maxY + (last.fragment.ledger ? 3 : 6))
+            if g < lm.numberOfGlyphs {
+                y = max(y, lm.lineFragmentRect(forGlyphAt: g, effectiveRange: nil, withoutAdditionalLayout: true).maxY + (last.fragment.ledger ? 3 : 6))
+            }
         }
         return ceil(y)
     }
     private var top: CGFloat { max(12, fragments.first?.fragment.overhang ?? 0) }
     private var bottom: CGFloat { fragments.last?.fragment.box == nil ? 12 : 22 }
-    var origin: NSPoint {
+    private func computeOrigin(contentHeight h: CGFloat) -> NSPoint {
         guard !fragments.isEmpty else { return .zero }
-        let l = controller.layout
-        return NSPoint(x: l.blockX - l.L, y: max(top, textView.bounds.height - contentHeight - bottom))
+        return NSPoint(x: displayedBlockX, y: max(top, textView.bounds.height - h - bottom))
     }
+
     func rect(_ range: NSRange) -> NSRect { rect(range, at: origin) }
     func rect(_ range: NSRange, at p: NSPoint) -> NSRect {
         let g = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
@@ -256,8 +303,13 @@ final class TranscriptTextView: NSTextView {
         let loc = layoutManager.location(forGlyphAt: g), size = f.fragment.band!.size(width)
         return NSRect(x: p.x + line.minX + loc.x, y: p.y + line.minY + loc.y - size.height, width: size.width, height: size.height)
     }
+    private func fragmentRect(_ f: EmittedFragment, at p: NSPoint) -> NSRect {
+        f.fragment.band != nil ? bandRect(f, at: p) : rect(f.range, at: p)
+    }
+
     // I5, I6, I11: NSWindow changes the responder before the text view gets mouseDown.
     func quietClick(at windowPoint: NSPoint) -> Bool {
+        guard isExposedForCurrentVisit else { return false }
         let p = origin, point = textView.convert(windowPoint, from: nil)
         for f in fragments {
             if case .marks(_, _, _, false, true, _) = f.fragment.band, bandRect(f, at: p).contains(point) { return true }
@@ -269,7 +321,9 @@ final class TranscriptTextView: NSTextView {
         }
         return false
     }
+
     func activate(_ point: NSPoint) -> Bool {
+        guard isExposedForCurrentVisit, !scroll.isNativeMotionActive else { return false }
         let p = origin
         for f in fragments where f.fragment.band != nil && bandRect(f, at: p).contains(point) {
             switch f.fragment.band {
@@ -278,8 +332,8 @@ final class TranscriptTextView: NSTextView {
                 if manual { openLedgers.subtract(ids) }
                 else if !opened { openLedgers.formUnion(ids) }
                 else { return true }
-                controller.focus = nil
-                controller.render()
+                if controller.focus != nil { controller.focus = nil; controller.render() }
+                reconcileIncremental(layout: controller.layout, disclosureChanged: true)
             default: return false
             }
             return true
@@ -287,147 +341,367 @@ final class TranscriptTextView: NSTextView {
         return false
     }
 
-    private func jump(_ y: CGFloat) {
-        if root { pendingPlacement = false }
-        textView.scroll(NSPoint(x: 0, y: y))
+    func navigate(to y: CGFloat, follow: Bool) {
+        guard isExposedForCurrentVisit else { return }
+        scroll.navigate(to: y, follow: follow)
     }
-    @objc func jumpToTail() { jump(textView.bounds.maxY) }
-    func jumpToPlan(_ id: Seq) {
-        if let plan = item(.text(id, -1)) { jump(rect(plan.range).minY - scroll.contentSize.height / 2) }
+
+    func navigatePage(down: Bool) {
+        guard isExposedForCurrentVisit else { return }
+        scroll.navigatePage(down: down)
     }
-    var activeRange: NSRange? {
-        guard let hit = activeHit, let f = item(hit.fragment) else { return nil }
-        return hit.range.at(f.range.location)
+
+    func captureSavedPosition() -> SavedPosition {
+        let epoch = displayedFeed.lastEventSeq
+        if scroll.following || fragments.isEmpty {
+            return SavedPosition(epoch: epoch, target: .tail)
+        }
+        let visible = scroll.documentVisibleRect, p = origin
+        for f in fragments {
+            guard let seq = f.fragment.id.durableSeq, seq > 0 else { continue }
+            let r = fragmentRect(f, at: p)
+            guard r.maxY > visible.minY, r.minY < visible.maxY else { continue }
+            let frac = r.height > 0 ? min(max(0, Double((visible.minY - r.minY) / r.height)), 1) : 0
+            return SavedPosition(epoch: epoch, target: .fragment(f.fragment.id, frac))
+        }
+        return SavedPosition(epoch: epoch, target: .tail)
     }
-    private typealias Anchor = (FragmentID, Int, CGFloat)
-    private func captureAnchors(at p: NSPoint) -> (Anchor?, [Anchor]) {
+
+    private func currentChrome() -> SurfaceChrome {
+        guard let store = controller.store else { return SurfaceChrome(pendingIDs: [], isFailed: false, isWakeable: false) }
+        let session = store.selectedSession
+        let ids = Set((session?.pendingInteractions ?? []).map { RawUTF8($0.providerRequestID) })
+        if !isRoot { return SurfaceChrome(pendingIDs: ids, isFailed: false, isWakeable: false) }
+        return SurfaceChrome(pendingIDs: ids, isFailed: session?.phase == .failed,
+                             isWakeable: session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true)
+    }
+
+    private func currentFindState() -> (open: Bool, query: String, index: Int?) {
+        if !controller.showDiff, case .find(let q, let i) = controller.overlay { (true, q, i) }
+        else { (false, "", nil) }
+    }
+
+    private func applyScroll(to y: CGFloat, follow: Bool) {
+        scroll.following = follow
+        scroll.scrollToY(y)
+    }
+
+    private func resolveNavY(_ nav: SurfaceNav, boundsHeight: CGFloat, at p: NSPoint) -> CGFloat? {
+        switch nav {
+        case .plan(let seq):
+            guard let plan = item(.text(seq, -1)) else { return nil }
+            return rect(plan.range, at: p).minY - boundsHeight / 2
+        case .find:
+            guard let range = activeRange else { return nil }
+            return rect(range, at: p).midY - boundsHeight / 2
+        }
+    }
+
+    private func executePlacement(_ placement: InitialPlacement, at p: NSPoint) {
+        switch placement {
+        case .tail:
+            applyScroll(to: scroll.legalBottom, follow: true)
+        case .saved(let fragmentID, let offsetFraction):
+            let found = item(fragmentID) ?? fragmentID.durableSeq.flatMap { seq in
+                resolveFragmentIndex(forEventSeq: seq, preferAttention: false, feed: displayedFeed, fragments: fragments).map { fragments[$0] }
+            }
+            if let f = found {
+                let r = fragmentRect(f, at: p)
+                let y = r.minY + r.height * CGFloat(min(max(0, offsetFraction), 1))
+                applyScroll(to: y, follow: false)
+            } else {
+                applyScroll(to: 0, follow: false)
+            }
+        case .attention(let seq):
+            if let idx = resolveFragmentIndex(forEventSeq: seq, preferAttention: true, feed: displayedFeed, fragments: fragments) {
+                let f = fragments[idx]
+                let topY = fragmentRect(f, at: p).minY - f.fragment.overhang
+                let clamped = min(max(0, topY), scroll.legalBottom)
+                applyScroll(to: clamped, follow: clamped >= scroll.legalBottom - 1.0)
+            } else {
+                applyScroll(to: scroll.legalBottom, follow: true)
+            }
+        }
+    }
+
+    private func captureDetachedAnchor(at p: NSPoint) -> DetachedAnchor? {
+        guard !fragments.isEmpty else { return nil }
         let visible = scroll.documentVisibleRect
         let bounds = NSRect(x: 0, y: visible.minY - p.y, width: width, height: visible.height)
         let glyphs = layoutManager.glyphRange(forBoundingRect: bounds, in: container)
         let chars = layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        func anchor(_ f: EmittedFragment, _ range: NSRange) -> Anchor? {
-            let part = NSIntersectionRange(range, chars)
-            guard part.length > 0 else { return nil }
+        for f in fragments {
+            let isPartial: Bool
+            if case .partial = f.fragment.id { isPartial = true } else { isPartial = false }
+            guard isPartial || f.fragment.id.durableSeq != nil else { continue }
+            let part = NSIntersectionRange(f.range, chars)
+            guard part.length > 0 else { continue }
             let span = layoutManager.glyphRange(forCharacterRange: part, actualCharacterRange: nil)
-            var result: Anchor?
+            var found: (charOffset: Int, offsetFromTop: CGFloat)?
             layoutManager.enumerateLineFragments(forGlyphRange: span) { [self] _, _, _, lineGlyphs, stop in
                 let charIndex = max(part.location, layoutManager.characterIndexForGlyph(at: lineGlyphs.location))
-                let glyph = rect(NSRange(location: charIndex, length: 1), at: p)
-                guard glyph.maxY > visible.minY, glyph.minY < visible.maxY else { return }
-                result = (f.fragment.id, charIndex - f.range.location, glyph.minY - visible.minY)
+                let line = f.fragment.band != nil ? bandRect(f, at: p) : rect(NSRange(location: charIndex, length: 1), at: p)
+                guard line.maxY > visible.minY, line.minY < visible.maxY else { return }
+                found = (charIndex - f.range.location, line.minY - visible.minY)
                 stop.pointee = true
             }
-            return result
-        }
-        let findAnchor = activeHit.flatMap { hit in
-            item(hit.fragment).flatMap { anchor($0, hit.range.at($0.range.location)) }
-        }
-        return (findAnchor, fragments.compactMap { anchor($0, $0.range) })
-    }
-    private func refreshPill(_ now: Int64) {
-        pill.isHidden = true
-        guard root, !scroll.isHidden, !controller.isFindOpen, !isNearBottom else { return }
-        let status = tailStatus(feed: feed, partials: partials, pendingIDs: pending, nowMs: now)
-        let needs = controller.selectedSession?.needsMe == true
-        let title = status.map { $0 + "   ⌘↓" } ?? "⌘↓"
-        pill.attributedTitle = NSAttributedString(string: title, attributes: [.font: TypeStyle(12, 16).font, .foregroundColor: needs ? view.t.paper : view.t.ink])
-        let w = min(width, ceil(pill.attributedTitle.size().width) + 20)
-        pill.frame = NSRect(x: origin.x + width - w, y: view.bounds.height - 24, width: w, height: 24)
-        pill.paint(needs ? view.t.ink : view.t.paper.blended(withFraction: view.t.tokens.tint, of: view.t.ink)!)
-        pill.isHidden = false
-    }
-    private var beats: [Beat] { turns.flatMap { $0.work.compactMap { if case .beat(let b) = $0 { b } else { nil } } } }
-
-    func render(_ layout: PageShellLayout, restoringRootY: CGFloat? = nil, revealFind: Bool = false, columnShifted: Bool = false) {
-        partialTask?.cancel()
-        partialTask = nil
-        update(nowMs, layout, restoringRootY, revealFind, columnShifted: columnShifted)
-        let ids = pending
-        if controller.isTranscriptVisible && (feed.liveTurn != nil || partials.values.contains { !$0.isEmpty } ||
-            beats.contains { $0.deeds.contains { $0.active(pendingIDs: ids) } }) {
-            if timer == nil {
-                timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated { if let self { self.tick(now: self.nowMs) } }
+            if let found {
+                if case .partial(let role) = f.fragment.id {
+                    return .partial(role: role, charOffset: found.charOffset,
+                                    raw: displayedPartials[role] ?? "",
+                                    afterEventSeq: displayedFeed.lastEventSeq,
+                                    offsetFromTop: found.offsetFromTop)
                 }
-                timer?.tolerance = 0.05
+                return .durable(id: f.fragment.id, charOffset: found.charOffset, offsetFromTop: found.offsetFromTop)
             }
-        } else { timer?.invalidate(); timer = nil }
+        }
+        return nil
     }
-    func tick(now: Int64) { update(now, nil, nil, false) }
+
+    private func resolveDetachedY(_ anchor: DetachedAnchor, oldClipY: CGFloat, newBottom: CGFloat,
+                                  partialOutcomes: [Skid_V1_MessageRole: PartialOutcome], at p: NSPoint) -> CGFloat? {
+        func lineMinY(in f: EmittedFragment, charOffset: Int) -> CGFloat {
+            if f.fragment.band != nil { return bandRect(f, at: p).minY }
+            let off = min(max(0, charOffset), max(0, f.range.length - 1))
+            return rect(NSRange(location: f.range.location + off, length: 1), at: p).minY
+        }
+        switch anchor {
+        case .durable(let id, let charOffset, let offsetFromTop):
+            if let f = item(id) {
+                return min(max(0, lineMinY(in: f, charOffset: charOffset) - offsetFromTop), newBottom)
+            }
+            if case .band(.footer, let oldFooterSeq) = id,
+               let f = fragments.first(where: { item in
+                   if case .band(.footer, let newFooterSeq) = item.fragment.id, let turnID = item.fragment.turnID {
+                       return turnID <= oldFooterSeq && oldFooterSeq <= newFooterSeq
+                   }
+                   return false
+               }) {
+                return min(max(0, bandRect(f, at: p).minY - offsetFromTop), newBottom)
+            }
+            if let seq = id.durableSeq,
+               let idx = resolveFragmentIndex(forEventSeq: seq, preferAttention: false, feed: displayedFeed, fragments: fragments) {
+                return min(max(0, fragmentRect(fragments[idx], at: p).minY - offsetFromTop), newBottom)
+            }
+            return nil
+        case .partial(let role, let charOffset, let raw, let afterEventSeq, let offsetFromTop):
+            let outcome = partialOutcomes[role] ?? .surviving
+            if let resolved = resolveTailFragment(role: role, charOffset: charOffset, displayedPartialRaw: raw,
+                                                  afterEventSeq: afterEventSeq, outcome: outcome,
+                                                  feed: displayedFeed, fragments: fragments) {
+                let y = lineMinY(in: fragments[resolved.index], charOffset: resolved.charOffset)
+                return min(max(0, y - offsetFromTop), newBottom)
+            }
+            return min(max(0, oldClipY), newBottom)
+        }
+    }
+
+    func reconcileInitial(layout: PageShellLayout, placement: InitialPlacement, nav: SurfaceNav? = nil) {
+        guard let store = controller.store else { return }
+        let bounds = host.view.bounds, blockW = max(1, layout.blockW), blockX = layout.blockX - layout.L, now = nowMs
+        if isRoot { host.cancelPartialTask() }
+        scroll.withReconciling {
+            let oldOrigin = origin
+            displayedVisitID = store.visitID
+            if let scopeID {
+                let activeTurn = RawUTF8(store.selectedDocument?.syncedActiveTurnID ?? "")
+                displayedFeed = fold(events: store.selectedEvents, activeTurnID: activeTurn.raw, scopeID: scopeID.raw)
+                displayedScopeSig = (store.selectedEvents.count, activeTurn)
+                displayedPartials = [:]
+                displayedPartialGen = 0
+            } else {
+                displayedFeed = store.feed
+                displayedScopeSig = nil
+                displayedPartials = store.selectedPartials
+                displayedPartialGen = store.partialGeneration
+            }
+            displayedChrome = currentChrome()
+            openLedgers = []
+            clearSelection()
+            displayedBlockX = blockX
+            if scroll.frame != bounds { scroll.frame = bounds }
+            _ = sync(now, blockW, reveal: nav == .find, partialOutcomes: [:])
+            layoutManager.ensureLayout(for: container)
+            let h = contentHeight
+            textView.frame.size = NSSize(width: bounds.width, height: max(bounds.height, top + h + bottom))
+            let newOrigin = computeOrigin(contentHeight: h)
+            origin = newOrigin
+            if newOrigin != oldOrigin { textView.invalidateTextContainerOrigin() }
+            textView.needsDisplay = true
+            if let nav, let navY = resolveNavY(nav, boundsHeight: bounds.height, at: newOrigin) {
+                applyScroll(to: navY, follow: false)
+            } else {
+                executePlacement(placement, at: newOrigin)
+            }
+        }
+        scroll.isHidden = false
+        if isRoot { host.refreshPill(now) }
+        host.syncTimer()
+    }
+
+    func reconcileIncremental(layout: PageShellLayout, wasHidden: Bool = false, nav: SurfaceNav? = nil,
+                              clockTick: Bool = false, disclosureChanged: Bool = false, now: Int64? = nil) {
+        guard !scroll.isNativeMotionActive, let store = controller.store else { return }
+        let holdDocument = store.connection != .connected || store.isSyncing
+        let bounds = host.view.bounds, blockW = max(1, layout.blockW), blockX = layout.blockX - layout.L
+        let targetChrome = holdDocument ? displayedChrome : currentChrome()
+
+        let targetFeed: TurnFeed
+        let feedChanged: Bool
+        let targetScopeSig: (eventCount: Int, activeTurn: RawUTF8)?
+        let targetPartials: [Skid_V1_MessageRole: String]
+        let targetPartialGen: Int
+        if let scopeID {
+            let activeTurn = RawUTF8(store.selectedDocument?.syncedActiveTurnID ?? "")
+            let sig = (eventCount: store.selectedEvents.count, activeTurn: activeTurn)
+            let scopeChanged = !holdDocument && (displayedScopeSig?.eventCount != sig.eventCount || displayedScopeSig?.activeTurn != sig.activeTurn)
+            feedChanged = scopeChanged
+            targetFeed = scopeChanged ? fold(events: store.selectedEvents, activeTurnID: activeTurn.raw, scopeID: scopeID.raw, reusing: displayedFeed) : displayedFeed
+            targetScopeSig = scopeChanged ? sig : displayedScopeSig
+            targetPartials = [:]
+            targetPartialGen = displayedPartialGen
+        } else {
+            targetFeed = holdDocument ? displayedFeed : store.feed
+            feedChanged = displayedFeed !== targetFeed
+            targetScopeSig = nil
+            let deferPartials = host.partialTask != nil && !feedChanged && !wasHidden
+            targetPartials = (holdDocument || deferPartials) ? displayedPartials : store.selectedPartials
+            targetPartialGen = (holdDocument || deferPartials) ? displayedPartialGen : store.partialGeneration
+            if !deferPartials { host.cancelPartialTask() }
+        }
+
+        let find = currentFindState()
+        let partialsChanged = displayedPartials != targetPartials
+        let sizeChanged = scroll.frame != bounds || width != blockW
+        let blockXChanged = displayedBlockX != blockX
+        let chromeChanged = displayedChrome != targetChrome
+        let appearanceChanged = textView.selectedTextAttributes[.backgroundColor] as? NSColor != host.view.t.tint2
+        let findChanged = find.open != appliedFind.open || find.query != appliedFind.query || find.index != appliedFind.index
+        let structuralChange = feedChanged || partialsChanged || sizeChanged || blockXChanged ||
+            chromeChanged || appearanceChanged || findChanged || disclosureChanged || nav != nil
+
+        let timestamp = now ?? nowMs
+        if !structuralChange && !clockTick {
+            if !wasHidden {
+                if isRoot && !host.pill.isHidden {
+                    host.applyPillTint(needsMe: controller.selectedSession?.needsMe == true)
+                }
+                return
+            }
+            if !hasLiveClock {
+                let clipY = scroll.contentView.bounds.minY, bottom = scroll.legalBottom
+                if clipY < 0 || clipY > bottom {
+                    scroll.withReconciling {
+                        scroll.scrollToY(scroll.following ? bottom : min(max(0, clipY), bottom))
+                    }
+                }
+                scroll.isHidden = false
+                if isRoot { host.refreshPill(timestamp) }
+                host.syncTimer()
+                return
+            }
+        }
+
+        let oldBottom = scroll.legalBottom
+        let oldClipY = scroll.contentView.bounds.minY
+        let oldSize = scroll.frame.size
+        let oldOrigin = origin
+        let oldLastEventSeq = displayedFeed.lastEventSeq
+        let oldPartialGen = displayedPartialGen
+        let oldPen = penRect(at: oldOrigin), oldBrackets = brackets(at: oldOrigin)
+        let anchor = (!scroll.following && (nav == nil || nav == .find)) ? captureDetachedAnchor(at: oldOrigin) : nil
+
+        var partialOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [:]
+        if isRoot {
+            for f in fragments {
+                if case .partial(let role) = f.fragment.id {
+                    let clearSeq = holdDocument ? nil : store.firstPartialClearSeq(for: role, after: oldLastEventSeq)
+                    partialOutcomes[role] = targetFeed.partialOutcome(clearBoundarySeq: clearSeq,
+                                                                      streamReset: targetPartialGen != oldPartialGen)
+                }
+            }
+        }
+
+        scroll.withReconciling {
+            let shrinkHeight = bounds.height < oldSize.height
+            if shrinkHeight {
+                if scroll.frame != bounds { scroll.frame = bounds }
+            } else if bounds.width != oldSize.width {
+                scroll.frame.size.width = bounds.width
+            }
+
+            displayedFeed = targetFeed
+            displayedScopeSig = targetScopeSig
+            displayedPartials = targetPartials
+            displayedPartialGen = targetPartialGen
+            displayedChrome = targetChrome
+            displayedBlockX = blockX
+
+            let changes = structuralChange
+                ? sync(timestamp, blockW, reveal: nav == .find, partialOutcomes: partialOutcomes)
+                : advance(timestamp, partialOutcomes: partialOutcomes)
+            layoutManager.ensureLayout(for: container)
+            let h = contentHeight
+            textView.frame.size = NSSize(width: bounds.width, height: max(bounds.height, top + h + bottom))
+            if !shrinkHeight && scroll.frame != bounds { scroll.frame = bounds }
+
+            let newOrigin = computeOrigin(contentHeight: h)
+            origin = newOrigin
+            if blockXChanged || newOrigin != oldOrigin {
+                textView.invalidateTextContainerOrigin()
+                textView.needsDisplay = true
+            } else {
+                let pen = penRect(at: newOrigin), segments = brackets(at: newOrigin)
+                if let oldPen, oldPen != pen { textView.setNeedsDisplay(oldPen) }
+                if let pen, pen != oldPen || !structuralChange { textView.setNeedsDisplay(pen) }
+                for (a, b) in [(oldBrackets, segments), (segments, oldBrackets)] {
+                    for (i, s) in a.enumerated() where !b.indices.contains(i) || b[i] != s {
+                        textView.setNeedsDisplay(NSRect(x: newOrigin.x, y: s.top, width: 6, height: s.bottom - s.top))
+                    }
+                }
+                for (old, new) in changes { invalidate(old, new, at: newOrigin) }
+            }
+
+            let newBottom = scroll.legalBottom
+            let clipY = scroll.contentView.bounds.minY
+            let hiddenOutOfRange = wasHidden && (clipY < 0 || clipY > newBottom)
+            if let nav, let navY = resolveNavY(nav, boundsHeight: bounds.height, at: newOrigin) {
+                applyScroll(to: navY, follow: false)
+            } else if scroll.following {
+                if (newBottom != oldBottom && abs(clipY - newBottom) >= 0.5) || hiddenOutOfRange {
+                    applyScroll(to: newBottom, follow: true)
+                }
+            } else if let anchor, let targetY = resolveDetachedY(anchor, oldClipY: oldClipY, newBottom: newBottom,
+                                                                 partialOutcomes: partialOutcomes, at: newOrigin) {
+                if abs(targetY - clipY) >= 0.5 || hiddenOutOfRange {
+                    applyScroll(to: targetY, follow: false)
+                }
+            } else if hiddenOutOfRange {
+                applyScroll(to: min(max(0, clipY), newBottom), follow: false)
+            }
+        }
+        scroll.isHidden = false
+        if isRoot { host.refreshPill(timestamp) }
+        host.syncTimer()
+    }
+
+    func tick(now: Int64) {
+        guard isExposedForCurrentVisit else { return }
+        reconcileIncremental(layout: controller.layout, clockTick: true, now: now)
+    }
 
     private typealias Change = (old: ProjectedFragment, new: EmittedFragment)
 
-    // I9, I10: render and clock ticks share one settled placement and read decision.
-    private func update(_ now: Int64, _ layout: PageShellLayout?, _ restoring: CGFloat?, _ reveal: Bool, columnShifted: Bool = false) {
-        let rootPending = root && pendingPlacement, visible = controller.isTranscriptVisible && !controller.isFindOpen
-        let follow = visible && isNearBottom, oldHeight = textView.bounds.height
-        let oldOrigin = origin
-        let preserve = !follow && !rootPending && restoring == nil && oldHeight > 0
-        let (findAnchor, anchors) = preserve ? captureAnchors(at: oldOrigin) : (nil, [])
-        let oldPen = penRect(at: oldOrigin), oldBrackets = brackets(at: oldOrigin)
-        scroll.onScroll = nil
-        let changes: [Change]
-        if let layout {
-            scroll.frame = view.bounds
-            scroll.isHidden = controller.showDiff
-            changes = sync(now, max(1, layout.blockW), reveal)
-        } else { changes = advance(now) }
-        layoutManager.ensureLayout(for: container)
-        let height = scroll.contentSize.height
-        textView.frame.size = NSSize(width: scroll.contentSize.width, height: max(height, top + contentHeight + bottom))
-        // I3, I7, I9: AppKit caches the origin even when a short document grows inside the same frame.
-        let newOrigin = origin
-        if columnShifted || newOrigin != oldOrigin {
-            textView.invalidateTextContainerOrigin()
-            textView.needsDisplay = true
-        } else {
-            let pen = penRect(at: newOrigin), segments = brackets(at: newOrigin)
-            if let oldPen, oldPen != pen { textView.setNeedsDisplay(oldPen) }
-            if let pen, pen != oldPen || layout == nil { textView.setNeedsDisplay(pen) }
-            for (a, b) in [(oldBrackets, segments), (segments, oldBrackets)] {
-                for (i, s) in a.enumerated() where !b.indices.contains(i) || b[i] != s {
-                    textView.setNeedsDisplay(NSRect(x: newOrigin.x, y: s.top, width: 6, height: s.bottom - s.top))
-                }
-            }
-            for (old, new) in changes { invalidate(old, new, at: newOrigin) }
-        }
-        if reveal, let range = activeRange {
-            if root { pendingPlacement = false }
-            textView.scroll(NSPoint(x: 0, y: rect(range).midY - height / 2))
-        } else if let restoring { textView.scroll(NSPoint(x: 0, y: restoring)) }
-        else if rootPending && visible {
-            textView.scroll(NSPoint(x: 0, y: textView.bounds.height))
-            if store.selectedDocument?.hasOlder != nil { pendingPlacement = false }
-        } else if follow { textView.scroll(NSPoint(x: 0, y: textView.bounds.height)) }
-        else {
-            // I6, I9: sync checks fragment and range. Backfill can change just the disclosure key.
-            var anchors = anchors
-            if activeHit != nil, let findAnchor { anchors.insert(findAnchor, at: 0) }
-            for (id, offset, y) in anchors {
-                guard let f = item(id), offset < f.range.length else { continue }
-                let line = rect(NSRange(location: f.range.location + offset, length: 1), at: newOrigin)
-                textView.scroll(NSPoint(x: 0, y: line.minY - min(y, height - line.height)))
-                break
-            }
-        }
-        refreshPill(now)
-        scroll.onScroll = { [weak self] in
-            guard let self else { return }
-            if root { pendingPlacement = false }
-            refreshPill(nowMs)
-        }
-    }
-
     // I7: a clock digit change needs the same selection transaction as a wire event.
-    private func advance(_ now: Int64) -> [Change] {
-        let ids = pending, streaming = partials.values.contains { !$0.isEmpty }
+    private func advance(_ now: Int64, partialOutcomes: [Skid_V1_MessageRole: PartialOutcome]) -> [Change] {
+        let ids = displayedChrome.pendingIDs, streaming = displayedPartials.values.contains { !$0.isEmpty }
         let active = beats.filter { !$0.deeds.isEmpty && ($0.closedMs == nil || $0.deeds.contains { $0.active(pendingIDs: ids) }) }
         let rows = Dictionary(uniqueKeysWithValues: active.flatMap { b in b.deeds.map { ($0.id, (beat: b, deed: $0)) } })
         for (f, _) in fragments {
             if let status = f.excludedSearchRange, case .ledgerRow(let key) = f.id,
                let deed = rows[key]?.deed,
                (f.text as NSString).substring(with: status) != formatDuration(seconds: deed.seconds(until: now)) + "\n" {
-                return sync(now, width, false)
+                return sync(now, width, reveal: false, partialOutcomes: partialOutcomes)
             }
         }
         var changes: [Change] = []
@@ -463,25 +737,32 @@ final class TranscriptTextView: NSTextView {
         }
     }
 
-    private func sync(_ now: Int64, _ w: CGFloat, _ reveal: Bool) -> [Change] {
-        let query: String, index: Int?
-        if !controller.showDiff, case .find(let q, let i) = controller.overlay { (query, index) = (q, i) }
-        else { (query, index) = ("", nil) }
-        let session = root ? controller.selectedSession : nil
-        let projected = projectTranscript(feed: feed, partials: partials, pendingIDs: pending, openLedgers: openLedgers,
+    private func sync(_ now: Int64, _ w: CGFloat, reveal: Bool,
+                      partialOutcomes: [Skid_V1_MessageRole: PartialOutcome]) -> [Change] {
+        let (findOpen, query, index) = currentFindState()
+        let projected = projectTranscript(feed: displayedFeed, partials: displayedPartials,
+            pendingIDs: displayedChrome.pendingIDs, openLedgers: openLedgers,
             includeClosedLedgers: !query.isEmpty, nowMs: now, blockWidth: w,
-            isFailed: session?.phase == .failed, isWakeable: session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true)
+            isFailed: displayedChrome.isFailed, isWakeable: displayedChrome.isWakeable)
         let found = findTranscriptMatches(in: projected, query: query)
         let previous = activeHit
         matches = found.matches
-        let current = reveal ? (matches.isEmpty ? nil : (index ?? 0) % matches.count) : previous.flatMap { old in
-            matches.firstIndex { $0.fragment == old.fragment && $0.range == old.range }
+        let current: Int?
+        if !findOpen || query.isEmpty || matches.isEmpty {
+            current = nil
+        } else if reveal {
+            current = (index ?? 0) % matches.count
+        } else if query == appliedFind.query, index != nil, let old = previous {
+            current = matches.firstIndex { $0.fragment == old.fragment && $0.range == old.range }
+        } else {
+            current = nil
         }
-        if current != index { controller.setOverlay(.find(query: query, activeIndex: current)) }
-        let doc = found.displayed(in: projected, activeTempLedger: activeHit?.tempLedgerID)
-        let old = fragments, selected = selection, t = view.t
+        if findOpen && current != index { controller.setOverlay(.find(query: query, activeIndex: current)) }
+        appliedFind = (findOpen, query, current)
+        let doc = found.displayed(in: projected, activeTempLedger: current.map { matches[$0].tempLedgerID } ?? nil)
+        let old = fragments, selected = selection, t = host.view.t
         let next = emittedFragments(doc)
-        let (pairs, edits) = transcriptEdits(old: old, new: next)
+        let (pairs, edits) = transcriptEdits(old: old, new: next, partialOutcomes: partialOutcomes)
         let restyle = w != width || textView.selectedTextAttributes[.backgroundColor] as? NSColor != t.tint2
         if restyle {
             container.size = NSSize(width: w, height: .greatestFiniteMagnitude)
@@ -525,7 +806,8 @@ final class TranscriptTextView: NSTextView {
         let length = storage.length
         if !edits.isEmpty {
             let mapped = remapSelection(oldRanges: selected, oldFragments: old.map { ($0.fragment.id, $0.range) },
-                                        newFragments: next.map { ($0.fragment.id, $0.range) }, hunks: edits, newLength: length)
+                                        newFragments: next.map { ($0.fragment.id, $0.range) }, hunks: edits,
+                                        newLength: length, partialOutcomes: partialOutcomes)
             if mapped != selection { textView.selectedRanges = mapped.map(NSValue.init(range:)) }
         }
         layoutManager.removeTemporaryAttribute(.backgroundColor, forCharacterRange: NSRange(location: 0, length: length))
@@ -547,7 +829,7 @@ final class TranscriptTextView: NSTextView {
 
     private func apply(_ f: ProjectedFragment, _ range: NSRange, _ table: inout NSTextTable?) {
         if !f.tableCells.isEmpty { return applyTable(f, range.location, &table) }
-        let t = view.t, p = NSMutableParagraphStyle()
+        let t = host.view.t, p = NSMutableParagraphStyle()
         var size: CGFloat = f.style == .heading ? 16 : 14, height: CGFloat = f.style == .heading ? 24 : 22
         var weight = f.style == .body ? 400 : 700, color = t.ink
         p.headIndent = 14; p.tailIndent = -14
@@ -593,7 +875,7 @@ final class TranscriptTextView: NSTextView {
     }
 
     private func apply(_ run: InlineRun, at offset: Int, size: CGFloat, height: CGFloat, weight: Int, thought: Bool) {
-        let t = view.t, intent = run.intent, code = intent.contains(.code)
+        let t = host.view.t, intent = run.intent, code = intent.contains(.code)
         let style = TypeStyle(code ? 12.5 : size, height, intent.contains(.stronglyEmphasized) ? 700 : weight,
                               mono: code, italic: thought || intent.contains(.emphasized))
         var attrs: [NSAttributedString.Key: Any] = [.font: style.font]
@@ -608,7 +890,7 @@ final class TranscriptTextView: NSTextView {
     }
 
     private func applyTable(_ f: ProjectedFragment, _ base: Int, _ shared: inout NSTextTable?) {
-        let ledger = f.ledger, cells = f.tableCells, t = view.t
+        let ledger = f.ledger, cells = f.tableCells, t = host.view.t
         let table = shared ?? NSTextTable()
         if shared == nil {
             shared = table
@@ -655,6 +937,173 @@ final class TranscriptTextView: NSTextView {
                     storage.addAttribute(.foregroundColor, value: t.bad, range: NSRange(location: span.location, length: 6))
                 }
             }
+        }
+    }
+}
+
+@MainActor final class TranscriptViewController {
+    unowned let controller: AppController
+    let view = Panel(), pill = NSButton()
+    private var _root: TranscriptSurface!
+    var root: TranscriptSurface { _root }
+    private(set) var aux: TranscriptSurface?
+    private(set) var partialTask: Task<Void, Never>?
+    private var timer: Timer?
+    isolated deinit { timer?.invalidate() }
+
+    init(_ controller: AppController) {
+        self.controller = controller
+        pill.isHidden = true
+        pill.target = self
+        pill.action = #selector(jumpToTail)
+        pill.isBordered = false
+        pill.lineBreakMode = .byTruncatingMiddle
+        _root = TranscriptSurface(controller: controller, host: self, scopeID: nil)
+        view.subviews = [_root.scroll, pill]
+    }
+
+    var activeSurface: TranscriptSurface { controller.inspectedScope != nil ? (aux ?? root) : root }
+    var copyableTurn: Turn? { activeSurface.copyableTurn }
+    func selectedPlainText() -> String { activeSurface.selectedPlainText() }
+    func findCount(forQuery query: String) -> Int { activeSurface.findCount(forQuery: query) }
+    func clearSelection() { root.clearSelection(); aux?.clearSelection() }
+    func quietClick(at windowPoint: NSPoint) -> Bool { activeSurface.quietClick(at: windowPoint) }
+
+    func cancelPartialTask() {
+        partialTask?.cancel()
+        partialTask = nil
+    }
+
+    func reset() {
+        cancelPartialTask()
+        timer?.invalidate()
+        timer = nil
+        aux?.scroll.removeFromSuperview()
+        aux = nil
+        pill.isHidden = true
+        _root.scroll.removeFromSuperview()
+        _root = TranscriptSurface(controller: controller, host: self, scopeID: nil)
+        view.addSubview(_root.scroll, positioned: .below, relativeTo: pill)
+    }
+
+    func partialsChanged() {
+        guard !controller.showDiff, controller.inspectedScope == nil, partialTask == nil else { return }
+        partialTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.0 / 30))
+            guard let self, !Task.isCancelled else { return }
+            self.partialTask = nil
+            self.reconcileRoot()
+        }
+    }
+
+    func reconcile(_ layout: PageShellLayout, nav: SurfaceNav? = nil) {
+        reconcileRoot(layout, nav: controller.inspectedScope == nil ? nav : nil)
+        reconcileAux(layout, nav: controller.inspectedScope != nil ? nav : nil)
+    }
+
+    func reconcileRoot(_ layout: PageShellLayout? = nil, nav: SurfaceNav? = nil) {
+        let l = layout ?? controller.layout
+        guard let store = controller.store,
+              !controller.showDiff, controller.inspectedScope == nil,
+              let doc = store.selectedDocument, doc.hasOlder != nil else {
+            if !root.scroll.isHidden || !pill.isHidden {
+                root.scroll.isHidden = true
+                pill.isHidden = true
+                syncTimer()
+            }
+            return
+        }
+        if root.displayedVisitID != store.visitID {
+            root.scroll.isHidden = true
+            root.reconcileInitial(layout: l, placement: doc.initialPlacement, nav: nav)
+        } else {
+            root.reconcileIncremental(layout: l, wasHidden: root.scroll.isHidden, nav: nav)
+        }
+    }
+
+    func reconcileAux(_ layout: PageShellLayout? = nil, nav: SurfaceNav? = nil) {
+        let l = layout ?? controller.layout
+        let scope = controller.inspectedScope
+        let store = controller.store
+        var changed = false
+        if aux != nil && (scope == nil || aux?.scopeID != scope || aux?.displayedVisitID != store?.visitID) {
+            aux?.scroll.removeFromSuperview()
+            aux = nil
+            changed = true
+        }
+        guard let scope, let store, !controller.showDiff, store.selectedDocument?.hasOlder != nil else {
+            if let aux, !aux.scroll.isHidden {
+                aux.scroll.isHidden = true
+                changed = true
+            }
+            if changed { syncTimer() }
+            return
+        }
+        if let aux {
+            aux.reconcileIncremental(layout: l, wasHidden: aux.scroll.isHidden, nav: nav)
+        } else {
+            let fresh = TranscriptSurface(controller: controller, host: self, scopeID: scope)
+            view.addSubview(fresh.scroll, positioned: .below, relativeTo: pill)
+            aux = fresh
+            fresh.reconcileInitial(layout: l, placement: .tail, nav: nav)
+        }
+    }
+
+    func reconcileFind() {
+        reconcile(controller.layout, nav: .find)
+    }
+
+    func motionSettled(for surface: TranscriptSurface) {
+        if surface === root { reconcileRoot() }
+        else if surface === aux { reconcileAux() }
+        if controller.isFindOpen { controller.mainWindow.strip.render(controller, controller.layout) }
+    }
+
+    @objc func jumpToTail() {
+        activeSurface.navigate(to: activeSurface.scroll.legalBottom, follow: true)
+    }
+
+    func navigateEdge(end: Bool) {
+        activeSurface.navigate(to: end ? activeSurface.scroll.legalBottom : 0, follow: end)
+    }
+
+    func applyPillTint(needsMe: Bool) {
+        let title = pill.attributedTitle.string
+        pill.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: TypeStyle(12, 16).font,
+            .foregroundColor: needsMe ? view.t.paper : view.t.ink
+        ])
+        pill.paint(needsMe ? view.t.ink : view.t.paper.blended(withFraction: view.t.tokens.tint, of: view.t.ink)!)
+    }
+
+    func refreshPill(_ now: Int64) {
+        pill.isHidden = true
+        guard root.isExposedForCurrentVisit, !controller.isFindOpen, !root.scroll.following, root.scroll.legalBottom > 0.5 else { return }
+        let status = tailStatus(feed: root.displayedFeed, partials: root.displayedPartials,
+                                pendingIDs: root.displayedChrome.pendingIDs, nowMs: now)
+        let title = status.map { $0 + "   ⌘↓" } ?? "⌘↓"
+        pill.attributedTitle = NSAttributedString(string: title, attributes: [.font: TypeStyle(12, 16).font])
+        applyPillTint(needsMe: controller.selectedSession?.needsMe == true)
+        let w = min(root.width, ceil(pill.attributedTitle.size().width) + 20)
+        pill.frame = NSRect(x: root.origin.x + root.width - w, y: view.bounds.height - 24, width: w, height: 24)
+        pill.isHidden = false
+    }
+
+    func syncTimer() {
+        let active = !activeSurface.scroll.isHidden && activeSurface.hasLiveClock
+        if active {
+            if timer == nil {
+                timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.activeSurface.tick(now: self.activeSurface.nowMs)
+                    }
+                }
+                timer?.tolerance = 0.05
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
         }
     }
 }
@@ -717,15 +1166,15 @@ private extension BandDescriptor {
     }
 }
 
-extension TranscriptViewController {
+extension TranscriptSurface {
     fileprivate func drawOverlay(in dirtyRect: NSRect, at origin: NSPoint) {
         if let range = activeRange {
             let r = rect(range, at: origin)
-            if r.intersects(dirtyRect) { view.t.ink.set(); r.frame(withWidth: 1) }
+            if r.intersects(dirtyRect) { host.view.t.ink.set(); r.frame(withWidth: 1) }
         }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || Int(floor(CACurrentMediaTime() * 2)) & 1 == 0,
            let pen = penRect(at: origin), pen.intersects(dirtyRect) {
-            view.t.good.setFill(); pen.fill()
+            host.view.t.good.setFill(); pen.fill()
         }
     }
 
@@ -765,7 +1214,7 @@ extension TranscriptViewController {
 
     fileprivate func decorate(in dirtyRect: NSRect, at origin: NSPoint) {
         guard !fragments.isEmpty else { return }
-        let t = view.t, x = origin.x, w = width
+        let t = host.view.t, x = origin.x, w = width
         let y0 = max(0, dirtyRect.minY - origin.y - 12), y1 = max(y0, dirtyRect.maxY - origin.y + 60)
         let band = NSRect(x: 0, y: y0, width: w, height: y1 - y0)
         let glyphs = layoutManager.glyphRange(forBoundingRectWithoutAdditionalLayout: band, in: container)

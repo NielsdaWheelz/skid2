@@ -114,6 +114,7 @@ extension AppController: NSMenuItemValidation {
             return (overlay == .none || isFindOpen) && !showDiff && canCompose && activeBuffer.delivery != .sending &&
                 !mainWindow.transcript.selectedPlainText().isEmpty
         case .next, .previous: return isFindOpen && findCount > 0
+        case .tail: return (overlay == .none || isFindOpen) && !showDiff && (!mainWindow.editing || (mainWindow.firstResponder as? PasteDropTextView)?.caretAtEnd == true)
         case .close: return canSettle
         default: break
         }
@@ -128,7 +129,6 @@ extension AppController: NSMenuItemValidation {
             guard let draft = activeCard, let index = command.option, case .permission(let p) = draft.interaction.kind else { return false }
             return answerableCard(draft) && p.options.indices.contains(index)
         case .attach: return canCompose && activeBuffer.delivery != .sending
-        case .tail: return !showDiff && (!mainWindow.editing || (mainWindow.firstResponder as? PasteDropTextView)?.caretAtEnd == true)
         case .forward, .backward: return !store.sessions.isEmpty
         default: return false
         }

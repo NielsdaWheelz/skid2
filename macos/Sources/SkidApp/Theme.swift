@@ -182,6 +182,169 @@ class Scroll: NSScrollView {
     }
 }
 
+final class TranscriptScroll: NSScrollView {
+    var following = true
+    private(set) var liveScroll = false
+    private(set) var momentum = false
+    private(set) var wasElasticOverscroll = false
+    private(set) var isReconciling = false
+    var onMotionSettled: (() -> Void)?
+    var onFollowingChanged: (() -> Void)?
+    var onLiveScrollNearTop: (() -> Void)?
+    #if DEBUG
+    var onScrollWrite: ((CGFloat) -> Void)?
+    #endif
+
+    var legalBottom: CGFloat { max(0, (documentView?.frame.height ?? 0) - contentView.bounds.height) }
+    var isElasticOverscroll: Bool {
+        guard !isHiddenOrHasHiddenAncestor else { return false }
+        let y = contentView.bounds.minY
+        return y < -0.25 || y > legalBottom + 0.25
+    }
+    var isNativeMotionActive: Bool { liveScroll || momentum || isElasticOverscroll }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        drawsBackground = false
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        automaticallyAdjustsContentInsets = false
+        contentView.postsBoundsChangedNotifications = true
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleWillStartLiveScroll), name: NSScrollView.willStartLiveScrollNotification, object: self)
+        nc.addObserver(self, selector: #selector(handleDidLiveScroll), name: NSScrollView.didLiveScrollNotification, object: self)
+        nc.addObserver(self, selector: #selector(handleDidEndLiveScroll), name: NSScrollView.didEndLiveScrollNotification, object: self)
+        nc.addObserver(self, selector: #selector(handleBoundsDidChange), name: NSView.boundsDidChangeNotification, object: contentView)
+    }
+    required init?(coder: NSCoder) { nil }
+    nonisolated deinit { NotificationCenter.default.removeObserver(self) }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        liveScroll = false
+        momentum = false
+        wasElasticOverscroll = false
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.phase.isEmpty && event.momentumPhase.isEmpty {
+            performNonPhaseWheel { super.scrollWheel(with: event) }
+            return
+        }
+        if !isHiddenOrHasHiddenAncestor && (event.momentumPhase.contains(.began) || event.momentumPhase.contains(.changed)) {
+            momentum = true
+        }
+        super.scrollWheel(with: event)
+    }
+
+    private func performNonPhaseWheel(_ perform: @MainActor () -> Void) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
+        withReconciling(perform)
+        updateIntentAfterUserScroll()
+        if isElasticOverscroll {
+            wasElasticOverscroll = true
+        } else if wasElasticOverscroll && !isNativeMotionActive {
+            wasElasticOverscroll = false
+            onMotionSettled?()
+        }
+    }
+
+    #if DEBUG
+    func handleNonPhaseWheel(_ perform: @MainActor () -> Void) { performNonPhaseWheel(perform) }
+    #endif
+
+    func withReconciling(_ body: @MainActor () -> Void) {
+        let prior = isReconciling
+        isReconciling = true
+        defer { isReconciling = prior }
+        body()
+    }
+
+    func scrollToY(_ y: CGFloat) {
+        let clamped = min(max(0, y), legalBottom)
+        #if DEBUG
+        onScrollWrite?(clamped)
+        #endif
+        contentView.scroll(to: NSPoint(x: 0, y: clamped))
+        reflectScrolledClipView(contentView)
+    }
+
+    func navigate(to y: CGFloat, follow: Bool) {
+        guard !isHiddenOrHasHiddenAncestor, !isNativeMotionActive else { return }
+        withReconciling {
+            let changed = following != follow
+            following = follow
+            scrollToY(y)
+            if changed { onFollowingChanged?() }
+        }
+    }
+
+    func navigatePage(down: Bool) {
+        let step = max(40, contentView.bounds.height - 24)
+        let target = down ? min(legalBottom, contentView.bounds.minY + step) : max(0, contentView.bounds.minY - step)
+        navigate(to: target, follow: down && target >= legalBottom - 1.0)
+    }
+
+    func endMomentum() {
+        guard momentum else { return }
+        momentum = false
+        if isElasticOverscroll {
+            wasElasticOverscroll = true
+        } else if !isNativeMotionActive {
+            wasElasticOverscroll = false
+            onMotionSettled?()
+        }
+    }
+
+    private func updateIntentAfterUserScroll() {
+        let y = contentView.bounds.minY, bottom = legalBottom
+        if y >= 0, y <= bottom {
+            let next = y >= bottom - 1.0
+            if next != following {
+                following = next
+                onFollowingChanged?()
+            }
+        }
+        if y <= 200 { onLiveScrollNearTop?() }
+    }
+
+    @objc private func handleWillStartLiveScroll(_ notification: Notification) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
+        liveScroll = true
+    }
+
+    @objc private func handleDidLiveScroll(_ notification: Notification) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
+        updateIntentAfterUserScroll()
+    }
+
+    @objc private func handleDidEndLiveScroll(_ notification: Notification) {
+        liveScroll = false
+        momentum = false
+        guard !isHiddenOrHasHiddenAncestor else {
+            wasElasticOverscroll = false
+            return
+        }
+        if isElasticOverscroll {
+            wasElasticOverscroll = true
+        } else {
+            wasElasticOverscroll = false
+            onMotionSettled?()
+        }
+    }
+
+    @objc private func handleBoundsDidChange(_ notification: Notification) {
+        guard !isReconciling else { return }
+        if isElasticOverscroll {
+            wasElasticOverscroll = true
+            return
+        }
+        guard wasElasticOverscroll, !isNativeMotionActive else { return }
+        wasElasticOverscroll = false
+        onMotionSettled?()
+    }
+}
+
 final class Press: NSButton {
     let run: (NSView) -> Void
     let glyph: Glyph?

@@ -19,5 +19,6 @@ let package = Package(
         .executableTarget(name: "SkidApp", dependencies: ["SkidCore"], resources: [.copy("Fonts")]),
         .testTarget(name: "SkidCoreTests", dependencies: ["SkidCore"], swiftSettings: testSettings),
         .testTarget(name: "SkidAppTests", dependencies: ["SkidApp", "SkidCore"], swiftSettings: testSettings),
+        .testTarget(name: "SkidViewportTests", dependencies: ["SkidApp", "SkidCore"], swiftSettings: testSettings),
     ]
 )
