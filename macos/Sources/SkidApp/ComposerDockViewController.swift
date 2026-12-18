@@ -165,11 +165,34 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
             return true
         case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
             let older = selector == #selector(NSResponder.moveUp(_:))
-            guard let store = model.store, let id = store.selectedSessionID,
-                  let move = RecallCursor.move(older ? .older : .newer, prompts: store.feed.prompts,
-                                               text: string, cursor: model.sessionDrafts[id]?.recallCursor) else { return false }
-            model.activeBuffer.edit(text: move.text)
-            model.sessionDrafts[id]?.recallCursor = move.cursor
+            guard let store = model.store, let id = store.selectedSessionID else { return false }
+            let cursorBefore = model.sessionDrafts[id]?.recallCursor
+            if let move = RecallCursor.move(older ? .older : .newer, prompts: store.feed.prompts,
+                                            text: string, cursor: cursorBefore) {
+                model.activeBuffer.edit(text: move.text)
+                model.sessionDrafts[id]?.recallCursor = move.cursor
+            } else if older, string.isEmpty || cursorBefore != nil,
+                      let doc = store.selectedDocument, doc.hasOlder != false {
+                let visit = store.visitID, draftBefore = string
+                Task {
+                    await store.waitForInitialSync(forVisit: visit)
+                    while model.store === store, store.visitID == visit,
+                          model.activeBuffer.delivery != .sending,
+                          model.activeBuffer.text == draftBefore,
+                          model.sessionDrafts[id]?.recallCursor == cursorBefore,
+                          model.focus == .composer, model.overlay == .none {
+                        if let move = RecallCursor.move(.older, prompts: store.feed.prompts,
+                                                        text: draftBefore, cursor: cursorBefore) {
+                            model.activeBuffer.edit(text: move.text)
+                            model.sessionDrafts[id]?.recallCursor = move.cursor
+                            model.render()
+                            break
+                        }
+                        guard await store.loadOlder(forVisit: visit) else { break }
+                    }
+                }
+                return true
+            } else { return false }
         case #selector(NSResponder.deleteBackward(_:)):
             guard string.isEmpty, let last = model.activeBuffer.attachments.last else { return false }
             model.activeBuffer.removeAttachment(id: last.id)
@@ -520,6 +543,9 @@ private final class InteractionCardView: Panel {
         var top: CGFloat = 0, y: CGFloat = 8
         var target: NSRect?
         let plan = if case .planExit = card.kind { true } else { false }
+        let hasLoadedPage = store.selectedDocument?.hasOlder != nil
+        let latestPlan = plan && hasLoadedPage ? store.feed.latestOpenPlan(requestID: card.providerRequestID) : nil
+        let inlinePlan = plan && hasLoadedPage && latestPlan == nil && !card.planExit.planMarkdown.allSatisfy(\.isWhitespace)
         let prompt = card.question, collision = hasCollidingItemIDs(prompt)
         if !plan {
             top = 24 - t.bw
@@ -568,6 +594,8 @@ private final class InteractionCardView: Panel {
                 text(ask.rawInputJson, 11, 16)
                 ground.frame.size.height = y - ground.frame.minY + 6
             }
+        } else if inlinePlan {
+            text(card.planExit.planMarkdown, 12.5, 20)
         } else if collision { text("two fields share one key. dismiss, or answer from the cli.", 14, 22) }
         else {
             if !prompt.message.isEmpty { text(prompt.message, 14, 22); y += 6 }
@@ -609,13 +637,14 @@ private final class InteractionCardView: Panel {
             }
         }
         let errorH: CGFloat = if case .failed = draft.delivery { 24 } else { 0 }
-        let bodyH = plan ? 0 : max(0, min(y + 8, limit - top - errorH - 32 - t.bw))
+        let compactPlan = plan && !inlinePlan
+        let bodyH = compactPlan ? 0 : max(0, min(y + 8, limit - top - errorH - 32 - t.bw))
         body.setFrameSize(.init(width: w, height: y + 8))
         put(scroll, 0, top, w, bodyH)
         if let target { body.scrollToVisible(target) }
         top += bodyH
-        if case .failed(let message) = draft.delivery { chrome.failure(message, y: plan ? 34 : top, width: w) }
-        if !plan { chrome.box(0, top + errorH, w, t.bw, t.ink); top += errorH + t.bw }
+        if case .failed(let message) = draft.delivery { chrome.failure(message, y: compactPlan ? 34 : top, width: w) }
+        if !compactPlan { chrome.box(0, top + errorH, w, t.bw, t.ink); top += errorH + t.bw }
         let key = 3 * (40 + t.snap + t.bw), buttons = chrome.horizontal(0, top, plan ? w - key : w, 32)
         if case .permission(let permission) = card.kind {
             var x: CGFloat = 0
@@ -635,16 +664,15 @@ private final class InteractionCardView: Panel {
             let end = plan ? max(w - key, full ? 606 : 438) : max(w - key, full ? 246 : 78)
             if plan {
                 buttons.box(0, 0, 52, 32, t.ink).label("plan", 0, 0, 52, 32, 12, 550, t.paper, align: .center)
-                let latest = store.feed.latestOpenPlan(requestID: card.providerRequestID)
                 let width = end - 172 - (full ? 168 : 0)
-                if pending.isEmpty, let latest, !latest.isLast {
+                if pending.isEmpty, let latestPlan, !latestPlan.isLast {
                     buttons.button("ready · jump to plan", 52, 0, width, 32) { _ in
                         if model.showDiff { model.exitDiff() }
-                        model.mainWindow.transcript.jumpToPlan(latest.id)
+                        model.mainWindow.transcript.jumpToPlan(latestPlan.id)
                     }
                 } else {
-                    let text = latest != nil ? "ready. it is the last thing in the transcript." :
-                        !card.planExit.planMarkdown.allSatisfy(\.isWhitespace) && store.history != .complete ? "loading plan…" : "ready to approve"
+                    let text = latestPlan != nil ? "ready. it is the last thing in the transcript." :
+                        !hasLoadedPage ? "loading plan…" : "ready to approve"
                     buttons.label(pending.isEmpty ? text : pending, 64, 0, width - 12, 32)
                 }
             }
@@ -663,7 +691,7 @@ private final class InteractionCardView: Panel {
                 parent.box(x, y, t.bw, 32, t.ink)
             }
         }
-        frame.size.height = top + 32 + (plan ? errorH : 0)
+        frame.size.height = top + 32 + (compactPlan ? errorH : 0)
         chrome.frame = bounds
         return bounds.height
     }

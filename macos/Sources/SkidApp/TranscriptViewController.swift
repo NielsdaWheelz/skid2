@@ -397,7 +397,7 @@ final class TranscriptTextView: NSTextView {
         } else if let restoring { textView.scroll(NSPoint(x: 0, y: restoring)) }
         else if rootPending && visible {
             textView.scroll(NSPoint(x: 0, y: textView.bounds.height))
-            if store.history == .complete { pendingPlacement = false }
+            if store.selectedDocument?.hasOlder != nil { pendingPlacement = false }
         } else if follow { textView.scroll(NSPoint(x: 0, y: textView.bounds.height)) }
         else {
             // I6, I9: sync checks fragment and range. Backfill can change just the disclosure key.
@@ -748,7 +748,7 @@ extension TranscriptViewController {
     }
 
     func brackets(at p: NSPoint) -> [(top: CGFloat, bottom: CGFloat, settled: Bool)] {
-        let settled = Set(fragments.compactMap { if case .band(.footer, let id) = $0.fragment.id { id } else { nil } })
+        let settled = Set(fragments.compactMap { if case .band(.footer, _) = $0.fragment.id { $0.fragment.turnID } else { nil } })
         var segments: [(CGFloat, CGFloat, Bool)] = []
         var i = 0
         while i < fragments.count {

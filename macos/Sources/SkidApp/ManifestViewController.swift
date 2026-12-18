@@ -261,7 +261,7 @@ extension AppController {
             for (name, family) in [("parent", parent), ("children", children), ("siblings", siblings)] {
                 for (i, r) in family.enumerated() {
                     let line = row(i == 0 ? name : "")
-                    let badge = r.isWaiting ? waitingWord(for: r.pendingInteractions.first(where: \.isBlocking)) : (r.phase == .failed ? "failed" : "")
+                    let badge = r.isWaiting ? waitingWord(for: r.answerableCard) : (r.phase == .failed ? "failed" : "")
                     line.button(r.displayTitle, 0, 2, badge.isEmpty ? 158 : 110, 22, fill: t.tint) { _ in app.selectSession(r.sessionID) }
                     if !badge.isEmpty {
                         let bad = !r.isWaiting

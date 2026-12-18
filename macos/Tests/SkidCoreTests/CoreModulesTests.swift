@@ -846,7 +846,7 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
     #expect(streaming.last?.box == .user(.waiting) && streaming.last?.turnID == nil)
     #expect(streaming.dropLast().allSatisfy { $0.turnID == 1 && $0.text.hasSuffix("\n") })
     let settled = project(fold(events: events + [end(6)]))
-    #expect(settled.last?.id == .band(.footer, 1))
+    #expect(settled.last?.id == .band(.footer, 6))
     #expect(settled.last?.band == .footer(label: "", elapsed: "0:05", hasAnswer: true))
     #expect(clipboard(project(live)) == "A\nT\nB\nb\nC")
     #expect(clipboard(project(live)) == clipboard(settled))
@@ -860,7 +860,7 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
 @Test func transcriptClipboardBandsCodeAndQuote() {
     let events = [start(), say(2, .assistant, "~~~go\n  x\u{FFFC}\n\n~~~"), end(3), event(4, .sessionExited(.init()))]
     let doc = project(fold(events: events), failed: true, wakeable: true)
-    #expect(doc.map(\.id) == [.text(2, 0), .band(.footer, 1), .band(.exit, 4)])
+    #expect(doc.map(\.id) == [.text(2, 0), .band(.footer, 3), .band(.exit, 4)])
     #expect(doc[0].isCode && doc[0].box == .code(language: "go"))
     #expect(doc.map(\.text) == ["  x\u{FFFC}\n\n", "\u{FFFC}\n", "\u{FFFC}\n"])
     #expect(clipboard(doc) == "  x\u{FFFC}\n")
@@ -1291,4 +1291,300 @@ private func remap(_ selection: NSRange, from old: [ProjectedFragment], to new: 
     #expect(normalize([r(8), r(1)]) == [r(1)])
     #expect(normalize([r(9, 2), r(0), r(3, 3), r(2, 2), r(1, 1), r(12)]) == [r(1, 5), r(9, 2)])
     #expect(normalize([r(12)]) == [r(12)])
+}
+
+@Test func fragmentDurableSeqAndResolveFragmentIndex() throws {
+    #expect(FragmentID.text(5, 0).durableSeq == 5)
+    #expect(FragmentID.ledgerRow(6).durableSeq == 6)
+    #expect(FragmentID.band(.footer, 7).durableSeq == 7)
+    #expect(FragmentID.band(.exit, 8).durableSeq == 8)
+    #expect(FragmentID.band(.scope, 9).durableSeq == 9)
+    #expect(FragmentID.band(.marks, 10).durableSeq == 10)
+    #expect(FragmentID.band(.liveAnchor, 11).durableSeq == nil)
+    #expect(FragmentID.partial(.assistant).durableSeq == nil)
+
+    // .done turn: preferAttention lands on first answer; preferAttention=false lands on footer.
+    let doneEvents = [start(1), say(2, .thought, "work"), call(3, "c"), call(4, "c", .completed),
+                      say(5, .assistant, "first answer\n\nsecond para"), end(6)]
+    let doneFeed = fold(events: doneEvents)
+    let doneFrags = emittedFragments(project(doneFeed))
+    let attIdx = try #require(resolveFragmentIndex(forEventSeq: 6, preferAttention: true, feed: doneFeed, fragments: doneFrags))
+    #expect(doneFrags[attIdx].fragment.id == .text(5, 0))
+    let footerIdx = try #require(resolveFragmentIndex(forEventSeq: 6, preferAttention: false, feed: doneFeed, fragments: doneFrags))
+    #expect(doneFrags[footerIdx].fragment.id == .band(.footer, 6))
+    // Marks disclosure lookup resolves tool completion seq 4 to .band(.marks, 3).
+    let marksIdx = try #require(resolveFragmentIndex(forEventSeq: 4, preferAttention: false, feed: doneFeed, fragments: doneFrags))
+    #expect(doneFrags[marksIdx].fragment.id == .band(.marks, 3))
+
+    // Stopped / unanswered turn falls through to footer; .cut(prevSeq) never steals error at prevSeq.
+    let stoppedFeed = fold(events: [start(1), say(2, .assistant, "wip"), end(3, stopped: true)])
+    let stoppedFrags = emittedFragments(project(stoppedFeed))
+    let stopIdx = try #require(resolveFragmentIndex(forEventSeq: 3, preferAttention: true, feed: stoppedFeed, fragments: stoppedFrags))
+    #expect(stoppedFrags[stopIdx].fragment.id == .band(.footer, 3))
+
+    let cutFeed = fold(events: [start(1), event(2, .error(.with { $0.message = "boom" })), event(3, .sessionExited(.init()))])
+    let cutFrags = emittedFragments(project(cutFeed))
+    let errIdx = try #require(resolveFragmentIndex(forEventSeq: 2, preferAttention: true, feed: cutFeed, fragments: cutFrags))
+    #expect(cutFrags[errIdx].fragment.id == .text(2, 0)) // Non-footer error beats .cut(2) footer!
+    let exitIdx = try #require(resolveFragmentIndex(forEventSeq: 3, preferAttention: true, feed: cutFeed, fragments: cutFrags))
+    #expect(cutFrags[exitIdx].fragment.id == .band(.exit, 3))
+    // Fallback: seq between durable fragments picks next durable >= seq, past end picks last durable.
+    let fbNext = try #require(resolveFragmentIndex(forEventSeq: 1, preferAttention: false, feed: cutFeed, fragments: cutFrags))
+    #expect(cutFrags[fbNext].fragment.id == .text(2, 0))
+    let fbLast = try #require(resolveFragmentIndex(forEventSeq: 99, preferAttention: false, feed: cutFeed, fragments: cutFrags))
+    #expect(cutFrags[fbLast].fragment.id == .band(.exit, 3))
+}
+
+@Test func resolveTailFragmentMarkdownMappingAndOutcomes() throws {
+    // Surviving partial keeps exact offset; cleared skips fresh partial and lands on next durable > after.
+    let partialOnly = fold(events: [start(1)])
+    let partialFrags = emittedFragments(project(partialOnly, partials: [.assistant: "hello world"]))
+    let surv = try #require(resolveTailFragment(role: .assistant, charOffset: 6, displayedPartialRaw: "hello world",
+                                                afterEventSeq: 1, outcome: .surviving, feed: partialOnly, fragments: partialFrags))
+    #expect(partialFrags[surv.index].fragment.id == .partial(.assistant) && surv.charOffset == 6)
+
+    let clearedFeed = fold(events: [start(1), end(2), start(3, "t2")])
+    let clearedFrags = emittedFragments(project(clearedFeed, partials: [.assistant: "fresh turn 2"]))
+    let clearedNext = try #require(resolveTailFragment(role: .assistant, charOffset: 4, displayedPartialRaw: "old",
+                                                       afterEventSeq: 1, outcome: .cleared, feed: clearedFeed, fragments: clearedFrags))
+    #expect(clearedFrags[clearedNext.index].fragment.id == .band(.footer, 2) && clearedNext.charOffset == 0)
+    #expect(resolveTailFragment(role: .assistant, charOffset: 4, displayedPartialRaw: "old",
+                                afterEventSeq: 3, outcome: .cleared, feed: clearedFeed, fragments: clearedFrags) == nil)
+
+    // Replaced: heading with trailing hashes + paragraph with long link URL + code + ragged sparse table.
+    let md = """
+    # title ##### target
+
+    before [docs](https://example.com/very/long/url/that/should/not/shift/offsets) anchor
+
+    ```swift
+      let x = 1
+      let y = 2
+    ```
+
+    | a | b | c |
+    | --- | --- | --- |
+    | r1c0 | r1c1 |
+    | |
+    | last |
+    """
+    let feed = fold(events: [start(1), say(2, .assistant, md), end(3)])
+    let frags = emittedFragments(project(feed))
+
+    // Heading trailing hashes: target word is preserved without prefix-parse shift.
+    let targetRaw = (md as NSString).range(of: "target").location
+    let hRes = try #require(resolveTailFragment(role: .assistant, charOffset: targetRaw, displayedPartialRaw: md,
+                                                afterEventSeq: 1, outcome: .replaced(2), feed: feed, fragments: frags))
+    #expect(frags[hRes.index].fragment.id == .text(2, 0))
+    #expect((frags[hRes.index].fragment.text as NSString).substring(from: hRes.charOffset).hasPrefix("target"))
+
+    // Word-anchored CollectionDifference: "anchor" after long link maps bit-for-bit identically.
+    let anchorRaw = (md as NSString).range(of: "anchor").location
+    let pRes = try #require(resolveTailFragment(role: .assistant, charOffset: anchorRaw, displayedPartialRaw: md,
+                                                afterEventSeq: 1, outcome: .replaced(2), feed: feed, fragments: frags))
+    #expect(frags[pRes.index].fragment.id == .text(2, 1))
+    #expect((frags[pRes.index].fragment.text as NSString).substring(from: pRes.charOffset).hasPrefix("anchor"))
+
+    // Code block exact offset on line 2.
+    let codeRaw = (md as NSString).range(of: "let y").location
+    let cRes = try #require(resolveTailFragment(role: .assistant, charOffset: codeRaw, displayedPartialRaw: md,
+                                                afterEventSeq: 1, outcome: .replaced(2), feed: feed, fragments: frags))
+    #expect(frags[cRes.index].fragment.id == .text(2, 2))
+    #expect((frags[cRes.index].fragment.text as NSString).substring(from: cRes.charOffset).hasPrefix("let y"))
+
+    // Ragged table sparse cell lookup ("r1c1" and "last").
+    let cellRaw = (md as NSString).range(of: "r1c1").location
+    let tRes = try #require(resolveTailFragment(role: .assistant, charOffset: cellRaw, displayedPartialRaw: md,
+                                                afterEventSeq: 1, outcome: .replaced(2), feed: feed, fragments: frags))
+    #expect(frags[tRes.index].fragment.id == .text(2, 3))
+    #expect((frags[tRes.index].fragment.text as NSString).substring(from: tRes.charOffset).hasPrefix("r1c1"))
+
+    let lastRaw = (md as NSString).range(of: "last").location
+    let tLast = try #require(resolveTailFragment(role: .assistant, charOffset: lastRaw, displayedPartialRaw: md,
+                                                 afterEventSeq: 1, outcome: .replaced(2), feed: feed, fragments: frags))
+    #expect(frags[tLast.index].fragment.id == .text(2, 3))
+    #expect((frags[tLast.index].fragment.text as NSString).substring(from: tLast.charOffset).hasPrefix("last"))
+}
+
+@Test func partialProvenanceInTranscriptEditsAndSelectionRemap() {
+    // 1. Replaced partial with identical fresh turn-2 partial maps selection onto durable text, not turn-2 partial.
+    let oldFeed = fold(events: [start(1)])
+    let oldDoc = emittedFragments(project(oldFeed, partials: [.assistant: "same words"]))
+    let newFeed = fold(events: [start(1), say(2, .assistant, "same words"), end(3), start(4, "t2")])
+    let newDoc = emittedFragments(project(newFeed, partials: [.assistant: "same words"]))
+    let replacedOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [.assistant: .replaced(2)]
+    let (pairs, hunks) = transcriptEdits(old: oldDoc, new: newDoc, partialOutcomes: replacedOutcomes)
+    #expect(pairs[newDoc.count - 1] == nil) // Old partial MUST NOT pair with fresh turn-2 partial!
+    let oldSel = NSRange(location: 5, length: 5) // "words"
+    let remapped = remapSelection(oldRanges: [oldSel],
+                                  oldFragments: oldDoc.map { ($0.fragment.id, $0.range) },
+                                  newFragments: newDoc.map { ($0.fragment.id, $0.range) },
+                                  hunks: hunks, newLength: newDoc.last.map { NSMaxRange($0.range) } ?? 0,
+                                  partialOutcomes: replacedOutcomes)
+    let durableSpan = newDoc.first { $0.fragment.id == .text(2, 0) }!.range
+    #expect(remapped == [NSRange(location: durableSpan.location + 5, length: 5)])
+
+    // 2. Cleared partial MUST NOT be hijacked by identical text in turn-2 fresh partial (intra-partial & cross-fragment).
+    let oldClearFeed = fold(events: [start(1), say(2, .assistant, "keep")])
+    let oldClearDoc = emittedFragments(project(oldClearFeed, partials: [.assistant: "foo"]))
+    let newClearFeed = fold(events: [start(1), say(2, .assistant, "keep"), end(3), start(4, "t2")])
+    let newClearDoc = emittedFragments(project(newClearFeed, partials: [.assistant: "foo"]))
+    let clearedOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [.assistant: .cleared]
+    let (_, clearHunks) = transcriptEdits(old: oldClearDoc, new: newClearDoc, partialOutcomes: clearedOutcomes)
+    let newLen = newClearDoc.last.map { NSMaxRange($0.range) } ?? 0
+    // Intra-partial selection on "foo" collapses to length-0 caret (never hijacked by turn-2 "foo").
+    let partialRange = oldClearDoc.first { $0.fragment.id == .partial(.assistant) }!.range
+    let intra = remapSelection(oldRanges: [NSRange(location: partialRange.location, length: 3)],
+                               oldFragments: oldClearDoc.map { ($0.fragment.id, $0.range) },
+                               newFragments: newClearDoc.map { ($0.fragment.id, $0.range) },
+                               hunks: clearHunks, newLength: newLen, partialOutcomes: clearedOutcomes)
+    #expect(intra.count == 1 && intra[0].length == 0)
+    // Cross-fragment selection starting in durable "keep" and ending inside cleared "foo" clamps to end of "keep".
+    let cross = remapSelection(oldRanges: [NSRange(location: 0, length: partialRange.location + 2)],
+                               oldFragments: oldClearDoc.map { ($0.fragment.id, $0.range) },
+                               newFragments: newClearDoc.map { ($0.fragment.id, $0.range) },
+                               hunks: clearHunks, newLength: newLen, partialOutcomes: clearedOutcomes)
+    let keepRange = newClearDoc.first { $0.fragment.id == .text(2, 0) }!.range
+    #expect(cross == [keepRange])
+
+    // 3. Replaced partial with shared prefix ("the answer" -> "the preface\nthe answer") remaps strictly to "the answer".
+    let prefOldFeed = fold(events: [start(1)])
+    let prefOldDoc = emittedFragments(project(prefOldFeed, partials: [.assistant: "the answer"]))
+    let prefNewFeed = fold(events: [start(1), say(2, .assistant, "the preface\nthe answer")])
+    let prefNewDoc = emittedFragments(project(prefNewFeed))
+    let prefOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [.assistant: .replaced(2)]
+    let (_, prefHunks) = transcriptEdits(old: prefOldDoc, new: prefNewDoc, partialOutcomes: prefOutcomes)
+    let prefSel = NSRange(location: 0, length: 10) // "the answer"
+    let prefRemapped = remapSelection(oldRanges: [prefSel],
+                                      oldFragments: prefOldDoc.map { ($0.fragment.id, $0.range) },
+                                      newFragments: prefNewDoc.map { ($0.fragment.id, $0.range) },
+                                      hunks: prefHunks, newLength: prefNewDoc.last.map { NSMaxRange($0.range) } ?? 0,
+                                      partialOutcomes: prefOutcomes)
+    let prefNewText = prefNewDoc.map(\.fragment.text).joined() as NSString
+    #expect(prefRemapped.count == 1)
+    #expect(prefNewText.substring(with: prefRemapped[0]) == "the answer")
+
+    // 4. Cross-fragment selection across durable "keep\n" + partial "foo\n" replaced by "pre foo\n" copies ONLY "keep\nfoo".
+    let crossOldFeed = fold(events: [start(1), say(2, .assistant, "keep")])
+    let crossOldDoc = emittedFragments(project(crossOldFeed, partials: [.assistant: "foo"]))
+    let crossNewFeed = fold(events: [start(1), say(2, .assistant, "keep"), say(3, .assistant, "pre foo")])
+    let crossNewDoc = emittedFragments(project(crossNewFeed))
+    let crossOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [.assistant: .replaced(3)]
+    let (_, crossHunks) = transcriptEdits(old: crossOldDoc, new: crossNewDoc, partialOutcomes: crossOutcomes)
+    let crossRemapped = remapSelection(oldRanges: [NSRange(location: 0, length: 8)], // "keep\nfoo"
+                                       oldFragments: crossOldDoc.map { ($0.fragment.id, $0.range) },
+                                       newFragments: crossNewDoc.map { ($0.fragment.id, $0.range) },
+                                       hunks: crossHunks, newLength: crossNewDoc.last.map { NSMaxRange($0.range) } ?? 0,
+                                       partialOutcomes: crossOutcomes)
+    let crossCopied = serializeClipboard(storageText: crossNewDoc.map(\.fragment.text).joined() as NSString,
+                                         ranges: crossRemapped, fragments: crossNewDoc)
+    #expect(crossCopied == "keep\nfoo")
+
+    // 5. Replaced partial where markdown collapses blank lines ("the answer\n\nmore" -> "the preface\n\nthe answer\n\nmore"):
+    // uniquely surviving selection "the answer" maps to durable "the answer" (not "the ").
+    let paraOldFeed = fold(events: [start(1)])
+    let paraOldDoc = emittedFragments(project(paraOldFeed, partials: [.assistant: "the answer\n\nmore"]))
+    let paraNewFeed = fold(events: [start(1), say(2, .assistant, "the preface\n\nthe answer\n\nmore")])
+    let paraNewDoc = emittedFragments(project(paraNewFeed))
+    let paraOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [.assistant: .replaced(2)]
+    let (_, paraHunks) = transcriptEdits(old: paraOldDoc, new: paraNewDoc, partialOutcomes: paraOutcomes)
+    let paraRemapped = remapSelection(oldRanges: [NSRange(location: 0, length: 10)], // "the answer"
+                                      oldFragments: paraOldDoc.map { ($0.fragment.id, $0.range) },
+                                      newFragments: paraNewDoc.map { ($0.fragment.id, $0.range) },
+                                      hunks: paraHunks, newLength: paraNewDoc.last.map { NSMaxRange($0.range) } ?? 0,
+                                      partialOutcomes: paraOutcomes)
+    let paraNewText = paraNewDoc.map(\.fragment.text).joined() as NSString
+    #expect(paraRemapped.count == 1 && paraNewText.substring(with: paraRemapped[0]) == "the answer")
+
+    // 6. Cross-fragment selection across synthetic terminator of reshaped partial thought + provisional assistant:
+    // partial thought "pre\n\nfoo" + assistant "A" -> durable thought "pre\n\nfoo more" retains both "foo" and "A".
+    let synthOldFeed = fold(events: [start(1), say(2, .assistant, "A")])
+    let synthOldDoc = emittedFragments(project(synthOldFeed, partials: [.thought: "pre\n\nfoo"]))
+    let synthNewFeed = fold(events: [start(1), say(2, .assistant, "A"), say(3, .thought, "pre\n\nfoo more")])
+    let synthNewDoc = emittedFragments(project(synthNewFeed))
+    let synthOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [.thought: .replaced(3)]
+    let (_, synthHunks) = transcriptEdits(old: synthOldDoc, new: synthNewDoc, partialOutcomes: synthOutcomes)
+    let synthOldText = synthOldDoc.map(\.fragment.text).joined() as NSString
+    let fooStart = synthOldText.range(of: "foo").location
+    let aRange = synthOldText.range(of: "A")
+    let synthSel = NSRange(location: fooStart, length: NSMaxRange(aRange) - fooStart)
+    let synthRemapped = remapSelection(oldRanges: [synthSel],
+                                       oldFragments: synthOldDoc.map { ($0.fragment.id, $0.range) },
+                                       newFragments: synthNewDoc.map { ($0.fragment.id, $0.range) },
+                                       hunks: synthHunks, newLength: synthNewDoc.last.map { NSMaxRange($0.range) } ?? 0,
+                                       partialOutcomes: synthOutcomes)
+    let synthCopied = serializeClipboard(storageText: synthNewDoc.map(\.fragment.text).joined() as NSString,
+                                         ranges: synthRemapped, fragments: synthNewDoc)
+    #expect(synthCopied == "foo\nA" || synthCopied == "A\nfoo")
+}
+
+@Test func resolverBoundaryEdgeCasesAndPrevFeedSeqStability() throws {
+    // 1. Half-open word token boundary: "a,needle" -> "a,\n\nneedle" at offset 2 lands on "needle", not ",".
+    let needleFeed = fold(events: [start(1), say(2, .assistant, "a,\n\nneedle")])
+    let needleFrags = emittedFragments(project(needleFeed))
+    let needleRes = try #require(resolveTailFragment(role: .assistant, charOffset: 2, displayedPartialRaw: "a,needle",
+                                                     afterEventSeq: 1, outcome: .replaced(2), feed: needleFeed,
+                                                     fragments: needleFrags))
+    #expect(needleFrags[needleRes.index].fragment.id == .text(2, 1))
+    #expect((needleFrags[needleRes.index].fragment.text as NSString).substring(from: needleRes.charOffset).hasPrefix("needle"))
+
+    // 2. Header-only table delimiter lands on last cell (0, 1); empty final table cell stays inside that cell.
+    let hdrOnly = "a | b\n--- | ---"
+    let hdrFeed = fold(events: [start(1), say(2, .assistant, hdrOnly)])
+    let hdrFrags = emittedFragments(project(hdrFeed))
+    let hdrEmitted = hdrFrags.enumerated().compactMap { i, item -> (Int, ProjectedFragment)? in
+        if case .text(2, _) = item.fragment.id { (i, item.fragment) } else { nil }
+    }
+    let delimOffset = (hdrOnly as NSString).range(of: "---").location
+    let hdrRes = try #require(mapMarkdownSourceOffset(delimOffset, in: hdrOnly, emittedBlocks: hdrEmitted))
+    let hdrCells = hdrFrags[hdrRes.index].fragment.tableCells
+    #expect(hdrRes.charOffset == hdrCells.last?.range.location)
+
+    let emptyFinal = "| a | b |\n| --- | --- |\n| c | |"
+    let emptyFeed = fold(events: [start(1), say(2, .assistant, emptyFinal)])
+    let emptyFrags = emittedFragments(project(emptyFeed))
+    let emptyEmitted = emptyFrags.enumerated().compactMap { i, item -> (Int, ProjectedFragment)? in
+        if case .text(2, _) = item.fragment.id { (i, item.fragment) } else { nil }
+    }
+    let emptyRes = try #require(mapMarkdownSourceOffset(emptyFinal.utf16.count - 1, in: emptyFinal, emittedBlocks: emptyEmitted))
+    let emptyCells = emptyFrags[emptyRes.index].fragment.tableCells
+    #expect(emptyRes.charOffset == emptyCells.last?.range.location)
+
+    // 2b. Canonical equivalence with unequal UTF-16 lengths: "e\u{301}e\u{301}e\u{301}x" -> "éééx\n\nnext" at offset 6 lands on "x" (offset 3), not "next".
+    let canonFeed = fold(events: [start(1), say(2, .assistant, "éééx\n\nnext")])
+    let canonFrags = emittedFragments(project(canonFeed))
+    let canonRes = try #require(resolveTailFragment(role: .assistant, charOffset: 6,
+                                                    displayedPartialRaw: "e\u{301}e\u{301}e\u{301}x",
+                                                    afterEventSeq: 1, outcome: .replaced(2),
+                                                    feed: canonFeed, fragments: canonFrags))
+    #expect(canonFrags[canonRes.index].fragment.id == .text(2, 0))
+    #expect(canonRes.charOffset == 3)
+    #expect((canonFrags[canonRes.index].fragment.text as NSString).substring(from: canonRes.charOffset).hasPrefix("x"))
+
+    // 2c. Fenced code ending with an empty line "~~~\na\n\n~~~" preserves offset 2 on the empty final line.
+    let codeEmpty = "~~~\na\n\n~~~"
+    let codeEmptyFeed = fold(events: [start(1), say(2, .assistant, codeEmpty)])
+    let codeEmptyFrags = emittedFragments(project(codeEmptyFeed))
+    let codeEmptyEmitted = codeEmptyFrags.enumerated().compactMap { i, item -> (Int, ProjectedFragment)? in
+        if case .text(2, _) = item.fragment.id { (i, item.fragment) } else { nil }
+    }
+    let emptyLineOffset = ("~~~\na\n" as NSString).length // start of empty final code line
+    let codeEmptyRes = try #require(mapMarkdownSourceOffset(emptyLineOffset, in: codeEmpty, emittedBlocks: codeEmptyEmitted))
+    #expect(codeEmptyRes.charOffset == 2)
+
+    // 3. prevFeedSeq stability: non-feed event (usageUpdated) after implicit speech must never shift .cut footer seq.
+    var usage = Skid_V1_SessionEvent()
+    usage.seq = 11
+    usage.incarnation = 1
+    usage.payload = .usageUpdated(.init())
+    var speech = say(10, .assistant, "implicit")
+    speech.incarnation = 1
+    var older = say(5, .user, "older")
+    older.incarnation = 1
+    let beforePrepend = fold(events: [speech, usage])
+    let afterPrepend = fold(events: [older, speech, usage])
+    let footerBefore = project(beforePrepend).last { $0.id == .band(.footer, 10) }
+    let footerAfter = project(afterPrepend).last { $0.id == .band(.footer, 10) }
+    #expect(footerBefore != nil && footerAfter != nil)
+    #expect(beforePrepend.lastEventSeq == 11 && afterPrepend.lastEventSeq == 11)
 }

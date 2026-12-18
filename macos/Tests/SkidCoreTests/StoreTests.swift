@@ -20,8 +20,8 @@ private func row(_ id: String = "a", attention: Int64 = 0, ack: Int64 = 0) -> Sk
     .with { $0.sessionID = id; $0.phase = .idle; $0.attentionSeq = attention; $0.ackSeq = ack }
 }
 
-private func reply(_ seq: Int64, id: String = "a") -> Skid_V1_SessionEvent {
-    .with { $0.sessionID = id; $0.seq = seq; $0.message.role = .assistant }
+private func reply(_ seq: Int64, id: String = "a", text: String = "words") -> Skid_V1_SessionEvent {
+    .with { $0.sessionID = id; $0.seq = seq; $0.message.role = .assistant; $0.message.text = text }
 }
 
 private let partialReply = Skid_V1_SessionEvent.with {
@@ -40,64 +40,71 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(store.sessions["b"]?.hasUnackedAttention == true && store.sessions["b"]?.needsMe == true)
 }
 
-@Test @MainActor func remoteSettleRemovesUnpinnedFailedRoot() {
+@Test @MainActor func remoteSettleRemovesUnpinnedFailedRootAndSuppressesDuplicateUpserts() {
     var changes: [String] = []
     let store = offlineStore { event in
         if case .sessionsChanged(let old?, false) = event { changes.append(old.sessionID) }
     }
     store.receive(.sessionUpsert(row()))
-    store.receive(.sessionUpsert(.with { $0.sessionID = "b"; $0.phase = .failed; $0.attentionSeq = 11 }))
+    let failed = Skid_V1_Session.with { $0.sessionID = "b"; $0.phase = .failed; $0.attentionSeq = 11 }
+    store.receive(.sessionUpsert(failed))
     store.selectSession("a")
     #expect(buildSessionList(sessions: store.sessions).rollups["b"]?.membership == .live)
+    // Identical upsert is suppressed by sameSession (I10).
+    store.receive(.sessionUpsert(failed))
+    #expect(changes.isEmpty)
     store.receive(.sessionUpsert(.with { $0.sessionID = "b"; $0.phase = .failed; $0.attentionSeq = 11; $0.ackSeq = 11 }))
     #expect(changes == ["a"] && buildSessionList(sessions: store.sessions).rollups["b"]?.membership == .settled)
 }
 
-@Test @MainActor func stateChangesAreSynchronousAfterMutation() {
+@Test @MainActor func scopedEventsAreSynchronousAfterMutation() {
     weak var observed: SkidStore?
-    var changes: [String] = []
+    var events: [String] = []
     let store = offlineStore { event in
-        guard case .stateChanged(let partial) = event, let s = observed else { return }
-        if partial { changes.append(s.selectedPartials[.assistant] ?? "") }
-        else if let event = s.selectedEvents.last { changes.append(event.message.text) }
-        else if let id = s.selectedSessionID { changes.append(id) }
-        else if let quota = s.quotas.first { changes.append(quota.profileKey) }
-        else if s.connection == .connected { changes.append("connected") }
+        guard let s = observed else { return }
+        switch event {
+        case .connectionChanged: events.append("conn:\(s.connection == .connected)")
+        case .hostsOrQuotasChanged: events.append("hq:\(s.quotas.first?.profileKey ?? "")")
+        case .sessionsChanged(_, let snap): events.append("sess:\(snap)")
+        case .selectedDocumentChanged:
+            events.append("doc:\(s.selectedEvents.last?.message.text ?? s.selectedSessionID ?? "nil")")
+        case .selectedPartialsChanged: events.append("partial:\(s.selectedPartials[.assistant] ?? "")")
+        case .notice: events.append("notice")
+        }
     }
     observed = store
-    store.receive(.snapshot(.with { $0.sessions = [row()] }))
-    #expect(changes == ["connected"])
+    store.receive(.sessionUpsert(row()))
     store.receive(.quotaUpdated(.with { $0.profileKey = "quota" }))
-    #expect(changes.last == "quota")
     store.selectSession("a")
-    #expect(changes.last == "a")
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.message.text = "reply" }))
-    #expect(changes.last == "reply")
     store.receive(.event(partialReply))
-    #expect(changes == ["connected", "quota", "a", "reply", "partial"])
+    #expect(events == ["sess:false", "hq:quota", "doc:a", "doc:reply", "partial:partial"])
     store.selectSession(nil)
 }
 
-@Test @MainActor func streamAuthorityAndVisits() {
+@Test @MainActor func streamAuthoritySyncBufferingAndVisits() {
     let store = offlineStore()
     let a = "é", b = "e\u{301}"
-    store.receive(.snapshot(.with { $0.sessions = [row(attention: 8, ack: 2), row("b")]; $0.latestSeq = 10 }))
+    store.receive(.sessionUpsert(row(attention: 8, ack: 2)))
+    store.receive(.sessionUpsert(row("b")))
     store.receive(.hostUpdated(.with { $0.hostID = a; $0.online = true }))
     store.receive(.hostUpdated(.with { $0.hostID = b }))
     #expect(store.hosts.count == 2 && store.hosts[RawUTF8(a)]?.online == true && store.hosts[RawUTF8(b)]?.online == false)
     for id in ["a", "b", "a", "a"] { store.selectSession(id) }
     #expect(store.visitID == 3 && store.selectedSession?.hasUnackedAttention == true)
     store.receive(.event(.with { $0.sessionID = "b"; $0.seq = 11; $0.error.message = "failed" }))
-    #expect(store.selectedEvents.isEmpty)
+    #expect(store.selectedEvents.isEmpty && store.streamSeq == 11)
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 12; $0.message.role = .assistant; $0.message.text = "reply" }))
     store.receive(.event(partialReply))
     #expect(store.streamSeq == 12 && !store.feed.rows.isEmpty && !store.selectedPartials.isEmpty)
     store.receive(.event(.with { $0.sessionID = "unknown"; $0.seq = 13; $0.message.role = .assistant }))
     #expect(store.streamSeq == 13 && store.sessions["unknown"] == nil)
+    let prevGen = store.partialGeneration
     store.receive(.snapshot(.with { $0.sessions = [row("b")]; $0.latestSeq = 20 }))
+    #expect(store.partialGeneration == prevGen + 1)
     #expect(store.selectedSessionID == nil && store.visitID == 4 && store.streamSeq == 20)
     #expect(store.feed.rows.isEmpty && store.selectedEvents.isEmpty && store.selectedPartials.isEmpty)
-    #expect(store.history == .incomplete)
+    #expect(store.selectedDocument == nil)
 }
 
 @Test @MainActor func feedIgnoresReplayMetadataAndStaleTurnCompletion() {
@@ -125,9 +132,11 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 8; $0.turnID = start.turnID; $0.turnLifecycle.started = false }))
     #expect(store.selectedSession?.activeTurnID == "" && store.selectedSession?.activeTurnStartedAtUnixMs == 0)
     #expect(store.selectedPartials.isEmpty && notices == [.turnCompleted])
+    #expect(store.firstPartialClearSeq(for: .assistant, after: 3) == 8)
+    #expect(store.feed.partialOutcome(clearBoundarySeq: store.firstPartialClearSeq(for: .assistant, after: 3)) == .cleared)
 }
 
-@Test @MainActor func commentaryAndPartialsSurviveToolCompletion() {
+@Test @MainActor func commentaryAndPartialsSurviveToolCompletionAndTrackClearSeqs() {
     let store = offlineStore()
     store.receive(.sessionUpsert(row()))
     store.selectSession("a")
@@ -141,8 +150,16 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(store.selectedPartials[.assistant] == "partialpartial")
     store.receive(.event(reply(6)))
     #expect(store.selectedPartials.isEmpty)
-    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 7; $0.turnID = "t"; $0.turnLifecycle.started = false }))
-    #expect(store.feed.turns.last?.end.seq == 7)
+    let clearAt6 = store.firstPartialClearSeq(for: .assistant, after: 5)
+    #expect(clearAt6 == 6 && store.feed.partialOutcome(clearBoundarySeq: clearAt6) == .replaced(6))
+    // Whitespace durable message clears partial with .cleared (blocks[seq] == nil).
+    store.receive(.event(partialReply))
+    store.receive(.event(reply(7, text: "   ")))
+    #expect(store.selectedPartials.isEmpty)
+    let clearAt7 = store.firstPartialClearSeq(for: .assistant, after: 6)
+    #expect(clearAt7 == 7 && store.feed.partialOutcome(clearBoundarySeq: clearAt7) == .cleared)
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 8; $0.turnID = "t"; $0.turnLifecycle.started = false }))
+    #expect(store.feed.turns.last?.end.seq == 8)
 }
 
 @Test @MainActor func usageComesFromSessionAcrossWake() {
@@ -197,39 +214,54 @@ private let partialReply = Skid_V1_SessionEvent.with {
     try await waitUntil { store.hosts[RawUTF8("host")]?.profiles.contains { $0.key == "agy" && !$0.unavailableReason.isEmpty } == true }
     #expect(store.quotas.map(\.profileKey) == ["claude", "codex"])
 
-    func tracePages(_ events: [Skid_V1_SessionEvent], after: Int64 = 0) async throws {
-        var before = try #require(events.last?.seq) + 1
-        for end in stride(from: events.count, to: 0, by: -2) {
-            let body = try await post(stack.hub_url, "held")
-            let q = try Skid_V1_GetEventsRequest(serializedBytes: body)
-            #expect(q.sessionID == id && q.limit == 2 && q.beforeSeq == before && q.afterSeq == after)
-            if after == 0 {
-                if end == events.count {
-                    try await rename("during backfill")
-                    try await waitUntil { store.selectedEvents.last?.titleUpdated.title == "during backfill" }
-                }
-                #expect(store.selectedEvents.map(\.seq) == events[end...].map(\.seq) + [last + 1])
-            }
-            if end > 2 {
-                before = events[end - 2].seq
-                try await post(stack.hub_url, "hold-get-events")
-            }
-            try await post(stack.hub_url, "release-get-events")
-        }
-    }
     func rename(_ title: String) async throws {
         _ = try await client.renameSession(.with { $0.sessionID = id; $0.manualTitle = title })
     }
+
+    // 1. Initial .tail sync fetches ONLY 1 reverse page (limit = 2) and buffers live events until commit.
     try await post(stack.hub_url, "hold-get-events")
-    store.selectSession(id)
-    try await tracePages(original)
-    try await waitUntil { store.history == .complete }
+    store.selectSession(id, initialPlacement: .tail)
+    let heldBody = try await post(stack.hub_url, "held")
+    let q0 = try Skid_V1_GetEventsRequest(serializedBytes: heldBody)
+    #expect(q0.sessionID == id && q0.limit == 2 && q0.beforeSeq == last + 1 && q0.afterSeq == 0)
+    try await rename("during sync")
+    try await waitUntil { store.streamSeq == last + 1 }
+    // Live event stays buffered while .sync is active (I9/I10).
+    #expect(store.isSyncing && store.selectedEvents.isEmpty && store.selectedDocument?.hasOlder == nil)
+    try await post(stack.hub_url, "release-get-events")
+    try await waitUntil { store.selectedDocument?.hasOlder == true && !store.isSyncing }
+    #expect(store.selectedEvents.map(\.seq) == original.suffix(2).map(\.seq) + [last + 1])
+
+    // 2. Demand-only loadOlder(forVisit:) prepends 1 page per call until exhausted; stale visit returns false.
+    let visit = store.visitID
+    #expect(await store.loadOlder(forVisit: visit - 1) == false)
+    while store.selectedDocument?.hasOlder == true {
+        #expect(await store.loadOlder(forVisit: visit) == true)
+    }
+    #expect(store.selectedDocument?.hasOlder == false)
+    #expect(await store.loadOlder(forVisit: visit) == false)
     #expect(store.selectedEvents.dropLast().elementsEqual(original))
     #expect(store.selectedSession?.attentionSeq == attention && store.selectedSession?.ackSeq == 0)
     #expect(notices.isEmpty)
 
+    // 3. Initial .attention sync pulls older pages until matching turn_lifecycle start in one commit.
+    store.selectSession(nil)
+    store.selectSession(id, initialPlacement: .attention(seq: attention))
+    try await waitUntil { store.selectedDocument?.hasOlder != nil && !store.isSyncing }
+    #expect(store.selectedEvents.contains {
+        if case .turnLifecycle(let t) = $0.payload { t.started && $0.scopeID.isEmpty } else { false }
+    })
+    // Load any remaining prefix before reconnect test.
+    while store.selectedDocument?.hasOlder == true {
+        _ = await store.loadOlder(forVisit: store.visitID)
+    }
+
+    // 4. Reconnect gap catch-up fetches ALL gap pages in (oldLast, newWatermark] and appends in one commit.
+    let oldLast = try #require(store.selectedEvents.last?.seq)
+    let genBeforeDrop = store.partialGeneration
     try await post(stack.hub_url, "drop")
     try await waitUntil { if case .reconnecting = store.connection { true } else { false } }
+    #expect(store.partialGeneration == genBeforeDrop) // Only .snapshot increments partialGeneration.
     for title in ["one", "two", "three"] { try await rename(title) }
     _ = try await client.closeSession(.with { $0.sessionID = id; $0.ackThroughSeq = attention })
     let request = Skid_V1_GetEventsRequest.with { $0.sessionID = id }
@@ -241,8 +273,20 @@ private let partialReply = Skid_V1_SessionEvent.with {
     }
     try await post(stack.hub_url, "hold-get-events")
     try await post(stack.hub_url, "resume")
-    try await tracePages(history.filter { $0.seq > last + 1 }, after: last + 1)
-    try await waitUntil { store.history == .complete && store.connection == .connected }
+    let gapEvents = history.filter { $0.seq > oldLast }
+    var before = try #require(gapEvents.last?.seq) + 1
+    for end in stride(from: gapEvents.count, to: 0, by: -2) {
+        let body = try await post(stack.hub_url, "held")
+        let q = try Skid_V1_GetEventsRequest(serializedBytes: body)
+        #expect(q.sessionID == id && q.limit == 2 && q.beforeSeq == before && q.afterSeq == oldLast)
+        if end > 2 {
+            before = gapEvents[end - 2].seq
+            try await post(stack.hub_url, "hold-get-events")
+        }
+        try await post(stack.hub_url, "release-get-events")
+    }
+    try await waitUntil { !store.isSyncing && store.connection == .connected }
+    #expect(store.partialGeneration == genBeforeDrop + 1)
     #expect(store.selectedEvents == history && store.selectedSession?.phase == .ended)
     #expect(store.selectedSession?.ackSeq == attention && store.selectedSession?.hasUnackedAttention == false && notices.isEmpty)
 }
@@ -258,10 +302,10 @@ private let partialReply = Skid_V1_SessionEvent.with {
     var selected: String?, partials: [String] = [], notices: [SkidNotice.Kind] = []
     let store = SkidStore(client: client, pageSize: 2) { event in
         switch event {
-        case .stateChanged(true): partials.append(observed?.selectedPartials[.assistant] ?? "")
-        case .stateChanged(false):
+        case .selectedPartialsChanged: partials.append(observed?.selectedPartials[.assistant] ?? "")
+        case .selectedDocumentChanged:
             selected = observed?.selectedSessionID
-            if selected == stack.session_id && observed?.history == .complete { observed?.selectSession(id) }
+            if selected == stack.session_id && observed?.selectedDocument?.hasOlder != nil { observed?.selectSession(id) }
         case .notice(let n): notices.append(n.kind)
         default: break
         }
@@ -272,7 +316,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     try await waitUntil { store.sessions[id]?.nativeID == "thread" }
     store.selectSession(id)
     #expect(selected == id)
-    try await waitUntil { store.history == .complete }
+    try await waitUntil { store.selectedDocument?.hasOlder != nil && !store.isSyncing }
     let turn = try await client.sendMessage(.with { $0.sessionID = id; $0.text = "run echo hello and reply ok" })
     try await waitUntil { store.selectedSession?.isWaiting == true }
     let ask = try #require(store.selectedSession?.answerableCard)
@@ -281,30 +325,26 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(store.selectedSession?.activeTurnID == turn.turnID && notices == [.interactionOpened(ask)])
     #expect(store.selectedEvents.allSatisfy { !$0.message.partial })
 
-    // Hold the seed's second page across a visit change.
+    // Hold the seed's initial page across a visit switch; cancelled task never mutates or clears successor.
     try await post(stack.hub_url, "hold-get-events")
     store.selectSession(stack.session_id)
     #expect(selected == stack.session_id && store.selectedPartials.isEmpty)
-    try await post(stack.hub_url, "held")
-    try await post(stack.hub_url, "hold-get-events")
-    try await post(stack.hub_url, "release-get-events")
-    try await post(stack.hub_url, "held")
-    try #require(store.selectedEvents.count == 2)
-    guard case .loading(let stale) = store.history else { Issue.record("missing older page"); return }
+    _ = try await post(stack.hub_url, "held")
+    guard case .sync(let stale, _) = store.selectedDocument?.activeLoad else { Issue.record("missing sync"); return }
     store.selectSession(id)
     #expect(selected == id)
     try await post(stack.hub_url, "release-get-events")
     await stale.value
-    try await waitUntil { store.history == .complete }
+    try await waitUntil { store.selectedDocument?.hasOlder != nil && !store.isSyncing }
     #expect(store.selectedEvents.allSatisfy { $0.sessionID == id })
     _ = try await client.answerInteraction(.with {
         $0.sessionID = id; $0.providerRequestID = ask.providerRequestID; $0.answer.kind = .permissionOptionID("decline")
     })
     try await waitUntil { store.selectedSession?.phase == .idle && store.selectedSession?.answerableCard == nil }
     #expect(store.selectedPartials.isEmpty && store.selectedSession?.hasUnackedAttention == true)
-    // Finishing the seed's history reenters selectSession from stateChanged.
+    // Finishing the seed's initial sync reenters selectSession from selectedDocumentChanged.
     store.selectSession(stack.session_id)
-    try await waitUntil { store.selectedSessionID == id && store.history == .complete }
+    try await waitUntil { store.selectedSessionID == id && store.selectedDocument?.hasOlder != nil && !store.isSyncing }
     #expect(selected == id && store.selectedEvents.allSatisfy { $0.sessionID == id })
     let att = try #require(store.selectedSession?.attentionSeq)
     _ = try await client.closeSession(.with { $0.sessionID = id; $0.ackThroughSeq = att })
@@ -327,7 +367,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     }).session.sessionID
     try await waitUntil { store.sessions[id]?.isWaiting == true }
     store.selectSession(id)
-    try await waitUntil { store.history == .complete }
+    try await waitUntil { store.selectedDocument?.hasOlder != nil && !store.isSyncing }
     let card = try #require(store.selectedSession?.answerableCard)
     let beat = try #require(store.feed.turns.last?.beats.last)
     guard case .ask(let ask) = beat.deeds.first else { Issue.record(); return }
@@ -363,10 +403,11 @@ private let partialReply = Skid_V1_SessionEvent.with {
 }
 
 @Test @MainActor func scopedEventsAdvanceHistoryWithoutRootReduction() {
-    var changes: [Bool] = [], notices: [SkidNotice.Kind] = []
+    var docCount = 0, partialCount = 0, notices: [SkidNotice.Kind] = []
     let store = offlineStore {
         switch $0 {
-        case .stateChanged(let partial): changes.append(partial)
+        case .selectedDocumentChanged: docCount += 1
+        case .selectedPartialsChanged: partialCount += 1
         case .notice(let n): notices.append(n.kind)
         default: break
         }
@@ -375,16 +416,15 @@ private let partialReply = Skid_V1_SessionEvent.with {
     parent.activeTurnID = "root"
     store.receive(.sessionUpsert(parent))
     store.selectSession("a")
-    let revision = store.selectedEventsRevision
     var partial = reply(0)
     partial.message.partial = true
     partial.message.text = "root"
     store.receive(.event(partial))
-    changes = []
+    docCount = 0; partialCount = 0
     partial.scopeID = "s"
     partial.message.text = "native"
     store.receive(.event(partial))
-    #expect(changes.isEmpty && store.selectedEvents.isEmpty)
+    #expect(docCount == 0 && partialCount == 0 && store.selectedEvents.isEmpty)
     let root = store.feed
     let payloads: [Skid_V1_SessionEvent.OneOf_Payload] = [
         .message(.with { $0.role = .assistant }), .toolCall(.init()), .error(.init()),
@@ -396,22 +436,19 @@ private let partialReply = Skid_V1_SessionEvent.with {
         }))
     }
     #expect(store.feed === root && store.selectedEvents.map(\.seq) == Array(1...6))
-    #expect(changes == Array(repeating: false, count: 6) && store.streamSeq == 6)
-    #expect(store.selectedEventsRevision == revision + 6)
+    #expect(docCount == 6 && partialCount == 0 && store.streamSeq == 6)
     let opening = Skid_V1_SessionEvent.with { $0.seq = 7; $0.sessionID = "a"; $0.scopeID = "s"; $0.scopeLifecycle.status = .running }
     store.receive(.event(opening))
-    #expect(store.feed.scopeCard(id: "s")?.status == .running && store.selectedEvents.last?.seq == 7)
-    #expect(store.selectedEventsRevision == revision + 7 && changes.count == 7)
+    #expect(store.feed.scopeCard(id: "s")?.status == .running && store.selectedEvents.last?.seq == 7 && docCount == 7)
     store.receive(.event(opening))
-    #expect(store.selectedEventsRevision == revision + 7 && changes.count == 7)
+    #expect(docCount == 7)
     store.receive(.event(.with { $0.seq = 8; $0.sessionID = "b"; $0.scopeID = "s"; $0.error.message = "other" }))
-    #expect(store.streamSeq == 8 && store.selectedEvents.count == 7 && changes.count == 7)
+    #expect(store.streamSeq == 8 && store.selectedEvents.count == 7 && docCount == 7)
     #expect(store.selectedSession == parent && store.selectedPartials == [.assistant: "root"] && notices.isEmpty)
     store.selectSession(nil)
-    #expect(store.selectedEventsRevision == revision + 7)
 }
 
-@Test @MainActor func refoldOnActiveIDAndIncarnation() {
+@Test @MainActor func refoldOnActiveIDIncarnationAndSuppressDuringSync() {
     let store = offlineStore()
     var session = row()
     store.receive(.sessionUpsert(session))
@@ -422,13 +459,27 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.receive(.sessionUpsert(session))
     #expect(store.feed.turns.first?.end.isLive == true)
     session.activeTurnID = "e\u{301}"
-    store.receive(.snapshot(.with { $0.sessions = [session] }))
+    store.receive(.sessionUpsert(session))
     #expect(store.feed.turns.first?.end.isLive == false)
     session.activeTurnID = "é"
     store.receive(.sessionUpsert(session))
-    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.incarnation = 1; $0.usageUpdated.contextUsed = 2 }))
-    #expect(store.feed.turns.first?.end == .cut(seq: 1, ms: 0))
+    #expect(store.feed.turns.first?.end.isLive == true)
+    // Snapshot starts .sync; refold is suppressed while .sync is active (I10).
+    let beforeSyncFeed = store.feed
+    session.activeTurnID = ""
+    store.receive(.snapshot(.with { $0.sessions = [session]; $0.latestSeq = 1 }))
+    #expect(store.isSyncing && store.feed === beforeSyncFeed && store.selectedDocument?.syncedActiveTurnID == "é")
     store.selectSession(nil)
+    // Incarnation jump cuts open turn with prevSeq.
+    let store2 = offlineStore()
+    var s2 = row("b")
+    s2.activeTurnID = "é"
+    store2.receive(.sessionUpsert(s2))
+    store2.selectSession("b")
+    store2.receive(.event(.with { $0.seq = 1; $0.sessionID = "b"; $0.turnID = "é"; $0.message.role = .thought; $0.message.text = "x" }))
+    store2.receive(.event(.with { $0.sessionID = "b"; $0.seq = 2; $0.incarnation = 1; $0.usageUpdated.contextUsed = 2 }))
+    #expect(store2.feed.turns.first?.end == .cut(seq: 1, ms: 0))
+    store2.selectSession(nil)
 }
 
 @Test func steerHintIsClosed() {
@@ -438,7 +489,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     }
 }
 
-@Test @MainActor func staleImplicitEndPreservesActiveTurnPartial() {
+@Test @MainActor func staleImplicitEndPreservesActiveTurnPartialAndNeverMatchesCut() {
     let store = offlineStore()
     var session = row()
     session.activeTurnID = "b"
@@ -450,6 +501,16 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.receive(.event(partial))
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.turnID = "a"; $0.turnLifecycle.started = false }))
     #expect(store.selectedSession?.activeTurnID == "b" && store.selectedPartials[.assistant] == "partial")
+    // Empty activeTurnID + stale turn_lifecycle whose seq equals EOF .cut(prevSeq) must NOT falsely clear partial!
+    let store2 = offlineStore()
+    store2.receive(.sessionUpsert(row()))
+    store2.selectSession("a")
+    store2.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.turnID = "live"; $0.message.role = .thought; $0.message.text = "t" }))
+    store2.receive(.event(partialReply))
+    store2.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.turnID = "wrong"; $0.turnLifecycle.started = false }))
+    #expect(store2.feed.turns.first?.end == .cut(seq: 2, ms: 0))
+    #expect(store2.selectedPartials[.assistant] == "partial")
+    #expect(store2.firstPartialClearSeq(for: .assistant, after: 1) == nil)
 }
 
 @Test @MainActor func matchingImplicitEndClearsPartialsWithoutAttention() {
@@ -460,4 +521,5 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.receive(.event(partialReply))
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.turnID = "t"; $0.turnLifecycle.started = false }))
     #expect(store.feed.turns.first?.end == .done(seq: 2, ms: 0) && store.selectedPartials.isEmpty)
+    #expect(store.firstPartialClearSeq(for: .assistant, after: 1) == 2)
 }

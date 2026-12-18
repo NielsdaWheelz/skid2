@@ -124,7 +124,7 @@ private struct Stack: Decodable {
         }).session.sessionID
         try await wait { store.sessions[id]?.phase == .idle }
         controller.selectSession(id)
-        try await wait { store.history == .complete }
+        try await wait { store.selectedDocument?.hasOlder != nil }
         controller.activeBuffer.edit(text: profile == "agy" ? "review" : "run echo hello and reply ok")
         try #require(controller.canSendNow)
         controller.send()
@@ -134,7 +134,7 @@ private struct Stack: Decodable {
 
     try await wait { store.connection == .connected }
     controller.selectSession(stack.session_id)
-    try await wait { store.history == .complete }
+    try await wait { store.selectedDocument?.hasOlder != nil }
     #expect(!window.transcript.pendingPlacement && window.transcript.isNearBottom)
     // Viewing a session never clears attention (I4).
     #expect(store.selectedSession?.hasUnackedAttention == true && store.selectedSession?.ackSeq == 0)
@@ -196,14 +196,14 @@ private struct Stack: Decodable {
     try command(.jump)
     try #require(store.selectedSessionID == agy && controller.returnOrigin == .session(codex))
     try #require(controller.activeCard?.interaction.question.items.first?.id == "color")
-    try await wait { store.history == .complete }
+    try await wait { store.selectedDocument?.hasOlder != nil }
     #expect(!controller.canRunCommand(.answer))
     for (i, text) in ["ochre", "7", "true", "1.5"].enumerated() {
         try edit(.question(itemIndex: i, optionIndex: nil), text)
     }
     try command(.answer)
     try await wait { store.sessions[agy]?.phase == .idle && store.sessions[agy]?.answerableCard == nil }
-    try await wait { store.selectedSessionID == codex && store.history == .complete }
+    try await wait { store.selectedSessionID == codex && store.selectedDocument?.hasOlder != nil }
     let history = try await store.client.getEvents(.with { $0.sessionID = agy })
     #expect(history.events.contains { $0.message.role == .assistant && $0.message.text == "ok" })
 
@@ -236,7 +236,7 @@ private struct Stack: Decodable {
         controller.render()
     }
     try #require(store.selectedSessionID == claude && page.has("draft"))
-    try await wait { store.selectedSessionID == claude && store.history == .complete }
+    try await wait { store.selectedSessionID == claude && store.selectedDocument?.hasOlder != nil }
     #expect(controller.overlay == .none && controller.isTranscriptVisible)
     try command(.find)
     try measure("find", window) { try edit(.title, "echo") }
@@ -273,7 +273,7 @@ private struct Stack: Decodable {
     // Armed close survives incarnation changes while canSettle holds, recomputes subtree max attention,
     // disarms only on !canSettle, keeps terminal needs_me settleable, and omits "waiting " clock prefix on non-blocking asks.
     controller.selectSession(stack.session_id)
-    try await wait { store.history == .complete }
+    try await wait { store.selectedDocument?.hasOlder != nil }
     let realSeed = try #require(store.sessions[stack.session_id])
     var s = realSeed
     s.phase = .working
@@ -282,6 +282,18 @@ private struct Stack: Decodable {
     store.receive(.sessionUpsert(s))
     controller.render()
     #expect(controller.activeCard != nil && !window.dock.view.labels.contains { $0.hasPrefix("waiting ") })
+    // Unloaded pending plan renders its markdown inline in the dock when outside the loaded window (I9).
+    var planS = realSeed
+    planS.phase = .awaitingInteraction
+    planS.pendingInteractions = [.with {
+        $0.sessionID = stack.session_id; $0.providerRequestID = "unloaded-plan"; $0.isBlocking = true
+        $0.planExit.planMarkdown = "inline plan body text"
+    }]
+    store.receive(.sessionUpsert(planS))
+    controller.render()
+    #expect(window.dock.view.labels.contains { $0.contains("inline plan body text") })
+    store.receive(.sessionUpsert(s))
+    controller.render()
     var highChild = Skid_V1_Session.with { $0.sessionID = "synthetic-child"; $0.parentID = stack.session_id; $0.phase = .failed; $0.attentionSeq = realSeed.attentionSeq + 50 }
     store.receive(.sessionUpsert(highChild))
     #expect(controller.maxAttentionInSubtree(s, includeChildren: false) == s.attentionSeq)
@@ -307,7 +319,7 @@ private struct Stack: Decodable {
     #expect(controller.overlay == .none)
 
     controller.selectSession(codex)
-    try await wait { store.history == .complete }
+    try await wait { store.selectedDocument?.hasOlder != nil }
     #expect(store.selectedSession?.hasUnackedAttention == true)
     try await viewportChanges(controller, store, codex)
     try gloss(controller, store, codex)
@@ -610,9 +622,16 @@ private struct Stack: Decodable {
     controller.selectSession(nil)
 }
 
+@MainActor private func selectEmpty(_ c: AppController, _ store: SkidStore, _ id: String) {
+    c.selectSession(id)
+    if case .sync(let task, _) = store.selectedDocument?.activeLoad { task.cancel() }
+    store.selectedDocument?.activeLoad = nil
+    store.selectedDocument?.hasOlder = false
+}
+
 @MainActor private func gloss(_ c: AppController, _ store: SkidStore, _ id: String) throws {
     let page = c.mainWindow.transcript
-    c.selectSession(id)
+    selectEmpty(c, store, id)
     defer { c.selectSession(nil) }
     let base: Seq = 100000
     func event(_ n: Seq, _ payload: Skid_V1_SessionEvent.OneOf_Payload) -> Skid_V1_SessionEvent {
@@ -897,7 +916,7 @@ private struct Stack: Decodable {
     let events = [event(10, start), say(11, prose), event(12, .toolCall(.with {
         $0.status = .completed; $0.toolName = "read"; $0.summary = "d/file"
     })), say(13, answer), event(14, end)]
-    c.selectSession(id)
+    selectEmpty(c, store, id)
     defer { c.selectSession(nil) }
     store.mergeSelectedEvents(Array(events.prefix(3)))
     var delta = say(0, "answer")
@@ -996,7 +1015,7 @@ private struct Stack: Decodable {
     }
     view.setSelectedRange(heading.range)
     c.focusComposer()
-    let click = try footer(10)
+    let click = try footer(14)
     try #require(window.root.hitTest(click.locationInWindow) === view)
     window.sendEvent(click)
     #expect(board.string(forType: .string) == answer && c.statusNotice == .info("copied"))
@@ -1038,7 +1057,7 @@ private struct Stack: Decodable {
     store.mergeSelectedEvents([say(1, String(repeating: "earlier\n\n", count: 28))])
     store.mergeSelectedEvents([event(30, start), say(31, String(repeating: "later\n\n", count: 28))])
     c.render()
-    let covered = try #require(page.item(.band(.footer, 10)))
+    let covered = try #require(page.item(.band(.footer, 14)))
     let r = page.bandRect(covered)
     view.scroll(NSPoint(x: 0, y: r.maxY - page.scroll.contentSize.height))
     try #require(!page.pill.isHidden && page.pill.attributedTitle.string.contains("later"))
@@ -1053,7 +1072,7 @@ private struct Stack: Decodable {
     store.mergeSelectedEvents(scoped)
     c.inspectScope("scope")
     #expect(view.selectedRange().length == 0)
-    window.sendEvent(try footer(110))
+    window.sendEvent(try footer(114))
     #expect(c.statusNotice == .info("copied") && window.strip.labels.contains("copied"))
     let size = window.root.bounds.size
     window.setContentSize(.init(width: 640, height: 720))
@@ -1071,7 +1090,7 @@ private struct Stack: Decodable {
     c.run(.find)
     try #require(c.waitingCount > 0 && c.layout.R == 272)
     let field = try #require(c.fields[.title]), editor = try #require(field.currentEditor())
-    window.sendEvent(try footer(110))
+    window.sendEvent(try footer(114))
     #expect(window.strip.labels.contains("copied") && window.firstResponder === editor && field.frame.width >= 60)
     try invoke("Copy Turn")
     #expect(window.strip.labels.contains("copied turn") && window.firstResponder === editor)
@@ -1122,7 +1141,7 @@ private struct Stack: Decodable {
 @MainActor private func liveLedger(_ c: AppController, _ store: SkidStore, _ id: String) throws {
     let window = c.mainWindow, page = window.transcript, view = page.textView, original = window.root.bounds.size
     let now = Int64(Date().timeIntervalSince1970 * 1000)
-    c.selectSession(id)
+    selectEmpty(c, store, id)
     let initial = try #require(store.selectedSession)
     defer {
         store.receive(.sessionUpsert(initial))

@@ -69,7 +69,7 @@ struct SessionComposer {
     private(set) var overlay = OverlayMode.none
     private(set) var sessionList = buildSessionList(sessions: [:]) { didSet { mainWindow.sessions.reload() } }
     private(set) var activeDiff = ActiveDiffState()
-    private(set) var inspectedScope: (id: String, rootScrollY: CGFloat, revision: Int, active: RawUTF8, feed: TurnFeed)?
+    private(set) var inspectedScope: (id: String, rootScrollY: CGFloat, eventCount: Int, active: RawUTF8, feed: TurnFeed)?
     private(set) var returnOrigin: ReturnOrigin?
     private var pendingStartedID: String?
     var leftWanted = true, rightWanted = true, narrowPane = NarrowPane.auto, draftManifestForced = false
@@ -190,8 +190,8 @@ struct SessionComposer {
     func render(restoringRootY: CGFloat? = nil, revealFind: Bool = false) {
         if let scope = inspectedScope, let store {
             let active = RawUTF8(selectedSession?.activeTurnID ?? "")
-            if scope.revision != store.selectedEventsRevision || scope.active != active {
-                inspectedScope = (scope.id, scope.rootScrollY, store.selectedEventsRevision, active,
+            if scope.eventCount != store.selectedEvents.count || scope.active != active {
+                inspectedScope = (scope.id, scope.rootScrollY, store.selectedEvents.count, active,
                                   fold(events: store.selectedEvents, activeTurnID: active.raw, scopeID: scope.id, reusing: scope.feed))
             }
         }
@@ -200,6 +200,15 @@ struct SessionComposer {
         defer { rendering = false }
         normalizeFocus()
         mainWindow.render(restoringRootY: restoringRootY, revealFind: revealFind)
+    }
+
+    func resumeFindBackfill() {
+        guard let store, isFindOpen, !showDiff else { return }
+        let visit = store.visitID
+        Task {
+            while self.store === store, self.isFindOpen, !self.showDiff, store.visitID == visit,
+                  await store.loadOlder(forVisit: visit) {}
+        }
     }
 
     func setOverlay(_ mode: OverlayMode) {
@@ -215,8 +224,11 @@ struct SessionComposer {
     private func onEvent(_ event: SkidStoreEvent) {
         guard let store else { return }
         switch event {
-        case .stateChanged(true): mainWindow.transcript.partialsChanged()
-        case .stateChanged(false):
+        case .selectedPartialsChanged:
+            mainWindow.transcript.partialsChanged()
+        case .selectedDocumentChanged:
+            render()
+        case .connectionChanged:
             if store.connection != .connected { diffTask?.cancel(); diffTask = nil }
             render()
         case .notice(let notice):
@@ -226,8 +238,9 @@ struct SessionComposer {
             case .turnCompleted, .sessionExited: invalidateDiff(); render()
             default: break
             }
-        case .hostUpdated(let host):
-            if host.online, selectedSession?.hostID.utf8.elementsEqual(host.hostID.utf8) == true { invalidateDiff() }
+        case .hostsOrQuotasChanged(let host):
+            if let host, host.online, selectedSession?.hostID.utf8.elementsEqual(host.hostID.utf8) == true { invalidateDiff() }
+            render()
         case .sessionsChanged(let old, let snapshot):
             let session = selectedSession
             if old.map({ RawUTF8($0.effectiveDir) }) != session.map({ RawUTF8($0.effectiveDir) }) {
@@ -243,7 +256,7 @@ struct SessionComposer {
             if case .armedClose = overlay, !canSettle { setOverlay(.none) }
             if case .question = focus, session?.answerableCard.map(interactionKey) != old?.answerableCard.map(interactionKey) { focusComposer() }
             var pending = [String: InteractionDraft]()
-            for s in store.sessions.values where s.isOpen {
+            for s in store.sessions.values where s.isOpen && s.isHumanOwned {
                 for card in s.pendingInteractions {
                     let key = interactionKey(card)
                     pending[key] = interactions[key] ?? InteractionDraft(interaction: card)
@@ -255,6 +268,8 @@ struct SessionComposer {
             notifications.syncSessions(waiting: waitingCount, pending: Set(pending.keys))
             returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)
             if let pid = pendingStartedID, store.sessions[pid] != nil { selectSession(pid) }
+            if snapshot { resumeFindBackfill() }
+            render()
         }
     }
 
@@ -282,7 +297,7 @@ struct SessionComposer {
         setOverlay(.none)
         let active = RawUTF8(selectedSession?.activeTurnID ?? ""), store = store!
         mainWindow.transcript.clearSelection()
-        inspectedScope = (id, inspectedScope?.rootScrollY ?? mainWindow.transcript.scrollY, store.selectedEventsRevision, active,
+        inspectedScope = (id, inspectedScope?.rootScrollY ?? mainWindow.transcript.scrollY, store.selectedEvents.count, active,
                           fold(events: store.selectedEvents, activeTurnID: active.raw, scopeID: id))
         if showDiff { exitDiff() }
         else { focusComposer(); render() }
@@ -371,7 +386,13 @@ struct SessionComposer {
         invalidateDiff()
         render()
     }
-    func exitDiff() { resetDiff(); focusComposer(); invalidateDiff(); render() }
+    func exitDiff() {
+        resetDiff()
+        focusComposer()
+        invalidateDiff()
+        resumeFindBackfill()
+        render()
+    }
     func refreshDiff() { activeDiff.openFile?.load = .loading; invalidateDiff(); render() }
     func invalidateDiff() {
         if case .loaded = activeDiff.openFile?.load { return }
@@ -555,10 +576,11 @@ extension AppController {
 
     func maxAttentionInSubtree(_ session: Skid_V1_Session, includeChildren: Bool) -> Int64 {
         guard includeChildren, let store else { return session.attentionSeq }
+        let byParent = Dictionary(grouping: store.sessions.values, by: \.parentID)
         var best = session.attentionSeq
         var stack = [session.sessionID]
         while let id = stack.popLast() {
-            for child in store.children(of: id) {
+            for child in byParent[id] ?? [] {
                 best = max(best, child.attentionSeq)
                 stack.append(child.sessionID)
             }

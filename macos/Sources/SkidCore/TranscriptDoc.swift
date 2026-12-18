@@ -8,6 +8,14 @@ public enum FragmentID: Hashable, Sendable {
     case ledgerRow(Seq)
     case band(BandKind, Seq)
     case partial(Skid_V1_MessageRole)
+
+    public var durableSeq: Seq? {
+        switch self {
+        case .text(let seq, _), .ledgerRow(let seq): seq
+        case .band(let kind, let seq): kind == .liveAnchor ? nil : seq
+        case .partial: nil
+        }
+    }
 }
 
 public enum TextStyle: Equatable, Sendable { case body, heading, leadIn, meta }
@@ -291,13 +299,13 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
                     markdown(seq, working: true)
                 }
             }
-            if let end = turn.end.ms {
+            if let end = turn.end.ms, let endSeq = turn.end.seq {
                 let answered = !turn.answer.isEmpty
                 for speech in turn.answer { markdown(speech.id, working: false) }
                 let label = if case .stopped = turn.end { "stopped" } else { answered ? "" : "ended" }
                 let elapsed = formatElapsed(seconds: Int((end - turn.startMs) / 1000))
                 if answered { gap = 0 }
-                emit(.band(.footer, turn.id), band: .footer(label: label, elapsed: elapsed, hasAnswer: answered))
+                emit(.band(.footer, endSeq), band: .footer(label: label, elapsed: elapsed, hasAnswer: answered))
             } else {
                 liveTail(provisional)
                 if turn.openBeat == nil && !hasPartials && !turn.work.contains(where: { work in
@@ -365,6 +373,10 @@ public struct FragmentHunk: Equatable, Sendable {
 }
 
 public func diffFragmentHunks(old: [FragmentID], new: [FragmentID]) -> [FragmentHunk] {
+    diffHunks(old: old, new: new)
+}
+
+private func diffHunks<T: Hashable>(old: [T], new: [T]) -> [FragmentHunk] {
     let diff = new.difference(from: old)
     var removals = diff.removals[...], insertions = diff.insertions[...]
     var result: [FragmentHunk] = []
@@ -393,6 +405,24 @@ public func trimUTF16Diff(old: String, new: String) -> (old: NSRange, new: NSRan
 public typealias EmittedRange = (id: FragmentID, range: NSRange)
 public typealias EmittedFragment = (fragment: ProjectedFragment, range: NSRange)
 
+private func uniqueLiteralRange(of needle: String, in text: NSString) -> NSRange? {
+    guard !needle.isEmpty else { return nil }
+    let first = text.range(of: needle, options: .literal)
+    guard first.location != NSNotFound else { return nil }
+    let next = first.location + 1 // Overlapping hits count.
+    let rest = NSRange(location: next, length: text.length - next)
+    return text.range(of: needle, options: .literal, range: rest).location == NSNotFound ? first : nil
+}
+
+private func uniqueAlignedRange(of raw: String, stripTerminator: Bool, in ns: NSString) -> NSRange? {
+    let strip = stripTerminator && raw.hasSuffix("\n")
+    let needle = strip ? String(raw.dropLast()) : raw
+    guard let hit = uniqueLiteralRange(of: needle, in: ns) else { return nil }
+    let end = NSMaxRange(hit)
+    let len = hit.length + (strip && end < ns.length && ns.character(at: end) == 10 ? 1 : 0)
+    return NSRange(location: hit.location, length: len)
+}
+
 public struct ReplacedHunk: Sendable {
     public let oldStart, newStart: Int
     public let oldText, newText: String
@@ -407,17 +437,9 @@ public struct ReplacedHunk: Sendable {
 
     func relocate(_ range: NSRange) -> NSRange {
         let local = NSRange(location: range.location - oldStart, length: range.length)
-        if local.length > 0 {
-            let needle = (oldText as NSString).substring(with: local)
-            let text = newText as NSString
-            let first = text.range(of: needle, options: .literal)
-            if first.location != NSNotFound {
-                let next = first.location + 1 // Overlapping hits count.
-                let rest = NSRange(location: next, length: text.length - next)
-                if text.range(of: needle, options: .literal, range: rest).location == NSNotFound {
-                    return NSRange(location: newStart + first.location, length: first.length)
-                }
-            }
+        if local.length > 0,
+           let first = uniqueLiteralRange(of: (oldText as NSString).substring(with: local), in: newText as NSString) {
+            return NSRange(location: newStart + first.location, length: first.length)
         }
         let nearer = local.location <= oldEnd - NSMaxRange(range) ? newStart : newEnd
         return NSRange(location: nearer, length: 0)
@@ -433,7 +455,12 @@ public func emittedFragments(_ doc: [ProjectedFragment]) -> [EmittedFragment] {
     }
 }
 
-public func transcriptEdits(old: [EmittedFragment], new: [EmittedFragment]) -> (pairs: [Int?], hunks: [ReplacedHunk]) {
+private enum DiffKey: Hashable {
+    case fragment(FragmentID), stalePartial(Skid_V1_MessageRole)
+}
+
+public func transcriptEdits(old: [EmittedFragment], new: [EmittedFragment],
+                            partialOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [:]) -> (pairs: [Int?], hunks: [ReplacedHunk]) {
     // I4: pair unchanged ids in order. Every edit still addresses the old storage.
     var pairs = [Int?](repeating: nil, count: new.count), edits: [ReplacedHunk] = []
     var i = 0, j = 0
@@ -449,7 +476,13 @@ public func transcriptEdits(old: [EmittedFragment], new: [EmittedFragment]) -> (
             i += 1; j += 1
         }
     }
-    for h in diffFragmentHunks(old: old.map(\.fragment.id), new: new.map(\.fragment.id)) {
+    let oldKeys: [DiffKey] = old.map { item in
+        if case .partial(let role) = item.fragment.id, let outcome = partialOutcomes[role], outcome != .surviving {
+            return .stalePartial(role)
+        }
+        return .fragment(item.fragment.id)
+    }
+    for h in diffHunks(old: oldKeys, new: new.map { .fragment($0.fragment.id) }) {
         survivors(to: h.newIndices.lowerBound)
         edits.append(.init(oldStart: i == 0 ? 0 : NSMaxRange(old[i - 1].range),
                            oldText: old[h.oldIndices].map(\.fragment.text).joined(),
@@ -462,10 +495,28 @@ public func transcriptEdits(old: [EmittedFragment], new: [EmittedFragment]) -> (
 }
 
 public func remapSelection(oldRanges: [NSRange], oldFragments: [EmittedRange], newFragments: [EmittedRange],
-                           hunks: [ReplacedHunk], newLength: Int) -> [NSRange] {
+                           hunks: [ReplacedHunk], newLength: Int,
+                           partialOutcomes: [Skid_V1_MessageRole: PartialOutcome] = [:]) -> [NSRange] {
     guard let last = oldFragments.last, newLength > 0 else { return [NSRange(location: 0, length: 0)] }
 
-    let newByID = Dictionary(newFragments.map { ($0.id, $0.range) }, uniquingKeysWith: { first, _ in first })
+    var newByID = Dictionary(newFragments.map { ($0.id, $0.range) }, uniquingKeysWith: { first, _ in first })
+    for (role, outcome) in partialOutcomes {
+        switch outcome {
+        case .surviving: break
+        case .replaced(let durableSeq):
+            var span: NSRange?
+            for f in newFragments {
+                guard case .text(durableSeq, _) = f.id else { continue }
+                span = span.map { NSUnionRange($0, f.range) } ?? f.range
+            }
+            newByID[.partial(role)] = span
+        case .cleared:
+            newByID.removeValue(forKey: .partial(role))
+        }
+    }
+    func isClearedPartial(_ id: FragmentID) -> Bool {
+        if case .partial(let role) = id { partialOutcomes[role] == .cleared } else { false }
+    }
 
     func hunk(at position: Int) -> Int? {
         hunks.firstIndex { $0.oldStart <= position && position < $0.oldEnd }
@@ -499,6 +550,14 @@ public func remapSelection(oldRanges: [NSRange], oldFragments: [EmittedRange], n
         else { return nil }
         let before = (h.oldText as NSString).substring(with: NSRange(location: old.range.location - h.oldStart, length: old.range.length))
         let after = (ins.newText as NSString).substring(with: NSRange(location: new.location - ins.newStart, length: new.length))
+        if case .partial(let role) = old.id, case .replaced = partialOutcomes[role] {
+            let ns = after as NSString
+            if let aligned = uniqueAlignedRange(of: before, stripTerminator: true, in: ns) {
+                let alignedNew = NSRange(location: new.location + aligned.location, length: aligned.length)
+                let alignedAfter = ns.substring(with: aligned)
+                return (alignedNew, before, alignedAfter, trimUTF16Diff(old: before, new: alignedAfter))
+            }
+        }
         return (new, before, after, trimUTF16Diff(old: before, new: after))
     }
 
@@ -526,8 +585,21 @@ public func remapSelection(oldRanges: [NSRange], oldFragments: [EmittedRange], n
     func hunkEndpoint(_ pos: Int, probe: Int, isEnd: Bool, in index: Int?) -> Int {
         guard let index else { return surviving(pos, at: probe) }
         let h = hunks[index]
+        if let frag = oldFragments.last(where: { $0.range.location <= probe }), isClearedPartial(frag.id) {
+            return isEnd ? h.newStart : h.newEnd
+        }
         return clamp(pos, isEnd: isEnd, oldStart: h.oldStart, oldUTF16: h.oldText.utf16[...],
                      newStart: h.newStart, newUTF16: h.newText.utf16[...])
+    }
+
+    func relocateOrCollapse(_ h: ReplacedHunk, _ range: NSRange) -> NSRange {
+        if oldFragments.contains(where: {
+            isClearedPartial($0.id) && (range.length == 0 ? NSLocationInRange(range.location, $0.range) : NSIntersectionRange(range, $0.range).length > 0)
+        }) {
+            let nearer = (range.location - h.oldStart) <= (h.oldEnd - NSMaxRange(range)) ? h.newStart : h.newEnd
+            return NSRange(location: nearer, length: 0)
+        }
+        return h.relocate(range)
     }
 
     func mapped(_ range: NSRange) -> [NSRange] {
@@ -535,7 +607,16 @@ public func remapSelection(oldRanges: [NSRange], oldFragments: [EmittedRange], n
         let left = min(start, NSMaxRange(last.range) - 1), right = range.length == 0 ? left : end - 1
         let first = hunk(at: left), final = hunk(at: right)
         let oldL = oldFragments.last { $0.range.location <= left }!
+        func replacedSlice(_ part: NSRange, in old: EmittedRange, info: MovedInfo) -> NSRange? {
+            guard part.length > 0, case .partial(let role) = old.id, case .replaced = partialOutcomes[role] else { return nil }
+            let local = NSRange(location: part.location - old.range.location, length: part.length)
+            let raw = (info.before as NSString).substring(with: local)
+            guard let hit = uniqueAlignedRange(of: raw, stripTerminator: NSMaxRange(part) == NSMaxRange(old.range),
+                                               in: info.after as NSString) else { return nil }
+            return NSRange(location: info.new.location + hit.location, length: hit.length)
+        }
         if let first, right < NSMaxRange(oldL.range), let info = movedInfo(oldL, in: hunks[first]) {
+            if let hit = replacedSlice(range, in: oldL, info: info) { return [hit] }
             let (ot, nt) = info.trim, trimOldStart = oldL.range.location + ot.location
             if trimOldStart <= left, right < trimOldStart + ot.length {
                 return [ReplacedHunk(oldStart: trimOldStart, oldText: (info.before as NSString).substring(with: ot),
@@ -551,10 +632,10 @@ public func remapSelection(oldRanges: [NSRange], oldFragments: [EmittedRange], n
         lazy var b = hunkEndpoint(end, probe: right, isEnd: true, in: final)
         if let first, first == final {
             if !moved.contains(where: { NSIntersectionRange(range, $0.old).length > 0 }) {
-                return [hunks[first].relocate(range)]
+                return [relocateOrCollapse(hunks[first], range)]
             }
         } else {
-            let dest = NSRange(location: a, length: b - a)
+            let dest = NSRange(location: a, length: max(0, b - a))
             let hasMove = moved.contains {
                 NSIntersectionRange(range, $0.old).length > 0 || NSIntersectionRange(dest, $0.new).length > 0
             }
@@ -566,14 +647,15 @@ public func remapSelection(oldRanges: [NSRange], oldFragments: [EmittedRange], n
         for old in oldFragments {
             let part = NSIntersectionRange(range, old.range)
             guard part.length > 0, let new = newByID[old.id] else { continue }
-            if start < old.range.location, end > NSMaxRange(old.range) {
-                pieces.append(new)
+            let info = hunk(at: part.location).flatMap { movedInfo(old, in: hunks[$0]) }
+            if let info, let hit = replacedSlice(part, in: old, info: info) {
+                pieces.append(hit)
                 continue
             }
-            let info = hunk(at: part.location).flatMap { movedInfo(old, in: hunks[$0]) }
-            let lower = start < old.range.location ? new.location
+            let target = info?.new ?? new
+            let lower = start < old.range.location ? target.location
                 : info.map { mapMovedEndpoint(start, isEnd: false, old: old, info: $0) } ?? a
-            let upper = end > NSMaxRange(old.range) ? NSMaxRange(new)
+            let upper = end > NSMaxRange(old.range) ? NSMaxRange(target)
                 : info.map { mapMovedEndpoint(end, isEnd: true, old: old, info: $0) } ?? b
             if upper > lower { pieces.append(NSRange(location: lower, length: upper - lower)) }
         }
@@ -585,7 +667,7 @@ public func remapSelection(oldRanges: [NSRange], oldFragments: [EmittedRange], n
             pieces.append(NSRange(location: hunks[final].newStart, length: b - hunks[final].newStart))
         }
         if !pieces.isEmpty { return pieces }
-        if let first, first == final { return [hunks[first].relocate(range)] }
+        if let first, first == final { return [relocateOrCollapse(hunks[first], range)] }
         return [NSRange(location: a, length: 0)]
     }
 
@@ -656,4 +738,238 @@ public func tailStatus(feed: TurnFeed, partials: [Skid_V1_MessageRole: String], 
         }
     }
     return "working"
+}
+
+public func resolveFragmentIndex(forEventSeq seq: Seq, preferAttention: Bool, feed: TurnFeed,
+                                 fragments: [EmittedFragment]) -> Int? {
+    if preferAttention {
+        for case .turn(let turn) in feed.rows {
+            if case .done(seq, _) = turn.end, let firstAnswer = turn.answer.first,
+               let idx = fragments.firstIndex(where: { $0.fragment.id == .text(firstAnswer.id, 0) }) {
+                return idx
+            }
+        }
+    }
+    if let idx = fragments.firstIndex(where: { item in
+        switch item.fragment.id {
+        case .text(seq, _), .band(.exit, seq), .band(.scope, seq): true
+        case .band(.marks, _):
+            if case .marks(_, _, _, _, _, let ids) = item.fragment.band { ids.contains(seq) } else { false }
+        default: false
+        }
+    }) { return idx }
+    if let idx = fragments.firstIndex(where: { $0.fragment.id == .band(.footer, seq) }) { return idx }
+    if let idx = fragments.firstIndex(where: { if let s = $0.fragment.id.durableSeq { s >= seq } else { false } }) {
+        return idx
+    }
+    return fragments.lastIndex(where: { $0.fragment.id.durableSeq != nil })
+}
+
+private struct WordToken {
+    let range: NSRange
+    let text: String
+}
+
+private func tokenizeWords(_ s: String) -> [WordToken] {
+    var tokens: [WordToken] = []
+    var i = s.startIndex, utf16Pos = 0
+    while i < s.endIndex {
+        let ch = s[i]
+        if ch.isLetter || ch.isNumber {
+            let start = i, startU16 = utf16Pos
+            while i < s.endIndex, s[i].isLetter || s[i].isNumber {
+                utf16Pos += s[i].utf16.count
+                i = s.index(after: i)
+            }
+            tokens.append(.init(range: NSRange(location: startU16, length: utf16Pos - startU16), text: String(s[start..<i])))
+        } else {
+            let len = ch.utf16.count
+            tokens.append(.init(range: NSRange(location: utf16Pos, length: len), text: String(ch)))
+            utf16Pos += len
+            i = s.index(after: i)
+        }
+    }
+    return tokens
+}
+
+private func mapUTF16Offset(_ offset: Int, raw: [UInt16], rendered: [UInt16]) -> Int {
+    guard !raw.isEmpty, !rendered.isEmpty else { return 0 }
+    let clamped = min(max(0, offset), raw.count)
+    let diff = rendered.difference(from: raw)
+    var removed = Set<Int>(), inserted = Set<Int>()
+    for change in diff {
+        switch change {
+        case .remove(let i, _, _): removed.insert(i)
+        case .insert(let j, _, _): inserted.insert(j)
+        }
+    }
+    var i = 0, j = 0
+    while i < clamped {
+        if removed.contains(i) { i += 1 }
+        else if inserted.contains(j) { j += 1 }
+        else { i += 1; j += 1 }
+    }
+    if clamped < raw.count && !removed.contains(clamped) {
+        while j < rendered.count, inserted.contains(j) { j += 1 }
+    }
+    return min(j, rendered.count)
+}
+
+func mapRawOffsetByWords(_ offset: Int, raw: String, rendered: String) -> Int {
+    let clamped = min(max(0, offset), raw.utf16.count)
+    guard !rendered.isEmpty else { return 0 }
+    if raw.utf8.elementsEqual(rendered.utf8) { return clamped }
+    let rawTokens = tokenizeWords(raw), rendTokens = tokenizeWords(rendered)
+    let diff = rendTokens.map(\.text).difference(from: rawTokens.map(\.text))
+    var removed = Set<Int>(), inserted = Set<Int>()
+    for change in diff {
+        switch change {
+        case .remove(let i, _, _): removed.insert(i)
+        case .insert(let j, _, _): inserted.insert(j)
+        }
+    }
+    var prevRawEnd = 0, prevRendEnd = 0
+    var i = 0, j = 0
+    while i < rawTokens.count || j < rendTokens.count {
+        if i < rawTokens.count, removed.contains(i) { i += 1 }
+        else if j < rendTokens.count, inserted.contains(j) { j += 1 }
+        else if i < rawTokens.count, j < rendTokens.count {
+            let rawTok = rawTokens[i], rendTok = rendTokens[j]
+            if clamped < rawTok.range.location {
+                let rawGap = Array((raw as NSString).substring(with: NSRange(location: prevRawEnd, length: rawTok.range.location - prevRawEnd)).utf16)
+                let rendGap = Array((rendered as NSString).substring(with: NSRange(location: prevRendEnd, length: rendTok.range.location - prevRendEnd)).utf16)
+                return prevRendEnd + mapUTF16Offset(clamped - prevRawEnd, raw: rawGap, rendered: rendGap)
+            }
+            if clamped < NSMaxRange(rawTok.range) {
+                let local = clamped - rawTok.range.location
+                if rawTok.text.utf8.elementsEqual(rendTok.text.utf8) {
+                    return rendTok.range.location + local
+                }
+                let mapped = mapUTF16Offset(local, raw: Array(rawTok.text.utf16), rendered: Array(rendTok.text.utf16))
+                return rendTok.range.location + min(mapped, max(0, rendTok.range.length - 1))
+            }
+            prevRawEnd = NSMaxRange(rawTok.range)
+            prevRendEnd = NSMaxRange(rendTok.range)
+            i += 1; j += 1
+        } else { break }
+    }
+    let rawTail = Array((raw as NSString).substring(with: NSRange(location: prevRawEnd, length: raw.utf16.count - prevRawEnd)).utf16)
+    let rendTail = Array((rendered as NSString).substring(with: NSRange(location: prevRendEnd, length: rendered.utf16.count - prevRendEnd)).utf16)
+    return min(prevRendEnd + mapUTF16Offset(clamped - prevRawEnd, raw: rawTail, rendered: rendTail), rendered.utf16.count)
+}
+
+public func mapMarkdownSourceOffset(_ rawOffset: Int, in markdown: String,
+                                    emittedBlocks: [(index: Int, fragment: ProjectedFragment)]) -> (index: Int, charOffset: Int)? {
+    guard !emittedBlocks.isEmpty else { return nil }
+    let sourceBlocks = parseSourceBlocks(markdown)
+    guard !sourceBlocks.isEmpty else { return (emittedBlocks[0].index, 0) }
+    let clampedRaw = min(max(0, rawOffset), markdown.utf16.count)
+    let targetIdx = markdown.utf16.index(markdown.utf16.startIndex, offsetBy: clampedRaw)
+    let blockIdx = min(sourceBlocks.firstIndex { targetIdx <= $0.span.upperBound } ?? (sourceBlocks.count - 1),
+                       emittedBlocks.count - 1)
+    let (span, kind) = sourceBlocks[blockIdx]
+    let emitted = emittedBlocks[blockIdx]
+    let maxChar = max(0, emitted.fragment.text.utf16.count - 1)
+    if targetIdx <= span.lowerBound { return (emitted.index, 0) }
+
+    let mapped: Int
+    switch kind {
+    case .code(let bodyLines):
+        if bodyLines.isEmpty || targetIdx < bodyLines[0].startIndex {
+            mapped = 0
+        } else {
+            var pos = 0, found: Int?
+            for line in bodyLines {
+                if targetIdx <= line.endIndex {
+                    let local = max(0, markdown.utf16.distance(from: line.startIndex, to: targetIdx))
+                    found = pos + min(local, line.utf16.count)
+                    break
+                }
+                pos += line.utf16.count + 1
+            }
+            mapped = found ?? maxChar
+        }
+    case .lines(let sourceLines, let prefixUTF16):
+        let lineIdx = sourceLines.firstIndex { targetIdx <= $0.endIndex } ?? max(0, sourceLines.count - 1)
+        let sourceLine = sourceLines[lineIdx]
+        let localRaw = max(0, min(sourceLine.utf16.count, markdown.utf16.distance(from: sourceLine.startIndex, to: targetIdx)))
+        let nsText = emitted.fragment.text as NSString
+        let bodyLen = max(0, nsText.length - 1 - prefixUTF16)
+        let bodyStr = bodyLen > 0 ? nsText.substring(with: NSRange(location: prefixUTF16, length: bodyLen)) : ""
+        let renderedLines = bodyStr.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let rIdx = min(lineIdx, max(0, renderedLines.count - 1))
+        let renderedLineStart = prefixUTF16 + renderedLines[..<rIdx].reduce(0) { $0 + $1.utf16.count + 1 }
+        let renderedLine = renderedLines.indices.contains(rIdx) ? String(renderedLines[rIdx]) : ""
+        mapped = renderedLineStart + mapRawOffsetByWords(localRaw, raw: String(sourceLine), rendered: renderedLine)
+    case .table(let header, let delimiter, let bodyLines, let colCount):
+        let row: Int, col: Int, rawSlice: Substring?, localRaw: Int
+        if targetIdx <= header.endIndex {
+            row = 0
+            let slices = tableCellSlices(header, requirePipe: !delimiter.contains("|"))
+            let idx = slices.firstIndex { targetIdx <= $0.endIndex } ?? max(0, slices.count - 1)
+            col = min(idx, max(0, colCount - 1))
+            rawSlice = slices.indices.contains(col) ? slices[col] : nil
+            localRaw = rawSlice.map { max(0, min($0.utf16.count, markdown.utf16.distance(from: $0.startIndex, to: targetIdx))) } ?? 0
+        } else if targetIdx <= delimiter.endIndex {
+            row = 1
+            col = 0
+            rawSlice = nil
+            localRaw = 0
+        } else {
+            let r = bodyLines.firstIndex { targetIdx <= $0.endIndex } ?? max(0, bodyLines.count - 1)
+            row = r + 1
+            let slices = bodyLines.indices.contains(r) ? tableCellSlices(bodyLines[r]) : []
+            let idx = slices.firstIndex { targetIdx <= $0.endIndex } ?? max(0, slices.count - 1)
+            col = min(idx, max(0, colCount - 1))
+            rawSlice = slices.indices.contains(col) ? slices[col] : nil
+            localRaw = rawSlice.map { max(0, min($0.utf16.count, markdown.utf16.distance(from: $0.startIndex, to: targetIdx))) } ?? 0
+        }
+        let cells = emitted.fragment.tableCells
+        let rowCells = cells.filter { $0.row == row }
+        let cell = (!rowCells.isEmpty ? (rowCells.first { $0.col == col } ?? rowCells.last) : nil)
+            ?? cells.first { $0.row > row } ?? cells.last
+        if let cell {
+            let cellLen = max(0, cell.range.length - 1)
+            if let rawSlice, cell.row == row, cell.col == col, cellLen > 0 {
+                let renderedCell = (emitted.fragment.text as NSString).substring(with: NSRange(location: cell.range.location, length: cellLen))
+                mapped = cell.range.location + min(mapRawOffsetByWords(localRaw, raw: String(rawSlice), rendered: renderedCell), cellLen)
+            } else {
+                mapped = cell.range.location
+            }
+        } else { mapped = 0 }
+    }
+    return (emitted.index, min(max(0, mapped), maxChar))
+}
+
+public func resolveTailFragment(role: Skid_V1_MessageRole, charOffset: Int, displayedPartialRaw: String,
+                                afterEventSeq: Seq, outcome: PartialOutcome, feed: TurnFeed,
+                                fragments: [EmittedFragment]) -> (index: Int, charOffset: Int)? {
+    switch outcome {
+    case .surviving:
+        guard let i = fragments.firstIndex(where: { $0.fragment.id == .partial(role) }) else { return nil }
+        return (i, min(max(0, charOffset), max(0, fragments[i].range.length - 1)))
+    case .cleared:
+        guard let i = fragments.firstIndex(where: { if let s = $0.fragment.id.durableSeq { s > afterEventSeq } else { false } }) else {
+            return nil
+        }
+        return (i, 0)
+    case .replaced(let durableSeq):
+        guard let speechText = feed.speechText(forSeq: durableSeq) else { return nil }
+        let clampedPartial = min(max(0, charOffset), displayedPartialRaw.utf16.count)
+        let durableRawOffset: Int
+        if !displayedPartialRaw.isEmpty {
+            let found = (speechText as NSString).range(of: displayedPartialRaw, options: [.literal, .backwards])
+            if found.location != NSNotFound {
+                durableRawOffset = found.location + clampedPartial
+            } else {
+                durableRawOffset = mapRawOffsetByWords(clampedPartial, raw: displayedPartialRaw, rendered: speechText)
+            }
+        } else {
+            durableRawOffset = 0
+        }
+        let emitted: [(index: Int, fragment: ProjectedFragment)] = fragments.enumerated().compactMap { i, item in
+            if case .text(durableSeq, _) = item.fragment.id { (i, item.fragment) } else { nil }
+        }
+        return mapMarkdownSourceOffset(durableRawOffset, in: speechText, emittedBlocks: emitted)
+    }
 }

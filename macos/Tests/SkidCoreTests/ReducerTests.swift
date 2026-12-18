@@ -233,14 +233,14 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
     #expect(fold(events: orphan, activeTurnID: "t").turns.first?.end == .live)
     #expect(fold(events: orphan + [end(4)]).turns.first?.end == .done(seq: 4, ms: 4000))
     let cut = try #require(fold(events: orphan + [start(5)]).turns.first)
-    #expect(cut.end == .cut(seq: 2, ms: 2000) && cut.beats.first?.tools.first?.endMs == 2000)
+    #expect(cut.end == .cut(seq: 3, ms: 2000) && cut.beats.first?.tools.first?.endMs == 2000)
     let anonymous = say(1, id: "")
     #expect(fold(events: [anonymous]).turns.first?.end == .cut(seq: 1, ms: 1000))
     #expect(fold(events: [anonymous, end(2)]).turns.first?.end == .done(seq: 2, ms: 2000))
     let intact = fold(events: [start(1, "t1"), say(2, .assistant, "ok", id: "t1"), start(3, ""), end(4, "t1")])
     #expect(intact.turns.map(\.end) == [.done(seq: 4, ms: 4000)] && intact.turns.first?.turnID == RawUTF8("t1"))
     #expect(intact.turns.first?.answerMarkdown == "ok")
-    #expect(fold(events: [start(), start(2, "u")]).turns.map(\.end) == [.cut(seq: 2, ms: 2000), .live])
+    #expect(fold(events: [start(), start(2, "u")]).turns.map(\.end) == [.cut(seq: 1, ms: 2000), .live])
 }
 
 @Test func promptRacesAndSteers() throws {
@@ -373,7 +373,7 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
         if !turn.end.isLive { #expect(tool.state == .stopped && tool.endMs == 5000 && tool.startMs == 5000) }
     }
     let exit = fold(events: pending + [event(5, .sessionExited(.init())), resolve(6)])
-    #expect(exit.turns.first?.end == .cut(seq: 5, ms: 5000) && exit.turns.first?.beats.first?.asks.first?.status == .expired)
+    #expect(exit.turns.first?.end == .cut(seq: 4, ms: 5000) && exit.turns.first?.beats.first?.asks.first?.status == .expired)
     #expect(fold(events: [resolve(1)]).rows.isEmpty)
 }
 
@@ -623,4 +623,30 @@ private func tool(_ name: String, _ object: String = "", _ state: ToolState = .d
     let ended = fold(events: pending + [event(4, .sessionExited(.init()))])
     let expired = try #require(ended.turns.first?.beats.first?.asks.first)
     #expect(expired.status == .expired && expired.endMs == nil)
+}
+
+@Test func cutSeqIsUniquePrependInvariantAndTracksLastEventSeq() {
+    #expect(fold(events: []).lastEventSeq == 0)
+    // Cut followed by incarnation jump on next event produces strictly increasing unique .cut seqs.
+    var incJump = start(4, "t2")
+    incJump.incarnation = 2
+    let jumped = fold(events: [start(1, "t1"), start(2, "t2"), say(3, .assistant, "mid", id: "t2"), incJump, event(5, .usageUpdated(.init()))])
+    #expect(jumped.lastEventSeq == 5)
+    #expect(jumped.turns.map(\.end.seq) == [1, 3, nil])
+    // Prepending an off-page scope-open preserves .cut seq of an on-page scope-close.
+    let scopeOpen = event(1, .scopeLifecycle(.with { $0.status = .running }), scope: "s")
+    let scopeMsg = event(2, .message(.with { $0.role = .assistant; $0.text = "hi" }), scope: "s")
+    let scopeClose = event(3, .scopeLifecycle(.with { $0.status = .completed }), scope: "s")
+    let suffix = fold(events: [scopeMsg, scopeClose], scopeID: "s")
+    let full = fold(events: [scopeOpen, scopeMsg, scopeClose], scopeID: "s")
+    #expect(suffix.turns.first?.end == .cut(seq: 2, ms: 3000) && full.turns.first?.end == suffix.turns.first?.end)
+}
+
+@Test func partialOutcomeUsesBlocksAndStreamReset() {
+    let feed = fold(events: [start(1), say(2, .assistant, "durable"), say(3, .assistant, "   "), end(4)])
+    #expect(feed.partialOutcome(clearBoundarySeq: nil, streamReset: false) == .surviving)
+    #expect(feed.partialOutcome(clearBoundarySeq: nil, streamReset: true) == .cleared)
+    #expect(feed.partialOutcome(clearBoundarySeq: 2, streamReset: true) == .replaced(2))
+    #expect(feed.partialOutcome(clearBoundarySeq: 3, streamReset: false) == .cleared) // whitespace durable msg
+    #expect(feed.partialOutcome(clearBoundarySeq: 4, streamReset: false) == .cleared) // turn_lifecycle end
 }

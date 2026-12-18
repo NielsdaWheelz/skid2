@@ -224,15 +224,34 @@ public struct Ask: Identifiable, Sendable {
     }
 }
 
+public enum PartialOutcome: Equatable, Sendable { case surviving, replaced(Seq), cleared }
+
 public final class TurnFeed: Sendable {
     public let rows: [Row]
     public let blocks: [Seq: [PageBlock]]
     public let prompts: [(seq: Seq, text: String)]
+    public let lastEventSeq: Seq
 
-    init(rows: [Row] = [], blocks: [Seq: [PageBlock]] = [:], prompts: [(Seq, String)] = []) {
+    init(rows: [Row] = [], blocks: [Seq: [PageBlock]] = [:], prompts: [(Seq, String)] = [], lastEventSeq: Seq = 0) {
         self.rows = rows
         self.blocks = blocks
         self.prompts = prompts
+        self.lastEventSeq = lastEventSeq
+    }
+
+    public func partialOutcome(clearBoundarySeq: Seq?, streamReset: Bool = false) -> PartialOutcome {
+        if let b = clearBoundarySeq { return blocks[b] != nil ? .replaced(b) : .cleared }
+        return streamReset ? .cleared : .surviving
+    }
+
+    public func speechText(forSeq seq: Seq) -> String? {
+        for case .turn(let turn) in rows {
+            for case .beat(let beat) in turn.work {
+                if let s = beat.said.first(where: { $0.id == seq }) { return s.text }
+            }
+            if let s = turn.answer.first(where: { $0.id == seq }) { return s.text }
+        }
+        return nil
     }
 
     public var liveTurn: Turn? {
@@ -286,7 +305,8 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                  reusing previous: TurnFeed? = nil) -> TurnFeed {
     var rows: [Row] = [], blocks: [Seq: [PageBlock]] = [:], prompts: [(Seq, String)] = []
     var open: Turn?
-    var last: (seq: Seq, ms: Int64) = (0, 0)
+    var prevFeedSeq: Seq = 0
+    var lastMs: Int64 = 0
     var currentIncarnation: Int64?
     var fenceSeq: Seq = .min
     var turns: [RawUTF8: Seq] = [:], took: [RawUTF8: Seq] = [:]
@@ -301,7 +321,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
         let id = key(event.turnID)
         open = Turn(id: event.seq, turnID: id, implicit: implicit, prompt: prompt, startMs: event.tsUnixMs)
         if let id, turns[id] == nil { turns[id] = event.seq }
-        last = (event.seq, event.tsUnixMs)
+        lastMs = event.tsUnixMs
     }
 
     // Insertions before a turn can move it. Only opening sequences survive the move.
@@ -322,13 +342,13 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
         adoptedOnly.remove(open!.id)
         open!.closeBeat(at: ms)
         open!.work.append(work)
-        last = (work.id, ms)
+        lastMs = ms
     }
 
     func takeBeat(_ event: Skid_V1_SessionEvent, narration: Bool = false) -> Beat {
         if open == nil { begin(event, implicit: true) }
         adoptedOnly.remove(open!.id)
-        last = (event.seq, event.tsUnixMs)
+        lastMs = event.tsUnixMs
         if let beat = open!.openBeat {
             if !narration || beat.deeds.isEmpty {
                 open!.work.removeLast()
@@ -371,8 +391,8 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
 
     func cut(at boundary: Skid_V1_SessionEvent? = nil) {
         guard let open else { return }
-        if !open.implicit, let boundary { settle(.cut(seq: boundary.seq, ms: boundary.tsUnixMs)) }
-        else { settle(.cut(seq: last.seq, ms: last.ms)) }
+        let ms = !open.implicit ? (boundary?.tsUnixMs ?? lastMs) : lastMs
+        settle(.cut(seq: prevFeedSeq, ms: ms))
     }
 
     func giveUp(before seq: Seq? = nil, at index: Int) {
@@ -407,7 +427,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                 }
                 if prompt {
                     giveUp(before: m.id, at: rowIndex(owner))
-                    if owner == open?.id { last = (m.id, m.ms) }
+                    if owner == open?.id { lastMs = m.ms }
                 } else if owner == open?.id { append(.interjection(m), at: m.ms) }
                 else { rows.append(.loose(m, .idle)) }
             } else if let owner = took[id] {
@@ -421,7 +441,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
         } else if let turn = open {
             if turn.work.isEmpty {
                 open!.prompt.append(m)
-                last = (m.id, m.ms)
+                lastMs = m.ms
             } else { append(.interjection(m), at: m.ms) }
         } else { trail.append(m) }
     }
@@ -476,7 +496,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                 beat.deeds[j] = .ask(ask)
                 turn.work[i] = .beat(beat)
             }
-            if current { last = (seq, event.tsUnixMs) }
+            if current { lastMs = event.tsUnixMs }
             if ask.status == .open { return }
             if ask.status == .accepted, var tool = ask.held {
                 ask.held = nil
@@ -517,18 +537,19 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
         } else if !event.scopeID.utf8.elementsEqual(scopeID.utf8) {
             guard event.scopeID.isEmpty, case .sessionExited = event.payload else { continue }
         } else if !event.affectsFeed { continue }
+        defer { prevFeedSeq = seq }
         switch event.payload {
         case .scopeLifecycle(let life):
             guard let scope = key(event.scopeID) else { continue }
             if !scopeID.isEmpty {
-                if life.status != .running { settle(.cut(seq: seq, ms: ms)) }
+                if life.status != .running { settle(.cut(seq: prevFeedSeq, ms: ms)) }
                 else if open == nil, let id { turns[id] = nil }
             } else if let target = scopes[scope] {
                 updateScope(scope) { card in
                     if life.status == .running { card.label = life.label; card.model = life.model }
                     card.status = life.status
                 }
-                if let owner = target.turn, owner == open?.id { last = (seq, ms) }
+                if let owner = target.turn, owner == open?.id { lastMs = ms }
                 if life.status != .running { scopes[scope] = nil }
             } else if life.status == .running {
                 let card = ScopeCard(scopeID: event.scopeID, label: life.label, model: life.model, status: .running)
@@ -564,7 +585,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                     guard case .tool(var tool) = beat.deeds[i], tool.endMs == nil else { return }
                     tool.update(call, seq: seq, at: ms)
                     beat.deeds[i] = .tool(tool)
-                    last = (seq, ms)
+                    lastMs = ms
                 }
             case .awaiting(let req):
                 updateAsk(req, at: event) { ask in
@@ -631,7 +652,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
                     let i = turn.work.lastIndex { $0.id == plan }!
                     turn.work[i] = .plan(plan, requestID: req, status: label)
                 }
-                if owner == open?.id { last = (seq, ms) }
+                if owner == open?.id { lastMs = ms }
                 asksByID[req] = nil
             case .beatAsk:
                 updateAsk(req, at: event) { ask in
@@ -667,7 +688,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
 
         case .sessionExited(let exit):
             if scopeID.isEmpty { cut(at: event) }
-            else { settle(.cut(seq: seq, ms: ms)) }
+            else { settle(.cut(seq: prevFeedSeq, ms: ms)) }
             // An anonymous ask has no registry entry. Expire the rows themselves, back to the fence.
             for i in rows.indices.reversed() {
                 guard case .turn(var turn) = rows[i] else { continue }
@@ -689,5 +710,5 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
     if let turn = open, turn.implicit, turn.turnID == nil || turn.turnID != key(activeTurnID) { cut() }
     if let open { rows.append(.turn(open)) }
     rows += trail.map { .loose($0, open == nil ? .idle : .waiting) }
-    return TurnFeed(rows: rows, blocks: blocks, prompts: prompts)
+    return TurnFeed(rows: rows, blocks: blocks, prompts: prompts, lastEventSeq: events.last?.seq ?? 0)
 }

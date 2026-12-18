@@ -153,6 +153,7 @@ extension AppController: NSMenuItemValidation {
             setOverlay(.find(query: "", activeIndex: 0))
             focus = .title
             render()
+            resumeFindBackfill()
         case .next, .previous: moveMatch(command == .next ? 1 : -1)
         case .forward, .backward:
             let ids = listedIDs

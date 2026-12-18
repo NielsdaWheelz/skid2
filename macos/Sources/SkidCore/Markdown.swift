@@ -47,22 +47,16 @@ public struct MarkdownTable: Equatable, Sendable {
     }
 
     private static func cells(_ row: Substring, requirePipe: Bool = false) -> [String] {
-        var fields = [""]
-        var escaped = false
-        for c in row {
-            if c == "|" && !escaped {
-                fields.append("")
-            } else {
-                if c == "|" { fields[fields.count - 1].removeLast() }
-                fields[fields.count - 1].append(c)
+        tableCellSlices(row, requirePipe: requirePipe).map { slice in
+            guard slice.contains("\\") else { return String(slice) }
+            var out = "", escaped = false
+            for c in slice {
+                if c == "|" && escaped { out.removeLast() }
+                out.append(c)
+                escaped = c == "\\" && !escaped
             }
-            escaped = c == "\\" && !escaped
+            return out
         }
-        if requirePipe && fields.count == 1 { return [] }
-        var cells = fields.map { $0.trimmingCharacters(in: .whitespaces) }[...]
-        if cells.first == "" { cells = cells.dropFirst() }
-        if cells.last == "" { cells = cells.dropLast() }
-        return Array(cells)
     }
 
     fileprivate init?(header: Substring, rest: inout ArraySlice<Substring>) {
@@ -134,7 +128,7 @@ private func matchFence(_ line: Substring) -> (spaces: Int, marks: Substring, in
     return (spaces, marks, info)
 }
 
-private func matchHeading(_ line: Substring) -> (level: Int, title: String)? {
+private func matchHeading(_ line: Substring) -> (level: Int, title: Substring)? {
     let (_, rest) = leadingSpaces(line)
     guard rest.first == "#" else { return nil }
     let end = rest.firstIndex(where: { $0 != "#" }) ?? rest.endIndex
@@ -149,7 +143,7 @@ private func matchHeading(_ line: Substring) -> (level: Int, title: String)? {
        beforeHash.isEmpty || beforeHash.last == " " || beforeHash.last == "\t" {
         title = beforeHash[..<(beforeHash.lastIndex(where: { $0 != " " && $0 != "\t" }).map { beforeHash.index(after: $0) } ?? beforeHash.startIndex)]
     }
-    return (level, String(title))
+    return (level, title)
 }
 
 private func matchQuote(_ line: Substring) -> Substring? {
@@ -182,23 +176,69 @@ private func startsMarkdownBlock(_ line: Substring) -> Bool {
     matchFence(line) != nil || matchHeading(line) != nil || matchQuote(line) != nil || matchList(line) != nil
 }
 
+enum SourceBlock {
+    case lines([Substring], prefixUTF16: Int)
+    case code([Substring])
+    case table(header: Substring, delimiter: Substring, body: [Substring], colCount: Int)
+}
+
+func tableCellSlices(_ row: Substring, requirePipe: Bool = false) -> [Substring] {
+    var slices: [Substring] = []
+    var segStart = row.startIndex, i = row.startIndex, escaped = false
+    while i < row.endIndex {
+        let c = row[i]
+        if c == "|" && !escaped {
+            slices.append(row[segStart..<i])
+            segStart = row.index(after: i)
+        }
+        escaped = c == "\\" && !escaped
+        i = row.index(after: i)
+    }
+    slices.append(row[segStart..<row.endIndex])
+    if requirePipe && slices.count == 1 { return [] }
+    var trimmed = slices.map { slice -> Substring in
+        var s = slice.startIndex, e = slice.endIndex
+        while s < e, slice[s].isWhitespace { s = slice.index(after: s) }
+        while e > s, slice[slice.index(before: e)].isWhitespace { e = slice.index(before: e) }
+        return slice[s..<e]
+    }[...]
+    if trimmed.first?.isEmpty == true { trimmed = trimmed.dropFirst() }
+    if trimmed.last?.isEmpty == true { trimmed = trimmed.dropLast() }
+    return Array(trimmed)
+}
+
 public func parsePageBlocks(_ text: String) -> [PageBlock] {
+    parseBlocks(text, onSource: nil)
+}
+
+func parseSourceBlocks(_ text: String) -> [(span: Range<String.Index>, kind: SourceBlock)] {
+    var sources: [(span: Range<String.Index>, kind: SourceBlock)] = []
+    _ = parseBlocks(text) { sources.append(($0, $1)) }
+    return sources
+}
+
+private func parseBlocks(_ text: String, onSource: ((Range<String.Index>, SourceBlock) -> Void)?) -> [PageBlock] {
     var rest = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)[...]
     if rest.last == "" { rest.removeLast() }
     var blocks: [PageBlock] = []
     var paragraph: [Substring] = []
+    var paragraphStart: String.Index?
     var contentIndents: [Int] = []
     var marker: String?
     func flush() {
         guard !paragraph.isEmpty else { return }
-        let text = RenderedText(markdown: paragraph.joined(separator: "\n"))
+        let rendered = RenderedText(markdown: paragraph.joined(separator: "\n"))
+        let span = (paragraphStart ?? paragraph[0].startIndex)..<paragraph.last!.endIndex
         if let bullet = marker {
-            blocks.append(.listItem(depth: contentIndents.count - 1, marker: bullet, text: text))
+            blocks.append(.listItem(depth: contentIndents.count - 1, marker: bullet, text: rendered))
+            onSource?(span, .lines(paragraph, prefixUTF16: (bullet + " ").utf16.count))
             marker = nil
         } else {
-            blocks.append(.paragraph(text))
+            blocks.append(.paragraph(rendered))
+            onSource?(span, .lines(paragraph, prefixUTF16: 0))
         }
         paragraph.removeAll()
+        paragraphStart = nil
     }
 
     while let line = rest.popFirst() {
@@ -211,6 +251,7 @@ public func parsePageBlocks(_ text: String) -> [PageBlock] {
         if let item = matchList(line) {
             flush()
             marker = item.marker
+            paragraphStart = line.startIndex
             paragraph.append(item.body)
             contentIndents.append(item.contentIndent)
             continue
@@ -218,34 +259,51 @@ public func parsePageBlocks(_ text: String) -> [PageBlock] {
         let baseIndent = contentIndents.last ?? 0
         let local = baseIndent > 0 ? stripIndent(line, columns: baseIndent) : line
         let block: PageBlock
+        let sourceEntry: (Range<String.Index>, SourceBlock)?
         if let open = matchFence(local) {
             let strip = baseIndent + open.spaces
             let end = rest.firstIndex { row in
                 guard let close = matchFence(stripIndent(row, columns: baseIndent)) else { return false }
                 return close.marks.hasPrefix(open.marks) && close.info.allSatisfy(\.isWhitespace)
             } ?? rest.endIndex
-            let body = rest[..<end].lazy.map { stripIndent($0, columns: strip) }
+            let body = rest[..<end].map { stripIndent($0, columns: strip) }
             let language = open.info.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
             block = .code(language: language, text: body.joined(separator: "\n"))
+            let closeEnd = end < rest.endIndex ? rest[end].endIndex : (body.last?.endIndex ?? line.endIndex)
+            sourceEntry = onSource == nil ? nil : (line.startIndex..<closeEnd, .code(body))
             rest = rest[end...].dropFirst()
         } else if let heading = matchHeading(local) {
-            let title = RenderedText(markdown: heading.title)
+            let title = RenderedText(markdown: String(heading.title))
             block = heading.level <= 2 ? .heading(title) : .leadIn(title)
+            sourceEntry = onSource == nil ? nil : (line.startIndex..<line.endIndex, .lines([heading.title], prefixUTF16: 0))
         } else if let first = matchQuote(local) {
-            var rows = [first]
-            while let next = rest.first.flatMap({ matchQuote(stripIndent($0, columns: baseIndent)) }) {
+            var rows = [first], lastEnd = line.endIndex
+            while let nextLine = rest.first, let next = matchQuote(stripIndent(nextLine, columns: baseIndent)) {
                 rows.append(next)
+                lastEnd = nextLine.endIndex
                 rest.removeFirst()
             }
             block = .quote(RenderedText(markdown: rows.joined(separator: "\n")))
-        } else if let table = MarkdownTable(header: local, rest: &rest) {
-            block = .table(table)
+            sourceEntry = onSource == nil ? nil : (line.startIndex..<lastEnd, .lines(rows, prefixUTF16: 0))
         } else {
-            paragraph.append(marker == nil ? line : local)
-            continue
+            let beforeTable = rest
+            if let table = MarkdownTable(header: local, rest: &rest) {
+                block = .table(table)
+                if onSource != nil {
+                    let delim = beforeTable.first!
+                    let body = Array(beforeTable.dropFirst().prefix(table.rows.count))
+                    let lastEnd = body.last?.endIndex ?? delim.endIndex
+                    sourceEntry = (line.startIndex..<lastEnd, .table(header: local, delimiter: delim, body: body, colCount: table.columns.count))
+                } else { sourceEntry = nil }
+            } else {
+                if paragraph.isEmpty { paragraphStart = line.startIndex }
+                paragraph.append(marker == nil ? line : local)
+                continue
+            }
         }
         flush()
         blocks.append(block)
+        if let entry = sourceEntry { onSource?(entry.0, entry.1) }
     }
     flush()
     return blocks
