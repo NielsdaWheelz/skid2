@@ -47,11 +47,6 @@ public struct MarkReadKey: Equatable, Sendable {
     public let eligible: Bool
 }
 
-public struct LiveNarration: Equatable, Sendable {
-    public let text: String
-    public let isThought: Bool
-}
-
 @MainActor @Observable public final class SkidStore {
     public let client: SkidClient
     private let pageSize: UInt32
@@ -61,7 +56,6 @@ public struct LiveNarration: Equatable, Sendable {
     public private(set) var connection: ConnectionState = .connecting
     public private(set) var hosts: [RawUTF8: Skid_V1_HostInfo] = [:]
     public private(set) var sessions: [String: Skid_V1_Session] = [:]
-    public private(set) var liveNarration: [String: LiveNarration] = [:]
     public private(set) var quotas: [Skid_V1_ProfileQuota] = []
     public private(set) var selectedSessionID: String?
     public private(set) var visitID = 0
@@ -164,7 +158,6 @@ public struct LiveNarration: Equatable, Sendable {
         switch update {
         case .snapshot(let snap):
             let oldSelected = selectedSession
-            liveNarration.removeAll()
             streamSeq = snap.latestSeq
             hosts = Dictionary(uniqueKeysWithValues: snap.hosts.map { (RawUTF8($0.hostID), $0) })
             sessions = Dictionary(uniqueKeysWithValues: snap.sessions.map { ($0.sessionID, $0) })
@@ -229,24 +222,18 @@ public struct LiveNarration: Equatable, Sendable {
             }
             return
         }
-        if case .message(let message) = event.payload, message.role == .thought || message.role == .assistant,
-           !message.text.allSatisfy(\.isWhitespace) {
-            liveNarration[event.sessionID] = LiveNarration(text: message.text, isThought: message.role == .thought)
-        }
         streamSeq = event.seq
         let session = sessions[event.sessionID]
         var staleTurnEnd = false, completedTurn = false
-        if case .turnLifecycle(let turn) = event.payload {
+        if case .turnLifecycle(let turn) = event.payload, !event.turnID.isEmpty {
             staleTurnEnd = !turn.started && session.map { !$0.activeTurnID.utf8.elementsEqual(event.turnID.utf8) } == true
-            completedTurn = !turn.started && !event.turnID.isEmpty && !staleTurnEnd
-            if turn.started || completedTurn { liveNarration.removeValue(forKey: event.sessionID) }
-            if !event.turnID.isEmpty && !staleTurnEnd {
+            completedTurn = !turn.started && !staleTurnEnd
+            if !staleTurnEnd {
                 sessions[event.sessionID]?.activeTurnID = turn.started ? event.turnID : ""
                 sessions[event.sessionID]?.activeTurnStartedAtUnixMs = turn.started ? max(0, event.tsUnixMs) : 0
             }
         }
         if case .sessionExited = event.payload {
-            liveNarration.removeValue(forKey: event.sessionID)
             sessions[event.sessionID]?.activeTurnID = ""
             sessions[event.sessionID]?.activeTurnStartedAtUnixMs = 0
         }

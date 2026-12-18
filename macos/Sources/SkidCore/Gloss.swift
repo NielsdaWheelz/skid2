@@ -22,19 +22,14 @@ public func formatDuration(seconds: Double) -> String {
     return s < 60 ? "\(s)s" : String(format: "%dm%02ds", s / 60, s % 60)
 }
 
-public extension Skid_V1_Interaction {
+public extension Ask {
     var label: String {
-        switch kind {
+        switch card.kind {
         case .permission(let p): p.summary
         case .question(let q): q.message.isEmpty ? q.items.first?.prompt ?? "" : q.message
-        case .planExit: "ready to approve"
-        case nil: ""
+        default: ""
         }
     }
-}
-
-public extension Ask {
-    var label: String { card.label }
 }
 
 public extension Tool {
@@ -76,11 +71,6 @@ public struct StripLayout: Equatable, Sendable {
     public let marks: [StripMark]
     public let width, height: CGFloat
     public let penOrigin: CGPoint?
-
-    public var firstRow: StripLayout {
-        let row = marks.prefix { $0.rect.minY < 16 }
-        return StripLayout(marks: Array(row), width: row.last?.rect.maxX ?? 0, height: 16, penOrigin: nil)
-    }
 }
 
 public func layoutStrip(groups: [Beat], maxWidth: CGFloat, nowMs: Int64, pendingIDs: Set<RawUTF8> = [],
@@ -181,23 +171,6 @@ public func coalesceLedgerRows(_ deeds: [Deed]) -> [LedgerRow] {
         rows.append(.init(id: first.id, deed: longest, directory: dir, object: object, intent: intent, endMs: end))
     }
     return rows
-}
-
-public func mergedReadout(_ beats: [Beat]) -> String {
-    let speeches = beats.flatMap(\.said), deeds = beats.flatMap(\.deeds)
-    var failed = 0, files = Set<RawUTF8>()
-    for case .tool(let tool) in deeds {
-        if tool.state == .failed { failed += 1 }
-        if tool.verb == .edit && tool.state == .done {
-            for path in tool.object.components(separatedBy: ", ") where !path.isEmpty { files.insert(RawUTF8(path)) }
-        }
-    }
-    func count(_ n: Int, _ word: String, suffix: String = "") -> String? {
-        n == 0 ? nil : "\(n) " + word + (n == 1 ? "" : "s") + suffix
-    }
-    return [deeds.isEmpty ? nil : String(deeds.count), count(speeches.count { $0.voice == .thought }, "thought"),
-            count(speeches.count { $0.voice == .said }, "note"), failed == 0 ? nil : "\(failed) failed",
-            count(files.count, "file", suffix: " edited")].compactMap { $0 }.joined(separator: " · ")
 }
 
 public func buildReadoutExceptions(_ deeds: [Deed], pendingIDs: Set<RawUTF8>) -> [String] {

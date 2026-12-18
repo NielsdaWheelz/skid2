@@ -1,4 +1,4 @@
-{"cli_version":"1.5.31","ignore_term":false,"note":"interactions with text-only prompt, permission and scalar form holding partials across session_full tool updates, then queued and idle quoted replies","provenance":"fault","provider":"agy","scenario":"fault_swift"}
+{"cli_version":"1.5.31","ignore_term":false,"note":"interactions with text-only prompt, permission and scalar form holding partials across session_full tool updates","provenance":"fault","provider":"agy","scenario":"fault_swift"}
 {"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"elicitation":{"form":{}}},"protocolVersion":1}}}
 {"out":{"id":"1","jsonrpc":"2.0","result":{"protocolVersion":1}}}
 {"in":{"jsonrpc":"2.0","id":"2","method":"authenticate","params":{"methodId":"oauth-personal"}}}
@@ -15,9 +15,5 @@
 {"out":{"jsonrpc":"2.0","id":2,"method":"elicitation/create","params":{"sessionId":"stock","requestedSchema":{"type":"object","properties":{"color":{"type":"string","oneOf":[{"const":"red","title":"red"}]},"color_other":{"type":"string"},"count":{"type":"integer"},"scale":{"type":"number"},"enabled":{"type":"boolean"}}}}}}
 {"in":{"jsonrpc":"2.0","id":2,"result":{"action":"accept","content":{"color_other":"ochre","count":7,"scale":1.5,"enabled":true}}}}
 {"out":{"id":"5","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
-{"in":{"jsonrpc":"2.0","id":"$capture:queued","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"> hmm\n\nqueued reply"}]}}}
-{"out":{"id":"$var:queued","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
-{"in":{"jsonrpc":"2.0","id":"$capture:idle","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"> first\n> \n> next\n\nidle reply"}]}}}
-{"out":{"id":"$var:idle","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
 {"in":{"id":"$capture:close","jsonrpc":"2.0","method":"session/close","params":{"sessionId":"stock"}}}
 {"out":{"id":"$var:close","jsonrpc":"2.0","result":{}}}

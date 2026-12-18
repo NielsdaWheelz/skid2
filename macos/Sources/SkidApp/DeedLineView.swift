@@ -71,92 +71,47 @@ final class LedgerMark: Panel {
     }
 }
 
-class StripLine: Panel {
-    fileprivate let edge: CGFloat
-    fileprivate(set) var strip: StripLayout
-    private let toggle: ((Bool) -> Void)?
-
-    fileprivate init(_ strip: StripLayout, width: CGFloat, found: Int, toggle: ((Bool) -> Void)?) {
-        self.strip = strip
-        self.toggle = toggle
-        let title = "\(found) found"
-        let chipWidth = found > 0 ? ceil(title.size(withAttributes: TypeStyle(11, 14).attributes).width) + 12 : 0
-        edge = chipWidth > 0 ? width - chipWidth - 8 : width
-        super.init(frame: NSRect(x: 14, y: 0, width: width, height: strip.height + 6))
-        if chipWidth > 0 {
-            let chip = box(width - chipWidth, 4, chipWidth, 14, .clear, border: t.ink)
-            chip.label(title, 6, 0, chipWidth - 12, 14, 11)
-        }
-        if toggle != nil {
-            setAccessibilityElement(true)
-            setAccessibilityRole(.button)
-            addTrackingArea(.init(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved], owner: self))
-        }
-    }
-    required init?(coder: NSCoder) { nil }
-
-    convenience init(merging beats: [Beat], items: Int, width: CGFloat, now: Int64, pending: Set<RawUTF8>, found: Int,
-                     toggle: ((Bool) -> Void)?) {
-        let groups = beats.filter { !$0.deeds.isEmpty }
-        let summary = beats.isEmpty && items > 0 ? "\(items) item\(items == 1 ? "" : "s")" : mergedReadout(beats)
-        let t = AppTheme(NSApp.effectiveAppearance)
-        let value = styled(summary, TypeStyle(12, 16), t.mid)
-        let failure = (summary as NSString).range(of: #"\d+ failed"#, options: .regularExpression)
-        if failure.location != NSNotFound {
-            value.addAttributes([.foregroundColor: t.bad, .font: TypeStyle(12, 16, 550).font], range: failure)
-        }
-        let room = toggle == nil ? max(0, width - ceil(value.size().width) - 12) : width
-        let layout = layoutStrip(groups: room > 0 ? groups : [], maxWidth: room, nowMs: now, pendingIDs: pending)
-        self.init(toggle == nil ? layout.firstRow : layout, width: width, found: found, toggle: toggle)
-        var left = strip.marks.isEmpty ? 0 : strip.width + 8
-        if toggle != nil && left > 0 && left + value.size().width + 4 > edge {
-            frame.size.height += 16
-            left = 0
-        }
-        subviews.first?.frame.origin.y = bounds.height - 18
-        let field = NSTextField(labelWithAttributedString: value)
-        field.lineBreakMode = .byTruncatingTail
-        put(field, left, bounds.height - 19, edge - left, 16)
-        guard toggle != nil else { return }
-        let actions = groups.reduce(0) { $0 + $1.deeds.count }
-        let words = summary.components(separatedBy: " · ").dropFirst(actions > 0 ? 1 : 0)
-        let count = actions > 0 ? "\(actions) action\(actions == 1 ? "" : "s")" : ""
-        setAccessibilityLabel((["open work", count] + words).filter { !$0.isEmpty }.joined(separator: ", "))
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { toggle == nil || super.hitTest(point) == nil ? nil : self }
-    override func accessibilityPerformPress() -> Bool { toggle?(false); return toggle != nil }
-    override func mouseDown(with event: NSEvent) { toggle?(event.modifierFlags.contains(.option)) }
-    override func mouseEntered(with event: NSEvent) { paint(t.tint); mouseMoved(with: event) }
-    override func mouseExited(with event: NSEvent) { paint(.clear) }
-    override func draw(_ dirtyRect: NSRect) {
-        for mark in strip.marks { mark.draw(t, dy: 3) }
-    }
-}
-
-final class DeedLineView: StripLine {
+final class DeedLineView: Panel {
     let beat: Beat
     let opened: Bool
     private let pending: Set<RawUTF8>
+    private let edge: CGFloat
+    private let toggle: () -> Void
     private let readout = NSTextField(labelWithString: ""), suffixLabel = NSTextField(labelWithString: "")
+    private(set) var strip: StripLayout
     private var hover: Int?
 
     init(_ beat: Beat, width: CGFloat, now: Int64, pending: Set<RawUTF8>, opened: Bool, found: Int,
-         toggle: @escaping (Bool) -> Void) {
+         toggle: @escaping () -> Void) {
         self.beat = beat
         self.pending = pending
         self.opened = opened
-        let strip = layoutStrip(groups: [beat], maxWidth: width - 132, nowMs: now, pendingIDs: pending)
-        super.init(strip, width: width, found: opened ? 0 : found, toggle: toggle)
+        self.toggle = toggle
+        let title = "\(found) found"
+        let chipWidth = found > 0 && !opened ? ceil(title.size(withAttributes: TypeStyle(11, 14).attributes).width) + 12 : 0
+        edge = chipWidth > 0 ? width - chipWidth - 8 : width
+        strip = layoutStrip(groups: [beat], maxWidth: width - 132, nowMs: now, pendingIDs: pending)
+        super.init(frame: NSRect(x: 14, y: 0, width: width, height: strip.height + 6))
         addSubview(readout)
         addSubview(suffixLabel)
         readout.lineBreakMode = .byTruncatingTail
         suffixLabel.lineBreakMode = .byTruncatingTail
+        if chipWidth > 0 {
+            let chip = box(width - chipWidth, 4, chipWidth, 14, .clear, border: t.ink)
+            chip.label(title, 6, 0, chipWidth - 12, 14, 11)
+        }
         if opened { paint(t.tint) }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        addTrackingArea(.init(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved], owner: self))
         showReadout(now)
     }
     required init?(coder: NSCoder) { nil }
 
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+    override func accessibilityPerformPress() -> Bool { toggle(); return true }
+    override func mouseDown(with event: NSEvent) { toggle() }
+    override func mouseEntered(with event: NSEvent) { paint(t.tint); mouseMoved(with: event) }
     override func mouseExited(with event: NSEvent) {
         if !opened { paint(.clear) }
         peek(at: nil)
@@ -172,6 +127,10 @@ final class DeedLineView: StripLine {
             }
         }
         showReadout(Int64(Date().timeIntervalSince1970 * 1000))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        for mark in strip.marks { mark.draw(t, dy: 3) }
     }
 
     func step(_ now: Int64, pen: Bool) {

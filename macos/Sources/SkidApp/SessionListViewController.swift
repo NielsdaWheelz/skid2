@@ -1,23 +1,9 @@
 import AppKit
 import SkidCore
 
-enum StillLine: Equatable {
-    case ask(String), narration(LiveNarration)
-
-    var baseHeight: CGFloat {
-        switch self { case .ask: 46; case .narration: 64 }
-    }
-}
-
-private func collapsed(_ text: String) -> String {
-    text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-}
-
-final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate {
+private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate {
     unowned let app: AppController
     private var rows: [SessionListRow] { app.sessionList.rows }
-    private(set) var pointerInside = false
-    private var frozen: [String: StillLine]?
     override var acceptsFirstResponder: Bool { false }
 
     init(_ app: AppController) {
@@ -32,42 +18,22 @@ final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegat
         addTableColumn(column)
         dataSource = self
         delegate = self
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseMoved, .mouseEnteredAndExited,
-                                                             .activeInKeyWindow, .enabledDuringMouseDrag], owner: self))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow], owner: self))
     }
     required init?(coder: NSCoder) { nil }
-
-    func stillLine(_ id: String) -> StillLine? {
-        guard let store = app.store, id != store.selectedSessionID else { return nil }
-        if let frozen { return frozen[id] }
-        guard let session = store.sessions[id] else { return nil }
-        if let card = session.pendingCard {
-            let label = collapsed(card.label)
-            return .ask(label.isEmpty ? waitingWord(for: card) : label)
-        }
-        guard session.phase == .working, let narration = store.liveNarration[id] else { return nil }
-        return .narration(narration)
-    }
-
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
     func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? { rows[row] }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         switch rows[row] {
-        case .session(let id, _, _, _): (stillLine(id)?.baseHeight ?? 28) + 24 * CGFloat(app.store?.sessions[id]?.activeScopes.count ?? 0)
+        case .session(let id, _, _, _): 28 + 24 * CGFloat(app.store?.sessions[id]?.activeScopes.count ?? 0)
         case .settledToggle: 44
         default: 28
         }
     }
 
-    fileprivate func syncHeights() {
-        let changed = IndexSet(rows.indices.filter { rect(ofRow: $0).height != tableView(self, heightOfRow: $0) })
-        if !changed.isEmpty { noteHeightOfRows(withIndexesChanged: changed) }
-        needsDisplay = true
-    }
-
-    private func pill(_ index: Int, of count: Int, depth: Int, row: NSRect) -> NSRect {
+    private func pill(_ index: Int, depth: Int, row: NSRect) -> NSRect {
         let x = min(CGFloat(30 + 12 * depth), 156)
-        return NSRect(x: x, y: row.maxY - 24 * CGFloat(count - index), width: 256 - x, height: 20)
+        return NSRect(x: x, y: row.minY + CGFloat(28 + 24 * index), width: 256 - x, height: 20)
     }
 
     private var hoveredRow = -1
@@ -79,57 +45,21 @@ final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegat
         for i in [old, next] where rows.indices.contains(i) { setNeedsDisplay(rect(ofRow: i)) }
     }
     override func mouseMoved(with event: NSEvent) { updateHover(row(at: convert(event.locationInWindow, from: nil))) }
-
-    private func freeze() {
-        var lines: [String: StillLine] = [:]
-        for case .session(let id, _, _, _) in rows { lines[id] = stillLine(id) }
-        frozen = lines
-    }
-    func refreshFrozenLines() {
-        guard pointerInside else { return }
-        frozen = nil
-        freeze()
-        syncHeights()
-    }
-    fileprivate func resetPointer() {
-        pointerInside = false
-        frozen = nil
-        resetHover()
-    }
-    override func viewDidHide() {
-        super.viewDidHide()
-        resetPointer()
-    }
-    override func mouseEntered(with event: NSEvent) {
-        pointerInside = true
-        freeze()
-    }
-    override func mouseExited(with event: NSEvent) {
-        resetPointer()
-        syncHeights()
-        app.mainWindow.sessions.pins()
-    }
+    override func mouseExited(with event: NSEvent) { updateHover(-1) }
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let index = row(at: point)
         guard index >= 0 else { return }
-        func selecting(_ action: () -> Void) {
-            frozen = nil
-            defer { if pointerInside { freeze() } }
-            action()
-        }
         switch rows[index] {
         case .session(let id, let depth, _, _):
             let rect = rect(ofRow: index)
             let scopes = app.store?.sessions[id]?.activeScopes ?? []
-            for (i, scope) in scopes.enumerated() where pill(i, of: scopes.count, depth: depth, row: rect).contains(point) {
-                return selecting {
-                    if id != app.store?.selectedSessionID { app.selectSession(id) }
-                    app.inspectScope(scope.scopeID)
-                }
+            for (i, scope) in scopes.enumerated() where pill(i, depth: depth, row: rect).contains(point) {
+                if id != app.store?.selectedSessionID { app.selectSession(id) }
+                return app.inspectScope(scope.scopeID)
             }
-            return selecting { app.selectSession(id) }
-        case .blankDraft: return selecting { app.blankDraft() }
+            return app.selectSession(id)
+        case .blankDraft: return app.blankDraft()
         case .finishedToggle(let id, _, _, let expanded):
             if expanded { app.expandedFinishedParents.remove(id) } else { app.expandedFinishedParents.insert(id) }
         case .settledToggle: app.showSettled.toggle()
@@ -220,21 +150,8 @@ final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegat
             let title = if selected, case .rename(let text, _) = app.overlay { text } else { s.displayTitle }
             word(title, x + 16, end - x - 16, 13, selected || s.unread ? 550 : 400,
                  stub ? t.mid.withAlphaComponent(0.7) : online && live ? t.ink : t.mid, matches)
-            let left = x + 16, width = max(0, 256 - left)
-            switch stillLine(id) {
-            case .ask(let label):
-                var attrs = TypeStyle(11, 14, mono: true).attributes
-                (attrs[.paragraphStyle] as? NSMutableParagraphStyle)?.lineBreakMode = .byTruncatingTail
-                attrs[.foregroundColor] = t.mid
-                label.draw(in: NSRect(x: left, y: y + 28, width: width, height: 14), withAttributes: attrs)
-            case .narration(let narration):
-                let text = styled(collapsed(narration.text), TypeStyle(12, 16, italic: narration.isThought), t.mid)
-                text.draw(with: NSRect(x: left, y: y + 28, width: width, height: 32),
-                          options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-            case nil: break
-            }
             for (i, scope) in s.activeScopes.enumerated() {
-                let box = pill(i, of: s.activeScopes.count, depth: depth, row: rect)
+                let box = pill(i, depth: depth, row: rect)
                 t.tint.setFill()
                 NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).fill()
                 word(scopeTitle(scope.label, scope.model, fallback: scope.scopeID), box.minX + 9, box.width - 18,
@@ -256,8 +173,7 @@ final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegat
 
 @MainActor final class SessionListViewController {
     let view = Panel(), finder = NSTextField()
-    let table: SessionTable
-    private let scroll = Scroll(), list = Panel()
+    private let table: SessionTable, scroll = Scroll(), list = Panel()
     private var revealedID: String?
     private var quotaTimer: Timer?
 
@@ -267,8 +183,7 @@ final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegat
         scroll.onScroll = { [weak self] in self?.pins() }
     }
 
-    private func stopTimer() { quotaTimer?.invalidate(); quotaTimer = nil }
-    func reset() { stopTimer(); table.resetPointer() }
+    func stopTimer() { quotaTimer?.invalidate(); quotaTimer = nil }
     func reload() { table.resetHover(); table.reloadData() }
 
     func render(_ store: SkidStore) {
@@ -320,7 +235,7 @@ final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegat
         footer.frame = NSRect(x: 0, y: h - y - 10, width: 272, height: y + 10)
         view.put(list, 0, top, 272, max(0, footer.frame.minY - top))
         list.put(scroll, 0, 0, 272, list.bounds.height)
-        table.syncHeights()
+        table.needsDisplay = true
         let target = app.previewID ?? store.selectedSessionID ?? ""
         if target != revealedID {
             revealedID = target
@@ -331,7 +246,7 @@ final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegat
         pins()
     }
 
-    fileprivate func pins() {
+    private func pins() {
         list.subviews = [scroll]
         let rows = table.app.sessionList.rows, visible = scroll.documentVisibleRect, t = view.t
         if rows.isEmpty { list.label("no session matches", 30, 0, 226, 28, 13, 400, t.mid) }

@@ -12,7 +12,7 @@ enum OverlayMode: Equatable {
 enum NarrowPane { case auto, none, left, right }
 enum ManifestField { case terminal, editor, host, profile, dir, worktree, model, effort, parent }
 enum FocusTarget: Hashable {
-    case hub, composer, page, question(itemIndex: Int, optionIndex: Int?), manifest(ManifestField), finder, title
+    case hub, composer, question(itemIndex: Int, optionIndex: Int?), manifest(ManifestField), finder, title
 }
 
 enum PostAnswerNav: Equatable { case none, armed(ObjectIdentifier), showMoreWaiting }
@@ -25,23 +25,10 @@ struct ActiveDiffState {
 
 struct NewSessionComposer { var buffer = ComposerBuffer(), manifest = DraftManifest() }
 
-struct ReplyRef: Equatable, Sendable {
-    let beatID: Seq
-    let text: String
-    let isThought: Bool
-}
-
-extension Beat {
-    var reply: ReplyRef {
-        ReplyRef(beatID: id, text: said.map(\.text).joined(separator: "\n\n"), isThought: said.first?.voice == .thought)
-    }
-}
-
 struct SessionComposer {
     var buffer = ComposerBuffer()
     var stagedModel = "", stagedEffort = ""
     var recallCursor: RecallCursor?
-    var replyRef: ReplyRef?
 }
 
 @MainActor final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -78,7 +65,6 @@ struct SessionComposer {
     private(set) var sessionList = buildSessionList(sessions: [:]) { didSet { mainWindow.sessions.reload() } }
     private(set) var activeDiff = ActiveDiffState()
     private(set) var inspectedScope: (id: String, rootScrollY: CGFloat)?
-    private(set) var inContents = false
     private(set) var returnOrigin: ReturnOrigin?
     private var pendingStartedID: String?
     var leftWanted = true, rightWanted = true, narrowPane = NarrowPane.auto, draftManifestForced = false
@@ -173,7 +159,7 @@ struct SessionComposer {
         sessionList = buildSessionList(sessions: [:])
         mainWindow.transcript.reset()
         mainWindow.dock.stopClock()
-        mainWindow.sessions.reset()
+        mainWindow.sessions.stopTimer()
         statusNotice = nil
         draftManifestForced = false
         expandedFinishedParents = []
@@ -193,17 +179,17 @@ struct SessionComposer {
         }
     }
 
-    func render(restoring: RootScroll? = nil) {
+    func render(restoringRootY: CGFloat? = nil) {
         let wasVisible = isTranscriptVisible
-        isTranscriptVisible = isMainWindowKey && activeDiff.openFile == nil && previewID == nil && !inContents
+        isTranscriptVisible = isMainWindowKey && activeDiff.openFile == nil && previewID == nil
         guard !rendering else { return }
         rendering = true
         defer { rendering = false }
-        if !wasVisible && isTranscriptVisible && inspectedScope == nil && restoring == nil, let store {
+        if !wasVisible && isTranscriptVisible && inspectedScope == nil && restoringRootY == nil, let store {
             mainWindow.transcript.becameVisible(store)
         }
         normalizeFocus()
-        mainWindow.render(restoring: restoring)
+        mainWindow.render(restoringRootY: restoringRootY)
     }
 
     private var eligibility: MarkReadKey? {
@@ -236,7 +222,6 @@ struct SessionComposer {
         let old = finderQuery
         if mode != .none { pendingStartedID = nil }
         overlay = mode
-        if isFindOpen { inContents = false }
         if (old ?? "") != (finderQuery ?? "") { rebuildList() }
     }
     @objc func disarmClose() {
@@ -288,7 +273,6 @@ struct SessionComposer {
             interactions = pending
             expandedFinishedParents = expandedFinishedParents.filter { store.sessions[$0] != nil }
             rebuildList()
-            if snapshot { mainWindow.sessions.table.refreshFrozenLines() }
             if replaced || (postAnswerNav == .showMoreWaiting && waitingCount == 0) { postAnswerNav = .none }
             notifications.syncSessions(waiting: waitingCount, pending: Set(pending.keys))
             returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)
@@ -316,24 +300,8 @@ struct SessionComposer {
             editor.unmarkText()
         }
     }
-    func enterContents() {
-        inContents = true
-        focus = .page
-        render()
-    }
-
-    func exitContents(jumpingToTurn id: Seq? = nil) {
-        inContents = false
-        focus = .page
-        if let id, store?.feed.turns.contains(where: { $0.id == id }) == true {
-            mainWindow.transcript.cancelPlacement()
-        }
-        render(restoring: id.map(RootScroll.turn))
-    }
-
     func inspectScope(_ id: String) {
         commitRename()
-        inContents = false
         setOverlay(.none)
         inspectedScope = (id, inspectedScope?.rootScrollY ?? mainWindow.transcript.scrollY)
         if showDiff { exitDiff() }
@@ -344,12 +312,11 @@ struct SessionComposer {
     func exitScope() {
         guard let scope = inspectedScope else { return }
         inspectedScope = nil
-        render(restoring: .y(scope.rootScrollY))
+        render(restoringRootY: scope.rootScrollY)
         focusComposer()
     }
 
     private func endVisit() {
-        inContents = false
         inspectedScope = nil
         discardMarkedText()
         mainWindow.dock.editor.undoManager?.removeAllActions()
@@ -374,10 +341,7 @@ struct SessionComposer {
         } else if inspectedScope != nil {
             setOverlay(.none)
             exitScope()
-        } else {
-            inContents = false
-            dismissOverlay()
-        }
+        } else { dismissOverlay() }
     }
 
     func blankDraft(child: Bool = false) {
@@ -419,7 +383,6 @@ struct SessionComposer {
         guard activeDiff.openFile?.path != path else { return }
         discardMarkedText()
         commitRename()
-        inContents = false
         setOverlay(.none)
         activeDiff.openFile = (path, .loading)
         focusComposer()
@@ -467,17 +430,6 @@ extension AppController {
         set { self[buffer: store?.selectedSessionID] = newValue }
     }
 
-    var activeReplyRef: ReplyRef? { store?.selectedSessionID.flatMap { sessionDrafts[$0]?.replyRef } }
-
-    @discardableResult func setReplyRef(_ ref: ReplyRef?) -> Bool {
-        guard let id = store?.selectedSessionID, inspectedScope == nil, self[buffer: id].delivery != .sending else { return false }
-        if ref != nil { focusComposer() }
-        guard sessionDrafts[id]?.replyRef != ref else { return false }
-        sessionDrafts[id, default: .init()].replyRef = ref
-        render()
-        return true
-    }
-
     var activeHost: Skid_V1_HostInfo? { store?.hosts[RawUTF8(selectedSession?.hostID ?? newDraft.manifest.hostID)] }
     var hostOnline: Bool { activeHost?.online == true }
     var activeProfile: Skid_V1_ProfileInfo? {
@@ -509,7 +461,6 @@ extension AppController {
     func send() {
         guard let store, canSendNow else { return }
         let buffer = activeBuffer, session = selectedSession, visit = store.visitID, manifest = newDraft.manifest
-        let wireText = activeReplyRef.map { formatQuotedReply(quote: $0.text, body: buffer.text) } ?? buffer.text
         let files = buffer.attachments.compactMap { if case .ready(_, let file) = $0 { file } else { nil } }
         let settings = staged?.overrides ?? (model: draftModel?.id ?? "", effort: draftEffort)
         focusComposer()
@@ -520,17 +471,13 @@ extension AppController {
                 if let session {
                     let id = session.sessionID
                     _ = try await store.client.sendMessage(.with {
-                        $0.sessionID = id; $0.text = wireText; $0.attachments = files
+                        $0.sessionID = id; $0.text = buffer.text; $0.attachments = files
                         $0.model = settings.model
                         if let effort = settings.effort { $0.effort = effort }
                     })
                     guard self.store === store else { return }
                     if session.canChangeSettings { sessionDrafts[id] = nil }
-                    else {
-                        sessionDrafts[id]?.buffer = ComposerBuffer()
-                        sessionDrafts[id]?.recallCursor = nil
-                        sessionDrafts[id]?.replyRef = nil
-                    }
+                    else { sessionDrafts[id]?.buffer = ComposerBuffer(); sessionDrafts[id]?.recallCursor = nil }
                 } else {
                     let response = try await store.client.startSession(.with {
                         $0.hostID = manifest.hostID; $0.profileKey = manifest.profileKey; $0.parentID = manifest.parentID
