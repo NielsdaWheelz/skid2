@@ -91,6 +91,7 @@ private extension NSEvent {
 final class MainWindowController: NSWindow {
     unowned let controller: AppController
     let root = WindowContent(), strip = TitleStripView(), connect = ConnectView()
+    let ledgerOverlay: UsageLedgerView
     let sessions: SessionListViewController, manifest: ManifestViewController
     let column: DropColumn, dock: ComposerDockViewController, transcript: TranscriptViewController
     let diff: DiffViewController
@@ -98,6 +99,7 @@ final class MainWindowController: NSWindow {
     init(_ controller: AppController) {
         self.controller = controller
         sessions = SessionListViewController(controller)
+        ledgerOverlay = UsageLedgerView(sessions.footer)
         manifest = ManifestViewController(controller)
         transcript = TranscriptViewController(controller)
         dock = ComposerDockViewController(controller)
@@ -112,12 +114,14 @@ final class MainWindowController: NSWindow {
         titlebarSeparatorStyle = .none
         contentMinSize = .init(width: 640, height: 480)
         contentView = root
-        root.subviews = [sessions.view, column, manifest.view, connect, strip]
+        root.subviews = [sessions.view, column, manifest.view, ledgerOverlay, connect, strip]
         column.subviews = [transcript.view, diff.view, dock.view]
         center()
         delegate = controller
     }
 
+    var windowRenderable: Bool { !isMiniaturized && (isVisible || controller.isMainWindowKey) }
+    var showSidebar: Bool { !sessions.view.isHidden }
     var marked: Bool { (firstResponder as? NSTextInputClient)?.hasMarkedText() == true }
     var editing: Bool { (firstResponder as? NSText)?.isEditable == true }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -142,6 +146,10 @@ final class MainWindowController: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .flagsChanged, var hover = sessions.footer.hover {
+            hover.optionHeld = event.modifierFlags.contains(.option)
+            sessions.footer.track(hover)
+        }
         let down = event.type == .keyDown
         if !(down && marked), down || [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
             if case .armedClose = controller.overlay, !event.closes {
@@ -185,6 +193,7 @@ final class MainWindowController: NSWindow {
         connect.isHidden = c.store != nil
         column.isHidden = c.store == nil
         sessions.view.isHidden = c.store == nil || !l.leftOpen
+        if !showSidebar { sessions.hideFooter() }
         let unfold = manifest.view.isHidden && l.rightOpen
         manifest.view.isHidden = c.store == nil || !l.rightOpen
         if let store = c.store {
@@ -227,6 +236,10 @@ final class MainWindowController: NSWindow {
 }
 
 final class WindowContent: Panel {
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        (window?.delegate as? AppController)?.render()
+    }
     override func viewDidChangeEffectiveAppearance() { (window?.delegate as? AppController)?.render() }
     override func setFrameSize(_ size: NSSize) {
         let old = bounds.width

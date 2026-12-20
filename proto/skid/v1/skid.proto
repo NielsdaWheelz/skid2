@@ -375,14 +375,23 @@ message TurnLifecycleEvent {
 // Quota
 // ============================================================================
 
-message ProfileQuota {
-  string profile_key = 1;
-  Provider provider = 2;
+message QuotaWindow {
+  int32 used_milli_percent = 1; // 0..100000, exhausted iff 100000
+  int64 resets_at_unix_ms = 2; // zero if unknown
+}
+
+message UsageReading {
+  int64 read_at_unix_ms = 1;
+  QuotaWindow week = 2;
+  QuotaWindow five_hour = 3; // claude and agy gemini
+  QuotaWindow fable = 4; // claude only
+}
+
+message UsageAccount {
+  Provider provider = 1;
+  string profile_key = 2;
   string label = 3;
-  reserved 4, 6, 7, 8;
-  reserved "state", "meters", "tightest_id", "manage_url";
-  optional double remaining_percent = 9; // absent when unavailable
-  int64 refill_at_unix_ms = 10; // zero if unknown or none
+  UsageReading reading = 4; // absent until observed
 }
 
 // ============================================================================
@@ -398,7 +407,9 @@ message GetSnapshotResponse {
   int64 latest_seq = 1;
   repeated HostInfo hosts = 2;
   repeated Session sessions = 3;
-  repeated ProfileQuota quotas = 5;
+  reserved 5;
+  reserved "quotas";
+  GetQuotaResponse usage = 6;
 }
 
 message SubscribeEventsRequest {
@@ -415,15 +426,15 @@ message ResyncRequired {
 }
 
 message SubscribeEventsResponse {
-  reserved 6;
-  reserved "read_updated";
+  reserved 4, 6;
+  reserved "quota_updated", "read_updated";
   oneof update {
     SessionEvent event = 1;
     Session session_upsert = 2;
     HostInfo host_updated = 3;
-    ProfileQuota quota_updated = 4;
     ResyncRequired resync_required = 7;
     GetSnapshotResponse snapshot = 8;
+    GetQuotaResponse usage_replaced = 9;
   }
 }
 
@@ -551,7 +562,9 @@ message GetDiffResponse {
 message GetQuotaRequest {}
 
 message GetQuotaResponse {
-  repeated ProfileQuota quotas = 1;
+  reserved 1;
+  reserved "quotas";
+  repeated UsageAccount accounts = 2;
 }
 
 // ============================================================================
@@ -589,6 +602,8 @@ message OpenCommandStreamResponse {
 }
 
 message WorkerCommand {
+  reserved 8;
+  reserved "read_quota";
   string command_id = 1;
   oneof kind {
     StartRunCommand start_run = 2;
@@ -597,7 +612,7 @@ message WorkerCommand {
     AnswerInteractionCommand answer_interaction = 5;
     StopSessionCommand stop_session = 6;
     ReadDiffCommand read_diff = 7;
-    ReadQuotaCommand read_quota = 8;
+    string read_quota_profile_key = 9;
   }
 }
 
@@ -647,10 +662,6 @@ message ReadDiffCommand {
   bool files_only = 3;
 }
 
-message ReadQuotaCommand {
-  string profile_key = 1;
-}
-
 message ReportEventsRequest {
   string host_id = 1;
   string worker_boot_id = 2;
@@ -662,6 +673,8 @@ message ReportEventsResponse {
 }
 
 message ReportCommandResultRequest {
+  reserved 8;
+  reserved "quota";
   string host_id = 1;
   string worker_boot_id = 2;
   string command_id = 3;
@@ -670,7 +683,7 @@ message ReportCommandResultRequest {
   oneof result {
     string turn_id = 6;
     DiffPayload diff = 7;
-    ProfileQuota quota = 8;
+    UsageReading reading = 9;
   }
 }
 

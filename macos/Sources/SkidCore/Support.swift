@@ -1,34 +1,5 @@
 import Foundation
 
-public struct QuotaDisplayRow: Sendable {
-    public let label: String
-    public let percent: Double?
-    private let refillAt: Int64
-
-    public init(_ quota: Skid_V1_ProfileQuota) {
-        label = quota.displayLabel
-        percent = quota.hasRemainingPercent ? quota.remainingPercent : nil
-        refillAt = quota.refillAtUnixMs
-    }
-
-    public var value: String {
-        guard let percent else { return "usage unavailable" }
-        let format = FloatingPointFormatStyle<Double>.number.locale(Locale(identifier: "en_US_POSIX"))
-            .precision(.fractionLength(0...1)).rounded(rule: .toNearestOrAwayFromZero)
-        return isEmpty ? "0%" : percent.formatted(format) + "%"
-    }
-    public var isLow: Bool { (percent ?? .infinity) <= 25 }
-    public var isEmpty: Bool { (percent ?? .infinity) < 0.05 }
-
-    public func refillDuration(nowMs: Int64) -> String? {
-        guard isLow, refillAt > nowMs else { return nil }
-        let minutes = max(1, (refillAt - nowMs) / 60_000)
-        if minutes < 60 { return "\(minutes)m" }
-        if minutes < 1440 { return "\(minutes / 60)h \(minutes % 60)m" }
-        return "\(minutes / 1440)d \(minutes / 60 % 24)h"
-    }
-}
-
 public func offlineHostIDs(_ hosts: [RawUTF8: Skid_V1_HostInfo]) -> [String] {
     hosts.values.filter { !$0.online }.map(\.hostID).sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
 }
@@ -110,10 +81,6 @@ public func httpURL(_ raw: String) -> URL? {
     guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines), encodingInvalidCharacters: false),
           ["http", "https"].contains(url.scheme?.lowercased()), let host = url.host, !host.isEmpty else { return nil }
     return url
-}
-
-public extension Skid_V1_ProfileQuota {
-    var displayLabel: String { label.isEmpty ? profileKey : label }
 }
 
 public func isLocalHost(_ hostID: String, hosts: [RawUTF8: Skid_V1_HostInfo], localMachineID: String, localHostName: String) -> Bool {

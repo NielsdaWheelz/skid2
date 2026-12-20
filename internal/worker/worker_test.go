@@ -23,17 +23,29 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestReadQuotaEmptyKey(t *testing.T) {
+	w, results := barrierWorker(t)
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "quota", Kind: &pb.WorkerCommand_ReadQuotaProfileKey{ReadQuotaProfileKey: ""}})
+	w.wg.Wait()
+	if len(results) != 1 {
+		t.Fatalf("expected one receipt, got %d", len(results))
+	}
+	if r := <-results; r.CommandId != "quota" || r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || r.ErrorMessage != "unknown profile" || r.Result != nil {
+		t.Fatal(r)
+	}
+}
+
 func TestReadQuotaShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := &worker{profiles: map[string]profileSlot{"test": {Profile: driver.Profile{Home: t.TempDir()}}}}
 		ctx, cancel := context.WithCancel(t.Context())
 		var probe context.Context
-		w.quota = func(ctx context.Context, _ driver.Profile) (*pb.ProfileQuota, error) {
+		w.quota = func(ctx context.Context, _ driver.Profile) (*pb.UsageReading, error) {
 			probe = ctx
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		w.command(ctx, &pb.WorkerCommand{CommandId: "quota", Kind: &pb.WorkerCommand_ReadQuota{ReadQuota: &pb.ReadQuotaCommand{ProfileKey: "test"}}})
+		w.command(ctx, &pb.WorkerCommand{CommandId: "quota", Kind: &pb.WorkerCommand_ReadQuotaProfileKey{ReadQuotaProfileKey: "test"}})
 		synctest.Wait()
 		cancel()
 		w.wg.Wait()

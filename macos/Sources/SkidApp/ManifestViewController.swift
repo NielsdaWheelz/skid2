@@ -14,13 +14,6 @@ extension AppController {
     fileprivate var level: String { staged?.effort ?? draftEffort }
     var levels: [String] { activeProfile?.model(chosenModel)?.efforts ?? [] }
 
-    fileprivate func profileNote(_ profile: Skid_V1_ProfileInfo) -> (text: String, isLow: Bool) {
-        guard profile.unavailableReason.isEmpty else { return (profile.unavailableReason, false) }
-        let quota = store?.quotas.first { $0.provider == profile.provider && $0.profileKey.utf8.elementsEqual(profile.key.utf8) }
-        guard let row = quota.map(QuotaDisplayRow.init), row.percent != nil else { return ("usage unavailable", false) }
-        return (row.value + " left", row.isLow)
-    }
-
     fileprivate func pickEffort(_ effort: String) {
         focus = .manifest(.effort)
         if let id = store?.selectedSessionID {
@@ -57,11 +50,20 @@ extension AppController {
         focus = .manifest(field)
         render()
         guard let view = mainWindow.manifest.reveal(field) else { return }
+        let menu = manifestMenu(field, store)
+        if menu.items.isEmpty {
+            statusNotice = .error("no \(field == .dir ? "recent directories" : "\(field)s")")
+            return
+        }
+        menu.minimumWidth = view.bounds.width
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.maxY), in: view)
+    }
+
+    func manifestMenu(_ field: ManifestField, _ store: SkidStore) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.minimumWidth = view.bounds.width
         let draft = newDraft.manifest, id = store.selectedSessionID, model = chosenModel
-        func choice(_ title: String, _ value: String, _ current: String, enabled: Bool = true, action: @escaping () -> Void) {
+        @discardableResult func choice(_ title: String, _ value: String, _ current: String, enabled: Bool = true, action: @escaping () -> Void) -> NSMenuItem {
             let item = MenuItem(title, checked: value.utf8.elementsEqual(current.utf8)) { [self] in
                 guard self.store === store, store.selectedSessionID == id, canEditSettings else { return }
                 action()
@@ -69,6 +71,7 @@ extension AppController {
             }
             item.isEnabled = enabled
             menu.addItem(item)
+            return item
         }
         switch field {
         case .host:
@@ -86,13 +89,20 @@ extension AppController {
                 }
             }
         case .profile:
-            for p in activeHost?.profiles ?? [] {
-                choice(p.displayLabel + " · " + profileNote(p).text, p.key, draft.profileKey, enabled: p.unavailableReason.isEmpty) { [self] in
+            let profiles = (activeHost?.profiles ?? []).map { p in
+                (profile: p, label: canonicalLabel(for: p.key, provider: p.provider, accounts: store.accounts, fallback: p.displayLabel))
+            }.sorted { a, b in
+                compareUsageAccount(a.profile.provider, a.label, RawUTF8(a.profile.key), b.profile.provider, b.label, RawUTF8(b.profile.key))
+            }
+            for (p, label) in profiles {
+                let title = p.unavailableReason.isEmpty ? label : label + " · " + p.unavailableReason
+                let item = choice(title, p.key, draft.profileKey, enabled: p.unavailableReason.isEmpty) { [self] in
                     if p.key.utf8.elementsEqual(draft.profileKey.utf8) { return }
                     newDraft.manifest.profileKey = p.key
                     newDraft.manifest.model = ""
                     newDraft.manifest.effort = ""
                 }
+                item.image = providerMarkImage(p.provider)
             }
         case .dir:
             var seen: Set<RawUTF8> = []
@@ -117,13 +127,9 @@ extension AppController {
                     if self.chosenModel.utf8.elementsEqual(model.utf8) { self.pickEffort(effort) }
                 }
             }
-        default: return
+        default: break
         }
-        if menu.items.isEmpty {
-            statusNotice = .error("no \(field == .dir ? "recent directories" : "\(field)s")")
-            return
-        }
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.maxY), in: view)
+        return menu
     }
 }
 
@@ -182,22 +188,27 @@ extension AppController {
             }
             return body
         }
-        func value(_ row: NSView, _ text: String, mono: Bool = false, muted: Bool = false, hint: String = "", low: Bool = false) {
+        func value(_ row: NSView, _ text: String, mono: Bool = false, muted: Bool = false, hint: String = "", provider: Skid_V1_Provider? = nil) {
             let end: CGFloat = row is Press ? 157 : 176
-            let w = hint.isEmpty ? 0 : min(110, 4 + ceil(hint.size(withAttributes: [.font: TypeStyle(13, 18, low ? 550 : 400).font]).width))
-            row.label(text, 6, 0, end - 6 - (w == 0 ? 0 : w + 6), 26, mono ? 12 : 13, 400, muted ? t.mid : t.ink, mono: mono)
-            if w > 0 { row.label(hint, end - w, 0, w, 26, 13, low ? 550 : 400, t.mid) }
+            let w = hint.isEmpty ? 0 : min(110, 4 + ceil(hint.size(withAttributes: [.font: TypeStyle(13, 18, 400).font]).width))
+            let x: CGFloat = provider == nil ? 6 : 25
+            if let provider {
+                let mark = row.put(NSImageView(image: providerMarkImage(provider)), 6, 6, 14, 14)
+                mark.contentTintColor = t.ink
+            }
+            row.label(text, x, 0, end - x - (w == 0 ? 0 : w + 6), 26, mono ? 12 : 13, 400, muted ? t.mid : t.ink, mono: mono)
+            if w > 0 { row.label(hint, end - w, 0, w, 26, 13, 400, t.mid) }
             row.toolTip = [text, hint].filter { !$0.isEmpty }.joined(separator: " · ")
         }
         let host = s?.hostID ?? m.hostID
         let hostRow = row("host", .host, needed: !issues.isDisjoint(with: [.missingHost, .offlineHost]), enabled: draft)
         value(hostRow, host.isEmpty ? "choose host" : host, mono: true, muted: !app.hostOnline, hint: host.isEmpty || app.hostOnline ? "" : "offline")
         let profile = row("profile", .profile, needed: !issues.isDisjoint(with: [.missingProfile, .unavailableProfile]), enabled: draft)
-        if let p = app.activeProfile {
-            let note = app.profileNote(p)
-            value(profile, p.displayLabel, hint: note.text, low: note.isLow)
+        let p = app.activeProfile, key = s?.profileKey ?? m.profileKey
+        if let provider = s?.provider ?? p?.provider {
+            let name = canonicalLabel(for: key, provider: provider, accounts: store.accounts, fallback: p?.displayLabel ?? key)
+            value(profile, name, hint: p?.unavailableReason ?? "", provider: provider)
         } else {
-            let key = s?.profileKey ?? m.profileKey
             value(profile, key.isEmpty ? "choose profile" : key, muted: true)
         }
         let cwd = row("dir", .dir, needed: !issues.isDisjoint(with: [.emptyCwd, .invalidCwd]), enabled: draft)

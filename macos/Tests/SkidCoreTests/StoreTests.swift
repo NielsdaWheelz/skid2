@@ -64,7 +64,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
         guard let s = observed else { return }
         switch event {
         case .connectionChanged: events.append("conn:\(s.connection == .connected)")
-        case .hostsOrQuotasChanged: events.append("hq:\(s.quotas.first?.profileKey ?? "")")
+        case .hostsOrQuotasChanged(let host): events.append("\(host?.hostID ?? "hq"):\(s.accounts.first?.profileKey ?? "")")
         case .sessionsChanged(_, let snap): events.append("sess:\(snap)")
         case .selectedDocumentChanged:
             events.append("doc:\(s.selectedEvents.last?.message.text ?? s.selectedSessionID ?? "nil")")
@@ -74,11 +74,12 @@ private let partialReply = Skid_V1_SessionEvent.with {
     }
     observed = store
     store.receive(.sessionUpsert(row()))
-    store.receive(.quotaUpdated(.with { $0.profileKey = "quota" }))
+    store.receive(.usageReplaced(.with { $0.accounts = [.with { $0.profileKey = "quota" }] }))
+    store.receive(.hostUpdated(.with { $0.hostID = "host" }))
     store.selectSession("a")
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.message.text = "reply" }))
     store.receive(.event(partialReply))
-    #expect(events == ["sess:false", "hq:quota", "doc:a", "doc:reply", "partial:partial"])
+    #expect(events == ["sess:false", "hq:quota", "host:quota", "doc:a", "doc:reply", "partial:partial"])
     store.selectSession(nil)
 }
 
@@ -206,13 +207,13 @@ private let partialReply = Skid_V1_SessionEvent.with {
     }
     let run = Task { await store.run() }
     defer { run.cancel() }
-    try await waitUntil { store.connection == .connected && store.quotas.count == 3 }
-    #expect(store.quotas.map(\.profileKey) == ["agy", "claude", "codex"])
-    #expect(store.quotas.first?.hasRemainingPercent == true && store.quotas.first?.remainingPercent == 0)
+    try await waitUntil { store.connection == .connected && store.accounts.count == 3 && store.accounts.allSatisfy(\.hasReading) }
+    #expect(store.accounts.map(\.profileKey) == ["codex", "claude", "agy"])
+    #expect(store.accounts.last?.reading.week.usedMilliPercent == 100_000)
     #expect(store.hosts[RawUTF8("host")]?.profiles.count == 3)
     try await post(stack.hub_url, "sign-out")
     try await waitUntil { store.hosts[RawUTF8("host")]?.profiles.contains { $0.key == "agy" && !$0.unavailableReason.isEmpty } == true }
-    #expect(store.quotas.map(\.profileKey) == ["claude", "codex"])
+    #expect(store.accounts.map(\.profileKey) == ["codex", "claude", "agy"] && store.accounts.last?.hasReading == false)
 
     func rename(_ title: String) async throws {
         _ = try await client.renameSession(.with { $0.sessionID = id; $0.manualTitle = title })

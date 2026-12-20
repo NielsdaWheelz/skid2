@@ -40,6 +40,8 @@ public struct ThemeTokens: Equatable, Sendable {
     public var faint: Double { isDark ? 0.30 : 0.22 }
     public var tint: Double { isDark ? 0.10 : 0.09 }
     public var tint2: Double { isDark ? 0.18 : 0.16 }
+    public var tintSolid: SRGBColor { palette.ink.mix(palette.paper, tint).rounded }
+    public var tint2Solid: SRGBColor { palette.ink.mix(palette.paper, tint2).rounded }
     public var hueTint: Double { isDark ? 0.22 : 0.13 }
     public var tint2Side: Double {
         let raw = 1 - (1 - tint2) / (1 - tint)

@@ -1238,3 +1238,270 @@ private struct Stack: Decodable {
     #expect(page.text(.ledgerRow(7))?.hasSuffix("25s\n\n") == true)
     guard case .marks(_, .running("sibling", "25s"), _, _, false, _) = page.marks.last?.fragment.band else { Issue.record(); return }
 }
+
+@Test @MainActor func usageFooterInspection() throws {
+    _ = NSApplication.shared
+    let app = AppController(windowActive: { _ in true }, pointerState: { w in
+        let point = w.root.convert(NSPoint(x: 55, y: w.root.bounds.maxY - 100), to: nil)
+        return FooterHover(windowPoint: point, optionHeld: true)
+    })
+    let window = app.mainWindow, sessions = window.sessions, ledger = window.ledgerOverlay
+    let footer = sessions.footer, scroll = footer.accountScroll, rows = footer.rows
+    let store = app.attachTestStore(SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    defer { app.disconnect(); window.close() }
+    let notification = Notification(name: NSWindow.didBecomeKeyNotification, object: window)
+    #expect(footer.isHidden && !window.windowRenderable)
+    app.newDraft.manifest.hostID = "host"
+    app.newDraft.manifest.profileKey = "p"
+    let now = Int64(Date().timeIntervalSince1970 * 1000)
+    func account(_ provider: Skid_V1_Provider, _ key: String, _ label: String) -> Skid_V1_UsageAccount {
+        .with {
+            $0.provider = provider
+            $0.profileKey = key
+            $0.label = label
+            $0.reading.readAtUnixMs = now
+            $0.reading.week.usedMilliPercent = 35_000
+            $0.reading.week.resetsAtUnixMs = now + 86_400_000
+        }
+    }
+    let personal = account(.codex, "p", "personal")
+    var f2 = account(.claude, "a", "work 2")
+    f2.reading.readAtUnixMs = now - 60_000
+    f2.reading.week.usedMilliPercent = 64_000
+    f2.reading.week.resetsAtUnixMs = now + 235_800_000
+    f2.reading.fable.usedMilliPercent = 100_000
+    f2.reading.fiveHour.usedMilliPercent = 38_000
+    f2.reading.fiveHour.resetsAtUnixMs = now + 6_600_000
+    let accounts = [personal, account(.claude, "b", "work 10"), f2]
+        + (1...4).map { account(.agy, "a\($0)", "extra \($0)") }
+    store.receive(.snapshot(.with { snap in
+        snap.usage.accounts = accounts
+        snap.hosts = [.with {
+            $0.hostID = "host"
+            $0.online = true
+            $0.profiles = [.with { $0.key = "p"; $0.provider = .codex; $0.label = "local name" },
+                           .with { $0.key = "b"; $0.provider = .claude; $0.unavailableReason = "signed out" },
+                           .with { $0.key = "a"; $0.provider = .claude }]
+        }]
+    }))
+    app.render()
+    let list = try #require(sessions.view.subviews.first { view in
+        view.subviews.contains { ($0 as? NSScrollView)?.documentView is NSTableView }
+    })
+    #expect(!window.windowRenderable && sessions.tickTimer == nil)
+    #expect(list.frame.height > 0 && list.frame.height == footer.frame.minY)
+    window.alphaValue = 0
+    window.orderBack(nil)
+    app.windowDidBecomeKey(notification)
+    #expect(footer.frame.height == 114 && scroll.frame.height == 102 && rows.frame.height == 119)
+    #expect(scroll.documentVisibleRect.maxY == 102)
+    #expect(footer.snapshot.rows.prefix(3).map(\.label) == ["work 2", "work 10", "personal"])
+    #expect(rows.selectedAccount == UsageAccountID(.codex, "p"))
+    let name = NSAttributedString(string: "personal", attributes: [.font: TypeStyle(12, 17, 550).font])
+    #expect(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(name), nil, nil, nil) <= UsageRowsView.nameSlotWidth)
+    #expect(29 + UsageRowsView.nameSlotWidth <= 78)
+    #expect(!footer.acceptsFirstResponder && sessions.tickTimer?.isValid == true)
+    let children = try #require(rows.accessibilityChildren() as? [NSAccessibilityElement])
+    try #require(children.count == 7)
+    #expect(children[2].accessibilityLabel() == "codex personal")
+    #expect(children[2].accessibilityValue() as? String == footer.snapshot.rows[2].ledger.spokenSummary)
+    func checkFrames() {
+        for (i, element) in children.enumerated() {
+            let visual = NSRect(x: 0, y: CGFloat(17 * i), width: rows.bounds.width, height: 17)
+            #expect(element.accessibilityFrame() == window.convertToScreen(rows.convert(visual, to: nil)), "row \(i)")
+        }
+    }
+    checkFrames()
+
+    let menu = app.manifestMenu(.profile, store)
+    #expect(menu.items.map(\.title) == ["work 2", "work 10 · signed out", "personal"])
+    #expect(!menu.items[1].isEnabled && menu.items.allSatisfy { $0.image?.isTemplate == true && $0.image?.size == NSSize(width: 14, height: 14) })
+    let field = try #require(window.manifest.reveal(.profile))
+    let mark = try #require(field.visibleViews.compactMap { $0 as? NSImageView }.first)
+    let text = try #require(field.visibleViews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "personal" })
+    #expect(mark.frame == NSRect(x: 6, y: 6, width: 14, height: 14) && mark.image?.isTemplate == true)
+    #expect(text.frame.minX == 25 && text.frame.maxX == 157 && text.lineBreakMode == .byTruncatingTail)
+    #expect(field.labels == ["personal"])
+    app.newDraft.manifest.profileKey = "b"
+    app.render()
+    let disabled = try #require(window.manifest.reveal(.profile))
+    let labels = disabled.visibleViews.compactMap { $0 as? NSTextField }
+    #expect(labels.map(\.stringValue) == ["work 10", "signed out"])
+    #expect(labels[0].frame.minX == 25 && labels[0].frame.maxX + 6 == labels[1].frame.minX)
+    #expect(footer.snapshot.rows[1].barArea != .empty)
+
+    func move(_ point: NSPoint) throws {
+        let event = try #require(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 0, pressure: 0))
+        footer.mouseMoved(with: event)
+    }
+    func option(_ held: Bool) throws {
+        let event = try #require(NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: held ? .option : [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 58))
+        window.sendEvent(event)
+    }
+    let inside = rows.convert(NSPoint(x: 55, y: 8), to: nil)
+    let outside = sessions.view.convert(NSPoint(x: 55, y: 50), to: nil)
+    try move(outside)
+    try option(true)
+    #expect(footer.hover == nil && ledger.isHidden)
+    try option(false)
+    try move(inside)
+    #expect(footer.ledgerMode == .single(0) && !ledger.isHidden)
+    #expect(ledger.frame.maxX == 636 && ledger.frame.height == 31)
+    let center = NSPoint(x: ledger.frame.midX, y: ledger.frame.midY)
+    #expect(ledger.frame.contains(center) && ledger.hitTest(center) == nil)
+    let bitmap = try #require(window.root.bitmapImageRepForCachingDisplay(in: window.root.bounds))
+    let duration = try ContinuousClock().measure {
+        try option(true)
+        window.root.layoutSubtreeIfNeeded()
+        window.root.cacheDisplay(in: window.root.bounds, to: bitmap)
+    }
+    print("usage ledger local paint \(duration)")
+    #expect(duration < .milliseconds(400))
+    #expect(footer.ledgerMode == .all(hovered: 0) && ledger.frame.height == 128)
+    #expect(ledger.frame.maxY == window.root.bounds.maxY)
+    let scale = window.backingScaleFactor
+    func pixel(_ x: CGFloat, _ y: CGFloat) -> NSColor {
+        bitmap.colorAt(x: Int(x * scale), y: Int(y * scale))!
+    }
+    let ink = pixel(10, footer.convert(footer.bounds, to: window.root).minY)
+    guard case .weekly(_, let marker?, .spent) = footer.snapshot.rows[0].barArea else {
+        Issue.record("missing f2 marker and spent fable")
+        return
+    }
+    let width = markerWidth(scale: scale), left = snapLeftEdge(90 + marker - width / 2, scale: scale)
+    let line = rows.convert(NSPoint(x: left, y: 13.5), to: window.root)
+    let ground = pixel(10, line.y)
+    #expect(ink != ground)
+    #expect(pixel(line.x + width / 2, line.y) == ink)
+    #expect(pixel(line.x - 0.5, line.y) == ground)
+    let spent = pixel(line.x - 3, line.y).usingColorSpace(.sRGB)!
+    #expect(spent.redComponent > spent.greenComponent)
+    try option(false)
+
+    // Programmatic NSClipView scrolling clamps elastic offsets and rounds to a device pixel.
+    // Shift the document bounds to keep the precise offset through cacheDisplay.
+    let clip = scroll.contentView
+    func offset(_ y: CGFloat) {
+        rows.bounds.origin.y = y
+        scroll.reflectScrolledClipView(clip)
+        #expect(abs(rows.convert(clip.bounds, from: clip).minY - y) < 0.0001)
+    }
+    let legalBottom = rows.bounds.height - clip.bounds.height
+    for y in [-10, legalBottom + 10] {
+        offset(y)
+        let point = NSPoint(x: 55, y: y < 0 ? clip.bounds.minY + 3 : clip.bounds.maxY - 3)
+        try move(clip.convert(point, to: nil))
+        #expect(footer.hover != nil && footer.hoveredRow == nil && ledger.isHidden)
+    }
+    offset(30.0 / 7.0)
+    try move(rows.convert(NSPoint(x: 55, y: 5 * 17 + 8), to: nil))
+    try #require(footer.ledgerMode == .single(5))
+    let seam = ledger.frame.minY + 14
+    let backdrop = Panel(frame: NSRect(x: 272, y: seam - 4, width: 380, height: 8))
+    window.root.addSubview(backdrop, positioned: .below, relativeTo: ledger)
+    func seamPixels(_ color: NSColor) -> [NSColor] {
+        backdrop.paint(color)
+        window.root.cacheDisplay(in: window.root.bounds, to: bitmap)
+        #expect(pixel(272 - ledger.t.bw, ledger.frame.minY + 4) == ink)
+        #expect(pixel(273, ledger.frame.minY + 4) != ink)
+        return stride(from: 272, to: 636, by: 1 / scale).map { pixel($0, seam) }
+    }
+    let dark = seamPixels(.black), control = pixel(640, seam)
+    let light = seamPixels(.white)
+    #expect(pixel(640, seam) != control)
+    #expect(dark.elementsEqual(light))
+    backdrop.removeFromSuperview()
+    func headBand() throws -> Data {
+        let header = NSRect(x: ledger.t.bw, y: 0, width: 364, height: 14)
+        let image = try #require(ledger.bitmapImageRepForCachingDisplay(in: header))
+        ledger.cacheDisplay(in: header, to: image)
+        #expect(rows.bounds.minY == 30.0 / 7.0 && footer.ledgerMode == .single(5))
+        return Data(bytes: image.bitmapData!, count: image.bytesPerPlane)
+    }
+    // A different row 4 must leave every pixel in row 5's heading unchanged.
+    let header = try headBand()
+    var changed = accounts
+    changed[4].reading.week.usedMilliPercent = 100_000
+    store.receive(.usageReplaced(.with { $0.accounts = changed }))
+    try #require(footer.snapshot.rows[4].ledger.pace.text == "out")
+    let after = try headBand()
+    #expect(after == header)
+    offset(0)
+    try move(inside)
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: 4))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    #expect(footer.ledgerMode == .single(0) && ledger.frame.height == 27)
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: 17))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    #expect(footer.ledgerMode == .single(1))
+    checkFrames()
+    let origin = window.frame.origin
+    window.setFrameOrigin(NSPoint(x: origin.x + 20, y: origin.y - 20))
+    #expect(window.frame.origin != origin)
+    checkFrames()
+    app.render()
+    #expect(rows === footer.rows && scroll.contentView.bounds.minY == 17)
+    #expect((rows.accessibilityChildren() as? [NSAccessibilityElement])?[2] === children[2])
+    app.windowDidResignKey(notification)
+    #expect(ledger.isHidden && footer.hover == nil)
+    app.menuEnded()
+    #expect(ledger.isHidden && footer.hover == nil)
+    app.windowDidBecomeKey(notification)
+    #expect(footer.ledgerMode == .all(hovered: 1))
+    app.menuBegan()
+    #expect(ledger.isHidden && footer.hover == nil)
+    app.menuEnded()
+    #expect(footer.ledgerMode == .all(hovered: 1))
+    store.receive(.usageReplaced(.with { $0.accounts = [personal] }))
+    #expect(footer.frame.height == 29 && footer.hover == nil && ledger.isHidden)
+    app.menuEnded()
+    try option(true)
+    #expect(ledger.isHidden)
+    try move(footer.convert(NSPoint(x: 40, y: 2), to: nil))
+    try option(true)
+    #expect(footer.ledgerMode == .all(hovered: nil))
+    let timer = try #require(sessions.tickTimer)
+    app.run(.left)
+    #expect(!timer.isValid && sessions.tickTimer == nil && footer.hover == nil && ledger.isHidden)
+    app.run(.left)
+    let beforeMini = try #require(sessions.tickTimer)
+    try #require(window.isVisible && beforeMini.isValid)
+    app.windowDidMiniaturize(notification)
+    #expect(!beforeMini.isValid && sessions.tickTimer == nil)
+    app.windowDidDeminiaturize(notification)
+    let beforeClose = try #require(sessions.tickTimer)
+    try #require(window.isVisible && beforeClose.isValid)
+    app.windowWillClose(notification)
+    #expect(!beforeClose.isValid && sessions.tickTimer == nil && ledger.isHidden)
+    app.windowDidBecomeKey(notification)
+
+    store.receive(.hostUpdated(.with { $0.hostID = "host"; $0.online = true }))
+    store.receive(.hostUpdated(.with {
+        $0.hostID = "replica"
+        $0.online = true
+        $0.profiles = [.with { $0.key = "p"; $0.provider = .codex; $0.label = "personal" }]
+    }))
+    store.receive(.sessionUpsert(.with {
+        $0.sessionID = "archive"
+        $0.hostID = "host"
+        $0.provider = .codex
+        $0.profileKey = "p"
+        $0.phase = .ended
+    }))
+    app.selectSession("archive")
+    try #require(app.selectedSession?.profileKey == "p" && app.activeProfile == nil)
+    let historical = try #require(window.manifest.reveal(.profile))
+    #expect(historical.labels == ["personal"])
+    let historicalMark = try #require(historical.visibleViews.compactMap { $0 as? NSImageView }.first)
+    #expect(historicalMark.image?.isTemplate == true && historicalMark.frame == mark.frame)
+    #expect(historicalMark.image?.tiffRepresentation == mark.image?.tiffRepresentation)
+    app.selectSession(nil)
+
+    store.receive(.usageReplaced(.init()))
+    #expect(sessions.tickTimer == nil && footer.isHidden)
+    store.receive(.hostUpdated(.with { $0.hostID = "host"; $0.online = false }))
+    #expect(!footer.isHidden && footer.frame.height == 38 && sessions.tickTimer == nil)
+}

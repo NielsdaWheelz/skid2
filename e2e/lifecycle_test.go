@@ -136,7 +136,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	var quota pb.GetQuotaResponse
 	eventually(t, func() bool {
 		run(&quota, "quota")
-		return len(quota.Quotas) == 1 && quota.Quotas[0].ProfileKey == p.Key && quota.Quotas[0].RemainingPercent != nil
+		return len(quota.Accounts) == 1 && quota.Accounts[0].ProfileKey == p.Key && quota.Accounts[0].Label == "claude" && quota.Accounts[0].Reading != nil
 	})
 
 	start := []string{"start", "--host", "lab", "--profile", p.Key, "--cwd", "~/repo", "--effort", "low"}
@@ -428,7 +428,7 @@ func exerciseMCP(t *testing.T, transport mcp.Transport, dir, parent, attach, del
 	})
 	var quota pb.GetQuotaResponse
 	call("get_quota", nil, &quota)
-	if len(quota.Quotas) != 1 {
+	if len(quota.Accounts) != 1 || quota.Accounts[0].Label != "claude" {
 		t.Fatal(&quota)
 	}
 	var diff pb.GetDiffResponse
@@ -744,8 +744,8 @@ func TestQuotaFailover(t *testing.T) {
 	s.waitProfiles(t, "secondary", 1)
 	go h.RunQuota(t.Context())
 	eventually(t, func() bool {
-		q := snapshot(t, s).Quotas
-		return len(q) == 1 && q[0].ProfileKey == first.Key && q[0].Label == second.Label && q[0].RemainingPercent != nil && len(spawns(t, first)) >= 3
+		q := snapshot(t, s).Usage.Accounts
+		return len(q) == 1 && q[0].ProfileKey == first.Key && q[0].Label == "primary" && q[0].Reading != nil && len(spawns(t, first)) >= 3
 	})
 	runs := spawns(t, first)
 	if runs[0].Argv[0] != "models" || runs[1].Argv[0] != "usage" || runs[2].Argv[0] != "models" {

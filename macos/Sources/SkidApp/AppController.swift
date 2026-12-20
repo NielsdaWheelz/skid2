@@ -45,10 +45,15 @@ struct SessionComposer {
     lazy var mainWindow = MainWindowController(self)
     private let windowActive: @MainActor (MainWindowController) -> Bool
 
+    private let pointerState: @MainActor (MainWindowController) -> FooterHover?
+
     init(windowActive: @escaping @MainActor (MainWindowController) -> Bool = {
         NSApp.isActive && $0.isKeyWindow && $0.isVisible && !$0.isMiniaturized
+    }, pointerState: @escaping @MainActor (MainWindowController) -> FooterHover? = { w in
+        w.isVisible ? FooterHover(windowPoint: w.mouseLocationOutsideOfEventStream, optionHeld: NSEvent.modifierFlags.contains(.option)) : nil
     }) {
         self.windowActive = windowActive
+        self.pointerState = pointerState
     }
 
     var fields: [FocusTarget: NSTextField] = [:]
@@ -113,7 +118,11 @@ struct SessionComposer {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         notifications.start(controller: self)
-        NotificationCenter.default.addObserver(self, selector: #selector(disarmClose), name: NSMenu.didBeginTrackingNotification, object: nil)
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(menuBegan), name: NSMenu.didBeginTrackingNotification, object: nil)
+        nc.addObserver(self, selector: #selector(menuEnded), name: NSMenu.didEndTrackingNotification, object: nil)
+        nc.addObserver(self, selector: #selector(clockChanged), name: .NSSystemClockDidChange, object: nil)
+        nc.addObserver(self, selector: #selector(clockChanged), name: .NSSystemTimeZoneDidChange, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         if let url = httpURL(hubURL) { connect(url, save: false) }
         showMainWindow()
@@ -133,13 +142,34 @@ struct SessionComposer {
     func applicationDidResignActive(_ notification: Notification) { visibility(false) }
     func windowDidBecomeKey(_ notification: Notification) { visibility() }
     func windowDidResignKey(_ notification: Notification) { visibility(false) }
-    func windowWillClose(_ notification: Notification) { visibility(false) }
-    func windowDidMiniaturize(_ notification: Notification) { visibility(false) }
+    func windowWillClose(_ notification: Notification) { visibility(false, hiding: true) }
+    func windowDidMiniaturize(_ notification: Notification) { visibility(false, hiding: true) }
     func windowDidDeminiaturize(_ notification: Notification) { visibility() }
-    private func visibility(_ showing: Bool = true) {
+    private func visibility(_ showing: Bool = true, hiding: Bool = false) {
+        let wasKey = isMainWindowKey
         isMainWindowKey = showing && windowActive(mainWindow)
-        if !isMainWindowKey { disarmClose() }
+        if !isMainWindowKey {
+            if case .armedClose = overlay { overlay = .none }
+            // AppKit still reports a visible window during windowWillClose.
+            if hiding { mainWindow.sessions.hideFooter(); return }
+            mainWindow.sessions.footer.track(nil)
+        }
         render()
+        if !wasKey && isMainWindowKey { menuEnded() }
+    }
+
+    @objc func menuBegan() {
+        mainWindow.sessions.footer.track(nil)
+        disarmClose()
+    }
+
+    @objc func menuEnded() {
+        let w = mainWindow
+        w.sessions.footer.track(w.showSidebar && w.windowRenderable && isMainWindowKey ? pointerState(w) : nil)
+    }
+
+    @objc private func clockChanged() {
+        mainWindow.sessions.refreshClock()
     }
 
     func connect(_ url: URL, save: Bool = true) {
@@ -178,7 +208,6 @@ struct SessionComposer {
         returnOrigin = nil
         sessionList = buildSessionList(sessions: [:])
         mainWindow.dock.stopClock()
-        mainWindow.sessions.stopTimer()
         statusNotice = nil
         draftManifestForced = false
         expandedFinishedParents = []
@@ -188,6 +217,7 @@ struct SessionComposer {
     }
 
     @objc private func didWake(_ notification: Notification) {
+        mainWindow.sessions.refreshClock()
         guard let store, let old = runTask else { return }
         old.cancel()
         runTask = Task {

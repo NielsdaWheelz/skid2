@@ -294,7 +294,11 @@ func TestReplayToLiveWatermark(t *testing.T) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var seqs []int64
+	var prefix []*update
 	err := h.Subscribe(ctx, &pb.SubscribeEventsRequest{SessionId: id, AfterSeq: 1}, func(u *update) error {
+		if len(seqs) == 0 && u.GetEvent() == nil {
+			prefix = append(prefix, u)
+		}
 		if u.GetHostUpdated() != nil {
 			// The watermark is fixed but replay has not read its first page.
 			p.event(message(0, true))
@@ -315,6 +319,9 @@ func TestReplayToLiveWatermark(t *testing.T) {
 		}
 		return nil
 	})
+	if len(prefix) != 2 || prefix[0].GetHostUpdated().GetHostId() != "a" || prefix[1].GetUsageReplaced() != h.usage {
+		t.Fatalf("expected host then usage before replay, got %v", prefix)
+	}
 	if !errors.Is(err, context.Canceled) || !slices.Equal(seqs, []int64{2, 0, 3, 4}) {
 		t.Fatal("lost or duplicated updates across watermark", seqs, err)
 	}
@@ -702,50 +709,52 @@ func TestReconnectStopsOrphan(t *testing.T) {
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED)
 }
 
-func (p testPeer) quota(cmd *pb.WorkerCommand, ready bool, code pb.RefusalCode, label string) {
-	p.t.Helper()
-	key := cmd.GetReadQuota().GetProfileKey()
-	if key == "" {
-		p.t.Fatal("expected quota command", cmd)
-	}
-	q := &pb.ProfileQuota{ProfileKey: key, Provider: pb.Provider_PROVIDER_CODEX, Label: label}
-	if ready {
-		q.RemainingPercent = new(0.0)
-	}
-	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, ErrorCode: code, Result: &pb.ReportCommandResultRequest_Quota{Quota: q}})
-}
-
 func (p testPeer) publish(rev int64, profiles []*pb.ProfileInfo) {
 	p.t.Helper()
 	_, err := call(p.UpdateProfiles, p.t.Context(), &pb.UpdateProfilesRequest{HostId: p.id, WorkerBootId: p.boot, CatalogRevision: rev, Profiles: profiles})
 	check(p.t, err)
 }
 
+func (p testPeer) quota(cmd *pb.WorkerCommand, r *pb.UsageReading, code pb.RefusalCode) {
+	p.t.Helper()
+	if cmd.GetReadQuotaProfileKey() == "" {
+		p.t.Fatal("expected quota command", cmd)
+	}
+	res := &pb.ReportCommandResultRequest{CommandId: cmd.CommandId, ErrorCode: code}
+	if r != nil {
+		res.Result = &pb.ReportCommandResultRequest_Reading{Reading: r}
+	}
+	p.result(res)
+}
+
+func reading(reset int64) *pb.UsageReading {
+	return &pb.UsageReading{ReadAtUnixMs: time.Now().UnixMilli(), Week: &pb.QuotaWindow{ResetsAtUnixMs: reset}}
+}
+
 func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, ctx := newTestHub(t), t.Context()
 		sub := make(chan *update, 32)
-		if _, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{}, sub); err != nil {
-			t.Fatal(err)
-		}
+		_, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{}, sub)
+		check(t, err)
 		go h.RunQuota(ctx)
 		profiles := []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CODEX}, {Key: "other", Provider: pb.Provider_PROVIDER_CODEX},
 			{Key: "missing", Provider: pb.Provider_PROVIDER_CODEX, UnavailableReason: "no directory"}}
 		commands, drop := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", Profiles: profiles})
 		p := testPeer{h, t, commands, "a", "1"}
-		// Both reads must be in flight before either receipt.
 		sweep := func() {
 			t.Helper()
 			a, b := next(t, commands), next(t, commands)
-			for _, c := range []*pb.WorkerCommand{a, b} {
-				p.quota(c, true, 0, c.GetReadQuota().GetProfileKey())
-			}
+			p.quota(a, reading(0), 0)
+			p.quota(b, reading(0), 0)
 			synctest.Wait()
 		}
 		sweep()
 		snap, err := call(h.GetSnapshot, ctx, &pb.GetSnapshotRequest{})
-		if err != nil || len(snap.Quotas) != 2 || snap.Quotas[0].ProfileKey != "other" || snap.Quotas[1].ProfileKey != "test" {
-			t.Fatal(snap, err)
+		check(t, err)
+		q := snap.Usage.Accounts
+		if len(q) != 3 || q[0].Label != "missing" || q[0].Reading != nil || q[1].ProfileKey != "other" || q[2].ProfileKey != "test" {
+			t.Fatal(snap)
 		}
 		id := p.start("", "s")
 		for seq := range int64(2) {
@@ -754,62 +763,48 @@ func TestRAMQuotaPollAndTurnRefresh(t *testing.T) {
 		time.Sleep(9 * time.Second)
 		synctest.Wait()
 		if len(commands) != 0 {
-			t.Fatal("ignored quota cooldown")
+			t.Fatal("ignored cooldown")
 		}
 		time.Sleep(time.Second)
 		cmd := next(t, commands)
-		if cmd.GetReadQuota().GetProfileKey() != "test" {
+		if cmd.GetReadQuotaProfileKey() != "test" {
 			t.Fatal(cmd)
 		}
-		p.quota(cmd, true, 0, "refreshed")
+		p.quota(cmd, reading(0), 0)
 		synctest.Wait()
-		q, err := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
-		if err != nil || len(commands) != 0 || q.Quotas[1].Label != "refreshed" || snap.Quotas[1].Label != "test" {
-			t.Fatal(snap, q, err)
+		current, err := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
+		if err != nil || len(commands) != 0 || current.Accounts[2].Reading.ReadAtUnixMs-q[2].Reading.ReadAtUnixMs != 10_000 {
+			t.Fatal(snap, current, err)
 		}
 		time.Sleep(5*time.Minute - 10*time.Second)
 		sweep()
-		var changes int
+		var updates []*pb.GetQuotaResponse
 		for len(sub) > 0 {
-			if (<-sub).GetQuotaUpdated() != nil {
-				changes++
+			if u := (<-sub).GetUsageReplaced(); u != nil {
+				updates = append(updates, u)
 			}
 		}
-		if changes != 4 {
-			t.Fatal("expected two initial readings and two changes", changes)
+		if len(updates) != 4 || updates[1] != snap.Usage || updates[2] != current || updates[3].Accounts[2].Reading.ReadAtUnixMs != time.Now().UnixMilli() {
+			t.Fatal("expected catalog, complete sweep, repeated-value turn and periodic refresh", updates)
 		}
-		p.publish(1, profiles[:1])
-		current, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
-		if len(current.Quotas) != 1 || current.Quotas[0].ProfileKey != "test" || q.Quotas[0].ProfileKey != "other" {
-			t.Fatal("pruned wrong snapshot", current, q)
-		}
-		// Replacing a key's provider drops the old provider's reading and wakes a new read.
-		switched := []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CLAUDE}}
-		p.publish(2, switched)
-		if after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(after.Quotas) != 0 {
-			t.Fatal("retained stale provider quota", after)
+		p.publish(1, []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CLAUDE}})
+		if len(h.usage.Accounts) != 1 || h.usage.Accounts[0].Reading != nil {
+			t.Fatal("retained switched provider", h.usage)
 		}
 		time.Sleep(10 * time.Second)
-		cmd = next(t, commands)
-		p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, Result: &pb.ReportCommandResultRequest_Quota{
-			Quota: &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CLAUDE, RemainingPercent: new(0.0), Label: "claude"},
-		}})
+		p.quota(next(t, commands), reading(0), 0)
 		synctest.Wait()
-		if after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(after.Quotas) != 1 || after.Quotas[0].Provider != pb.Provider_PROVIDER_CLAUDE {
-			t.Fatal("failed to wake switched provider", after)
-		}
-		// An offline host keeping CLAUDE ready must not suppress waking an online host with CODEX under the same key.
 		drop()
-		bCmds, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "b", WorkerBootId: "1", Profiles: profiles[:1]})
+		b, _ := registerHost(t, h, "b", "1")
 		time.Sleep(10 * time.Second)
-		bPeer := testPeer{h, t, bCmds, "b", "1"}
-		bPeer.quota(next(t, bCmds), true, 0, "b-codex")
+		b.quota(next(t, b.commands), reading(0), 0)
 		synctest.Wait()
-		if after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(after.Quotas) != 1 || after.Quotas[0].Provider != pb.Provider_PROVIDER_CODEX || after.Quotas[0].Label != "b-codex" {
-			t.Fatal("offline provider suppressed replacement wake", after)
+		after, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
+		if len(after.Accounts) != 2 || after.Accounts[0].Provider != pb.Provider_PROVIDER_CODEX || after.Accounts[1].Provider != pb.Provider_PROVIDER_CLAUDE || after.Accounts[0].Reading == nil || after.Accounts[1].Reading == nil {
+			t.Fatal(after)
 		}
 		fresh, _ := call(New(h.st).GetQuota, ctx, &pb.GetQuotaRequest{})
-		if len(fresh.Quotas) != 0 {
+		if len(fresh.Accounts) != 0 {
 			t.Fatal(fresh)
 		}
 	})
@@ -819,65 +814,331 @@ func TestQuotaFailover(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	a, dropA := registerHost(t, h, "a", "1")
 	b, _ := registerHost(t, h, "b", "1")
-	c, _ := registerHost(t, h, "c", "1")
-	// Prefer b's models to a's empty catalog. c's conflicting provider is ineligible.
+	primary := []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CODEX, Label: "primary"}}
+	a.publish(1, primary)
 	b.publish(1, catalogProfiles("available"))
-	conflict := catalogProfiles("available")
-	conflict[0].Provider = pb.Provider_PROVIDER_CLAUDE
-	c.publish(1, conflict)
-	const ready, unavailable = true, false
+	sub := make(chan *update, 10)
+	_, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{}, sub)
+	check(t, err)
 	const auth, transient = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
+	var wg sync.WaitGroup
 	for _, tc := range []struct {
 		first, second pb.RefusalCode
-		ready, want   bool
-		label         string
+		fallback      *pb.UsageReading
+		want          bool
 	}{
-		{auth, transient, unavailable, unavailable, "b"},
-		{auth, 0, ready, ready, "a"},
-		{transient, auth, unavailable, ready, "a"},
-		{transient, transient, unavailable, ready, "a"},
-		{auth, 0, unavailable, unavailable, "b"},
-		{transient, 0, ready, ready, "a"},
+		{auth, transient, nil, false},
+		{auth, 0, reading(0), true},
+		{transient, auth, nil, true},
+		{transient, transient, nil, true},
+		{auth, 0, nil, false},
+		{transient, 0, reading(0), true},
 	} {
-		var wg sync.WaitGroup
-		wg.Go(func() { h.pollQuota(ctx, true) })
-		b.quota(next(t, b.commands), unavailable, tc.first, "b")
-		a.quota(next(t, a.commands), tc.ready, tc.second, "a")
+		before := h.usage
+		wg.Go(func() { h.pollQuota(ctx, true, 0, 0) })
+		b.quota(next(t, b.commands), nil, tc.first)
+		a.quota(next(t, a.commands), tc.fallback, tc.second)
 		wg.Wait()
-		q, err := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
-		if err != nil || len(q.Quotas) != 1 || (q.Quotas[0].RemainingPercent != nil) != tc.want || q.Quotas[0].Label != tc.label || len(c.commands) != 0 {
-			t.Fatalf("%+v: %v %v", tc, q, err)
+		q := h.usage.Accounts[0]
+		if (q.Reading != nil) != tc.want || q.Label != "primary" {
+			t.Fatalf("%+v: %v", tc, q)
+		}
+		if tc.fallback == nil && (tc.first == transient || tc.second == transient) {
+			if before != h.usage || len(sub) != 0 {
+				t.Fatalf("transient sweep replaced usage or sent %d updates", len(sub))
+			}
+		} else if before == h.usage || len(sub) != 1 || (<-sub).GetUsageReplaced() != h.usage {
+			t.Fatal("missing complete update")
 		}
 	}
-	// First-candidate READY short-circuits without probing the fallback host.
-	var wg sync.WaitGroup
-	wg.Go(func() { h.pollQuota(ctx, true) })
-	b.quota(next(t, b.commands), ready, 0, "b-fast")
+	wg.Go(func() { h.pollQuota(ctx, true, 0, 0) })
+	b.quota(next(t, b.commands), reading(123), 0)
 	wg.Wait()
-	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(a.commands)+len(c.commands) != 0 || len(q.Quotas) != 1 || q.Quotas[0].Label != "b-fast" || q.Quotas[0].RemainingPercent == nil {
-		t.Fatal("failed to short-circuit on ready", q, len(a.commands))
-	}
-	// Mismatched receipt identity and error-bearing READY payloads are rejected.
-	wg.Go(func() { h.pollQuota(ctx, true) })
-	b.result(&pb.ReportCommandResultRequest{CommandId: next(t, b.commands).CommandId, Result: &pb.ReportCommandResultRequest_Quota{
-		Quota: &pb.ProfileQuota{ProfileKey: "other", Provider: pb.Provider_PROVIDER_CODEX, RemainingPercent: new(0.0), Label: "wrong"},
-	}})
-	a.result(&pb.ReportCommandResultRequest{CommandId: next(t, a.commands).CommandId, ErrorCode: transient, Result: &pb.ReportCommandResultRequest_Quota{
-		Quota: &pb.ProfileQuota{ProfileKey: "test", Provider: pb.Provider_PROVIDER_CODEX, RemainingPercent: new(0.0), Label: "bogus"},
-	}})
-	wg.Wait()
-	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 1 || q.Quotas[0].Label != "b-fast" {
-		t.Fatal("accepted malformed quota receipt", q)
+	if len(a.commands) != 0 || h.usage.Accounts[0].Reading.Week.ResetsAtUnixMs != 123 {
+		t.Fatal("failed to short circuit", h.usage)
 	}
 	signedOut := []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CODEX, UnavailableReason: "signed out"}}
 	b.publish(2, signedOut)
 	dropA()
-	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 1 || q.Quotas[0].Label != "b-fast" {
-		t.Fatal("lost reading advertised by offline host", q)
+	if h.usage.Accounts[0].Reading == nil || h.usage.Accounts[0].Label != "primary" {
+		t.Fatal("lost offline advertisement", h.usage)
 	}
 	registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", Profiles: signedOut})
-	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 0 {
-		t.Fatal("retained reading after last matching host signed out", q)
+	if len(h.usage.Accounts) != 1 || h.usage.Accounts[0].Reading != nil {
+		t.Fatal(h.usage)
+	}
+}
+
+func TestQuotaReplicaArrival(t *testing.T) {
+	for _, code := range []pb.RefusalCode{0, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR} {
+		h, ctx := newTestHub(t), t.Context()
+		a, _ := registerHost(t, h, "a", "1")
+		var wg sync.WaitGroup
+		wg.Go(func() { h.pollQuota(ctx, true, 0, 0) })
+		a.quota(next(t, a.commands), reading(0), 0)
+		wg.Wait()
+		before := h.usage
+		wg.Go(func() { h.pollQuota(ctx, true, 0, 0) })
+		cmd := next(t, a.commands)
+		registerHost(t, h, "b", "1")
+		a.quota(cmd, nil, code)
+		wg.Wait()
+		if h.usage != before || (len(h.pollWake) > 0) != (code != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR) {
+			t.Fatal(code, h.usage, h.dirtyQuota)
+		}
+	}
+}
+
+func TestQuotaReplicaReconnect(t *testing.T) {
+	h := newTestHub(t)
+	register := func(id, boot string) testPeer {
+		commands, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: id, WorkerBootId: boot,
+			Profiles: []*pb.ProfileInfo{{Key: "test", Provider: pb.Provider_PROVIDER_CLAUDE}}})
+		return testPeer{h, t, commands, id, boot}
+	}
+	a := register("a", "1")
+	register("b", "1")
+	var wg sync.WaitGroup
+	poll := func() { h.pollQuota(t.Context(), true, 0, 0) }
+	wg.Go(poll)
+	initial := reading(0)
+	initial.FiveHour = &pb.QuotaWindow{UsedMilliPercent: 100_000}
+	a.quota(next(t, a.commands), initial, 0)
+	wg.Wait()
+	if h.usage.Accounts[0].Reading.GetFiveHour() == nil {
+		t.Fatal(h.usage)
+	}
+	// B reconnects while A is still being probed. Its new stream must be tried
+	// in this sweep, and the replacement reading must drop the spent five-hour slot.
+	wg.Go(poll)
+	cmd := next(t, a.commands)
+	b := register("b", "2")
+	a.quota(cmd, nil, 0)
+	fresh := reading(0)
+	fresh.Week.UsedMilliPercent = 23_000
+	b.quota(next(t, b.commands), fresh, 0)
+	wg.Wait()
+	if got := h.usage.Accounts[0].Reading; got.GetFiveHour() != nil || got.GetWeek().GetUsedMilliPercent() != 23_000 || initial.FiveHour == nil {
+		t.Fatal(h.usage)
+	}
+	// A definitive empty response from the replacement also counts for unanimity.
+	wg.Go(poll)
+	cmd = next(t, a.commands)
+	b = register("b", "3")
+	a.quota(cmd, nil, 0)
+	b.quota(next(t, b.commands), nil, 0)
+	wg.Wait()
+	if h.usage.Accounts[0].Reading != nil || len(h.pollWake) != 0 {
+		t.Fatal("probed replica treated as untried", h.usage)
+	}
+}
+
+func TestQuotaSkippedReplica(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	a, _ := registerHost(t, h, "a", "1")
+	_, dropB := registerHost(t, h, "b", "1")
+	var wg sync.WaitGroup
+	poll := func() { h.pollQuota(ctx, true, 0, 0) }
+	wg.Go(poll)
+	a.quota(next(t, a.commands), reading(time.Now().Add(time.Hour).UnixMilli()), 0)
+	wg.Wait()
+	before := h.usage
+
+	wg.Go(poll)
+	cmd := next(t, a.commands)
+	dropB()
+	c, dropC := registerHost(t, h, "c", "1")
+	if len(h.pollWake) != 0 {
+		t.Fatal("fresh account woke on registration")
+	}
+	a.quota(cmd, nil, 0)
+	wg.Wait()
+	if h.usage != before || len(h.pollWake) != 1 {
+		t.Fatal("untried replica must retain and wake", h.usage, h.dirtyQuota)
+	}
+	wg.Go(func() { h.pollQuota(ctx, false, 0, 0) })
+	a.quota(next(t, a.commands), nil, 0)
+	c.quota(next(t, c.commands), reading(0), 0)
+	wg.Wait()
+	if h.usage.Accounts[0].Reading.GetWeek() == nil || h.usage == before {
+		t.Fatal("missed replacement", h.usage)
+	}
+
+	// With no untried replica, A's definitive answer is unanimous.
+	wg.Go(poll)
+	cmd = next(t, a.commands)
+	dropC()
+	a.quota(cmd, nil, 0)
+	wg.Wait()
+	if h.usage.Accounts[0].Reading != nil || len(h.pollWake) != 0 {
+		t.Fatal("skipped replica defeated unanimity", h.usage)
+	}
+}
+
+func TestQuotaOfflineBeforeDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, ctx := newTestHub(t), t.Context()
+		go h.RunQuota(ctx)
+		a, drop := registerHost(t, h, "a", "1")
+		a.quota(next(t, a.commands), reading(0), 0)
+		synctest.Wait()
+		before := h.usage
+		time.Sleep(10 * time.Second)
+
+		// Keep the stream selectable but canceled at dispatch, without changing the live stream.
+		start := time.Now()
+		id := accountID{pb.Provider_PROVIDER_CODEX, "test"}
+		h.mu.Lock()
+		live := h.hosts["a"]
+		canceled := *live
+		canceled.ctx, canceled.cancel = context.WithCancel(ctx)
+		canceled.cancel()
+		h.hosts["a"] = &canceled
+		h.wakeQuota(id)
+		h.mu.Unlock()
+		synctest.Wait()
+		h.mu.Lock()
+		h.hosts["a"] = live
+		h.mu.Unlock()
+		if len(a.commands) != 0 || before.Accounts[0].Reading == nil || h.usage != before {
+			t.Fatal("canceled stream must preserve usage without dispatch", h.usage)
+		}
+
+		poll := &quotaPoll{candidates: []*host{live}}
+		drop()
+		h.probeQuota(ctx, id, poll)
+		h.mu.Lock()
+		h.publishUsage(map[accountID]*quotaPoll{id: poll}, 0)
+		h.mu.Unlock()
+		if h.usage != before || !poll.transient || len(poll.candidates) != 0 {
+			t.Fatal("zero probes must preserve offline usage", h.usage, poll)
+		}
+
+		commands, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "b", WorkerBootId: "1",
+			Profiles: []*pb.ProfileInfo{{Key: "fresh", Provider: pb.Provider_PROVIDER_CODEX}}})
+		synctest.Wait()
+		if len(commands) != 1 || time.Since(start) != 0 {
+			t.Fatal("zero dispatch incurred cooldown", len(commands), time.Since(start))
+		}
+		b := testPeer{h, t, commands, "b", "1"}
+		b.quota(next(t, commands), reading(0), 0)
+	})
+}
+
+func TestQuotaSweepDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestHub(t)
+		var slow []testPeer
+		for _, name := range []string{"a", "b", "c", "d", "e"} {
+			p, _ := registerHost(t, h, name, "1")
+			slow = append(slow, p)
+		}
+		commands, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "fast", WorkerBootId: "1",
+			Profiles: []*pb.ProfileInfo{{Key: "fast", Provider: pb.Provider_PROVIDER_CODEX}}})
+		fast := testPeer{h, t, commands, "fast", "1"}
+		start := time.Now()
+		var wg sync.WaitGroup
+		wg.Go(func() { h.pollQuota(t.Context(), true, 0, 0) })
+		fresh := reading(0)
+		fast.quota(next(t, commands), fresh, 0)
+		wg.Wait()
+		// Four slow receipts start at 0, 18, 36, 54s. The fifth never starts.
+		if time.Since(start) != time.Minute || len(slow[3].commands) != 1 || len(slow[4].commands) != 0 {
+			t.Fatal("sweep deadline", time.Since(start), len(slow[3].commands), len(slow[4].commands))
+		}
+		accounts := h.usage.Accounts
+		if len(accounts) != 2 || accounts[0].ProfileKey != "fast" || !proto.Equal(accounts[0].Reading, fresh) || accounts[1].Reading != nil {
+			t.Fatal(h.usage)
+		}
+	})
+}
+
+func TestQuotaResetFloor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestHub(t)
+		a, _ := registerHost(t, h, "a", "1")
+		bcmd, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "b", WorkerBootId: "1", Profiles: []*pb.ProfileInfo{{Key: "other", Provider: pb.Provider_PROVIDER_CLAUDE}}})
+		b := testPeer{h, t, bcmd, "b", "1"}
+		go h.RunQuota(t.Context())
+		start := time.Now()
+		ra, rb := start.UnixMilli()+100000, start.UnixMilli()+101900
+		a.quota(next(t, a.commands), reading(ra), 0)
+		b.quota(next(t, b.commands), &pb.UsageReading{ReadAtUnixMs: start.UnixMilli(), Fable: &pb.QuotaWindow{ResetsAtUnixMs: rb}}, 0)
+		time.Sleep(102 * time.Second)
+		synctest.Wait()
+		if len(a.commands) != 1 || len(b.commands) != 0 {
+			t.Fatal("nearby reset fired early")
+		}
+		a.quota(next(t, a.commands), reading(ra), 0)
+		time.Sleep(10 * time.Second)
+		// The drifting reset is above the 110s floor but expired when read at 112s.
+		b.quota(next(t, b.commands), &pb.UsageReading{ReadAtUnixMs: time.Now().UnixMilli(), Fable: &pb.QuotaWindow{ResetsAtUnixMs: start.UnixMilli() + 111_900}}, 0)
+		time.Sleep(150 * time.Second)
+		synctest.Wait()
+		if len(a.commands)+len(b.commands) != 0 {
+			t.Fatal("lagging or drifting expired reset spun")
+		}
+	})
+}
+
+func TestQuotaCrossedReset(t *testing.T) {
+	for _, coincides := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newTestHub(t)
+			p, _ := registerHost(t, h, "a", "1")
+			go h.RunQuota(t.Context())
+			reset := time.Now().Add(5*time.Minute + time.Second)
+			if coincides {
+				reset = reset.Add(-3 * time.Second)
+			}
+			p.quota(next(t, p.commands), reading(reset.UnixMilli()), 0)
+			time.Sleep(5 * time.Minute)
+			cmd := next(t, p.commands)
+			time.Sleep(2 * time.Second)
+			p.quota(cmd, reading(reset.UnixMilli()), 0)
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			if !coincides {
+				p.quota(next(t, p.commands), reading(reset.UnixMilli()), 0)
+			}
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if len(p.commands) != 0 {
+				t.Fatal("duplicate reset wake", coincides)
+			}
+		})
+	}
+}
+
+func TestQuotaOfflineReset(t *testing.T) {
+	for _, reconnectBefore := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			h := newTestHub(t)
+			p, drop := registerHost(t, h, "a", "1")
+			go h.RunQuota(t.Context())
+			reset := time.Now().Add(20 * time.Second)
+			p.quota(next(t, p.commands), reading(reset.UnixMilli()), 0)
+			synctest.Wait()
+			drop()
+			if reconnectBefore {
+				time.Sleep(15 * time.Second)
+			} else {
+				time.Sleep(23 * time.Second)
+			}
+			p, _ = registerHost(t, h, "a", "2")
+			if reconnectBefore {
+				synctest.Wait()
+				if len(p.commands) != 0 {
+					t.Fatal("premature wake")
+				}
+				time.Sleep(7 * time.Second)
+			}
+			synctest.Wait()
+			if len(p.commands) != 1 {
+				t.Fatal("lost reset or unnecessary offline cooldown", reconnectBefore)
+			}
+			p.quota(next(t, p.commands), reading(0), 0)
+		})
 	}
 }
 
@@ -890,13 +1151,13 @@ func TestQuotaDisconnectAndRemoval(t *testing.T) {
 	commands, drop := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "1", Profiles: profiles})
 	b, _ := registerHost(t, h, "b", "1")
 	var wg sync.WaitGroup
-	wg.Go(func() { h.pollQuota(ctx, true) })
+	wg.Go(func() { h.pollQuota(ctx, true, 0, 0) })
 	next(t, commands)
 	drop() // race the remaining enqueues, and interrupt any outstanding waits
-	b.quota(next(t, b.commands), true, 0, "b")
+	b.quota(next(t, b.commands), reading(0), 0)
 	wg.Wait()
 	q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{})
-	if len(q.Quotas) != 1 || q.Quotas[0].Label != "b" {
+	if len(q.Accounts) != 17 || q.Accounts[16].Reading == nil {
 		t.Fatal(q)
 	}
 	h.waiters.Range(func(key, _ any) bool {
@@ -904,12 +1165,12 @@ func TestQuotaDisconnectAndRemoval(t *testing.T) {
 		return true
 	})
 	registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2"})
-	wg.Go(func() { h.pollQuota(ctx, true) })
+	wg.Go(func() { h.pollQuota(ctx, true, 0, 0) })
 	late := next(t, b.commands)
 	b.publish(1, nil)
-	b.quota(late, true, 0, "late")
+	b.quota(late, reading(0), 0)
 	wg.Wait()
-	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Quotas) != 0 {
+	if q, _ := call(h.GetQuota, ctx, &pb.GetQuotaRequest{}); len(q.Accounts) != 0 {
 		t.Fatal("late quota resurrected removed profile", q)
 	}
 }

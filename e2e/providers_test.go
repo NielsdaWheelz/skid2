@@ -71,12 +71,10 @@ func TestCodexPaginationAndLegacyQuota(t *testing.T) {
 		}
 	}
 	eventually(t, func() bool {
-		q := snapshot(t, s).Quotas
-		return len(q) == 2 && slices.ContainsFunc(q, func(v *pb.ProfileQuota) bool {
-			return v.ProfileKey == legacy.Key && v.GetRemainingPercent() == 63 && v.RefillAtUnixMs == 15000
-		}) && slices.ContainsFunc(q, func(v *pb.ProfileQuota) bool {
-			return v.ProfileKey == named.Key && v.GetRemainingPercent() == 94 && v.RefillAtUnixMs == 30000
-		})
+		q := snapshot(t, s).Usage.Accounts
+		return len(q) == 2 && q[0].ProfileKey == legacy.Key && q[1].ProfileKey == named.Key &&
+			q[0].Reading.GetWeek().GetUsedMilliPercent() == 37_000 && q[0].Reading.Week.ResetsAtUnixMs == 15000 &&
+			q[1].Reading.GetWeek().GetUsedMilliPercent() == 6_000 && q[1].Reading.Week.ResetsAtUnixMs == 30000 && q[1].Reading.FiveHour == nil
 	})
 }
 
@@ -530,11 +528,11 @@ func TestRecordedProviders(t *testing.T) {
 	for _, tc := range []struct {
 		name, model, effort string
 		used, size          int64
-		remaining           float64
+		week, five, fable   int32
 	}{
-		{"codex", "gpt-6.2-sol", "low", 18682, 475000, 94},
-		{"claude", "sonnet", "low", 19956, 1000000, 73},
-		{"agy", "gemini-4-carbon", "", 12171, 1048576, 60.583651065826416},
+		{"codex", "gpt-6.2-sol", "low", 18682, 475000, 6_000, 0, 0},
+		{"claude", "sonnet", "low", 19956, 1000000, 14_100, 0, 26_600},
+		{"agy", "gemini-4-carbon", "", 12171, 1048576, 39_416, 10_959, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := profile(t, tc.name, "session_full", "resume")
@@ -544,11 +542,14 @@ func TestRecordedProviders(t *testing.T) {
 				t.Fatal(models)
 			}
 			eventually(t, func() bool {
-				quotas := snapshot(t, s).Quotas
-				return len(quotas) == 1 && quotas[0].RemainingPercent != nil
+				q := snapshot(t, s).Usage.Accounts
+				return len(q) == 1 && q[0].Reading != nil
 			})
-			if q := snapshot(t, s).Quotas[0]; q.GetRemainingPercent() != tc.remaining || q.RefillAtUnixMs <= 0 {
-				t.Fatalf("quota %v, want %.16g", q, tc.remaining)
+			q := snapshot(t, s).Usage.Accounts[0].Reading
+			if q.ReadAtUnixMs <= 0 || q.Week.GetUsedMilliPercent() != tc.week || q.Week.ResetsAtUnixMs <= 0 ||
+				q.FiveHour.GetUsedMilliPercent() != tc.five || (q.FiveHour == nil) != (tc.five == 0) ||
+				q.Fable.GetUsedMilliPercent() != tc.fable || (q.Fable == nil) != (tc.fable == 0) {
+				t.Fatalf("quota %v, want week %d five-hour %d fable %d", q, tc.week, tc.five, tc.fable)
 			}
 			repo := gitRepo(t)
 			prompt := "run echo hello and reply ok"

@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SkidCore
 
 private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate {
@@ -177,29 +178,48 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
     let view = Panel(), finder = NSTextField()
     private let table: SessionTable, scroll = Scroll(), list = Panel()
     private var revealedID: String?
-    private var quotaTimer: Timer?
+    let footer = UsageFooterView()
+    private(set) var tickTimer: Timer?
 
     init(_ controller: AppController) {
         table = SessionTable(controller)
+        view.addSubview(footer)
         scroll.documentView = table
         scroll.onScroll = { [weak self] in self?.pins() }
     }
 
-    func stopTimer() { quotaTimer?.invalidate(); quotaTimer = nil }
     func reload() { table.resetHover(); table.reloadData() }
 
+    func hideFooter() {
+        tickTimer?.invalidate()
+        tickTimer = nil
+        footer.track(nil)
+    }
+
+    func refreshClock() {
+        guard table.app.mainWindow.showSidebar, let store = table.app.store else { hideFooter(); return }
+        renderFooter(store)
+    }
+
+    private func renderFooter(_ store: SkidStore) {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let notices = store.hosts.isEmpty ? ["no hosts are connected"] : offlineHostIDs(store.hosts).map { $0 + " offline" }
+        footer.render(.init(accounts: store.accounts, notices: notices, nowUnixMs: now), height: view.bounds.height)
+        guard table.app.mainWindow.windowRenderable else { hideFooter(); return }
+        tickTimer?.invalidate()
+        tickTimer = nil
+        guard !store.accounts.isEmpty else { return }
+        let next = nextUsageTickMs(accounts: store.accounts, nowUnixMs: now)
+        let timer = Timer(fire: Date(timeIntervalSince1970: Double(next) / 1000), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshClock() }
+        }
+        tickTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     func render(_ store: SkidStore) {
-        if store.quotas.contains(where: { QuotaDisplayRow($0).isLow }) {
-            if quotaTimer == nil {
-                quotaTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        if let self, !self.view.isHidden, let store = self.table.app.store { self.render(store) }
-                    }
-                }
-            }
-        } else { stopTimer() }
         let app = table.app, t = view.t, h = view.bounds.height
-        view.subviews = view.subviews.filter { $0 === finder || $0 === list }
+        view.subviews = view.subviews.filter { $0 === finder || $0 === list || $0 === footer }
         view.paint(t.tint)
         let rule = view.box(272 - t.bw, 0, t.bw, h, t.ink)
         view.addSubview(rule, positioned: .below, relativeTo: nil)
@@ -213,28 +233,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
             view.button("esc", 220, 8, 32, 28, size: 11, color: t.mid) { _ in app.dismissOverlay() }
             top = 44
         }
-        let footer = view.put(Panel(), 0, 0, 272, 0)
-        footer.box(0, 0, 272, t.bw, t.ink)
-        var y: CGFloat = 8
-        for line in store.hosts.isEmpty ? ["no hosts are connected"] : offlineHostIDs(store.hosts).map({ $0 + " offline" }) {
-            footer.label(line, 14, y, 242, 20, 12, 400, t.mid)
-            y += 20
-        }
-        for row in store.quotas.map(QuotaDisplayRow.init) {
-            let weight = row.isLow ? 550 : 400
-            footer.label(row.label, 14, y, row.percent == nil ? 130 : 150, 20, 12, weight)
-            if let percent = row.percent {
-                footer.box(172, y + 7, 44, 6, t.faint).box(0, 0, 44 * max(0, min(100, percent)) / 100, 6, t.mid)
-                if row.isEmpty { footer.box(226, y + 2, 30, 16, .clear, border: t.bad).label("0%", 0, 0, 30, 16, 11, 550, t.bad, align: .center) }
-                else { footer.label(row.value, 216, y, 40, 20, 12, weight, align: .right) }
-            } else { footer.label(row.value, 144, y, 112, 20, 12, 400, t.mid, align: .right) }
-            y += 20
-            if let refill = row.refillDuration(nowMs: Int64(Date().timeIntervalSince1970 * 1000)) {
-                footer.label("refills in " + refill, 14, y, 242, 16, 12, 400, t.mid, align: .right)
-                y += 16
-            }
-        }
-        footer.frame = NSRect(x: 0, y: h - y - 10, width: 272, height: y + 10)
+        renderFooter(store)
         view.put(list, 0, top, 272, max(0, footer.frame.minY - top))
         list.put(scroll, 0, 0, 272, list.bounds.height)
         let target = app.highlightedID ?? store.selectedSessionID ?? ""
@@ -265,5 +264,243 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
                 list.button(text, 168, up ? 0 : list.bounds.height - 20, 88, 20, size: 11, weight: 550, color: t.paper, fill: t.ink) { [table] _ in table.scrollRowToVisible(i) }
             }
         }
+    }
+}
+
+struct FooterHover: Equatable {
+    let windowPoint: NSPoint
+    var optionHeld: Bool
+}
+
+@MainActor private func drawLine(_ text: String, x: CGFloat, baseline: CGFloat, size: CGFloat, weight: Int = 400,
+                                 color: NSColor, right: Bool = false, width: CGFloat? = nil, in ctx: CGContext) {
+    let attributes: [NSAttributedString.Key: Any] = [.font: TypeStyle(size, 17, weight).font, .foregroundColor: color]
+    func line(_ s: String) -> CTLine { CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: attributes)) }
+    var value = line(text)
+    if let width, CTLineGetTypographicBounds(value, nil, nil, nil) > width {
+        value = CTLineCreateTruncatedLine(value, width, .end, line("…")) ?? value
+    }
+    ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+    ctx.textPosition = CGPoint(x: x - (right ? CTLineGetTypographicBounds(value, nil, nil, nil) : 0), y: baseline)
+    CTLineDraw(value, ctx)
+}
+
+final class UsageFooterView: Panel {
+    let accountScroll = Scroll()
+    var rows: UsageRowsView { accountScroll.documentView as! UsageRowsView }
+    private(set) var snapshot = UsageFooterSnapshot(accounts: [], notices: [], nowUnixMs: 0)
+    private(set) var hover: FooterHover?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        isHidden = true
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow], owner: self))
+        addSubview(accountScroll)
+        accountScroll.scrollerStyle = .overlay
+        accountScroll.documentView = UsageRowsView(self)
+        accountScroll.onScroll = { [weak self] in self?.track(self?.hover) }
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func render(_ next: UsageFooterSnapshot, height: CGFloat) {
+        snapshot = next
+        let m = usageFooterMetrics(noticeCount: next.notices.count, accountCount: next.rows.count)
+        let width = 272 - t.bw, h = CGFloat(m.totalHeight)
+        isHidden = h == 0
+        frame = NSRect(x: 0, y: height - h, width: 272, height: h)
+        accountScroll.frame = NSRect(x: 0, y: CGFloat(m.noticesBottom + 6), width: width, height: CGFloat(m.viewportHeight))
+        rows.frame.size = NSSize(width: width, height: CGFloat(m.documentHeight))
+        rows.updateAccessibility()
+        needsDisplay = true
+        track(hover)
+    }
+
+    var hoveredRow: Int? {
+        guard let point = hover?.windowPoint, accountScroll.bounds.contains(accountScroll.convert(point, from: nil)) else { return nil }
+        let i = Int(floor(rows.convert(point, from: nil).y / 17))
+        return snapshot.rows.indices.contains(i) ? i : nil
+    }
+
+    var ledgerMode: UsageLedgerMode {
+        resolveUsageLedger(rowCount: snapshot.rows.count, hoveredRow: hoveredRow, optionHeld: hover?.optionHeld == true)
+    }
+
+    func track(_ sample: FooterHover?) {
+        hover = sample.flatMap { bounds.contains(convert($0.windowPoint, from: nil)) ? $0 : nil }
+        rows.needsDisplay = true
+        (window as? MainWindowController)?.ledgerOverlay.place()
+    }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseMoved(with event: NSEvent) {
+        track(.init(windowPoint: event.locationInWindow, optionHeld: event.modifierFlags.contains(.option)))
+    }
+    override func mouseExited(with event: NSEvent) { track(nil) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let ctx = NSGraphicsContext.current!.cgContext, t = t
+        ctx.setFillColor(t.tintSolid.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: 272 - t.bw, height: bounds.height))
+        ctx.setFillColor(t.ink.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: 272, height: t.bw))
+        for (i, line) in snapshot.notices.enumerated() {
+            drawLine(line, x: 14, baseline: CGFloat(22 + 20 * i), size: 12, color: t.mid, width: 242, in: ctx)
+        }
+    }
+}
+
+final class UsageRowsView: Panel {
+    static let nameSlotWidth: CGFloat = 49
+    private unowned let footer: UsageFooterView
+
+    init(_ footer: UsageFooterView) {
+        self.footer = footer
+        super.init(frame: .zero)
+        setAccessibilityElement(false)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func updateAccessibility() {
+        let children = accessibilityChildren() as? [NSAccessibilityElement] ?? []
+        setAccessibilityChildren(footer.snapshot.rows.enumerated().map { i, row in
+            let element = i < children.count ? children[i] : NSAccessibilityElement()
+            element.setAccessibilityRole(.staticText)
+            element.setAccessibilityParent(self)
+            element.setAccessibilityFrameInParentSpace(NSRect(x: 0, y: bounds.height - CGFloat(17 * (i + 1)), width: bounds.width, height: 17))
+            element.setAccessibilityLabel(providerName(row.id.provider) + " " + row.label)
+            element.setAccessibilityValue(row.ledger.spokenSummary)
+            return element
+        })
+    }
+
+    var selectedAccount: UsageAccountID? {
+        let app = (window as? MainWindowController)?.controller
+        if let session = app?.selectedSession { return .init(session.provider, session.profileKey) }
+        return app?.activeProfile.map { .init($0.provider, $0.key) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let ctx = NSGraphicsContext.current!.cgContext, t = t
+        let scale = window?.backingScaleFactor ?? 1
+        let hovered = footer.hoveredRow, selected = selectedAccount
+        for (i, row) in footer.snapshot.rows.enumerated() {
+            let y = CGFloat(17 * i)
+            if y + 17 <= dirtyRect.minY || y >= dirtyRect.maxY { continue }
+            func fill(_ x: CGFloat, _ dy: CGFloat, _ w: CGFloat, _ h: CGFloat, _ color: NSColor) {
+                ctx.setFillColor(color.cgColor)
+                ctx.fill(NSRect(x: x, y: y + dy, width: w, height: h))
+            }
+            let ground = hovered == i ? t.tint2Solid : t.tintSolid
+            fill(0, 0, bounds.width, 17, ground)
+            drawProviderMark(row.id.provider, at: .init(x: 12, y: y + 1.5), color: t.ink, in: ctx)
+            drawLine(row.label, x: 29, baseline: y + 12.5, size: 12, weight: selected == row.id ? 550 : 400,
+                     color: t.ink, width: Self.nameSlotWidth, in: ctx)
+            let opacity: CGFloat = row.isStale ? 0.45 : 1
+            let mid = t.mid.withAlphaComponent(opacity)
+            let spent = t.bad.withAlphaComponent(t.tokens.faint * opacity)
+            switch row.fiveMark {
+            case .none: break
+            case .spent: fill(81, 2.5, 4, 12, spent)
+            case .fill(let h):
+                fill(81, 2.5, 4, 12, t.ink.withAlphaComponent(t.tokens.faint * opacity))
+                fill(81, 14.5 - h, 4, h, mid)
+            }
+            switch row.barArea {
+            case .empty: break
+            case .blocked(let word):
+                drawLine(word, x: 258, baseline: y + 12.5, size: 11, weight: 550,
+                         color: t.bad.withAlphaComponent(opacity), right: true, in: ctx)
+            case .weekly(let solid, let marker, let fable):
+                for k in 0..<7 {
+                    let x = CGFloat(24 * k)
+                    fill(90 + x, 5.5, 23, 6, t.faint)
+                    if solid > x { fill(90 + x, 5.5, min(23, solid - x), 6, mid) }
+                }
+                switch fable {
+                case .none: break
+                case .spent: fill(90, 13, 167, 1.5, spent)
+                case .ink(let length): fill(90, 13, length, 1.5, t.ink.withAlphaComponent(opacity))
+                }
+                if let marker {
+                    let width = markerWidth(scale: scale)
+                    let left = snapLeftEdge(90 + marker - width / 2, scale: scale)
+                    fill(left - 1, 2.5, width + 2, 12, ground)
+                    fill(left, 2.5, width, 12, t.ink)
+                }
+            }
+        }
+    }
+}
+
+final class UsageLedgerView: Panel {
+    private unowned let footer: UsageFooterView
+
+    init(_ footer: UsageFooterView) {
+        self.footer = footer
+        super.init(frame: .zero)
+        isHidden = true
+    }
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func place() {
+        let scroll = footer.accountScroll
+        let top, bottom: CGFloat
+        switch footer.ledgerMode {
+        case .none: isHidden = true; return
+        case .all:
+            top = footer.convert(.init(x: 0, y: scroll.frame.minY - 6), to: superview).y
+            bottom = footer.convert(footer.bounds, to: superview).maxY
+        case .single(let i):
+            let clip = scroll.convert(scroll.bounds, to: superview)
+            let y = footer.rows.convert(.init(x: 0, y: CGFloat(17 * i)), to: superview).y
+            top = max(y, clip.minY)
+            bottom = min(y + 17, clip.maxY)
+        }
+        isHidden = false
+        frame = NSRect(x: 272 - t.bw, y: top - 14, width: 364 + t.bw, height: bottom - top + 14)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let ctx = NSGraphicsContext.current!.cgContext, t = t
+        let scroll = footer.accountScroll
+        let clip = convert(scroll.bounds, from: scroll)
+        let top = max(14, clip.minY), bottom = min(bounds.height, clip.maxY)
+        let columns: [(CGFloat, Bool)] = [(318,true), (330,false), (404,false), (506,true), (552,true), (562,false), (626,true)]
+        ctx.setFillColor(t.tintSolid.cgColor)
+        ctx.fill([NSRect(x: t.bw, y: 0, width: 364, height: 14),
+                  NSRect(x: 0, y: 14, width: bounds.width, height: bounds.height - 14)])
+        ctx.saveGState()
+        ctx.clip(to: NSRect(x: 0, y: top, width: bounds.width, height: bottom - top))
+        func drawRow(_ i: Int, highlighted: Bool) {
+            let y = convert(NSPoint(x: 0, y: CGFloat(17 * i)), from: footer.rows).y
+            guard y + 17 > top, y < bottom else { return }
+            if highlighted {
+                ctx.setFillColor(t.tint2Solid.cgColor)
+                ctx.fill(NSRect(x: 0, y: y, width: bounds.width, height: 17))
+            }
+            for (cell, (x, right)) in zip(footer.snapshot.rows[i].ledger.cells, columns) {
+                let color = switch cell.tone { case .ink: t.ink; case .mid: t.mid; case .bad: t.bad }
+                drawLine(cell.text, x: x - frame.minX, baseline: y + 12.5, size: 11, weight: cell.bold ? 550 : 400,
+                         color: color, right: right, in: ctx)
+            }
+        }
+        switch footer.ledgerMode {
+        case .none: break
+        case .single(let i):
+            drawRow(i, highlighted: true)
+            ctx.setFillColor(t.ink.cgColor)
+            ctx.fill(NSRect(x: t.bw, y: bounds.height - t.bw, width: 364, height: t.bw))
+        case .all(let hovered):
+            for i in footer.snapshot.rows.indices { drawRow(i, highlighted: i == hovered) }
+        }
+        ctx.restoreGState()
+        for (title, (x, right)) in zip(UsageLedgerRow.headings, columns) {
+            drawLine(title, x: x - frame.minX, baseline: 10.5, size: 10, color: t.mid, right: right, in: ctx)
+        }
+        ctx.setFillColor(t.ink.cgColor)
+        ctx.fill([NSRect(x: t.bw, y: 0, width: 364, height: t.bw),
+                  NSRect(x: 364, y: 0, width: t.bw, height: bounds.height)])
     }
 }
