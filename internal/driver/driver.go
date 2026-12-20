@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -508,9 +510,7 @@ func (r *stdioProc) scan(out io.Reader, onFrame func(object)) {
 			continue
 		}
 		var m object
-		d := json.NewDecoder(bytes.NewReader(line))
-		d.UseNumber()
-		if err = d.Decode(&m); err != nil {
+		if m, err = decodeSingleObject(s.Bytes()); err != nil {
 			break
 		}
 		r.mu.Lock()
@@ -714,33 +714,98 @@ func form(id any, schema object, message string, agyCompanion bool) (*pb.Interac
 	}, rpcResult(id))
 }
 
-func ReadQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
+func ReadQuota(ctx context.Context, p Profile) (*pb.UsageReading, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
-	b := p.Provider
-	var q *pb.ProfileQuota
-	var err error
-	switch b {
+	switch p.Provider {
 	case pb.Provider_PROVIDER_CODEX:
-		q, err = codexQuota(ctx, p)
+		return codexQuota(ctx, p)
 	case pb.Provider_PROVIDER_CLAUDE:
-		q, err = claudeQuota(ctx, p)
+		return claudeQuota(ctx, p)
 	default:
-		q, err = agyQuota(ctx, p)
+		return agyQuota(ctx, p)
 	}
-	if q == nil {
-		q = new(pb.ProfileQuota)
-	}
-	q.ProfileKey, q.Label, q.Provider = p.Key, p.Label, b
-	return q, err
 }
 
-func limitQuota(q *pb.ProfileQuota, remaining float64, refill int64) {
-	remaining = max(0, min(100, remaining))
-	if q.RemainingPercent == nil || remaining < *q.RemainingPercent {
-		q.RemainingPercent, q.RefillAtUnixMs = &remaining, max(0, refill)
+func decodeSingleObject(raw []byte) (object, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m object
+	if err := dec.Decode(&m); err != nil {
+		return nil, err
 	}
+	if m == nil || dec.Decode(&struct{}{}) != io.EOF {
+		return nil, errors.New("expected a single JSON object")
+	}
+	return m, nil
+}
+
+func decimal(v any) (*big.Rat, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return nil, false
+	}
+	return new(big.Rat).SetString(string(n))
+}
+
+func ratToMilliPercent(used *big.Rat) int32 {
+	if used.Cmp(big.NewRat(100, 1)) >= 0 {
+		return 100_000
+	}
+	scaled := new(big.Rat).Mul(used, big.NewRat(1000, 1))
+	scaled.Add(scaled, big.NewRat(1, 2))
+	// Rounding alone must never mark an account exhausted.
+	return int32(min(99_999, new(big.Int).Quo(scaled.Num(), scaled.Denom()).Int64()))
+}
+
+func parseMilliPercent(v any) (int32, error) {
+	r, ok := decimal(v)
+	if !ok || r.Sign() < 0 {
+		return 0, errors.New("invalid used percentage")
+	}
+	return ratToMilliPercent(r), nil
+}
+
+func parseRemainingFraction(v any) (int32, error) {
+	f, ok := decimal(v)
+	if !ok || f.Cmp(big.NewRat(1, 1)) > 0 {
+		return 0, errors.New("invalid remaining fraction")
+	}
+	used := new(big.Rat).Sub(big.NewRat(1, 1), f)
+	return ratToMilliPercent(used.Mul(used, big.NewRat(100, 1))), nil
+}
+
+const maxResetSec = 253_402_300_799
+
+var strictRFC3339 = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
+
+func parseResetRFC3339(s string) int64 {
+	parts := strictRFC3339.FindStringSubmatch(s)
+	if parts == nil {
+		return 0
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return 0
+	}
+	ms := t.UnixMilli()
+	// Inspect even the digits beyond time.Parse's nanosecond precision.
+	if fraction := parts[1]; len(fraction) > 4 && strings.ContainsAny(fraction[4:], "123456789") {
+		ms++
+	}
+	return max(0, ms)
+}
+
+func parseResetUnixSec(v any) int64 {
+	sec, ok := decimal(v)
+	if !ok || sec.Cmp(big.NewRat(1, 1)) < 0 || sec.Cmp(big.NewRat(maxResetSec, 1)) > 0 {
+		return 0
+	}
+	ms := sec.Mul(sec, big.NewRat(1000, 1))
+	one := big.NewInt(1)
+	n := new(big.Int).Sub(ms.Num(), one)
+	return 1 + n.Quo(n, ms.Denom()).Int64()
 }
 
 func normalizeToolName(name string) string {

@@ -219,52 +219,6 @@ func TestResolveModelEffort(t *testing.T) {
 	}
 }
 
-func TestLimitQuota(t *testing.T) {
-	q := new(pb.ProfileQuota)
-	limitQuota(q, 101, -1)
-	if q.GetRemainingPercent() != 100 || q.RefillAtUnixMs != 0 {
-		t.Fatal(q)
-	}
-	limitQuota(q, -1, 15)
-	limitQuota(q, 40, 20)
-	if q.RemainingPercent == nil || *q.RemainingPercent != 0 || q.RefillAtUnixMs != 15 {
-		t.Fatal(q)
-	}
-}
-
-func TestClaudeQuota(t *testing.T) {
-	for _, tc := range []struct {
-		limits    string
-		remaining float64
-		reset     int64
-	}{
-		{`"five_hour":{"utilization":30,"resets_at":"2026-01-01T00:00:00Z"}`, 70, 1767225600000},
-		{`"seven_day":{"utilization":81.625,"resets_at":"2026-01-01T00:00:00+00:60"}`, 18.375, 0},
-		{`"model_scoped":[{"display_name":"Fable 5","utilization":30},{"display_name":"Fablet","utilization":100}]`, 70, 0},
-		{`"five_hour":null,"seven_day":{"utilization":25},"model_scoped":[{"display_name":"Fable","utilization":100}]`, 0, 0},
-	} {
-		var limits object
-		dec := json.NewDecoder(strings.NewReader("{" + tc.limits + "}"))
-		dec.UseNumber()
-		if err := dec.Decode(&limits); err != nil {
-			t.Fatal(err)
-		}
-		q, err := parseClaudeQuota(object{"rate_limits_available": true, "rate_limits": limits})
-		if err != nil || q.RemainingPercent == nil || *q.RemainingPercent != tc.remaining || q.RefillAtUnixMs != tc.reset {
-			t.Fatal(tc, q, err)
-		}
-	}
-	for _, value := range []any{nil, "2", json.Number("-1"), json.Number("101")} {
-		q, err := parseClaudeQuota(object{"rate_limits_available": true, "rate_limits": object{"five_hour": object{"utilization": value}}})
-		if err != nil || q.RemainingPercent != nil {
-			t.Fatal(value, q, err)
-		}
-	}
-	if _, err := parseClaudeQuota(object{"rate_limits_available": true}); err == nil {
-		t.Fatal("accepted missing rate limits")
-	}
-}
-
 func TestClaudeContextUsage(t *testing.T) {
 	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1)}, activeModel: "root", contextSize: 200000}
 	use := func(model string, tokens int) {
@@ -1063,5 +1017,142 @@ func TestClaudeFoldOrder(t *testing.T) {
 	if !proto.Equal(e[1].GetTurnLifecycle(), &pb.TurnLifecycleEvent{Stopped: true, Took: []string{"b", "c", "d"}}) ||
 		!proto.Equal(e[3].GetTurnLifecycle(), &pb.TurnLifecycleEvent{}) || len(r.queued) > 0 {
 		t.Fatal(e, r.queued)
+	}
+}
+
+func TestQuotaNumbers(t *testing.T) {
+	for input, want := range map[string]int32{"0": 0, "0.5005": 501, "99.9995": 99_999, "100": 100_000, "102": 100_000} {
+		if got, err := parseMilliPercent(json.Number(input)); err != nil || got != want {
+			t.Fatal(input, got, err)
+		}
+	}
+	for input, want := range map[string]int32{"1": 0, "0.999995": 1, "0.0000001": 99_999, "0": 100_000, "-0.2": 100_000} {
+		if got, err := parseRemainingFraction(json.Number(input)); err != nil || got != want {
+			t.Fatal(input, got, err)
+		}
+	}
+	for input, want := range map[string]int64{"0.5": 0, "1": 1000, "1.00000000001": 1001, "253402300799": maxResetSec * 1000, "253402300799.00001": 0, "1e40": 0} {
+		if got := parseResetUnixSec(json.Number(input)); got != want {
+			t.Fatal(input, got)
+		}
+	}
+	for input, want := range map[string]int64{
+		"1970-01-01T00:01:00Z": 60000, "1970-01-01T00:01:00.0005Z": 60001,
+		"1970-01-01T01:01:00.00000000001+01:00": 60001, "1970-01-01T00:01:00.00100Z": 60001,
+		"2026-01-01T00:00:00+00:60": 0, "2026-01-01T00:00:00+24:00": 0, "2026-02-30T00:00:00Z": 0,
+		"2026-01-01T0:00:00Z": 0, "1969-01-01T00:00:00Z": 0,
+	} {
+		if got := parseResetRFC3339(input); got != want {
+			t.Fatal(input, got)
+		}
+	}
+}
+
+func TestQuotaFrames(t *testing.T) {
+	for _, raw := range []string{"null", "[]", "{}{}", "{} bad", "{}\f", "\f{}", `{"n":NaN}`, `{"n":Infinity}`} {
+		if _, err := decodeSingleObject([]byte(raw)); err == nil {
+			t.Fatalf("accepted %q", raw)
+		}
+	}
+	for _, raw := range []string{"{}{}", "{}\f"} {
+		ctx, halt := context.WithCancel(t.Context())
+		r := &stdioProc{halt: halt, events: make(chan []*pb.SessionEvent, 1)}
+		r.scan(strings.NewReader(raw), func(object) { t.Fatalf("delivered malformed frame %q", raw) })
+		if ctx.Err() == nil {
+			t.Fatalf("did not halt on %q", raw)
+		}
+	}
+	decode := func(raw string) object {
+		t.Helper()
+		m, err := decodeSingleObject([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	claude := func(raw string) (*pb.UsageReading, error) {
+		return parseClaudeQuota(decode(`{"rate_limits_available":true,"rate_limits":` + raw + `}`))
+	}
+	codex := func(raw string) (*pb.UsageReading, error) {
+		return parseCodexQuota(obj(decode(`{"result":` + raw + `}`)["result"]))
+	}
+	agy := func(raw string) (*pb.UsageReading, error) {
+		return parseAgyQuota([]byte(`{"command":{"data":{"groups":` + raw + `}}}`))
+	}
+	for _, tc := range []struct {
+		parse            func(string) (*pb.UsageReading, error)
+		empty, malformed []string
+	}{
+		{claude, []string{
+			`{"seven_day":null}`,
+			`{"model_scoped":[null,{"display_name":"fableX","utilization":100}]}`,
+		}, []string{
+			`{}`,
+			`{"seven_day":"bad"}`,
+			`{"five_hour":{"utilization":"0"}}`,
+			`{"seven_day":{"utilization":5,"utilization_precise":-5}}`,
+			`{"model_scoped":{}}`,
+			`{"model_scoped":[1]}`,
+			`{"model_scoped":[{"display_name":"Fable","utilization":false}]}`,
+		}},
+		{codex, []string{
+			`{}`,
+			`{"rateLimits":null,"rateLimitsByLimitId":{}}`,
+			`{"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":100}}}`,
+			`{"rateLimits":{"primary":{"windowDurationMins":10080.000000000001,"usedPercent":100}}}`,
+			`{"rateLimitsByLimitId":{"x":null}}`,
+		}, []string{
+			`[]`,
+			`{"rateLimits":false}`,
+			`{"rateLimitsByLimitId":[]}`,
+			`{"rateLimitsByLimitId":{"x":0}}`,
+			`{"rateLimits":{"secondary":1}}`,
+			`{"rateLimits":{"primary":{"windowDurationMins":"10080"}}}`,
+			`{"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":"2"}}}`,
+		}},
+		{agy, []string{
+			`[null,{"buckets":[null,{"id":"3p-5h","remaining_fraction":0}]}]`,
+		}, []string{
+			`{}`,
+			`[1]`,
+			`[{"buckets":{}}]`,
+			`[{"buckets":[0]}]`,
+			`[{"buckets":[{"id":"gemini-5h","remaining_fraction":1.01}]}]`,
+			`[{"buckets":[{"id":"gemini-weekly","remaining_fraction":"0"}]}]`,
+		}},
+	} {
+		for _, raw := range tc.empty {
+			if q, err := tc.parse(raw); err != nil || q != nil {
+				t.Fatal(raw, q, err)
+			}
+		}
+		for _, raw := range tc.malformed {
+			if q, err := tc.parse(raw); err == nil || q != nil {
+				t.Fatal(raw, q, err)
+			}
+		}
+	}
+	if q, err := parseClaudeQuota(object{"rate_limits_available": false}); err != nil || q != nil {
+		t.Fatal(q, err)
+	}
+	q, err := claude(`{"seven_day":{"utilization":71,"utilization_precise":0.5005},"five_hour":{"utilization_precise":null,"utilization":0},
+		"model_scoped":[{"display_name":"Fable","utilization":70},{"display_name":"fable-2","utilization":80,"resets_at":"1970-01-01T00:01:00Z"},{"display_name":"FABLE","utilization":80},{"display_name":"not fable","utilization":99}]}`)
+	if err != nil || q.ReadAtUnixMs <= 0 || q.Week.UsedMilliPercent != 501 || q.FiveHour.UsedMilliPercent != 0 || q.Fable.UsedMilliPercent != 80_000 || q.Fable.ResetsAtUnixMs != 60000 {
+		t.Fatal(q, err)
+	}
+	q, err = codex(`{"rateLimitsByLimitId":{"z":{"primary":{"windowDurationMins":10080,"usedPercent":20}},
+		"a":{"primary":{"windowDurationMins":10080.0,"usedPercent":20,"resetsAt":60.00001},"secondary":{"windowDurationMins":10080,"usedPercent":20}},
+		"b":{"primary":{"windowDurationMins":300,"usedPercent":100},"secondary":{"windowDurationMins":10080,"usedPercent":10}}}}`)
+	if err != nil || q.Week.UsedMilliPercent != 20_000 || q.Week.ResetsAtUnixMs != 60001 || q.FiveHour != nil {
+		t.Fatal(q, err)
+	}
+	q, err = codex(`{"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":15,"resetsAt":20},
+		"secondary":{"windowDurationMins":10080,"usedPercent":85,"resetsAt":70}}}`)
+	if err != nil || q.GetWeek().GetUsedMilliPercent() != 85_000 || q.Week.ResetsAtUnixMs != 70_000 {
+		t.Fatal(q, err)
+	}
+	q, err = agy(`[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.4},{"id":"gemini-5h","remaining_fraction":0.1},{"id":"3p-weekly","remaining_fraction":0}]}]`)
+	if err != nil || q.Week.UsedMilliPercent != 60_000 || q.FiveHour.UsedMilliPercent != 90_000 {
+		t.Fatal(q, err)
 	}
 }

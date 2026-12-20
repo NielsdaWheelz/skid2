@@ -36,7 +36,7 @@ type worker struct {
 	control          driver.ControlEndpoint
 	open             func(context.Context, driver.StartConfig) (driver.RunHandle, error)
 	probe            func(context.Context, driver.Profile) ([]*pb.ModelInfo, error)
-	quota            func(context.Context, driver.Profile) (*pb.ProfileQuota, error)
+	quota            func(context.Context, driver.Profile) (*pb.UsageReading, error)
 	client           skidv1connect.WorkerServiceClient
 	profiles         map[string]profileSlot
 	info             []*pb.ProfileInfo // immutable snapshots, replaced under mu
@@ -372,27 +372,27 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 		return
 	}
 	res := &pb.ReportCommandResultRequest{CommandId: key}
-	if q := c.GetReadQuota(); q != nil {
-		p, ok := w.profiles[q.ProfileKey]
+	if q, ok := c.Kind.(*pb.WorkerCommand_ReadQuotaProfileKey); ok {
+		p, ok := w.profiles[q.ReadQuotaProfileKey]
 		if !ok {
 			w.report(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "unknown profile"})
 			return
 		}
 		w.wg.Go(func() {
 			if info, err := os.Stat(p.Home); err != nil || !info.IsDir() {
-				w.report(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile directory unavailable"})
+				w.postResult(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile directory unavailable"})
 				return
 			}
 			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			quota, err := w.quota(probeCtx, p.Profile)
+			reading, err := w.quota(probeCtx, p.Profile)
 			cancel()
 			if driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 				signalCatalog(p.wake)
 			}
-			if quota != nil {
-				res.Result = &pb.ReportCommandResultRequest_Quota{Quota: quota}
+			if reading != nil {
+				res.Result = &pb.ReportCommandResultRequest_Reading{Reading: reading}
 			}
-			w.report(ctx, res, err)
+			w.postResult(ctx, res, err)
 		})
 		return
 	}

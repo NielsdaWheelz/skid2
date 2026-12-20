@@ -757,6 +757,14 @@ func TestJarvisSocket(t *testing.T) {
 	}
 	_, err = rpc.NewWorkerServiceClient(local, "http://unix").ReportEvents(ctx, connect.NewRequest(&pb.ReportEventsRequest{}))
 	want(err, connect.CodeUnimplemented)
+	usage, err := admin.GetQuota(ctx, connect.NewRequest(&pb.GetQuotaRequest{}))
+	if err != nil || len(usage.Msg.Accounts) != 1 || usage.Msg.Accounts[0].ProfileKey != "p" {
+		t.Fatal(usage, err)
+	}
+	inventory, err := admin.GetSnapshot(ctx, connect.NewRequest(&pb.GetSnapshotRequest{}))
+	if err != nil || !proto.Equal(inventory.Msg.Usage, usage.Msg) {
+		t.Fatal(inventory, err)
+	}
 	_, err = j.GetQuota(ctx, connect.NewRequest(&pb.GetQuotaRequest{}))
 	want(err, connect.CodeUnimplemented)
 	_, err = j.GetSession(ctx, connect.NewRequest(&pb.GetSessionRequest{}))
@@ -786,7 +794,7 @@ func TestJarvisSocket(t *testing.T) {
 		t.Fatal(found, err)
 	}
 	snap, err := j.GetSnapshot(ctx, connect.NewRequest(&pb.GetSnapshotRequest{IncludeEnded: true}))
-	if err != nil || len(snap.Msg.Hosts) != 1 || snap.Msg.Hosts[0].Profiles[0].Key != "p" || len(snap.Msg.Quotas)+len(snap.Msg.Sessions) != 0 || snap.Msg.LatestSeq != 0 {
+	if err != nil || len(snap.Msg.Hosts) != 1 || snap.Msg.Hosts[0].Profiles[0].Key != "p" || snap.Msg.Usage != nil || len(snap.Msg.Sessions) != 0 || snap.Msg.LatestSeq != 0 {
 		t.Fatal(snap, err)
 	}
 	for _, sid := range []string{"", "missing", hid} {

@@ -96,14 +96,14 @@ type Hub struct {
 	answers    sync.Map
 	owners     map[string]owner
 	subs       map[chan *update]*pb.SubscribeEventsRequest
-	quotas     []*pb.ProfileQuota
+	usage      *pb.GetQuotaResponse
 	pollWake   chan struct{}
-	dirtyQuota map[string]bool
+	dirtyQuota map[accountID]bool
 }
 
 func New(st *store.Store) *Hub {
 	return &Hub{st: st, hosts: map[string]*host{}, owners: map[string]owner{}, subs: map[chan *update]*pb.SubscribeEventsRequest{},
-		pollWake: make(chan struct{}, 1), dirtyQuota: map[string]bool{}}
+		pollWake: make(chan struct{}, 1), dirtyQuota: map[accountID]bool{}, usage: &pb.GetQuotaResponse{}}
 }
 
 // The store serializes writers. Publish RAM changes only after their transaction commits.
@@ -263,11 +263,13 @@ func (h *Hub) publishHost(n *host, machineID string, revision int64, profiles []
 	n.catalogRevision = revision
 	n.info = &pb.HostInfo{HostId: n.id, MachineId: machineID, Online: n.online(), Profiles: profiles}
 	h.hosts[n.id] = n
-	quotas := h.publishQuotas(nil)
+	accounts := h.publishUsage(nil, 0)
 	if n.online() {
+		now := time.Now().UnixMilli()
 		for _, p := range profiles {
-			if q := quotas[p.Key]; p.UnavailableReason == "" && (q == nil || q.RemainingPercent == nil || q.Provider != p.Provider) {
-				h.wakeQuota(p.Key)
+			id := accountID{p.Provider, p.Key}
+			if r := accounts[id].Reading; p.UnavailableReason == "" && (r == nil || hasExpiredWindow(r, now)) {
+				h.wakeQuota(id)
 			}
 		}
 	}
@@ -376,7 +378,7 @@ func readSnapshot(r store.Reader, q *pb.GetSnapshotRequest, s *pb.GetSnapshotRes
 
 // Called under h.mu.
 func (h *Hub) inventory(s *pb.GetSnapshotResponse) {
-	s.Quotas = h.quotas
+	s.Usage = h.usage
 	s.Hosts = h.hostInfo()
 }
 
@@ -464,10 +466,8 @@ func (h *Hub) replayEvents(ctx context.Context, q *pb.SubscribeEventsRequest, s 
 			return err
 		}
 	}
-	for _, v := range s.Quotas {
-		if err := send(&update{Update: &pb.SubscribeEventsResponse_QuotaUpdated{QuotaUpdated: v}}); err != nil {
-			return err
-		}
+	if err := send(&update{Update: &pb.SubscribeEventsResponse_UsageReplaced{UsageReplaced: s.Usage}}); err != nil {
+		return err
 	}
 	r := h.st.Read(ctx)
 	for cursor := q.AfterSeq; cursor < s.LatestSeq; {
@@ -556,7 +556,7 @@ func (c *change) apply(hostID string, e *pb.SessionEvent) error {
 	}
 	fresh, err := c.appendEvent(s, e)
 	if turn := e.GetTurnLifecycle(); fresh && turn != nil && !turn.Started {
-		c.onCommit(func() { c.wakeQuota(s.ProfileKey) })
+		c.onCommit(func() { c.wakeQuota(accountID{s.Provider, s.ProfileKey}) })
 	}
 	return err
 }
@@ -1088,9 +1088,50 @@ func (h *Hub) GetDiff(ctx context.Context, req *connect.Request[pb.GetDiffReques
 	return connect.NewResponse(&pb.GetDiffResponse{Diff: res.GetDiff()}), err
 }
 
+type accountID struct {
+	Provider pb.Provider
+	Key      string
+}
+
+func resets(r *pb.UsageReading) [3]int64 {
+	return [3]int64{r.GetWeek().GetResetsAtUnixMs(), r.GetFiveHour().GetResetsAtUnixMs(), r.GetFable().GetResetsAtUnixMs()}
+}
+
+func hasExpiredWindow(r *pb.UsageReading, nowMs int64) bool {
+	for _, at := range resets(r) {
+		if at > 0 && at <= nowMs {
+			return true
+		}
+	}
+	return false
+}
+
+// A poll already in flight can cross an upcoming reset and return the old
+// deadline. Preserve its one earned wake before replacing the observation.
+func crossedUnservicedReset(prev, next *pb.UsageReading, resetFloor int64) bool {
+	after := resets(next)
+	for i, at := range resets(prev) {
+		if at > max(prev.GetReadAtUnixMs(), resetFloor) && after[i] == at && at <= next.ReadAtUnixMs {
+			return true
+		}
+	}
+	return false
+}
+
+// Only deadlines in the future when observed earn a wake.
+func nextReset(r *pb.UsageReading, floor int64) int64 {
+	var first int64
+	for _, at := range resets(r) {
+		if at > max(floor, r.GetReadAtUnixMs()) && (first == 0 || at < first) {
+			first = at
+		}
+	}
+	return first
+}
+
 // Called under h.mu. The channel only wakes the scheduler. The map holds the work.
-func (h *Hub) wakeQuota(key string) {
-	h.dirtyQuota[key] = true
+func (h *Hub) wakeQuota(id accountID) {
+	h.dirtyQuota[id] = true
 	select {
 	case h.pollWake <- struct{}{}:
 	default:
@@ -1098,12 +1139,24 @@ func (h *Hub) wakeQuota(key string) {
 }
 
 func (h *Hub) RunQuota(ctx context.Context) {
-	// Turn traffic must never postpone the periodic sweep of idle profiles.
-	const interval, cooldown = 5 * time.Minute, 10 * time.Second
-	sweep := time.Now().Add(interval)
+	const interval, cooldown, resetSlack = 5 * time.Minute, 10 * time.Second, 2 * time.Second
+	now := time.Now()
+	sweep, lastResetFloor := now.Add(interval), now.UnixMilli()
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	for {
+		nextAt := sweep
+		h.mu.Lock()
+		for _, a := range h.usage.Accounts {
+			if at := nextReset(a.Reading, lastResetFloor); at != 0 {
+				wakeAt := time.UnixMilli(at).Add(resetSlack)
+				if wakeAt.Before(nextAt) {
+					nextAt = wakeAt
+				}
+			}
+		}
+		h.mu.Unlock()
+		timer.Reset(time.Until(nextAt))
 		select {
 		case <-ctx.Done():
 			return
@@ -1115,8 +1168,12 @@ func (h *Hub) RunQuota(ctx context.Context) {
 		if all {
 			sweep = now.Add(interval)
 		}
-		h.pollQuota(ctx, all)
-
+		through := max(lastResetFloor, now.UnixMilli()-resetSlack.Milliseconds())
+		polled := h.pollQuota(ctx, all, lastResetFloor, through)
+		lastResetFloor = through
+		if !polled {
+			continue
+		}
 		// Leave wakes buffered while the provider cools down.
 		timer.Reset(cooldown)
 		select {
@@ -1124,142 +1181,160 @@ func (h *Hub) RunQuota(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		timer.Reset(time.Until(sweep))
 	}
 }
 
 type quotaPoll struct {
-	provider                  pb.Provider
-	withModels, withoutModels []*host
-	result                    *pb.ProfileQuota
-	transient                 bool
+	candidates []*host
+	reading    *pb.UsageReading
+	transient  bool
 }
 
-func (h *Hub) pollQuota(ctx context.Context, all bool) {
+func (h *Hub) pollQuota(ctx context.Context, all bool, resetAfter, resetThrough int64) bool {
 	pollCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	h.mu.Lock()
-	// Coalesce any wake that raced the timer or acquisition of the lock.
 	select {
 	case <-h.pollWake:
 	default:
 	}
-	polls := map[string]*quotaPoll{}
-	for _, id := range slices.Sorted(maps.Keys(h.hosts)) {
-		n := h.hosts[id]
-		if !n.online() {
-			continue
+	if !all {
+		for _, a := range h.usage.Accounts {
+			if at := nextReset(a.Reading, resetAfter); at != 0 && at <= resetThrough {
+				h.dirtyQuota[accountID{a.Provider, a.ProfileKey}] = true
+			}
 		}
-		for _, p := range n.info.Profiles {
-			if p.UnavailableReason != "" || (!all && !h.dirtyQuota[p.Key]) {
+	}
+	polls := map[accountID]*quotaPoll{}
+	hosts := slices.Sorted(maps.Keys(h.hosts))
+	for _, withModels := range []bool{true, false} {
+		for _, name := range hosts {
+			n := h.hosts[name]
+			if !n.online() {
 				continue
 			}
-			// The first eligible host fixes the provider before model preference.
-			poll := polls[p.Key]
-			if poll == nil {
-				poll = &quotaPoll{provider: p.Provider}
-				polls[p.Key] = poll
-			}
-			if poll.provider != p.Provider {
-				continue
-			}
-			if len(p.Models) > 0 {
-				poll.withModels = append(poll.withModels, n)
-			} else {
-				poll.withoutModels = append(poll.withoutModels, n)
+			for _, p := range n.info.Profiles {
+				id := accountID{p.Provider, p.Key}
+				if (len(p.Models) > 0) != withModels || p.UnavailableReason != "" || (!all && !h.dirtyQuota[id]) {
+					continue
+				}
+				if polls[id] == nil {
+					polls[id] = new(quotaPoll)
+				}
+				polls[id].candidates = append(polls[id].candidates, n)
 			}
 		}
 	}
 	clear(h.dirtyQuota)
 	h.mu.Unlock()
+	if len(polls) == 0 {
+		return false
+	}
 
 	var wg sync.WaitGroup
-	for key, poll := range polls {
-		wg.Go(func() {
-			poll.result, poll.transient = h.probeQuota(pollCtx, key, poll)
-		})
+	for id, poll := range polls {
+		wg.Go(func() { h.probeQuota(pollCtx, id, poll) })
 	}
 	wg.Wait()
+	polled := false
+	for _, poll := range polls {
+		if len(poll.candidates) > 0 {
+			polled = true
+			break
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if ctx.Err() == nil {
-		h.publishQuotas(polls)
+		h.publishUsage(polls, resetThrough)
 	}
+	return polled
 }
 
-func (h *Hub) probeQuota(ctx context.Context, key string, poll *quotaPoll) (*pb.ProfileQuota, bool) {
-	var unavailable *pb.ProfileQuota
-	var transient bool
-	for _, n := range append(poll.withModels, poll.withoutModels...) {
+func (h *Hub) probeQuota(ctx context.Context, id accountID, poll *quotaPoll) {
+	// Only dispatched streams count toward unanimity and cooldown.
+	candidates := poll.candidates
+	poll.candidates = candidates[:0]
+	for _, candidate := range candidates {
 		h.mu.Lock()
 		if ctx.Err() != nil {
 			h.mu.Unlock()
-			transient = true
-			break
+			poll.transient = true
+			return
 		}
-		if h.hosts[n.id] != n || n.ctx.Err() != nil || !slices.ContainsFunc(n.info.Profiles, func(p *pb.ProfileInfo) bool {
-			return p.Key == key && p.Provider == poll.provider && p.UnavailableReason == ""
+		n := h.hosts[candidate.id]
+		if !n.online() || n.ctx.Err() != nil || !slices.ContainsFunc(n.info.Profiles, func(p *pb.ProfileInfo) bool {
+			return p.Key == id.Key && p.Provider == id.Provider && p.UnavailableReason == ""
 		}) {
 			h.mu.Unlock()
-			transient = true
 			continue
 		}
-		w := h.enqueue(n, &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadQuota{ReadQuota: &pb.ReadQuotaCommand{ProfileKey: key}}})
+		w := h.enqueue(n, &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadQuotaProfileKey{ReadQuotaProfileKey: id.Key}})
+		poll.candidates = append(poll.candidates, n)
 		h.mu.Unlock()
 
 		res, err := h.wait(ctx, w, 18*time.Second)
-		q := res.GetQuota()
-		if q != nil && (q.ProfileKey != key || q.Provider != poll.provider) {
-			q = nil
+		if reading := res.GetReading(); reading != nil {
+			poll.reading = reading
+			poll.transient = false
+			return
 		}
-		if err == nil && q != nil && q.RemainingPercent != nil {
-			return q, false
-		}
-		if (err != nil || q == nil) && res.GetErrorCode() != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
-			transient = true
-		}
-		if q != nil && q.RemainingPercent == nil {
-			unavailable = cmp.Or(unavailable, q)
+		if err != nil && res.GetErrorCode() != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+			poll.transient = true
 		}
 	}
-	return unavailable, transient
+	if len(poll.candidates) == 0 {
+		poll.transient = true
+	}
 }
 
-func (h *Hub) advertises(key string, provider pb.Provider) bool {
-	for _, n := range h.hosts {
+// Called under h.mu. Build fresh account records so old snapshots stay immutable.
+// The first catalog owns the label. Only available advertisements retain readings.
+func (h *Hub) publishUsage(polls map[accountID]*quotaPoll, resetFloor int64) map[accountID]*pb.UsageAccount {
+	prev := map[accountID]*pb.UsageReading{}
+	for _, a := range h.usage.Accounts {
+		prev[accountID{a.Provider, a.ProfileKey}] = a.Reading
+	}
+	byID := map[accountID]*pb.UsageAccount{}
+	for _, name := range slices.Sorted(maps.Keys(h.hosts)) {
+		n := h.hosts[name]
 		for _, p := range n.info.Profiles {
-			if p.Key == key && p.Provider == provider && p.UnavailableReason == "" {
-				return true
+			id := accountID{p.Provider, p.Key}
+			a := byID[id]
+			if a == nil {
+				a = &pb.UsageAccount{Provider: p.Provider, ProfileKey: p.Key, Label: cmp.Or(p.Label, p.Key)}
+				byID[id] = a
+			}
+			if p.UnavailableReason != "" {
+				continue
+			}
+			poll := polls[id]
+			switch {
+			case poll == nil || poll.transient:
+				a.Reading = prev[id]
+			case poll.reading != nil:
+				if crossedUnservicedReset(prev[id], poll.reading, resetFloor) {
+					h.wakeQuota(id)
+				}
+				a.Reading = poll.reading
+			case n.online() && !slices.Contains(poll.candidates, n):
+				a.Reading = prev[id]
+				h.wakeQuota(id)
 			}
 		}
 	}
-	return false
-}
-
-// Called under h.mu. Snapshots retain the previous slice after unlocking.
-func (h *Hub) publishQuotas(polls map[string]*quotaPoll) map[string]*pb.ProfileQuota {
-	next := map[string]*pb.ProfileQuota{}
-	for _, q := range h.quotas {
-		if h.advertises(q.ProfileKey, q.Provider) {
-			next[q.ProfileKey] = q
-		}
+	next := &pb.GetQuotaResponse{Accounts: slices.SortedFunc(maps.Values(byID), func(a, b *pb.UsageAccount) int {
+		return cmp.Or(cmp.Compare(a.Provider, b.Provider), cmp.Compare(a.ProfileKey, b.ProfileKey))
+	})}
+	if !proto.Equal(h.usage, next) {
+		h.usage = next
+		h.broadcast(&update{Update: &pb.SubscribeEventsResponse_UsageReplaced{UsageReplaced: next}})
 	}
-	for key, poll := range polls {
-		old, q := next[key], poll.result
-		if q == nil || (poll.transient && old != nil && old.RemainingPercent != nil) || !h.advertises(key, poll.provider) {
-			continue
-		}
-		if !proto.Equal(old, q) {
-			next[key] = q
-			h.broadcast(&update{Update: &pb.SubscribeEventsResponse_QuotaUpdated{QuotaUpdated: q}})
-		}
-	}
-	h.quotas = slices.SortedFunc(maps.Values(next), func(a, b *pb.ProfileQuota) int { return cmp.Compare(a.ProfileKey, b.ProfileKey) })
-	return next
+	return byID
 }
 
 func (h *Hub) GetQuota(context.Context, *connect.Request[pb.GetQuotaRequest]) (*connect.Response[pb.GetQuotaResponse], error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return connect.NewResponse(&pb.GetQuotaResponse{Quotas: h.quotas}), nil
+	return connect.NewResponse(h.usage), nil
 }

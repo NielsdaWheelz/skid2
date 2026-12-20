@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
@@ -448,7 +450,7 @@ func parseCodexModels(rows []any) []*pb.ModelInfo {
 	return models
 }
 
-func codexQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
+func codexQuota(ctx context.Context, p Profile) (*pb.UsageReading, error) {
 	r, err := codexStart(ctx, p.probeConfig())
 	if err != nil {
 		return nil, err
@@ -459,18 +461,49 @@ func codexQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := new(pb.ProfileQuota)
-	buckets := obj(limits["rateLimitsByLimitId"])
-	if len(buckets) == 0 {
-		buckets = object{"": obj(limits["rateLimits"])}
+	return parseCodexQuota(limits)
+}
+
+func parseCodexQuota(limits object) (*pb.UsageReading, error) {
+	buckets, legacy := obj(limits["rateLimitsByLimitId"]), limits["rateLimits"]
+	if limits == nil || (limits["rateLimitsByLimitId"] != nil && buckets == nil) || (legacy != nil && obj(legacy) == nil) {
+		return nil, errors.New("invalid codex rate limits")
 	}
-	for _, pool := range slices.Sorted(maps.Keys(buckets)) {
+	if len(buckets) == 0 {
+		buckets = object{"": legacy}
+	}
+	var week *pb.QuotaWindow
+	for _, key := range slices.Sorted(maps.Keys(buckets)) {
+		pool := obj(buckets[key])
+		if buckets[key] != nil && pool == nil {
+			return nil, errors.New("invalid codex limit pool")
+		}
 		for _, slot := range []string{"primary", "secondary"} {
-			w := obj(obj(buckets[pool])[slot])
-			if used, ok := w["usedPercent"].(json.Number); ok && num(w["windowDurationMins"]) > 0 {
-				limitQuota(q, 100-num(used), int64(num(w["resetsAt"]))*1000)
+			w := obj(pool[slot])
+			if pool[slot] != nil && w == nil {
+				return nil, errors.New("invalid codex window")
+			}
+			if w["windowDurationMins"] == nil {
+				continue
+			}
+			minutes, ok := decimal(w["windowDurationMins"])
+			if !ok {
+				return nil, errors.New("invalid codex window duration")
+			}
+			if minutes.Cmp(big.NewRat(10080, 1)) != 0 || w["usedPercent"] == nil {
+				continue
+			}
+			used, err := parseMilliPercent(w["usedPercent"])
+			if err != nil {
+				return nil, err
+			}
+			if week == nil || used > week.UsedMilliPercent {
+				week = &pb.QuotaWindow{UsedMilliPercent: used, ResetsAtUnixMs: parseResetUnixSec(w["resetsAt"])}
 			}
 		}
 	}
-	return q, nil
+	if week == nil {
+		return nil, nil
+	}
+	return &pb.UsageReading{ReadAtUnixMs: time.Now().UnixMilli(), Week: week}, nil
 }

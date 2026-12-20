@@ -658,29 +658,194 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
     #expect(!opened.delivery.isSending && opened.delivery == .failed("in progress") && replacement.delivery == .idle)
 }
 
-@Test func quotaAndHostFooter() {
-    var quota = Skid_V1_ProfileQuota.with {
-        $0.profileKey = "p"
-        $0.remainingPercent = 0
+
+private let usageNow: Int64 = 1797496200000 // thu 2026-12-17 08:30 utc
+private let usageCalendar: Calendar = {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+    return calendar
+}()
+
+@Test func usageFooterFixtures() {
+    // Times are minute offsets from usageNow. e15 has no auth state, e21 arrives
+    // normalized by codex, and e25 retains the independent five-hour window.
+    func check(_ name: String, _ provider: Skid_V1_Provider, _ label: String, _ read: Int64?,
+               _ week: Int32?, _ weekReset: Int64?, _ fable: Int32?, _ five: Int32?, _ fiveReset: Int64?,
+               _ bar: UsageBarArea, _ mark: UsageFiveMark, _ ledger: String, stale: Bool = false,
+               sourceLocation: SourceLocation = #_sourceLocation) {
+        func instant(_ minutes: Int64?) -> Int64 { minutes.map { usageNow + $0 * 60_000 } ?? 0 }
+        let account = Skid_V1_UsageAccount.with {
+            $0.provider = provider
+            $0.label = label
+            if let read { $0.reading.readAtUnixMs = instant(read) }
+            if let week { $0.reading.week = .with { $0.usedMilliPercent = week; $0.resetsAtUnixMs = instant(weekReset) } }
+            if let fable { $0.reading.fable.usedMilliPercent = fable }
+            if let five { $0.reading.fiveHour = .with { $0.usedMilliPercent = five; $0.resetsAtUnixMs = instant(fiveReset) } }
+        }
+        let row = UsageFooterRow(account, nowUnixMs: usageNow, calendar: usageCalendar)
+        #expect(row.label == label && row.id.provider == provider, "\(name)", sourceLocation: sourceLocation)
+        #expect(row.ledger.cells.map(\.text).joined(separator: "|") == ledger, "\(name)", sourceLocation: sourceLocation)
+        #expect(row.isStale == stale && row.ledger.readAge.bold == stale, "\(name)", sourceLocation: sourceLocation)
+        func rounded(_ v: Double) -> Double { (100 * v).rounded() / 100 }
+        let actual: UsageBarArea
+        if case .weekly(let solid, let marker, let line) = row.barArea {
+            let f: UsageFableLine = if case .ink(let px) = line { .ink(rounded(px)) } else { line }
+            actual = .weekly(solidPx: rounded(solid), markerPx: marker.map(rounded), fable: f)
+        } else { actual = row.barArea }
+        #expect(actual == bar, "\(name)", sourceLocation: sourceLocation)
+        let fiveMark: UsageFiveMark = if case .fill(let px) = row.fiveMark { .fill(rounded(px)) } else { row.fiveMark }
+        #expect(fiveMark == mark, "\(name)", sourceLocation: sourceLocation)
     }
-    let empty = QuotaDisplayRow(quota)
-    #expect(empty.label == "p" && empty.isEmpty && empty.isLow && empty.value == "0%")
-    #expect(empty.refillDuration(nowMs: 0) == nil)
-    quota.remainingPercent = 80
-    quota.refillAtUnixMs = 41 * 60_000
-    let high = QuotaDisplayRow(quota)
-    #expect(!high.isLow && !high.isEmpty && high.refillDuration(nowMs: 0) == nil)
-    quota.remainingPercent = 25
-    let low = QuotaDisplayRow(quota)
-    #expect(low.percent == 25 && low.isLow && !low.isEmpty)
-    #expect(low.refillDuration(nowMs: 0) == "41m")
-    #expect(low.refillDuration(nowMs: 41 * 60_000) == nil)
-    quota.refillAtUnixMs = 70 * 60_000
-    #expect(QuotaDisplayRow(quota).refillDuration(nowMs: 0) == "1h 10m")
-    quota.clearRemainingPercent()
-    let unavailable = QuotaDisplayRow(quota)
-    #expect(unavailable.percent == nil && !unavailable.isLow && !unavailable.isEmpty)
-    #expect(unavailable.value == "usage unavailable")
+    check("f1", .claude, "work", -1, 27000, 5790, 31000, nil, nil,
+          .weekly(solidPx: 122.64, markerPx: 96.5, fable: .none), .none, "73%|spare 1d 2h|mon 09:00|69%|—||1m")
+    check("f2", .claude, "work 2", -1, 64000, 3930, 100000, 38000, 110,
+          .weekly(solidPx: 60.48, markerPx: 65.5, fable: .spent), .fill(7.44), "36%|short 5h|sun 02:00|out|62%|10:20|1m")
+    check("f3", .codex, "personal", -3, 87000, 2167, nil, nil, nil,
+          .weekly(solidPx: 21.84, markerPx: 36.12, fable: .none), .none, "13%|short 14h|fri 20:37|—|—||3m")
+    check("f4", .codex, "work", -3, 9000, 6171, nil, nil, nil,
+          .weekly(solidPx: 152.88, markerPx: 102.85, fable: .none), .none, "91%|spare 2d 2h|mon 15:21|—|—||3m")
+    check("f5", .codex, "work 2", -3, 17000, 6211, nil, nil, nil,
+          .weekly(solidPx: 139.44, markerPx: 103.52, fable: .none), .none, "83%|spare 1d 12h|mon 16:01|—|—||3m")
+    check("f6", .agy, "agy", -4, 45000, 1688, nil, 12000, 190,
+          .weekly(solidPx: 92.4, markerPx: 28.13, fable: .none), .fill(10.56), "55%|spare 2d 16h|fri 12:38|—|88%|11:40|4m")
+    check("e01", .codex, "work", -1, 0, 10080, nil, nil, nil,
+          .weekly(solidPx: 168, markerPx: 168, fable: .none), .none, "100%|on pace|thu 08:30|—|—||1m")
+    check("e02", .codex, "work", -1, 40000, 6048, nil, nil, nil,
+          .weekly(solidPx: 100.8, markerPx: 100.8, fable: .none), .none, "60%|on pace|mon 13:18|—|—||1m")
+    check("e03", .agy, "agy", -1, 20000, 3600, nil, 10000, 210,
+          .weekly(solidPx: 134.4, markerPx: 60, fable: .none), .fill(10.8), "80%|spare 3d 2h|sat 20:30|—|90%|12:00|1m")
+    check("e04", .codex, "personal", -1, 78000, 5760, nil, nil, nil,
+          .weekly(solidPx: 36.96, markerPx: 96, fable: .none), .none, "22%|short 2d 11h|mon 08:30|—|—||1m")
+    check("e05", .codex, "work", -1, 99600, 3000, nil, nil, nil,
+          .weekly(solidPx: 2, markerPx: 50, fable: .none), .none, "<1%|short 2d 1h|sat 10:30|—|—||1m")
+    check("e06", .codex, "work 2", -1, 100000, 3600, nil, nil, nil,
+          .blocked(word: "back sat 20:30"), .none, "0%|out|sat 20:30|—|—||1m")
+    check("e07", .codex, "work 2", -1, 100000, 7200, nil, nil, nil,
+          .blocked(word: "back tue 08:30"), .none, "0%|out|tue 08:30|—|—||1m")
+    check("e08", .claude, "work 2", -1, 55000, 3600, 20000, 100000, 40,
+          .blocked(word: "5h back 09:10"), .spent, "45%|spare 16h|sat 20:30|80%|out|09:10|1m")
+    check("e09", .claude, "work 2", -1, 100000, 3600, 40000, 100000, 40,
+          .blocked(word: "back sat 20:30"), .spent, "0%|out|sat 20:30|60%|out|09:10|1m")
+    check("e10", .claude, "work 2", -1, 100000, 60, 40000, 100000, 190,
+          .blocked(word: "5h back 11:40"), .spent, "0%|out|thu 09:30|60%|out|11:40|1m")
+    check("e11", .claude, "work", -1, 30000, 5760, 72000, nil, nil,
+          .weekly(solidPx: 117.6, markerPx: 96, fable: .ink(47.04)), .none, "70%|spare 22h|mon 08:30|28%|—||1m")
+    check("e12", .claude, "work", -1, 30000, 5760, 20000, nil, nil,
+          .weekly(solidPx: 117.6, markerPx: 96, fable: .none), .none, "70%|spare 22h|mon 08:30|80%|—||1m")
+    check("e13", .claude, "work 2", -1, 30000, 5760, 100000, nil, nil,
+          .weekly(solidPx: 117.6, markerPx: 96, fable: .spent), .none, "70%|spare 22h|mon 08:30|out|—||1m")
+    check("e14", .claude, "work 2", -1, 100000, 3600, 100000, nil, nil,
+          .blocked(word: "back sat 20:30"), .none, "0%|out|sat 20:30|out|—||1m")
+    check("e15", .agy, "agy", nil, nil, nil, nil, nil, nil,
+          .empty, .none, "—|—|—|—|—||—")
+    check("e16", .codex, "work", nil, nil, nil, nil, nil, nil,
+          .empty, .none, "—|—|—|—|—||—")
+    check("e17", .codex, "work", -40, 35000, -30, nil, nil, nil,
+          .empty, .none, "—|—|—|—|—||—")
+    check("e18", .codex, "work", -40, 35000, 5400, nil, nil, nil,
+          .weekly(solidPx: 109.2, markerPx: 90, fable: .none), .none, "65%|spare 19h|mon 02:30|—|—||40m", stale: true)
+    check("e19", .codex, "work", -1, 60000, 30, nil, nil, nil,
+          .weekly(solidPx: 67.2, markerPx: 0.5, fable: .none), .none, "40%|spare 2d 19h|thu 09:00|—|—||1m")
+    check("e20", .agy, "agy", -25, 45000, 1688, nil, 80000, -20,
+          .weekly(solidPx: 92.4, markerPx: 28.13, fable: .none), .none, "55%|spare 2d 16h|fri 12:38|—|—||25m", stale: true)
+    check("e21", .codex, "personal", -1, 40000, 6048, nil, nil, nil,
+          .weekly(solidPx: 100.8, markerPx: 100.8, fable: .none), .none, "60%|on pace|mon 13:18|—|—||1m")
+    check("e22", .claude, "work", -1, 27000, 5790, 31000, 0, nil,
+          .weekly(solidPx: 122.64, markerPx: 96.5, fable: .none), .fill(12), "73%|spare 1d 2h|mon 09:00|69%|100%||1m")
+    check("e23", .codex, "work", -1, 35000, nil, nil, nil, nil,
+          .weekly(solidPx: 109.2, markerPx: nil, fable: .none), .none, "65%|—|—|—|—||1m")
+    check("e24", .claude, "work 2", -1, 100000, 3600, 40000, 100000, nil,
+          .blocked(word: "out"), .spent, "0%|out|sat 20:30|60%|out||1m")
+    check("e25", .claude, "work", -1, nil, nil, nil, 30000, 110,
+          .empty, .fill(8.4), "—|—|—|—|70%|10:20|1m")
+    check("e26", .claude, "work", -1, 30000, 5760, 99500, nil, nil,
+          .weekly(solidPx: 117.6, markerPx: 96, fable: .ink(2)), .none, "70%|spare 22h|mon 08:30|1%|—||1m")
+    check("e27", .codex, "work 2", -1, 100000, nil, nil, nil, nil,
+          .blocked(word: "out"), .none, "0%|out|—|—|—||1m")
+}
+
+@Test func usageClockBoundaries() {
+    let now = usageNow
+    var a = Skid_V1_UsageAccount()
+    func row(_ at: Int64 = usageNow) -> UsageFooterRow { UsageFooterRow(a, nowUnixMs: at, calendar: usageCalendar) }
+    func tick() -> Int64 { nextUsageTickMs(accounts: [a], nowUnixMs: now) - now }
+    a.reading.week.usedMilliPercent = 2_500
+    a.reading.week.resetsAtUnixMs = now + 163 * 3_600_000 + 18 * 60_000
+    #expect(row().ledger.pace.text == "spare 1h")
+    a.reading.week.resetsAtUnixMs += 1
+    #expect(row().ledger.pace.text == "on pace")
+    a.reading.week.resetsAtUnixMs = now + 604_800_001
+    #expect(row().ledger.pace.text == "—")
+    #expect(row().barArea == .weekly(solidPx: 163.8, markerPx: 168, fable: .none))
+    a.reading.week.usedMilliPercent = 50_000
+    a.reading.week.resetsAtUnixMs = now + 108 * 3_600_000
+    #expect(row().ledger.pace.text == "short 1d" && row().ledger.pace.bold)
+    a.reading.fable.usedMilliPercent = 50_000
+    a.reading.fable.resetsAtUnixMs = now + 84 * 3_600_000
+    #expect(row().barArea == .weekly(solidPx: 84, markerPx: 108, fable: .none))
+    a.reading.fable.resetsAtUnixMs += 1
+    #expect(row().barArea == .weekly(solidPx: 84, markerPx: 108, fable: .ink(84)))
+    a.reading.fable.resetsAtUnixMs = now + 12
+    #expect(tick() == 12)
+    #expect(row(now + 12).ledger.fableLeft.text == "—")
+    a.reading.week.usedMilliPercent = 100_000
+    a.reading.week.resetsAtUnixMs = now + 40 * 60_000 + 1_000
+    a.reading.fiveHour = a.reading.week
+    #expect(row().barArea == .blocked(word: "back thu 09:11"))
+    a.reading.fiveHour.resetsAtUnixMs = now + 190 * 60_000
+    a.reading.week.resetsAtUnixMs = now + 60 * 60_000
+    let later = row(now + 3_601_000)
+    #expect(later.ledger.weekLeft.text == "—" && later.barArea == .blocked(word: "5h back 11:40"))
+    a.reading.week.resetsAtUnixMs = 0
+    #expect(row().barArea == .blocked(word: "out"))
+    a.reading.clearWeek()
+    a.reading.clearFable()
+    a.reading.fiveHour.resetsAtUnixMs = 0
+    #expect(row().barArea == .blocked(word: "5h out"))
+    #expect(row().ledger.readAge.text == "—")
+    a.reading.fiveHour.usedMilliPercent = 99_999
+    #expect(row().fiveMark == .fill(1) && row().ledger.fiveLeft.text == "<1%")
+    for age: Int64 in [-1, 0, 59_999] {
+        a.reading.readAtUnixMs = now - age
+        #expect(row().ledger.readAge.text == "now" && !row().isStale)
+    }
+    a.reading.readAtUnixMs = now - 899_999
+    #expect(tick() == 1 && !row().isStale)
+    a.reading.readAtUnixMs -= 1
+    #expect(tick() == 60_000 && row().isStale && row().ledger.readAge.tone == .ink)
+    #expect(row(now + 86_400_000).ledger.readAge.text == "1d")
+    a.reading.fiveHour.resetsAtUnixMs = now + 42
+    #expect(tick() == 42 && row(now + 42).ledger.readAge.text == "—")
+    a.reading.fiveHour.resetsAtUnixMs = now
+    a.reading.readAtUnixMs = now - 899_999
+    #expect(tick() == 60_000 && row().ledger.spokenSummary.isEmpty)
+}
+
+@Test func usageIdentityAndLayout() {
+    func account(_ provider: Skid_V1_Provider, _ key: String, _ label: String) -> Skid_V1_UsageAccount {
+        .with { $0.provider = provider; $0.profileKey = key; $0.label = label }
+    }
+    let accounts = [account(.agy, "a", "a"), account(.codex, nfc, "Work 2"), account(.codex, "b", "work 11"),
+                    account(.claude, nfd, "z"), account(.codex, nfd, "work 2")]
+    let rows = UsageFooterSnapshot(accounts: accounts, notices: [], nowUnixMs: usageNow).rows
+    #expect(rows.map(\.id) == [UsageAccountID(.claude, nfd), .init(.codex, nfd), .init(.codex, nfc), .init(.codex, "b"), .init(.agy, "a")])
+    #expect(Set(rows.map(\.id)).count == 5)
+    #expect(canonicalLabel(for: nfd, provider: .codex, accounts: accounts, fallback: "other") == "work 2")
+    #expect(canonicalLabel(for: nfc, provider: .claude, accounts: accounts, fallback: "other") == "other")
+    #expect(usageFooterMetrics(noticeCount: 0, accountCount: 0).totalHeight == 0)
+    #expect(usageFooterMetrics(noticeCount: 1, accountCount: 0).totalHeight == 38)
+    #expect(usageFooterMetrics(noticeCount: 0, accountCount: 6).totalHeight == 114)
+    let seven = usageFooterMetrics(noticeCount: 1, accountCount: 7)
+    #expect(seven.viewportHeight == 102 && seven.documentHeight == 119 && seven.regionHeight == 114 && seven.totalHeight == 142)
+    #expect(resolveUsageLedger(rowCount: 0, hoveredRow: nil, optionHeld: true) == .none)
+    #expect(resolveUsageLedger(rowCount: 2, hoveredRow: nil, optionHeld: true) == .all(hovered: nil))
+    #expect(snapLeftEdge(1.25, scale: 2) == 1.5 && snapLeftEdge(1.25, scale: 1) == 1)
+    #expect(markerWidth(scale: 1) == 2 && markerWidth(scale: 2) == 1.5)
+    #expect(ThemeTokens(.light).tintSolid == SRGBColor(0xeaeaea) && ThemeTokens(.dark).tintSolid == SRGBColor(0x171717))
+    #expect(ThemeTokens(.light).tint2Solid == SRGBColor(0xd9d9d9) && ThemeTokens(.dark).tint2Solid == SRGBColor(0x2a2a2a))
+}
+
+@Test func hostFooter() {
     let hosts: [RawUTF8: Skid_V1_HostInfo] = [
         RawUTF8(nfc): .with { $0.hostID = nfc }, RawUTF8(nfd): .with { $0.hostID = nfd },
         RawUTF8("a"): .with { $0.hostID = "a"; $0.online = true },

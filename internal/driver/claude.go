@@ -3,7 +3,6 @@ package driver
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -617,12 +616,9 @@ func parseClaudeModels(rows []any) []*pb.ModelInfo {
 	return models
 }
 
-var (
-	fableFamily   = regexp.MustCompile(`(?i)^fable\b`)
-	strictRFC3339 = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]([01]\d|2[0-3]):[0-5]\d)$`)
-)
+var fableFamily = regexp.MustCompile(`(?i)^fable\b`)
 
-func claudeQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
+func claudeQuota(ctx context.Context, p Profile) (*pb.UsageReading, error) {
 	r, _, err := claudeProbe(ctx, p)
 	if err != nil {
 		return nil, err
@@ -635,7 +631,7 @@ func claudeQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
 	return parseClaudeQuota(reply)
 }
 
-func parseClaudeQuota(reply object) (*pb.ProfileQuota, error) {
+func parseClaudeQuota(reply object) (*pb.UsageReading, error) {
 	if reply["rate_limits_available"] == false {
 		return nil, nil
 	}
@@ -646,25 +642,53 @@ func parseClaudeQuota(reply object) (*pb.ProfileQuota, error) {
 	if reply["rate_limits_available"] != true || (!hasFive && !hasSeven && !hasScoped) {
 		return nil, errors.New("claude rate limits unavailable")
 	}
-	q := new(pb.ProfileQuota)
-	add := func(row object) {
-		n, _ := row["utilization"].(json.Number)
-		used, err := n.Float64()
-		if err != nil || used < 0 || used > 100 {
-			return
-		}
-		var reset time.Time
-		if s := str(row["resets_at"]); strictRFC3339.MatchString(s) {
-			reset, _ = time.Parse(time.RFC3339, s)
-		}
-		limitQuota(q, 100-used, reset.UnixMilli())
+	week, err := claudeWindow(seven)
+	if err != nil {
+		return nil, err
 	}
-	add(obj(five))
-	add(obj(seven))
-	for _, v := range arr(scoped) {
-		if row := obj(v); fableFamily.MatchString(str(row["display_name"])) {
-			add(row)
+	fiveHour, err := claudeWindow(five)
+	if err != nil {
+		return nil, err
+	}
+	rows, ok := scoped.([]any)
+	if scoped != nil && !ok {
+		return nil, errors.New("invalid claude model_scoped")
+	}
+	var fable *pb.QuotaWindow
+	for _, v := range rows {
+		row := obj(v)
+		if v != nil && row == nil {
+			return nil, errors.New("invalid claude model limit")
+		}
+		if !fableFamily.MatchString(str(row["display_name"])) {
+			continue
+		}
+		w, err := claudeWindow(row)
+		if err != nil {
+			return nil, err
+		}
+		if fable == nil || w.GetUsedMilliPercent() > fable.UsedMilliPercent {
+			fable = w
 		}
 	}
-	return q, nil
+	if week == nil && fiveHour == nil && fable == nil {
+		return nil, nil
+	}
+	return &pb.UsageReading{ReadAtUnixMs: time.Now().UnixMilli(), Week: week, FiveHour: fiveHour, Fable: fable}, nil
+}
+
+func claudeWindow(v any) (*pb.QuotaWindow, error) {
+	row := obj(v)
+	if v != nil && row == nil {
+		return nil, errors.New("invalid claude quota window")
+	}
+	value := cmp.Or(row["utilization_precise"], row["utilization"])
+	if value == nil {
+		return nil, nil
+	}
+	used, err := parseMilliPercent(value)
+	if err != nil {
+		return nil, err
+	}
+	return &pb.QuotaWindow{UsedMilliPercent: used, ResetsAtUnixMs: parseResetRFC3339(str(row["resets_at"]))}, nil
 }

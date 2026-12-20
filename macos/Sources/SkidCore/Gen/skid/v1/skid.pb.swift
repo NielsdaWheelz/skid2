@@ -1272,35 +1272,93 @@ public nonisolated struct Skid_V1_TurnLifecycleEvent: Sendable {
   public init() {}
 }
 
-public nonisolated struct Skid_V1_ProfileQuota: Sendable {
+public nonisolated struct Skid_V1_QuotaWindow: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var profileKey: String = String()
+  /// 0..100000, exhausted iff 100000
+  public var usedMilliPercent: Int32 = 0
 
-  public var provider: Skid_V1_Provider = .unspecified
+  /// zero if unknown
+  public var resetsAtUnixMs: Int64 = 0
 
-  public var label: String = String()
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
 
-  /// absent when unavailable
-  public var remainingPercent: Double {
-    get {_remainingPercent ?? 0}
-    set {_remainingPercent = newValue}
+  public init() {}
+}
+
+public nonisolated struct Skid_V1_UsageReading: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var readAtUnixMs: Int64 = 0
+
+  public var week: Skid_V1_QuotaWindow {
+    get {_week ?? Skid_V1_QuotaWindow()}
+    set {_week = newValue}
   }
-  /// Returns true if `remainingPercent` has been explicitly set.
-  public var hasRemainingPercent: Bool {self._remainingPercent != nil}
-  /// Clears the value of `remainingPercent`. Subsequent reads from it will return its default value.
-  public mutating func clearRemainingPercent() {self._remainingPercent = nil}
+  /// Returns true if `week` has been explicitly set.
+  public var hasWeek: Bool {self._week != nil}
+  /// Clears the value of `week`. Subsequent reads from it will return its default value.
+  public mutating func clearWeek() {self._week = nil}
 
-  /// zero if unknown or none
-  public var refillAtUnixMs: Int64 = 0
+  /// claude and agy gemini
+  public var fiveHour: Skid_V1_QuotaWindow {
+    get {_fiveHour ?? Skid_V1_QuotaWindow()}
+    set {_fiveHour = newValue}
+  }
+  /// Returns true if `fiveHour` has been explicitly set.
+  public var hasFiveHour: Bool {self._fiveHour != nil}
+  /// Clears the value of `fiveHour`. Subsequent reads from it will return its default value.
+  public mutating func clearFiveHour() {self._fiveHour = nil}
+
+  /// claude only
+  public var fable: Skid_V1_QuotaWindow {
+    get {_fable ?? Skid_V1_QuotaWindow()}
+    set {_fable = newValue}
+  }
+  /// Returns true if `fable` has been explicitly set.
+  public var hasFable: Bool {self._fable != nil}
+  /// Clears the value of `fable`. Subsequent reads from it will return its default value.
+  public mutating func clearFable() {self._fable = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
-  fileprivate var _remainingPercent: Double? = nil
+  fileprivate var _week: Skid_V1_QuotaWindow? = nil
+  fileprivate var _fiveHour: Skid_V1_QuotaWindow? = nil
+  fileprivate var _fable: Skid_V1_QuotaWindow? = nil
+}
+
+public nonisolated struct Skid_V1_UsageAccount: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var provider: Skid_V1_Provider = .unspecified
+
+  public var profileKey: String = String()
+
+  public var label: String = String()
+
+  /// absent until observed
+  public var reading: Skid_V1_UsageReading {
+    get {_reading ?? Skid_V1_UsageReading()}
+    set {_reading = newValue}
+  }
+  /// Returns true if `reading` has been explicitly set.
+  public var hasReading: Bool {self._reading != nil}
+  /// Clears the value of `reading`. Subsequent reads from it will return its default value.
+  public mutating func clearReading() {self._reading = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _reading: Skid_V1_UsageReading? = nil
 }
 
 public nonisolated struct Skid_V1_GetSnapshotRequest: Sendable {
@@ -1328,11 +1386,20 @@ public nonisolated struct Skid_V1_GetSnapshotResponse: Sendable {
 
   public var sessions: [Skid_V1_Session] = []
 
-  public var quotas: [Skid_V1_ProfileQuota] = []
+  public var usage: Skid_V1_GetQuotaResponse {
+    get {_usage ?? Skid_V1_GetQuotaResponse()}
+    set {_usage = newValue}
+  }
+  /// Returns true if `usage` has been explicitly set.
+  public var hasUsage: Bool {self._usage != nil}
+  /// Clears the value of `usage`. Subsequent reads from it will return its default value.
+  public mutating func clearUsage() {self._usage = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _usage: Skid_V1_GetQuotaResponse? = nil
 }
 
 public nonisolated struct Skid_V1_SubscribeEventsRequest: Sendable {
@@ -1407,14 +1474,6 @@ public nonisolated struct Skid_V1_SubscribeEventsResponse: Sendable {
     set {update = .hostUpdated(newValue)}
   }
 
-  public var quotaUpdated: Skid_V1_ProfileQuota {
-    get {
-      if case .quotaUpdated(let v)? = update {return v}
-      return Skid_V1_ProfileQuota()
-    }
-    set {update = .quotaUpdated(newValue)}
-  }
-
   public var resyncRequired: Skid_V1_ResyncRequired {
     get {
       if case .resyncRequired(let v)? = update {return v}
@@ -1431,15 +1490,23 @@ public nonisolated struct Skid_V1_SubscribeEventsResponse: Sendable {
     set {update = .snapshot(newValue)}
   }
 
+  public var usageReplaced: Skid_V1_GetQuotaResponse {
+    get {
+      if case .usageReplaced(let v)? = update {return v}
+      return Skid_V1_GetQuotaResponse()
+    }
+    set {update = .usageReplaced(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Update: Equatable, Sendable {
     case event(Skid_V1_SessionEvent)
     case sessionUpsert(Skid_V1_Session)
     case hostUpdated(Skid_V1_HostInfo)
-    case quotaUpdated(Skid_V1_ProfileQuota)
     case resyncRequired(Skid_V1_ResyncRequired)
     case snapshot(Skid_V1_GetSnapshotResponse)
+    case usageReplaced(Skid_V1_GetQuotaResponse)
 
   }
 
@@ -1824,7 +1891,7 @@ public nonisolated struct Skid_V1_GetQuotaResponse: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var quotas: [Skid_V1_ProfileQuota] = []
+  public var accounts: [Skid_V1_UsageAccount] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1976,12 +2043,12 @@ public nonisolated struct Skid_V1_WorkerCommand: Sendable {
     set {kind = .readDiff(newValue)}
   }
 
-  public var readQuota: Skid_V1_ReadQuotaCommand {
+  public var readQuotaProfileKey: String {
     get {
-      if case .readQuota(let v)? = kind {return v}
-      return Skid_V1_ReadQuotaCommand()
+      if case .readQuotaProfileKey(let v)? = kind {return v}
+      return String()
     }
-    set {kind = .readQuota(newValue)}
+    set {kind = .readQuotaProfileKey(newValue)}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -1993,7 +2060,7 @@ public nonisolated struct Skid_V1_WorkerCommand: Sendable {
     case answerInteraction(Skid_V1_AnswerInteractionCommand)
     case stopSession(Skid_V1_StopSessionCommand)
     case readDiff(Skid_V1_ReadDiffCommand)
-    case readQuota(Skid_V1_ReadQuotaCommand)
+    case readQuotaProfileKey(String)
 
   }
 
@@ -2135,18 +2202,6 @@ public nonisolated struct Skid_V1_ReadDiffCommand: Sendable {
   public init() {}
 }
 
-public nonisolated struct Skid_V1_ReadQuotaCommand: Sendable {
-  // SwiftProtobuf.Message conformance is added in an extension below. See the
-  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
-  // methods supported on all messages.
-
-  public var profileKey: String = String()
-
-  public var unknownFields = SwiftProtobuf.UnknownStorage()
-
-  public init() {}
-}
-
 public nonisolated struct Skid_V1_ReportEventsRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -2209,12 +2264,12 @@ public nonisolated struct Skid_V1_ReportCommandResultRequest: Sendable {
     set {result = .diff(newValue)}
   }
 
-  public var quota: Skid_V1_ProfileQuota {
+  public var reading: Skid_V1_UsageReading {
     get {
-      if case .quota(let v)? = result {return v}
-      return Skid_V1_ProfileQuota()
+      if case .reading(let v)? = result {return v}
+      return Skid_V1_UsageReading()
     }
-    set {result = .quota(newValue)}
+    set {result = .reading(newValue)}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -2222,7 +2277,7 @@ public nonisolated struct Skid_V1_ReportCommandResultRequest: Sendable {
   public nonisolated enum OneOf_Result: Equatable, Sendable {
     case turnID(String)
     case diff(Skid_V1_DiffPayload)
-    case quota(Skid_V1_ProfileQuota)
+    case reading(Skid_V1_UsageReading)
 
   }
 
@@ -4048,9 +4103,9 @@ nonisolated extension Skid_V1_TurnLifecycleEvent: SwiftProtobuf.Message, SwiftPr
   }
 }
 
-nonisolated extension Skid_V1_ProfileQuota: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".ProfileQuota"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}profile_key\0\u{1}provider\0\u{1}label\0\u{4}\u{6}remaining_percent\0\u{3}refill_at_unix_ms\0\u{b}state\0\u{b}meters\0\u{b}tightest_id\0\u{b}manage_url\0\u{c}\u{4}\u{1}\u{c}\u{6}\u{1}\u{c}\u{7}\u{1}\u{c}\u{8}\u{1}")
+nonisolated extension Skid_V1_QuotaWindow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".QuotaWindow"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}used_milli_percent\0\u{3}resets_at_unix_ms\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4058,11 +4113,45 @@ nonisolated extension Skid_V1_ProfileQuota: SwiftProtobuf.Message, SwiftProtobuf
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.profileKey) }()
-      case 2: try { try decoder.decodeSingularEnumField(value: &self.provider) }()
-      case 3: try { try decoder.decodeSingularStringField(value: &self.label) }()
-      case 9: try { try decoder.decodeSingularDoubleField(value: &self._remainingPercent) }()
-      case 10: try { try decoder.decodeSingularInt64Field(value: &self.refillAtUnixMs) }()
+      case 1: try { try decoder.decodeSingularInt32Field(value: &self.usedMilliPercent) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.resetsAtUnixMs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.usedMilliPercent != 0 {
+      try visitor.visitSingularInt32Field(value: self.usedMilliPercent, fieldNumber: 1)
+    }
+    if self.resetsAtUnixMs != 0 {
+      try visitor.visitSingularInt64Field(value: self.resetsAtUnixMs, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Skid_V1_QuotaWindow, rhs: Skid_V1_QuotaWindow) -> Bool {
+    if lhs.usedMilliPercent != rhs.usedMilliPercent {return false}
+    if lhs.resetsAtUnixMs != rhs.resetsAtUnixMs {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Skid_V1_UsageReading: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".UsageReading"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}read_at_unix_ms\0\u{1}week\0\u{3}five_hour\0\u{1}fable\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularInt64Field(value: &self.readAtUnixMs) }()
+      case 2: try { try decoder.decodeSingularMessageField(value: &self._week) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._fiveHour) }()
+      case 4: try { try decoder.decodeSingularMessageField(value: &self._fable) }()
       default: break
       }
     }
@@ -4073,30 +4162,75 @@ nonisolated extension Skid_V1_ProfileQuota: SwiftProtobuf.Message, SwiftProtobuf
     // allocates stack space for every if/case branch local when no optimizations
     // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
     // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.profileKey.isEmpty {
-      try visitor.visitSingularStringField(value: self.profileKey, fieldNumber: 1)
+    if self.readAtUnixMs != 0 {
+      try visitor.visitSingularInt64Field(value: self.readAtUnixMs, fieldNumber: 1)
     }
+    try { if let v = self._week {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
+    } }()
+    try { if let v = self._fiveHour {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    } }()
+    try { if let v = self._fable {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Skid_V1_UsageReading, rhs: Skid_V1_UsageReading) -> Bool {
+    if lhs.readAtUnixMs != rhs.readAtUnixMs {return false}
+    if lhs._week != rhs._week {return false}
+    if lhs._fiveHour != rhs._fiveHour {return false}
+    if lhs._fable != rhs._fable {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Skid_V1_UsageAccount: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".UsageAccount"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}provider\0\u{3}profile_key\0\u{1}label\0\u{1}reading\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularEnumField(value: &self.provider) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.profileKey) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.label) }()
+      case 4: try { try decoder.decodeSingularMessageField(value: &self._reading) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.provider != .unspecified {
-      try visitor.visitSingularEnumField(value: self.provider, fieldNumber: 2)
+      try visitor.visitSingularEnumField(value: self.provider, fieldNumber: 1)
+    }
+    if !self.profileKey.isEmpty {
+      try visitor.visitSingularStringField(value: self.profileKey, fieldNumber: 2)
     }
     if !self.label.isEmpty {
       try visitor.visitSingularStringField(value: self.label, fieldNumber: 3)
     }
-    try { if let v = self._remainingPercent {
-      try visitor.visitSingularDoubleField(value: v, fieldNumber: 9)
+    try { if let v = self._reading {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
     } }()
-    if self.refillAtUnixMs != 0 {
-      try visitor.visitSingularInt64Field(value: self.refillAtUnixMs, fieldNumber: 10)
-    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
-  public static func ==(lhs: Skid_V1_ProfileQuota, rhs: Skid_V1_ProfileQuota) -> Bool {
-    if lhs.profileKey != rhs.profileKey {return false}
+  public static func ==(lhs: Skid_V1_UsageAccount, rhs: Skid_V1_UsageAccount) -> Bool {
     if lhs.provider != rhs.provider {return false}
+    if lhs.profileKey != rhs.profileKey {return false}
     if lhs.label != rhs.label {return false}
-    if lhs._remainingPercent != rhs._remainingPercent {return false}
-    if lhs.refillAtUnixMs != rhs.refillAtUnixMs {return false}
+    if lhs._reading != rhs._reading {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4139,7 +4273,7 @@ nonisolated extension Skid_V1_GetSnapshotRequest: SwiftProtobuf.Message, SwiftPr
 
 nonisolated extension Skid_V1_GetSnapshotResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GetSnapshotResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}latest_seq\0\u{1}hosts\0\u{1}sessions\0\u{2}\u{2}quotas\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}latest_seq\0\u{1}hosts\0\u{1}sessions\0\u{2}\u{3}usage\0\u{b}quotas\0\u{c}\u{5}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4150,13 +4284,17 @@ nonisolated extension Skid_V1_GetSnapshotResponse: SwiftProtobuf.Message, SwiftP
       case 1: try { try decoder.decodeSingularInt64Field(value: &self.latestSeq) }()
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.hosts) }()
       case 3: try { try decoder.decodeRepeatedMessageField(value: &self.sessions) }()
-      case 5: try { try decoder.decodeRepeatedMessageField(value: &self.quotas) }()
+      case 6: try { try decoder.decodeSingularMessageField(value: &self._usage) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if self.latestSeq != 0 {
       try visitor.visitSingularInt64Field(value: self.latestSeq, fieldNumber: 1)
     }
@@ -4166,9 +4304,9 @@ nonisolated extension Skid_V1_GetSnapshotResponse: SwiftProtobuf.Message, SwiftP
     if !self.sessions.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.sessions, fieldNumber: 3)
     }
-    if !self.quotas.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.quotas, fieldNumber: 5)
-    }
+    try { if let v = self._usage {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -4176,7 +4314,7 @@ nonisolated extension Skid_V1_GetSnapshotResponse: SwiftProtobuf.Message, SwiftP
     if lhs.latestSeq != rhs.latestSeq {return false}
     if lhs.hosts != rhs.hosts {return false}
     if lhs.sessions != rhs.sessions {return false}
-    if lhs.quotas != rhs.quotas {return false}
+    if lhs._usage != rhs._usage {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -4263,7 +4401,7 @@ nonisolated extension Skid_V1_ResyncRequired: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SubscribeEventsResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}event\0\u{3}session_upsert\0\u{3}host_updated\0\u{3}quota_updated\0\u{4}\u{3}resync_required\0\u{1}snapshot\0\u{b}read_updated\0\u{c}\u{6}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}event\0\u{3}session_upsert\0\u{3}host_updated\0\u{4}\u{4}resync_required\0\u{1}snapshot\0\u{3}usage_replaced\0\u{b}quota_updated\0\u{b}read_updated\0\u{c}\u{4}\u{1}\u{c}\u{6}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -4310,19 +4448,6 @@ nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, Sw
           self.update = .hostUpdated(v)
         }
       }()
-      case 4: try {
-        var v: Skid_V1_ProfileQuota?
-        var hadOneofValue = false
-        if let current = self.update {
-          hadOneofValue = true
-          if case .quotaUpdated(let m) = current {v = m; self.update = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
-        if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.update = .quotaUpdated(v)
-        }
-      }()
       case 7: try {
         var v: Skid_V1_ResyncRequired?
         var hadOneofValue = false
@@ -4349,6 +4474,19 @@ nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, Sw
           self.update = .snapshot(v)
         }
       }()
+      case 9: try {
+        var v: Skid_V1_GetQuotaResponse?
+        var hadOneofValue = false
+        if let current = self.update {
+          hadOneofValue = true
+          if case .usageReplaced(let m) = current {v = m; self.update = nil}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.update = .usageReplaced(v)
+        }
+      }()
       default: break
       }
     }
@@ -4372,10 +4510,6 @@ nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, Sw
       guard case .hostUpdated(let v)? = self.update else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
     }()
-    case .quotaUpdated?: try {
-      guard case .quotaUpdated(let v)? = self.update else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
-    }()
     case .resyncRequired?: try {
       guard case .resyncRequired(let v)? = self.update else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
@@ -4383,6 +4517,10 @@ nonisolated extension Skid_V1_SubscribeEventsResponse: SwiftProtobuf.Message, Sw
     case .snapshot?: try {
       guard case .snapshot(let v)? = self.update else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    }()
+    case .usageReplaced?: try {
+      guard case .usageReplaced(let v)? = self.update else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
     }()
     case nil: break
     }
@@ -5195,7 +5333,7 @@ nonisolated extension Skid_V1_GetQuotaRequest: SwiftProtobuf.Message, SwiftProto
 
 nonisolated extension Skid_V1_GetQuotaResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GetQuotaResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}quotas\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{2}accounts\0\u{b}quotas\0\u{c}\u{1}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5203,21 +5341,21 @@ nonisolated extension Skid_V1_GetQuotaResponse: SwiftProtobuf.Message, SwiftProt
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
-      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.quotas) }()
+      case 2: try { try decoder.decodeRepeatedMessageField(value: &self.accounts) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    if !self.quotas.isEmpty {
-      try visitor.visitRepeatedMessageField(value: self.quotas, fieldNumber: 1)
+    if !self.accounts.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.accounts, fieldNumber: 2)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Skid_V1_GetQuotaResponse, rhs: Skid_V1_GetQuotaResponse) -> Bool {
-    if lhs.quotas != rhs.quotas {return false}
+    if lhs.accounts != rhs.accounts {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -5418,7 +5556,7 @@ nonisolated extension Skid_V1_OpenCommandStreamResponse: SwiftProtobuf.Message, 
 
 nonisolated extension Skid_V1_WorkerCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WorkerCommand"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}command_id\0\u{3}start_run\0\u{3}send_input\0\u{3}cancel_turn\0\u{3}answer_interaction\0\u{3}stop_session\0\u{3}read_diff\0\u{3}read_quota\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}command_id\0\u{3}start_run\0\u{3}send_input\0\u{3}cancel_turn\0\u{3}answer_interaction\0\u{3}stop_session\0\u{3}read_diff\0\u{4}\u{2}read_quota_profile_key\0\u{b}read_quota\0\u{c}\u{8}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5505,17 +5643,12 @@ nonisolated extension Skid_V1_WorkerCommand: SwiftProtobuf.Message, SwiftProtobu
           self.kind = .readDiff(v)
         }
       }()
-      case 8: try {
-        var v: Skid_V1_ReadQuotaCommand?
-        var hadOneofValue = false
-        if let current = self.kind {
-          hadOneofValue = true
-          if case .readQuota(let m) = current {v = m; self.kind = nil}
-        }
-        try decoder.decodeSingularMessageField(value: &v)
+      case 9: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
         if let v = v {
-          if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.kind = .readQuota(v)
+          if self.kind != nil {try decoder.handleConflictingOneOf()}
+          self.kind = .readQuotaProfileKey(v)
         }
       }()
       default: break
@@ -5556,9 +5689,9 @@ nonisolated extension Skid_V1_WorkerCommand: SwiftProtobuf.Message, SwiftProtobu
       guard case .readDiff(let v)? = self.kind else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
     }()
-    case .readQuota?: try {
-      guard case .readQuota(let v)? = self.kind else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    case .readQuotaProfileKey?: try {
+      guard case .readQuotaProfileKey(let v)? = self.kind else { preconditionFailure() }
+      try visitor.visitSingularStringField(value: v, fieldNumber: 9)
     }()
     case nil: break
     }
@@ -5861,36 +5994,6 @@ nonisolated extension Skid_V1_ReadDiffCommand: SwiftProtobuf.Message, SwiftProto
   }
 }
 
-nonisolated extension Skid_V1_ReadQuotaCommand: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
-  public static let protoMessageName: String = _protobuf_package + ".ReadQuotaCommand"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}profile_key\0")
-
-  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.profileKey) }()
-      default: break
-      }
-    }
-  }
-
-  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    if !self.profileKey.isEmpty {
-      try visitor.visitSingularStringField(value: self.profileKey, fieldNumber: 1)
-    }
-    try unknownFields.traverse(visitor: &visitor)
-  }
-
-  public static func ==(lhs: Skid_V1_ReadQuotaCommand, rhs: Skid_V1_ReadQuotaCommand) -> Bool {
-    if lhs.profileKey != rhs.profileKey {return false}
-    if lhs.unknownFields != rhs.unknownFields {return false}
-    return true
-  }
-}
-
 nonisolated extension Skid_V1_ReportEventsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReportEventsRequest"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}worker_boot_id\0\u{1}events\0")
@@ -5963,7 +6066,7 @@ nonisolated extension Skid_V1_ReportEventsResponse: SwiftProtobuf.Message, Swift
 
 nonisolated extension Skid_V1_ReportCommandResultRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ReportCommandResultRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}worker_boot_id\0\u{3}command_id\0\u{3}error_code\0\u{3}error_message\0\u{3}turn_id\0\u{1}diff\0\u{1}quota\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}host_id\0\u{3}worker_boot_id\0\u{3}command_id\0\u{3}error_code\0\u{3}error_message\0\u{3}turn_id\0\u{1}diff\0\u{2}\u{2}reading\0\u{b}quota\0\u{c}\u{8}\u{1}")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -5997,17 +6100,17 @@ nonisolated extension Skid_V1_ReportCommandResultRequest: SwiftProtobuf.Message,
           self.result = .diff(v)
         }
       }()
-      case 8: try {
-        var v: Skid_V1_ProfileQuota?
+      case 9: try {
+        var v: Skid_V1_UsageReading?
         var hadOneofValue = false
         if let current = self.result {
           hadOneofValue = true
-          if case .quota(let m) = current {v = m; self.result = nil}
+          if case .reading(let m) = current {v = m; self.result = nil}
         }
         try decoder.decodeSingularMessageField(value: &v)
         if let v = v {
           if hadOneofValue {try decoder.handleConflictingOneOf()}
-          self.result = .quota(v)
+          self.result = .reading(v)
         }
       }()
       default: break
@@ -6044,9 +6147,9 @@ nonisolated extension Skid_V1_ReportCommandResultRequest: SwiftProtobuf.Message,
       guard case .diff(let v)? = self.result else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
     }()
-    case .quota?: try {
-      guard case .quota(let v)? = self.result else { preconditionFailure() }
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    case .reading?: try {
+      guard case .reading(let v)? = self.result else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
     }()
     case nil: break
     }

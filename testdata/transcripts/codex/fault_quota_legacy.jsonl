@@ -5,4 +5,4 @@
 {"in":{"id":"2","jsonrpc":"2.0","method":"account/read","params":{"refreshToken":false}}}
 {"out":{"id":"2","result":{"account":{"type":"chatgpt"}}}}
 {"in":{"id":"3","jsonrpc":"2.0","method":"account/rateLimits/read","params":{}}}
-{"out":{"id":"3","result":{"rateLimits":{"primary":{"usedPercent":37,"windowDurationMins":300,"resetsAt":15},"secondary":{"usedPercent":85,"windowDurationMins":0}}}}}
+{"out":{"id":"3","result":{"rateLimits":{"primary":{"usedPercent":37,"windowDurationMins":10080,"resetsAt":15},"secondary":{"usedPercent":85,"windowDurationMins":0}}}}}

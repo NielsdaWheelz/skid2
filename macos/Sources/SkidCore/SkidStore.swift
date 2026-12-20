@@ -71,7 +71,7 @@ public struct SelectedDocument {
     public private(set) var connection: ConnectionState = .connecting
     public private(set) var hosts: [RawUTF8: Skid_V1_HostInfo] = [:]
     public private(set) var sessions: [String: Skid_V1_Session] = [:]
-    public private(set) var quotas: [Skid_V1_ProfileQuota] = []
+    public private(set) var accounts: [Skid_V1_UsageAccount] = []
     public internal(set) var selectedDocument: SelectedDocument?
     public private(set) var visitID = 0
     @ObservationIgnored private(set) var streamSeq: Int64 = 0
@@ -173,7 +173,7 @@ public struct SelectedDocument {
             streamSeq = snap.latestSeq
             hosts = Dictionary(uniqueKeysWithValues: snap.hosts.map { (RawUTF8($0.hostID), $0) })
             sessions = Dictionary(uniqueKeysWithValues: snap.sessions.map { ($0.sessionID, $0) })
-            quotas = snap.quotas.sorted { $0.profileKey.utf8.lexicographicallyPrecedes($1.profileKey.utf8) }
+            accounts = snap.usage.accounts
             connection = .connected
             partialGeneration &+= 1
             let clearedBySnapshot = hadSelection && selectedSession == nil
@@ -188,18 +188,9 @@ public struct SelectedDocument {
             if clearedBySnapshot && selectedDocument == nil { onEvent(.selectedDocumentChanged) }
         case .hostUpdated(let host):
             hosts[RawUTF8(host.hostID)] = host
-            quotas.removeAll { quota in
-                !hosts.values.contains { host in
-                    host.profiles.contains {
-                        $0.key.utf8.elementsEqual(quota.profileKey.utf8) && $0.provider == quota.provider && $0.unavailableReason.isEmpty
-                    }
-                }
-            }
             onEvent(.hostsOrQuotasChanged(hostUpdated: host))
-        case .quotaUpdated(let quota):
-            quotas.removeAll { $0.profileKey.utf8.elementsEqual(quota.profileKey.utf8) }
-            quotas.append(quota)
-            quotas.sort { $0.profileKey.utf8.lexicographicallyPrecedes($1.profileKey.utf8) }
+        case .usageReplaced(let usage):
+            accounts = usage.accounts
             onEvent(.hostsOrQuotasChanged(hostUpdated: nil))
         case .sessionUpsert(let session):
             guard !sameSession(sessions[session.sessionID], session) else { return nil }

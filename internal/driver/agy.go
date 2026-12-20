@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -556,30 +555,57 @@ func parseAgyModels(out []byte) []*pb.ModelInfo {
 	return models
 }
 
-func agyQuota(ctx context.Context, p Profile) (*pb.ProfileQuota, error) {
+func agyQuota(ctx context.Context, p Profile) (*pb.UsageReading, error) {
 	out, err := agyOutput(ctx, p, "usage", "--json")
 	if err != nil {
 		return nil, err
 	}
-	var frame object
-	if err := json.Unmarshal(out, &frame); err != nil {
+	return parseAgyQuota(out)
+}
+
+func parseAgyQuota(out []byte) (*pb.UsageReading, error) {
+	frame, err := decodeSingleObject(out)
+	if err != nil {
 		return nil, err
 	}
-	groups := arr(obj(obj(frame["command"])["data"])["groups"])
-	if groups == nil {
+	groups, ok := obj(obj(frame["command"])["data"])["groups"].([]any)
+	if !ok {
 		return nil, errors.New("agy usage omitted quota groups")
 	}
-	q := new(pb.ProfileQuota)
+	q := new(pb.UsageReading)
 	for _, group := range groups {
-		for _, entry := range arr(obj(group)["buckets"]) {
+		g := obj(group)
+		if group != nil && g == nil {
+			return nil, errors.New("invalid agy quota group")
+		}
+		buckets, ok := g["buckets"].([]any)
+		if g["buckets"] != nil && !ok {
+			return nil, errors.New("invalid agy buckets")
+		}
+		for _, entry := range buckets {
 			b := obj(entry)
-			window := str(b["window"])
-			fraction, valid := b["remaining_fraction"].(float64)
-			if valid && (window == "5h" || window == "weekly") {
-				reset, _ := time.Parse(time.RFC3339, str(b["reset_time"]))
-				limitQuota(q, fraction*100, reset.UnixMilli())
+			if entry != nil && b == nil {
+				return nil, errors.New("invalid agy bucket")
+			}
+			id := str(b["id"])
+			if (id != "gemini-weekly" && id != "gemini-5h") || b["remaining_fraction"] == nil {
+				continue
+			}
+			used, err := parseRemainingFraction(b["remaining_fraction"])
+			if err != nil {
+				return nil, err
+			}
+			w := &pb.QuotaWindow{UsedMilliPercent: used, ResetsAtUnixMs: parseResetRFC3339(str(b["reset_time"]))}
+			if id == "gemini-weekly" {
+				q.Week = w
+			} else {
+				q.FiveHour = w
 			}
 		}
 	}
+	if q.Week == nil && q.FiveHour == nil {
+		return nil, nil
+	}
+	q.ReadAtUnixMs = time.Now().UnixMilli()
 	return q, nil
 }
