@@ -111,7 +111,7 @@ extension AppController: NSMenuItemValidation {
         case .model: return canEditSettings && (overlay == .none || finderQuery != nil)
         case .copyTurn: return (overlay == .none || isFindOpen) && !showDiff && mainWindow.transcript.copyableTurn != nil
         case .quoteSelection:
-            return (overlay == .none || isFindOpen) && !showDiff && canCompose && activeBuffer.delivery != .sending &&
+            return (overlay == .none || isFindOpen) && !showDiff && canCompose &&
                 !mainWindow.transcript.selectedPlainText().isEmpty
         case .next, .previous: return isFindOpen && findCount > 0
         case .tail: return (overlay == .none || isFindOpen) && !showDiff && (!mainWindow.editing || (mainWindow.firstResponder as? PasteDropTextView)?.caretAtEnd == true)
@@ -120,7 +120,7 @@ extension AppController: NSMenuItemValidation {
         }
         guard overlay == .none else { return false }
         switch command {
-        case .child: return selectedSession?.isOpen == true && newDraft.buffer.delivery != .sending
+        case .child: return selectedSession?.isOpen == true
         case .stop: return inspectedScope == nil && cancellableTurn != nil
         case .rename: return inspectedScope == nil && !showDiff && selectedSession?.isOpen == true
         case .jump: return waitingCount > 0
@@ -128,7 +128,7 @@ extension AppController: NSMenuItemValidation {
         case .first, .second, .third, .fourth:
             guard let draft = activeCard, let index = command.option, case .permission(let p) = draft.interaction.kind else { return false }
             return answerableCard(draft) && p.options.indices.contains(index)
-        case .attach: return canCompose && activeBuffer.delivery != .sending
+        case .attach: return canCompose
         case .forward, .backward: return !store.sessions.isEmpty
         default: return false
         }

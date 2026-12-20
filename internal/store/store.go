@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	_ "embed"
@@ -14,7 +15,9 @@ import (
 	"sync"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
@@ -23,12 +26,14 @@ import (
 var schema string
 
 var (
-	ErrConflict      = errors.New("conflict")
-	ErrNotFound      = errors.New("not found")
-	ErrHasChildren   = errors.New("session has live descendants")
-	ErrInvalidState  = errors.New("invalid state")
-	ErrSessionClosed = errors.New("session closed")
-	ErrSessionEnded  = errors.New("session ended")
+	ErrLimitExceeded    = errors.New("input queue full")
+	ErrPermissionDenied = errors.New("session owner mismatch")
+	ErrConflict         = errors.New("conflict")
+	ErrNotFound         = errors.New("not found")
+	ErrHasChildren      = errors.New("session has live descendants")
+	ErrInvalidState     = errors.New("invalid state")
+	ErrSessionClosed    = errors.New("session closed")
+	ErrSessionEnded     = errors.New("session ended")
 )
 
 func normalize(err error) error {
@@ -95,15 +100,15 @@ func initialize(db *sql.DB) error {
 	var version, objects int
 	var valid bool
 	err := db.QueryRow(`SELECT user_version, count(name),
-		count(*) FILTER (WHERE type='table' AND name NOT IN ('memory_export','memory_export_quarantine'))=4 AND
+		count(*) FILTER (WHERE type='table' AND name NOT IN ('memory_export','memory_export_quarantine'))=iif(user_version>=6,5,4) AND
 		count(*) FILTER (WHERE strict AND name IN ('sessions','events','pending_interactions',
-			iif(user_version>=2,'active_scopes','pending_reports')))=4
+			iif(user_version>=2,'active_scopes','pending_reports'),iif(user_version>=6,'inputs','')))=iif(user_version>=6,5,4)
 		FROM pragma_user_version LEFT JOIN pragma_table_list ON schema='main' AND name NOT GLOB 'sqlite_*'`).Scan(&version, &objects, &valid)
 	if err != nil {
 		return err
 	}
 	fresh := version == 0 && objects == 0
-	if version < 0 || version > 5 || (!fresh && !valid) {
+	if version < 0 || version > 6 || (!fresh && !valid) {
 		return errors.New("incompatible skid database")
 	}
 	if !fresh {
@@ -130,11 +135,15 @@ func initialize(db *sql.DB) error {
 		if version >= 3 {
 			probe += "SELECT parent_id,client_launch_key FROM session_snapshots LIMIT 0;"
 		}
+		if version >= 6 {
+			probe += `SELECT admit_seq,input_id,session_id,text,attachments_json,attachments_blob,model,effort,
+				state,incarnation,dispatch_seq FROM inputs LIMIT 0;`
+		}
 		if _, err := db.Exec(probe); err != nil {
 			return err
 		}
 	}
-	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 5 {
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil || version == 6 {
 		return err
 	}
 	tx, err := db.Begin() // _txlock=immediate
@@ -162,7 +171,10 @@ func initialize(db *sql.DB) error {
 		if version < 3 {
 			ddl += "ALTER TABLE sessions ADD COLUMN client_launch_key TEXT;"
 		}
-		ddl += "ALTER TABLE sessions RENAME COLUMN read_seq TO ack_seq;" + eventIndexes + normalizeAttention + projections
+		if version < 5 {
+			ddl += "ALTER TABLE sessions RENAME COLUMN read_seq TO ack_seq;" + eventIndexes + normalizeAttention
+		}
+		ddl += projections
 	}
 	if _, err := tx.Exec(ddl); err != nil {
 		return err
@@ -406,7 +418,7 @@ func (r Reader) checkTree(parent string, wake bool) error {
 	return err
 }
 
-func (t *Tx) CreateSession(id string, q *pb.StartSessionRequest, provider pb.Provider, autoTitle string) error {
+func (t *Tx) CreateSession(id, cwd string, q *pb.StartSessionRequest, provider pb.Provider, autoTitle string) error {
 	if q.ParentId != "" {
 		if err := t.checkTree(q.ParentId, false); err != nil {
 			return err
@@ -415,7 +427,7 @@ func (t *Tx) CreateSession(id string, q *pb.StartSessionRequest, provider pb.Pro
 	return t.exec(`INSERT INTO sessions(id,parent_id,host_id,provider,profile_key,cwd,
 		lifecycle,auto_title,manual_title,model,effort,client_launch_key,created_at_ms,updated_at_ms)
 		VALUES (?1,nullif(?2,''),?3,?4,?5,?6,'starting',?7,?8,?9,?10,nullif(?11,''),`+now+","+now+")",
-		id, q.ParentId, q.HostId, strings.ToLower(strings.TrimPrefix(provider.String(), "PROVIDER_")), q.ProfileKey, q.Cwd,
+		id, q.ParentId, q.HostId, strings.ToLower(strings.TrimPrefix(provider.String(), "PROVIDER_")), q.ProfileKey, cwd,
 		autoTitle, q.ManualTitle, q.Model, q.Effort, q.ClientLaunchKey)
 }
 
@@ -455,21 +467,6 @@ func (t *Tx) Activate(id string) (*pb.Session, error) {
 	return t.updateSession(id, "lifecycle='active'")
 }
 
-func (t *Tx) UpdateModelEffort(id, model string, effort *string) (bool, error) {
-	const query = `UPDATE sessions SET
-		model=coalesce(nullif(?2,''),model),
-		effort=coalesce(?3,iif(?2 IN ('',model),effort,'')),
-		updated_at_ms=` + now + `
-	WHERE id=?1 AND ` + openPhase + `
-		AND ((?2 != '' AND ?2 != model) OR coalesce(?3,iif(?2 IN ('',model),effort,'')) != effort)
-	RETURNING 1`
-	_, err := value[int](t.q.QueryRowContext(t.ctx, query, id, model, effort))
-	if err == ErrNotFound {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 func (t *Tx) SetManualTitle(id, manual string) (*pb.Session, error) {
 	return t.updateSession(id, "manual_title=?2", manual)
 }
@@ -506,8 +503,18 @@ func (r Reader) LatestSeq() (int64, error) {
 
 // AppendEvent fills in the ledger sequence. A replay gets the original sequence.
 func (t *Tx) AppendEvent(e *pb.SessionEvent) (bool, error) {
-	if e.GetPayload() == nil || e.GetMessage().GetPartial() || e.GetWorkerSeq() < 0 {
+	if e.GetPayload() == nil || e.GetMessage().GetPartial() || e.GetMessage().GetInputId() != "" || e.GetWorkerSeq() < 0 {
 		return false, ErrInvalidState
+	}
+	if tl := e.GetTurnLifecycle(); tl != nil && (tl.Started && (tl.Stopped || tl.Failed) || tl.Stopped && tl.Failed) {
+		return false, ErrInvalidState
+	}
+	take, isTake := e.Payload.(*pb.SessionEvent_InputTakenId)
+	if isTake {
+		id, err := uuid.Parse(take.InputTakenId)
+		if e.WorkerSeq == 0 || e.TurnId == "" || e.ScopeId != "" || err != nil || id.String() != take.InputTakenId {
+			return false, ErrInvalidState
+		}
 	}
 	if e.GetWorkerSeq() > 0 {
 		err := t.q.QueryRowContext(t.ctx, "SELECT seq FROM events WHERE session_id=? AND worker_seq=?", e.SessionId, e.WorkerSeq).Scan(&e.Seq)
@@ -515,27 +522,65 @@ func (t *Tx) AppendEvent(e *pb.SessionEvent) (bool, error) {
 			return false, normalize(err)
 		}
 	}
+	orig := e.Payload
+	if isTake {
+		var text, attachments, model string
+		var effort *string
+		err := t.q.QueryRowContext(t.ctx, `UPDATE inputs SET state='taken'
+			WHERE input_id=?1 AND session_id=?2 AND incarnation=?3 AND state IN ('dispatched','unknown')
+			  AND EXISTS(SELECT 1 FROM sessions WHERE id=?2 AND `+live+`)
+			  AND NOT EXISTS(SELECT 1 FROM events WHERE session_id=?2 AND kind='session_exited' AND seq>?3)
+			RETURNING text,attachments_json,model,effort`, take.InputTakenId, e.SessionId, e.Incarnation).
+			Scan(&text, &attachments, &model, &effort)
+		if err == sql.ErrNoRows {
+			return false, ErrInvalidState
+		}
+		if err != nil {
+			return false, normalize(err)
+		}
+		msg := new(pb.MessageEvent)
+		if err := protojson.Unmarshal([]byte(`{"attachments":`+attachments+`}`), msg); err != nil {
+			return false, err
+		}
+		msg.Role, msg.InputId, msg.Text = pb.MessageRole_MESSAGE_ROLE_USER, take.InputTakenId, text
+		if err := t.exec(`UPDATE sessions SET model=coalesce(nullif(?2,''),model),effort=coalesce(?3,''),updated_at_ms=`+now+`
+			WHERE id=?1 AND (?2 NOT IN ('',model) OR ?3 != effort)`, e.SessionId, model, effort); err != nil {
+			return false, err
+		}
+		e.Payload = &pb.SessionEvent_Message{Message: msg}
+	}
 	if i := e.GetInteractionOpened(); i != nil && (i.Kind == nil || i.SessionId != e.SessionId) {
 		return false, ErrInvalidState
 	}
 	data, err := protojson.Marshal(e)
 	if err != nil {
+		e.Payload = orig
 		return false, err
 	}
 	payload := e.ProtoReflect()
 	field := payload.WhichOneof(payload.Descriptor().Oneofs().ByName("payload"))
 	err = t.q.QueryRowContext(t.ctx, `INSERT INTO events(session_id,worker_seq,turn_id,kind,event_json,ts_ms)
-		SELECT id,nullif(?2,0),iif(?2=0 AND ?4='interaction_resolved',active_turn,?3),?4,?5,?6 FROM sessions
-		WHERE id=?1 AND (?7 OR (?4 IN ('session_exited','native_id_bound','worktree_bound') AND `+live+`) OR (`+openPhase+`)) RETURNING seq,turn_id`,
-		e.SessionId, e.WorkerSeq, e.TurnId, string(field.Name()), string(data), e.TsUnixMs,
-		e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_USER).Scan(&e.Seq, &e.TurnId)
+		SELECT id,nullif(?2,0),?3,?4,?5,?6 FROM sessions
+		WHERE id=?1
+		  AND ((?5->>'$.scopeId') != ''
+		       OR (?5->>'$.message.role') IS NOT 'MESSAGE_ROLE_USER'
+		       OR (?2 > 0 AND (?5->>'$.message.inputId') != ''))
+		  AND `+live+`
+		  AND (lifecycle != 'closing'
+		       OR ?4 IN ('session_exited','native_id_bound','worktree_bound','error','turn_lifecycle')
+		       OR ((?5->>'$.scopeId') IS NULL
+		           AND ?5->>'$.message.role' IN ('MESSAGE_ROLE_USER','MESSAGE_ROLE_ASSISTANT')))
+		RETURNING seq`, e.SessionId, e.WorkerSeq, e.TurnId, string(field.Name()), string(data), e.TsUnixMs).Scan(&e.Seq)
 	if err == sql.ErrNoRows {
 		err = ErrInvalidState
+	}
+	if err != nil {
+		e.Payload = orig
 	}
 	return err == nil, normalize(err)
 }
 
-const eventSelect = `SELECT json_set(event_json,'$.seq',seq,'$.sessionId',session_id,'$.turnId',turn_id) FROM events `
+const eventSelect = `SELECT json_set(event_json,'$.seq',seq,'$.sessionId',session_id,'$.turnId',turn_id,'$.workerSeq',coalesce(worker_seq,0)) FROM events `
 
 func decodeEvent(row scanner) (*pb.SessionEvent, error) {
 	b, err := value[[]byte](row)
@@ -609,4 +654,291 @@ func (r Reader) QuarantinedMemory(seq int64) (*pb.SessionEvent, error) {
 func (s *Store) ClearMemoryQuarantine(ctx context.Context, seq int64) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM memory_export_quarantine WHERE seq=?", seq)
 	return err
+}
+
+type InputRef struct {
+	SessionID, InputID string
+}
+
+func (t *Tx) RecoverDispatched() error {
+	return t.exec("UPDATE inputs SET state='unknown' WHERE state='dispatched'")
+}
+
+// A missing row returns the zero value.
+func optional[T any](row scanner) (T, error) {
+	v, err := value[T](row)
+	if err == ErrNotFound {
+		err = nil
+	}
+	return v, err
+}
+
+func (t *Tx) DemoteSessionDispatched(sessionID string) (string, error) {
+	return optional[string](t.q.QueryRowContext(t.ctx, `UPDATE inputs SET state='unknown'
+		WHERE session_id=?1 AND state='dispatched' RETURNING input_id`, sessionID))
+}
+
+func (t *Tx) DemoteHostDispatched(hostID string) ([]InputRef, error) {
+	return list(t.Reader, func(row scanner) (InputRef, error) {
+		var ref InputRef
+		err := row.Scan(&ref.SessionID, &ref.InputID)
+		return ref, err
+	}, `UPDATE inputs SET state='unknown' WHERE state='dispatched'
+		AND session_id IN (SELECT id FROM sessions WHERE host_id=?1)
+		RETURNING session_id,input_id`, hostID)
+}
+
+func (t *Tx) DemoteInputDispatched(inputID string) (bool, error) {
+	return optional[bool](t.q.QueryRowContext(t.ctx, `UPDATE inputs SET state='unknown'
+		WHERE input_id=?1 AND state='dispatched' RETURNING 1`, inputID))
+}
+
+func attachmentJSON(attachments []*pb.AttachmentMeta) (string, error) {
+	items := make([]string, len(attachments))
+	for i, attachment := range attachments {
+		data, err := protojson.Marshal(attachment)
+		if err != nil {
+			return "", err
+		}
+		items[i] = string(data)
+	}
+	return "[" + strings.Join(items, ",") + "]", nil
+}
+
+func (t *Tx) AdmitQueued(sessionID, inputID, text string, attachments []*pb.AttachmentMeta, uploads []*pb.AttachmentUpload, model string, effort *string) error {
+	meta, err := attachmentJSON(attachments)
+	if err != nil {
+		return err
+	}
+	var blob []byte
+	if len(uploads) > 0 {
+		blob, err = proto.Marshal(&pb.WithdrawInputResponse{Attachments: uploads})
+		if err != nil {
+			return err
+		}
+	}
+	_, err = value[int](t.q.QueryRowContext(t.ctx, `INSERT INTO inputs(session_id,input_id,text,attachments_json,attachments_blob,model,effort,state)
+		SELECT ?1,?2,?3,?4,?5,?6,?7,'queued'
+		WHERE (SELECT count(*) FROM inputs WHERE session_id=?1 AND state='queued') < 32 RETURNING 1`,
+		sessionID, inputID, text, meta, blob, model, effort))
+	if err == ErrNotFound {
+		return ErrLimitExceeded
+	}
+	return err
+}
+
+// A steer can overtake an older queued input. Only dispatch order reflects worker order.
+const nextDispatchSeq = "1+coalesce((SELECT max(dispatch_seq) FROM inputs WHERE session_id=?1),0)"
+
+func (t *Tx) AdmitDispatched(sessionID, inputID, text string, attachments []*pb.AttachmentMeta, model string, effort *string, incarnation int64) error {
+	meta, err := attachmentJSON(attachments)
+	if err != nil {
+		return err
+	}
+	return t.exec(`INSERT INTO inputs(session_id,input_id,text,attachments_json,model,effort,state,incarnation,dispatch_seq)
+		VALUES (?1,?2,?3,?4,?5,?6,'dispatched',?7,`+nextDispatchSeq+")",
+		sessionID, inputID, text, meta, model, effort, incarnation)
+}
+
+// ClaimNextQueued returns an empty id and nil payload when the queue is empty.
+func (t *Tx) ClaimNextQueued(sessionID string, incarnation int64) (inputID string, p *pb.WithdrawInputResponse, err error) {
+	p = new(pb.WithdrawInputResponse)
+	var blob []byte
+	err = t.q.QueryRowContext(t.ctx, `SELECT input_id,text,attachments_blob,model,effort FROM inputs
+		WHERE session_id=?1 AND state='queued' ORDER BY admit_seq`, sessionID).
+		Scan(&inputID, &p.Text, &blob, &p.Model, &p.Effort)
+	if err == sql.ErrNoRows {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if err := (proto.UnmarshalOptions{Merge: true}).Unmarshal(blob, p); err != nil {
+		return "", nil, err
+	}
+	if err := t.exec(`UPDATE inputs SET state='dispatched',incarnation=?2,dispatch_seq=`+nextDispatchSeq+`,
+		attachments_blob=NULL WHERE input_id=?3`, sessionID, incarnation, inputID); err != nil {
+		return "", nil, err
+	}
+	return inputID, p, nil
+}
+
+func (t *Tx) WithdrawInput(inputID string, jarvis bool) (sessionID string, p *pb.WithdrawInputResponse, err error) {
+	p = new(pb.WithdrawInputResponse)
+	var blob []byte
+	var isJarvis bool
+	err = t.q.QueryRowContext(t.ctx, `SELECT i.session_id,s.client_launch_key IS NOT NULL,i.text,i.attachments_blob,i.model,i.effort
+		FROM inputs i JOIN sessions s ON s.id=i.session_id WHERE i.input_id=?1 AND i.state='queued'`, inputID).
+		Scan(&sessionID, &isJarvis, &p.Text, &blob, &p.Model, &p.Effort)
+	if err == sql.ErrNoRows {
+		return "", nil, ErrInvalidState
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if isJarvis != jarvis {
+		return "", nil, ErrPermissionDenied
+	}
+	if err := (proto.UnmarshalOptions{Merge: true}).Unmarshal(blob, p); err != nil {
+		return "", nil, err
+	}
+	if err := t.exec("UPDATE inputs SET state='withdrawn',attachments_blob=NULL WHERE input_id=?", inputID); err != nil {
+		return "", nil, err
+	}
+	return sessionID, p, nil
+}
+
+func (t *Tx) RefuseInputByEvent(sessionID, inputID string, incarnation int64) (bool, error) {
+	return optional[bool](t.q.QueryRowContext(t.ctx, `UPDATE inputs SET state='refused'
+		WHERE input_id=?1 AND session_id=?2 AND incarnation=?3 AND state IN ('dispatched','unknown')
+		RETURNING 1`, inputID, sessionID, incarnation))
+}
+
+// The caller verifies host and boot before commit. A late refusal survives exit,
+// but only the current incarnation can trigger a drain.
+func (t *Tx) RefuseInputByWorker(inputID string) (sessionID, hostID string, sameInc bool, err error) {
+	err = t.q.QueryRowContext(t.ctx, `UPDATE inputs SET state='refused'
+		WHERE input_id=?1 AND state IN ('dispatched','unknown')
+		RETURNING session_id,(SELECT host_id FROM sessions WHERE id=inputs.session_id),
+			NOT EXISTS(SELECT 1 FROM events e WHERE e.session_id=inputs.session_id
+				AND e.kind='session_exited' AND e.seq>inputs.incarnation)`, inputID).
+		Scan(&sessionID, &hostID, &sameInc)
+	if err == sql.ErrNoRows {
+		return "", "", false, nil
+	}
+	return sessionID, hostID, sameInc, normalize(err)
+}
+
+func inputState(state string) pb.InputState {
+	return pb.InputState(pb.InputState_value["INPUT_STATE_"+strings.ToUpper(state)])
+}
+
+func (r Reader) InputState(sessionID, inputID string) (pb.InputState, error) {
+	state, err := optional[string](r.q.QueryRowContext(r.ctx,
+		"SELECT state FROM inputs WHERE session_id=? AND input_id=?", sessionID, inputID))
+	return inputState(state), err
+}
+
+func (r Reader) GetInput(sessionID, inputID string, jarvis bool) (*pb.GetInputResponse, error) {
+	res := &pb.GetInputResponse{SessionId: sessionID}
+	var isJarvis bool
+	var state *string
+	var err error
+	id := &inputID
+	switch {
+	case inputID != "":
+		err = r.q.QueryRowContext(r.ctx, `SELECT i.session_id,s.client_launch_key IS NOT NULL,i.state,coalesce(i.incarnation,0)
+			FROM inputs i JOIN sessions s ON s.id=i.session_id
+			WHERE i.input_id=?1 AND (?2='' OR i.session_id=?2)`, inputID, sessionID).
+			Scan(&res.SessionId, &isJarvis, &state, &res.Incarnation)
+	case sessionID != "":
+		err = r.q.QueryRowContext(r.ctx, `SELECT s.client_launch_key IS NOT NULL,i.input_id,i.state,coalesce(i.incarnation,0)
+			FROM sessions s LEFT JOIN inputs i ON i.session_id=s.id WHERE s.id=?1 ORDER BY i.admit_seq DESC`, sessionID).
+			Scan(&isJarvis, &id, &state, &res.Incarnation)
+	default:
+		return nil, ErrInvalidState
+	}
+	if err != nil {
+		return nil, normalize(err)
+	}
+	if isJarvis != jarvis {
+		return nil, ErrPermissionDenied
+	}
+	if id == nil {
+		return nil, ErrNotFound
+	}
+	res.InputId, res.State = *id, inputState(*state)
+	if res.State == pb.InputState_INPUT_STATE_TAKEN {
+		res.TurnId, err = value[string](r.q.QueryRowContext(r.ctx,
+			"SELECT turn_id FROM events WHERE session_id=?1 AND event_json->>'$.message.inputId'=?2", res.SessionId, res.InputId))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+func (r Reader) PromotableTurn(sessionID string, incarnation int64) (string, error) {
+	return value[string](r.q.QueryRowContext(r.ctx, `SELECT coalesce((
+		SELECT iif((event_json->>'$.turnLifecycle.stopped') OR (event_json->>'$.turnLifecycle.failed'),'',turn_id)
+		FROM events WHERE session_id=?1 AND seq>?2 AND kind='turn_lifecycle'
+		ORDER BY seq DESC
+	),'')`, sessionID, incarnation))
+}
+
+// At idle a successful unsolicited turn cannot unpark an earlier bad end.
+// Only a turn with a materialized take can do that.
+func (r Reader) QueueParked(sessionID string, incarnation int64) (bool, error) {
+	return value[bool](r.q.QueryRowContext(r.ctx, `SELECT (
+		SELECT (e.event_json->>'$.turnLifecycle.stopped') OR (e.event_json->>'$.turnLifecycle.failed') AS bad
+		FROM events e WHERE e.session_id=?1 AND e.seq>?2 AND e.kind='turn_lifecycle'
+		  AND (bad OR EXISTS (
+			SELECT 1 FROM events u WHERE u.session_id=e.session_id AND u.seq>?2
+			  AND u.turn_id=e.turn_id AND u.event_json->>'$.message.inputId' != ''
+		  ))
+		ORDER BY e.seq DESC
+	) IS TRUE`, sessionID, incarnation))
+}
+
+func (r Reader) HasUnresolvedUnknown(sessionID string, incarnation int64) (bool, error) {
+	return value[bool](r.q.QueryRowContext(r.ctx, `SELECT (
+		SELECT state FROM inputs WHERE session_id=?1 AND incarnation=?2 AND state IN ('taken','unknown')
+		ORDER BY dispatch_seq DESC
+	) IS 'unknown'`, sessionID, incarnation))
+}
+
+func (r Reader) OpeningTurn(sessionID string, incarnation int64, providerRequestID string) (string, error) {
+	return value[string](r.q.QueryRowContext(r.ctx, `SELECT turn_id FROM events
+		WHERE session_id=?1 AND seq>?2 AND event_json->>'$.interactionOpened.providerRequestId'=?3`,
+		sessionID, incarnation, providerRequestID))
+}
+
+type TurnCompletion struct {
+	OK     bool
+	Answer string
+}
+
+// TurnResult folds one session's chronological history. Only a matching end
+// can establish success, even when the process exited cleanly.
+func TurnResult(events []*pb.SessionEvent, incarnation int64, turnID string) *TurnCompletion {
+	var lastAnswer string
+	var lastErr *pb.ErrorEvent
+	var seenUser bool
+	finish := func(ok bool, reason string) *TurnCompletion {
+		if !ok || lastErr != nil {
+			return &TurnCompletion{Answer: cmp.Or(lastErr.GetMessage(), reason, "failed")}
+		}
+		return &TurnCompletion{OK: true, Answer: lastAnswer}
+	}
+	for _, e := range events {
+		if e.Incarnation != incarnation || e.ScopeId != "" {
+			continue
+		}
+		switch {
+		case e.GetSessionExited() != nil:
+			return finish(false, cmp.Or(e.GetSessionExited().Reason, "closed before turn completed"))
+		case e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started:
+			if e.TurnId == turnID {
+				tl := e.GetTurnLifecycle()
+				if tl.Stopped {
+					return finish(false, "stopped")
+				}
+				if tl.Failed {
+					return finish(false, "failed")
+				}
+				return finish(true, "")
+			}
+			lastAnswer, lastErr, seenUser = "", nil, false
+		case e.WorkerSeq > 0 && e.TurnId == turnID && e.GetError() != nil:
+			lastErr = e.GetError()
+		case e.WorkerSeq > 0 && e.TurnId == turnID && e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_USER:
+			if seenUser {
+				lastAnswer = ""
+			}
+			seenUser = true
+		case e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_ASSISTANT && !e.GetMessage().Partial:
+			lastAnswer, lastErr = e.GetMessage().Text, nil
+		}
+	}
+	return nil
 }

@@ -129,16 +129,17 @@ func claudeControl(id, subtype string, body object) object {
 	return object{"type": "control_request", "request_id": id, "request": body}
 }
 
-type claudeInput struct {
-	id     string
-	folded bool
+type claudeBuffered struct {
+	id, model, effort string
+	setSettings       bool
+	ack               chan error
 }
 
 type claudeRun struct {
 	*stdioProc
 	tools                                map[string][2]string
 	toolToTask                           map[string]string
-	queued                               []claudeInput
+	buffered                             *claudeBuffered
 	lastText, model, effort, activeModel string
 	desync                               bool
 	contextUsed, contextSize             int64
@@ -213,64 +214,91 @@ func nullable(s string) any {
 	return s
 }
 
-func (r *claudeRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	model, effort := resolveModelEffort(r.model, r.effort, m.Model, m.Effort)
-	if model != r.model || r.desync {
-		if _, err := r.call(ctx, "set_model", object{"model": nullable(model)}, func(object) error {
-			r.contextSize = 0
-			return nil
-		}); err != nil {
-			return "", err
-		}
-		r.desync = true
-	}
-	if r.desync || effort != r.effort {
-		if _, err := r.call(ctx, "apply_flag_settings", object{"settings": object{"effortLevel": nullable(effort)}}); err != nil {
-			return "", err
-		}
-		r.desync = true
-	}
-	blocks := inputBlocks(m, func(a StagedAttachment) object {
+func (r *claudeRun) writeUser(ctx context.Context, b *claudeBuffered, in TurnInput, eligible func() error) error {
+	blocks := inputBlocks(in, func(a StagedAttachment) object {
 		return inlineImage(a, func(data string) object {
 			return object{"type": "image", "source": object{"type": "base64", "media_type": a.MimeType, "data": data}}
 		})
 	})
-	id := uuid.NewString()
-	r.mu.Lock()
-	r.queued = append(r.queued, claudeInput{id: id})
-	r.mu.Unlock()
-	err := r.writeFrame(ctx, object{"type": "user", "uuid": id, "message": object{"role": "user", "content": blocks}})
+	err := r.writeFrame(ctx, nil, func() (object, error) {
+		if err := eligible(); err != nil {
+			return nil, err
+		}
+		b.ack = make(chan error, 1)
+		r.buffered = b
+		return object{"type": "user", "uuid": b.id, "message": object{"role": "user", "content": blocks}}, nil
+	})
 	if err != nil {
 		r.mu.Lock()
-		r.queued = slices.DeleteFunc(r.queued, func(q claudeInput) bool { return q.id == id })
+		if r.buffered == b {
+			r.buffered = nil
+		}
 		r.mu.Unlock()
-		return "", err
+		return err
 	}
-	r.model, r.effort, r.desync = model, effort, false
-	return id, nil
+	return r.awaitAck(ctx, b.ack)
 }
 
-func (r *claudeRun) Cancel(ctx context.Context, _ string) error {
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	return r.writeFrame(ctx, claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{}))
+func (r *claudeRun) submitStart(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
+	// A background task can start (and finish) a continuation between writes.
+	idleEligible := func() error {
+		if r.active != "" || r.buffered != nil || r.hasBlockingPending() || (expectedTurnID != "" && r.promotableTurnID != expectedTurnID) {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "claude session no longer eligible for this start"}
+		}
+		return nil
+	}
+	r.mu.Lock()
+	if err := idleEligible(); err != nil {
+		r.mu.Unlock()
+		return err
+	}
+	currentModel, currentEffort, desync := r.model, r.effort, r.desync
+	r.mu.Unlock()
+	model, effort := resolveModelEffort(currentModel, currentEffort, in.Model, in.Effort)
+	if model != currentModel || desync {
+		if _, err := r.callPrepared(ctx, idleEligible, "set_model", object{"model": nullable(model)}, func(object) error {
+			r.contextSize, r.desync = 0, true
+			return nil
+		}); err != nil {
+			return prePromptErr(err)
+		}
+		desync = true
+	}
+	if desync || effort != currentEffort {
+		if _, err := r.callPrepared(ctx, idleEligible, "apply_flag_settings", object{"settings": object{"effortLevel": nullable(effort)}}, func(object) error {
+			r.desync = true
+			return nil
+		}); err != nil {
+			return prePromptErr(err)
+		}
+	}
+	return r.writeUser(ctx, &claudeBuffered{id: inputID, model: model, effort: effort, setSettings: true}, in, idleEligible)
 }
 
-func (r *claudeRun) claimQueued(id string) bool {
-	i := slices.IndexFunc(r.queued, func(q claudeInput) bool { return q.id == id })
-	if i < 0 {
-		return false
+func (r *claudeRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
+	if expectedTurnID == "" {
+		return r.submitStart(ctx, "", inputID, in)
 	}
-	if r.active == "" {
-		r.queued = slices.Delete(r.queued, i, i+1)
-		r.startTurn(id)
-	} else {
-		// Preserve send order until result, which can repeat or omit this replay.
-		r.queued[i].folded = true
+	err := r.writeUser(ctx, &claudeBuffered{id: inputID}, in, func() error {
+		if r.buffered != nil {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "claude input pending"}
+		}
+		return r.prepareSteerLocked(expectedTurnID, in.settingsChanged(r.model, r.effort))
+	})
+	if errors.Is(err, errPromote) {
+		return r.submitStart(ctx, expectedTurnID, inputID, in)
 	}
-	return true
+	return err
+}
+
+func (r *claudeRun) Cancel(ctx context.Context, expectedTurnID string) error {
+	return r.cancelTurn(expectedTurnID, func(arm func() error) error {
+		res, err := r.callPrepared(ctx, arm, "interrupt", object{"for_user_message_uuids": []string{expectedTurnID}, "cancel_queued": true})
+		if str(res["turn"]) == "spared" {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "turn spared"}
+		}
+		return err
+	})
 }
 
 func (r *claudeRun) frame(m object) {
@@ -289,9 +317,6 @@ func (r *claudeRun) frame(m object) {
 	scope := cmp.Or(str(m["agent_id"]), r.toolToTask[parent], parent)
 	output := slices.Contains([]string{"assistant", "user", "stream_event", "result"}, kind)
 	if output && m["isReplay"] == true {
-		if kind == "user" && scope == "" {
-			r.claimQueued(item)
-		}
 		return
 	}
 	if scope != "" && (kind == "stream_event" || kind == "result") {
@@ -299,11 +324,39 @@ func (r *claudeRun) frame(m object) {
 	}
 	permission := kind == "control_request" && req["subtype"] == "can_use_tool"
 	if scope == "" && r.active == "" && (output || permission) {
-		if !r.claimQueued(str(m["user_message_uuid"])) {
-			r.startTurn(uuid.NewString())
-		}
+		r.startTurn(uuid.NewString())
 	}
 	switch kind {
+	case "command_lifecycle":
+		cmdUUID := str(m["command_uuid"])
+		if r.buffered == nil || r.buffered.id != cmdUUID {
+			return
+		}
+		b := r.buffered
+		var err error
+		switch m["state"] {
+		case "queued":
+		case "started":
+			r.buffered = nil
+			if b.setSettings {
+				r.model, r.effort, r.desync = b.model, b.effort, false
+			}
+			if r.active == "" {
+				r.startTurn(cmdUUID)
+			}
+			r.inputTaken(cmdUUID, r.active)
+		case "cancelled":
+			err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "steer cancelled before taken"}
+			r.buffered = nil
+			r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: cmdUUID}})
+		default:
+			return
+		}
+		// queued and started can arrive together before the writer wakes.
+		select {
+		case b.ack <- err:
+		default:
+		}
 	case "control_cancel_request":
 		r.resolved(reqID, pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
 	case "system":
@@ -429,17 +482,10 @@ func (r *claudeRun) frame(m object) {
 			}
 		}
 		r.lastText = ""
-		var took []string
-		pending := r.queued[:0]
-		for _, q := range r.queued {
-			if q.folded || slices.Contains(arr(m["user_message_uuids"]), any(q.id)) {
-				took = append(took, q.id)
-			} else {
-				pending = append(pending, q)
-			}
+		if r.endTurn(r.active, stopped) && r.buffered != nil {
+			// A delayed interrupt must spare unrelated buffered input.
+			r.reply(claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{"for_user_message_uuids": []string{r.buffered.id}}))
 		}
-		r.queued = pending
-		r.endTurn(r.active, stopped, took)
 	}
 }
 

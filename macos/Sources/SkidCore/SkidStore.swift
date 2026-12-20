@@ -24,9 +24,26 @@ public enum SkidStoreEvent: Sendable {
     case sessionsChanged(oldSelected: Skid_V1_Session?, isSnapshot: Bool)
     case hostsOrQuotasChanged(hostUpdated: Skid_V1_HostInfo?)
     case selectedDocumentChanged
+    case inputsChanged
     case selectedPartialsChanged
     case connectionChanged
     case notice(SkidNotice)
+}
+
+// I6: only a refusal has a visible terminal receipt. A local timeout ranks below
+// hub custody, while a hub UNKNOWN must survive even a late DISPATCHED reply.
+public struct InputChip: Sendable {
+    public enum State: Int, Sendable { case optimistic, localUnknown, queued, dispatched, unknown, refused }
+    public let sessionID: String
+    public let state: State
+    public fileprivate(set) var preview: String
+    // I6: a dismissed UNKNOWN must stay hidden on refresh, yet a late REFUSED needs its preview.
+    public fileprivate(set) var dismissed = false
+
+    public static func preview(_ text: String) -> String {
+        let words = text.drop(while: \.isWhitespace).prefix(80).split(whereSeparator: \.isWhitespace)
+        return words.isEmpty ? "[attachment]" : words.joined(separator: " ")
+    }
 }
 
 public enum InitialPlacement: Equatable, Sendable {
@@ -71,6 +88,9 @@ public struct SelectedDocument {
     public private(set) var connection: ConnectionState = .connecting
     public private(set) var hosts: [RawUTF8: Skid_V1_HostInfo] = [:]
     public private(set) var sessions: [String: Skid_V1_Session] = [:]
+    public private(set) var inputs: [String: InputChip] = [:]
+    // I6: after removal, a late UNKNOWN must differ from an unseen one.
+    @ObservationIgnored private var terminalInputs: Set<String> = []
     public private(set) var accounts: [Skid_V1_UsageAccount] = []
     public internal(set) var selectedDocument: SelectedDocument?
     public private(set) var visitID = 0
@@ -164,6 +184,79 @@ public struct SelectedDocument {
         }
     }
 
+    public func beginInput(sessionID: String, text: String) -> String {
+        let id = UUID().uuidString.lowercased()
+        inputs[id] = InputChip(sessionID: sessionID, state: .optimistic, preview: InputChip.preview(text))
+        return id
+    }
+
+    public func sendFailed(_ id: String, error: Error) -> String? {
+        if let reason = isProvenSendRefusal(error) {
+            terminalInputs.insert(id)
+            inputs[id] = nil
+            return reason
+        }
+        if let input = inputs[id], input.state == .optimistic {
+            inputs[id] = InputChip(sessionID: input.sessionID, state: .localUnknown, preview: input.preview)
+        }
+        return nil
+    }
+
+    public func dismissInput(_ id: String) {
+        if terminalInputs.contains(id) { inputs[id] = nil }
+        else { inputs[id]?.dismissed = true }
+    }
+
+    public func recordInput(_ id: String, sessionID: String, state: Skid_V1_InputState, preview: String? = nil) {
+        guard !terminalInputs.contains(id) else { return }
+        let next: InputChip.State
+        switch state {
+        case .queued: next = .queued
+        case .dispatched: next = .dispatched
+        case .unknown: next = .unknown
+        case .refused:
+            terminalInputs.insert(id)
+            next = .refused
+        case .taken, .withdrawn:
+            terminalInputs.insert(id)
+            inputs[id] = nil
+            return
+        default: return
+        }
+        let old = inputs[id]
+        if let old, next.rawValue <= old.state.rawValue {
+            if next == old.state, let preview { inputs[id]?.preview = preview }
+            return
+        }
+        inputs[id] = InputChip(sessionID: sessionID, state: next, preview: preview ?? old?.preview ?? String(id.prefix(8)))
+    }
+
+    private func applyPending(_ session: Skid_V1_Session) {
+        for item in session.pendingInputs {
+            recordInput(item.inputID, sessionID: session.sessionID, state: item.state, preview: item.preview)
+        }
+    }
+
+    private func reconcileInput(_ id: String, _ input: InputChip) {
+        if sessions[input.sessionID]?.pendingInputs.contains(where: { $0.inputID == id }) == true { return }
+        Task { [weak self, client] in
+            // I6: even NOT_FOUND can race admission. Never infer refusal from a failed read.
+            guard let reply = try? await client.getInput(.with {
+                $0.sessionID = input.sessionID
+                $0.inputID = id
+            }), let self else { return }
+            recordInput(id, sessionID: reply.sessionID, state: reply.state)
+            onEvent(.inputsChanged)
+        }
+    }
+
+    @discardableResult
+    private func recordTaken(_ event: Skid_V1_SessionEvent) -> Bool {
+        guard event.scopeID.isEmpty, event.message.role == .user, !event.message.inputID.isEmpty else { return false }
+        recordInput(event.message.inputID, sessionID: event.sessionID, state: .taken)
+        return true
+    }
+
     @discardableResult
     func receive(_ update: Skid_V1_SubscribeEventsResponse.OneOf_Update) -> String? {
         switch update {
@@ -173,6 +266,8 @@ public struct SelectedDocument {
             streamSeq = snap.latestSeq
             hosts = Dictionary(uniqueKeysWithValues: snap.hosts.map { (RawUTF8($0.hostID), $0) })
             sessions = Dictionary(uniqueKeysWithValues: snap.sessions.map { ($0.sessionID, $0) })
+            for session in snap.sessions { applyPending(session) }
+            for (id, input) in inputs where input.state != .refused { reconcileInput(id, input) }
             accounts = snap.usage.accounts
             connection = .connected
             partialGeneration &+= 1
@@ -196,6 +291,7 @@ public struct SelectedDocument {
             guard !sameSession(sessions[session.sessionID], session) else { return nil }
             let oldSelected = selectedSession
             sessions[session.sessionID] = session
+            applyPending(session)
             var refolded = false
             if session.sessionID == selectedSessionID && !isSyncing {
                 selectedDocument?.syncedActiveTurnID = session.activeTurnID
@@ -203,6 +299,9 @@ public struct SelectedDocument {
             }
             onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: false))
             if refolded { onEvent(.selectedDocumentChanged) }
+        case .inputUpdated(let update):
+            recordInput(update.inputID, sessionID: update.sessionID, state: update.state)
+            onEvent(.inputsChanged)
         case .event(let event):
             receive(event)
         case .resyncRequired(let resync): return resync.reason
@@ -221,7 +320,7 @@ public struct SelectedDocument {
             let implicitMatch = !turn.started && (activeBefore?.isEmpty != false) && feed.rows.contains(where: {
                 guard case .turn(let t) = $0, t.implicit else { return false }
                 switch t.end {
-                case .done(event.seq, _), .stopped(event.seq, _): return true
+                case .done(event.seq, _), .stopped(event.seq, _), .failed(event.seq, _): return true
                 default: return false
                 }
             })
@@ -264,6 +363,7 @@ public struct SelectedDocument {
             return
         }
         streamSeq = event.seq
+        if !selected || isSyncing, recordTaken(event) { onEvent(.inputsChanged) }
         let session = sessions[event.sessionID]
         let activeBefore = session?.activeTurnID
         var staleTurnEnd = false, completedTurn = false
@@ -389,6 +489,7 @@ public struct SelectedDocument {
                   case .sync(_, let pendingLive) = doc.activeLoad else { return }
             doc.activeLoad = nil
             let fetched = chunks.reversed().flatMap { $0 }
+            for event in fetched { recordTaken(event) }
             let gapActiveStart = doc.syncedActiveTurnID
             if isGap {
                 doc.events.append(contentsOf: fetched)
@@ -487,6 +588,7 @@ public struct SelectedDocument {
         let upper = doc.events[lower...].firstIndex { $0.seq > last.seq } ?? doc.events.endIndex
         let old = doc.events[lower..<upper]
         guard !old.elementsEqual(page) else { return false }
+        for event in page { recordTaken(event) }
         let prior = lower > 0 ? doc.events[lower - 1].incarnation : first.incarnation
         let changed = page.contains { $0.incarnation != prior } ||
             !old.lazy.filter(\.affectsRootFeed).elementsEqual(page.lazy.filter(\.affectsRootFeed))

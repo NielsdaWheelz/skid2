@@ -5,12 +5,13 @@ import (
 	"io/fs"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func TestTranscriptsSanitized(t *testing.T) {
-	versions := map[string]string{"codex": "codex-cli 0.177.3", "claude": "2.1.347 (Claude Code)", "agy": "1.5.31"}
+func TestTranscriptSanitization(t *testing.T) {
+	versions := map[string][]string{"codex": {"codex-cli 0.177.3"}, "claude": {"2.1.347 (Claude Code)", "2.1.351 (Claude Code)"}, "agy": {"1.5.31"}}
 	secret := regexp.MustCompile(`/Users/|/home/|/private/var/|/tmp/skid-record-|(^|[^A-Za-z0-9_])sk-(ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza|ya29\.|ghp_|Bearer |eyJ[A-Za-z0-9_-]{10,}\.|(?i:[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12})`)
 	address := regexp.MustCompile(`(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]+|[a-z0-9.-]+\.ts\.net\b`)
 	example := regexp.MustCompile(`(?i)@example\.(invalid|test|org)$|^([a-z0-9.-]+\.)?example\.ts\.net$`)
@@ -38,7 +39,8 @@ func TestTranscriptsSanitized(t *testing.T) {
 			scenario := strings.TrimSuffix(d.Name(), ".jsonl")
 			_, flag := h["ignore_term"].(bool)
 			note, ok := h["note"].(string)
-			if filepath.Ext(path) != ".jsonl" || len(h) != 6 || h["scenario"] != scenario || h["provider"] != provider || versions[provider] == "" || h["cli_version"] != versions[provider] || !flag || !ok {
+			version, _ := h["cli_version"].(string)
+			if filepath.Ext(path) != ".jsonl" || len(h) != 6 || h["scenario"] != scenario || h["provider"] != provider || !slices.Contains(versions[provider], version) || !flag || !ok {
 				t.Fatal("invalid transcript header")
 			}
 			switch h["provenance"] {

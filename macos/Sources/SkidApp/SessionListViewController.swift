@@ -161,10 +161,9 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
                      12, 400, t.ink, center: box.midY)
             }
         case .blankDraft:
-            let starting = app.newDraft.buffer.delivery == .sending
-            let active = starting || !app.newDraft.buffer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if starting { fill(working, t.good) }
-            else { Glyph.blank.draw(in: mark, color: t.mid); trailing("⌘N", size: 11) }
+            let active = !app.newDraft.buffer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Glyph.blank.draw(in: mark, color: t.mid)
+            trailing("⌘N", size: 11)
             word(app.draftTitle, 30, end - 30, 13, selected && active ? 550 : 400, active ? t.ink : t.mid)
         case .finishedToggle(_, _, let count, let expanded), .settledToggle(let count, let expanded):
             if chain.isEmpty { fill(NSRect(x: 14, y: y - 8, width: 242, height: 1), t.faint) }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,9 +18,81 @@ import (
 	"time"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
+	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
+	"github.com/NielsdaWheelz/skid2/internal/hub"
 	"github.com/NielsdaWheelz/skid2/internal/store"
+	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestInputCommands(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "hub.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	id := uuid.NewString()
+	if err := db.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
+		if err := tx.CreateSession("s", "/", &pb.StartSessionRequest{HostId: "offline", ProfileKey: "p"}, pb.Provider_PROVIDER_CODEX, ""); err != nil {
+			return nil, err
+		}
+		return nil, tx.AdmitQueued("s", id, "draft", nil, nil, "", nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h, err := hub.New(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, handler := rpc.NewSkidServiceHandler(hub.Admin{Hub: h})
+	srv := httptest.NewUnstartedServer(handler)
+	srv.Config.Protocols = new(http.Protocols)
+	srv.Config.Protocols.SetUnencryptedHTTP2(true)
+	srv.Start()
+	defer srv.Close()
+	t.Setenv("SKID_HUB_URL", srv.URL)
+	for _, args := range [][]string{
+		{"input", "s"}, {"input", "--input-id", id}, {"input", "--input-id", id, "s"}, {"withdraw", id},
+	} {
+		if err := run(ctx, args); err != nil {
+			t.Fatal(args, err)
+		}
+	}
+	if state, err := db.Read(ctx).InputState("s", id); err != nil || state != pb.InputState_INPUT_STATE_WITHDRAWN {
+		t.Fatal(state, err)
+	}
+	if err := run(ctx, []string{"drain", "s"}); err == nil || !strings.Contains(err.Error(), "offline") {
+		t.Fatal(err)
+	}
+	if err := run(ctx, []string{"send", "s", "--queue", "--turn", "t", "hello"}); err == nil || err.Error() != "queue cannot target a turn" {
+		t.Fatal(err)
+	}
+	if err := run(ctx, []string{"send", "absent", "--turn", "t", "hello"}); !hub.IsProvenRefusal(err) {
+		t.Fatal(err)
+	} else if _, uncertain := errors.AsType[*uncertainInputError](err); uncertain {
+		t.Fatal(err)
+	}
+}
+
+func TestUncertainInput(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	id := uuid.NewString()
+	if err := run(ctx, []string{"start", "--input-id", id}); err == nil || !strings.Contains(err.Error(), "requires a prompt") {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"start"}, {"send", "s", "--queue"}} {
+		for _, raw := range []string{"", strings.ToUpper(id)} {
+			err := run(ctx, append(args, "--input-id", raw, "hello"))
+			e, ok := errors.AsType[*uncertainInputError](err)
+			if !ok || !errors.Is(e, ctx.Err()) || !strings.HasPrefix(err.Error(), "input_id="+e.id+": ") ||
+				uuid.Validate(e.id) != nil || raw != "" && e.id != id {
+				t.Fatal(args, raw, err)
+			}
+		}
+	}
+}
 
 func TestHubURL(t *testing.T) {
 	path, err := filepath.Abs("hub.sock")
@@ -249,10 +322,10 @@ func TestMemexportReplay(t *testing.T) {
 	check(err)
 	check(db.Close())
 	check(st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
-		if err := tx.CreateSession("a", &pb.StartSessionRequest{HostId: "h", ProfileKey: "p", Cwd: "/"}, pb.Provider_PROVIDER_CODEX, ""); err != nil {
+		if err := tx.CreateSession("a", "/", &pb.StartSessionRequest{HostId: "h", ProfileKey: "p"}, pb.Provider_PROVIDER_CODEX, ""); err != nil {
 			return nil, err
 		}
-		_, err := tx.AppendEvent(&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_USER, Text: "hello"}}})
+		_, err := tx.AppendEvent(&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Text: "hello"}}})
 		return nil, err
 	}))
 	check(st.QuarantineMemory(ctx, 1, 422, "bad"))

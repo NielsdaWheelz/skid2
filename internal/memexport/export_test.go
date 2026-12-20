@@ -1,6 +1,7 @@
 package memexport
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -20,6 +21,7 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"github.com/NielsdaWheelz/skid2/internal/server"
 	"github.com/NielsdaWheelz/skid2/internal/store"
+	"github.com/google/uuid"
 )
 
 func check(t *testing.T, err error) {
@@ -56,11 +58,20 @@ func ledger(t *testing.T, events ...*pb.SessionEvent) *exporter {
 			case "jarvis":
 				q.ClientLaunchKey = "action"
 			}
-			if err := tx.CreateSession(id, q, pb.Provider_PROVIDER_AGY, ""); err != nil {
+			if err := tx.CreateSession(id, q.Cwd, q, pb.Provider_PROVIDER_AGY, ""); err != nil {
 				return nil, err
 			}
 		}
-		for _, e := range events {
+		for i, e := range events {
+			if m := e.GetMessage(); m.GetRole() == user && e.ScopeId == "" {
+				id := uuid.NewString()
+				if err := tx.AdmitDispatched(e.SessionId, id, m.Text, m.Attachments, "", nil, e.Incarnation); err != nil {
+					return nil, err
+				}
+				e.WorkerSeq = int64(i + 1)
+				e.TurnId = cmp.Or(e.TurnId, "turn")
+				e.Payload = &pb.SessionEvent_InputTakenId{InputTakenId: id}
+			}
 			if _, err := tx.AppendEvent(e); err != nil {
 				return nil, err
 			}
@@ -141,7 +152,7 @@ func TestExportDialogue(t *testing.T) {
 	reply.TurnId = "t\x00" + strings.Repeat("界", 100)
 	scoped := msg("a", "skip", assistant)
 	scoped.ScopeId = "subagent"
-	x := ledger(t, msg("child", "skip", user), msg("jarvis", "skip", assistant), m, reply,
+	x := ledger(t, msg("child", "skip", assistant), msg("jarvis", "skip", assistant), m, reply,
 		scoped,
 		&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: &pb.Interaction{SessionId: "a", ProviderRequestId: "q", Kind: &pb.Interaction_Question{Question: &pb.QuestionPrompt{Items: []*pb.QuestionItem{{Secret: true}}}}}}},
 		&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{}}},
@@ -564,7 +575,7 @@ func TestSplitRejectionAndGapReceipt(t *testing.T) {
 }
 
 func TestRunBackoff(t *testing.T) {
-	x := ledger(t, msg("a", "one", user), msg("a", "two", user))
+	x := ledger(t, msg("a", "one", assistant), msg("a", "two", assistant))
 	var times []time.Time
 	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
 		if len(p.Events) != 2 || p.Events[0].ID != "1/text/0" {
@@ -665,5 +676,50 @@ func TestQuarantineGapDropsUnsafeFields(t *testing.T) {
 	cursor(t, x, 1)
 	if gap.Conversation.NativeID != "" || gap.Events[0].OccurredAt != "" {
 		t.Fatalf("gap leaked rejected fields: %+v", gap)
+	}
+}
+
+func TestOnlyTakenInputsExport(t *testing.T) {
+	x := ledger(t)
+	check(t, x.st.WriteTx(t.Context(), func(tx *store.Tx) (func(), error) {
+		for _, text := range []string{"withdrawn", "queued"} {
+			id := uuid.NewString()
+			if err := tx.AdmitQueued("a", id, text, nil, nil, "", nil); err != nil {
+				return nil, err
+			}
+			if text == "withdrawn" {
+				if _, _, err := tx.WithdrawInput(id, false); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for _, text := range []string{"refused", "unknown", "taken", "dispatched"} {
+			id := uuid.NewString()
+			if err := tx.AdmitDispatched("a", id, text, nil, "", nil, 0); err != nil {
+				return nil, err
+			}
+			var err error
+			switch text {
+			case "refused":
+				_, err = tx.RefuseInputByEvent("a", id, 0)
+			case "unknown":
+				_, err = tx.DemoteInputDispatched(id)
+			case "taken":
+				_, err = tx.AppendEvent(&pb.SessionEvent{SessionId: "a", WorkerSeq: 1, TurnId: "t", Payload: &pb.SessionEvent_InputTakenId{InputTakenId: id}})
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}))
+	var got []event
+	stop := listen(t, func(_ http.ResponseWriter, p packet) bool { got = append(got, p.Events...); return true })
+	_, err := x.page(t.Context())
+	stop()
+	check(t, err)
+	cursor(t, x, 1)
+	if len(got) != 1 || got[0].Text != "taken" || got[0].Role != "user" || got[0].TurnID != "t" {
+		t.Fatal(got)
 	}
 }

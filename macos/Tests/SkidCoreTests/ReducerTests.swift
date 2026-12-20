@@ -94,7 +94,7 @@ func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: St
 @Test func emptyStagingInheritsRetiredEffort() {
     let profile = Skid_V1_ProfileInfo.with { $0.models = [.with { $0.id = "m"; $0.efforts = ["low"] }] }
     let result = resolveStagedOverride(in: profile, currentModel: "m", currentEffort: "high",
-                                       stagedModel: "", stagedEffort: "", canChangeSettings: true)
+                                       stagedModel: "", stagedEffort: nil)
     #expect(result.effort == "high" && !result.hasUserChanges && result.overrides.model.isEmpty && result.overrides.effort == nil)
 }
 
@@ -102,23 +102,17 @@ func event(_ seq: Int64, _ payload: Skid_V1_SessionEvent.OneOf_Payload, item: St
     let profile = Skid_V1_ProfileInfo.with {
         $0.models = [.with { $0.id = "other" }, .with { $0.id = "default-model"; $0.isDefault = true }]
     }
-    func resolve(_ effort: String, canChange: Bool) -> StagedOverride {
-        resolveStagedOverride(in: profile, currentModel: "", currentEffort: effort,
-                              stagedModel: "", stagedEffort: "", canChangeSettings: canChange)
-    }
-    let locked = resolve("high", canChange: false)
-    #expect(locked.model == "default-model" && locked.effort == "high" && locked.overrides.effort == nil)
-    let staged = resolve("high", canChange: true)
-    #expect(staged.model == "default-model" && staged.effort == "")
-    #expect(staged.overrides.model == "" && staged.overrides.effort == "")
+    let staged = resolveStagedOverride(in: profile, currentModel: "", currentEffort: "high",
+                                       stagedModel: "", stagedEffort: nil)
+    #expect(staged.model == "default-model" && staged.effort == "high")
+    #expect(staged.overrides.model == "" && staged.overrides.effort == nil)
     #expect(!staged.hasUserChanges && !staged.hasModelChange && !staged.hasEffortChange)
-    #expect(resolve("", canChange: true).overrides.effort == nil)
 }
 
 extension TurnFeed {
     var turns: [Turn] { rows.compactMap { if case .turn(let t) = $0 { t } else { nil } } }
-    fileprivate var loose: [(Speech, Standing)] {
-        rows.compactMap { if case .loose(let m, let s) = $0 { (m, s) } else { nil } }
+    fileprivate var users: [Speech] {
+        rows.compactMap { if case .user(let m) = $0 { m } else { nil } }
     }
 }
 
@@ -134,8 +128,8 @@ private extension Beat {
 func start(_ s: Seq = 1, _ id: String = "t") -> Skid_V1_SessionEvent {
     event(s, .turnLifecycle(.with { $0.started = true }), turn: id)
 }
-func end(_ s: Seq, _ id: String = "t", stopped: Bool = false, took: [String] = []) -> Skid_V1_SessionEvent {
-    event(s, .turnLifecycle(.with { $0.stopped = stopped; $0.took = took }), turn: id)
+func end(_ s: Seq, _ id: String = "t", stopped: Bool = false, failed: Bool = false) -> Skid_V1_SessionEvent {
+    event(s, .turnLifecycle(.with { $0.stopped = stopped; $0.failed = failed }), turn: id)
 }
 func say(_ s: Seq, _ role: Skid_V1_MessageRole = .thought, _ text: String = "words", id: String = "t") -> Skid_V1_SessionEvent {
     event(s, .message(.with { $0.role = role; $0.text = text }), turn: id)
@@ -196,7 +190,7 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
 @Test func answerIsTheEntireTrailingSpeechRun() throws {
     let events = [start(), say(2, .assistant, "intro"), call(3), say(4, .assistant, "A"), say(5, .thought, "T"),
                   say(6, .assistant, "**B**"), say(7, .assistant, "C")]
-    let live = try #require(fold(events: events + [user(8, "queued")]).liveTurn)
+    let live = try #require(fold(events: events).liveTurn)
     #expect(live.provisionalAnswer.map(\.id) == [6, 7] && live.answer.isEmpty)
     let feed = fold(events: events + [end(8)])
     let done = try #require(feed.turns.first)
@@ -244,56 +238,55 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
 }
 
 @Test func promptRacesAndSteers() throws {
-    #expect(fold(events: [user(1)]).loose.first?.1 == .idle)
-    for events in [[user(1), start(2)], [start(), user(2)], [start(), call(2), user(3)], [start(), end(2), user(3)]] {
+    let detached = fold(events: [user(1), start(2)])
+    #expect(detached.users.map(\.id) == [1] && detached.turns.first?.prompt.isEmpty == true)
+    for events in [[start(), user(2)], [start(), call(2), user(3)], [start(), end(2), user(3)], [say(1), user(2)]] {
         let feed = fold(events: events)
-        #expect(feed.turns.first?.prompt.count == 1 && feed.loose.isEmpty)
+        #expect(feed.turns.first?.prompt.count == 1 && feed.users.isEmpty)
     }
-    let events = [start(), user(2), say(3), user(4), end(5), user(6)]
+    var steer = user(4)
+    steer.message.inputID = "steer"
+    let events = [start(), user(2), say(3), steer, end(5), user(6)]
     let feed = fold(events: events)
     let turn = try #require(feed.turns.first)
     #expect(turn.prompt.map(\.id) == [2] && turn.beats.first?.closedMs == 4000)
-    guard case .interjection(let m) = turn.work.last else { Issue.record(); return }
-    #expect(m.id == 4 && feed.loose.first?.0.id == 6 && feed.loose.first?.1 == .idle)
-    #expect(fold(events: [say(1), user(2)]).turns.first?.work.map(\.id) == [1, 2])
+    #expect(turn.work.map(\.id) == [3, 4, 6] && feed.users.isEmpty)
+    guard case .interjection(let m) = turn.work[1] else { Issue.record(); return }
+    #expect(m.id == 4)
     let duplicate = fold(events: [start(), end(2), start(3), user(4)])
     #expect(duplicate.turns.map { $0.prompt.map(\.id) } == [[4], []])
-    let reused = fold(events: [start(1, "t1"), user(2, "t1"), end(3, "t1"), user(4, "t1"), start(5, "t1")])
-    #expect(reused.turns.map { $0.prompt.map(\.id) } == [[2], []])
-    #expect(reused.loose.map(\.0.id) == [4] && reused.loose.first?.1 == .idle)
+    let consecutive = fold(events: [start(), user(2), user(3), end(4)])
+    #expect(consecutive.turns.first?.prompt.map(\.id) == [2, 3])
     var files = user(2, "")
     files.message.text = ""
     files.message.attachments = [.with { $0.filename = "pic" }]
     let attached = fold(events: [start(), files, say(3), user(4, "")])
     #expect(attached.turns.first?.prompt.first?.files.first?.filename == "pic")
     #expect(attached.turns.first?.work.map(\.id) == [3, 4] && attached.prompts.map(\.seq) == [4])
-    let adopted = [user(1, ""), start(2)]
-    #expect(fold(events: adopted + [user(3)]).turns.first?.prompt.map(\.id) == [1, 3])
-    #expect(fold(events: adopted + [say(3), user(4)]).turns.first?.work.map(\.id) == [3, 4])
 }
 
-@Test func queueGiveUpReclaimAndTook() {
-    let queued = [start(), user(2, "7"), user(3, "8")]
-    #expect(fold(events: queued).loose.map(\.1) == [.waiting, .waiting])
-    let between = queued + [end(4)]
-    #expect(fold(events: between).loose.map(\.1) == [.idle, .idle])
-    let first = fold(events: between + [start(5, "7")])
-    #expect(first.turns.last?.prompt.first?.id == 2 && first.loose.map(\.1) == [.waiting])
-    for events in [between + [start(5, "8")], [start(), user(2, "7"), end(3), start(4, "8"), user(5, "8")]] {
-        let feed = fold(events: events)
-        guard case .loose(let m, .idle) = feed.rows[1] else { Issue.record(); return }
-        #expect(m.id == 2 && feed.turns.last?.prompt.count == 1)
-        let reclaimed = fold(events: events + [start(6, "7")])
-        #expect(reclaimed.loose.isEmpty && reclaimed.turns.last?.prompt.first?.id == 2)
-        let took = fold(events: events + [end(6, "8", took: ["7"])])
-        #expect(took.loose.map(\.1) == [.taken])
-    }
-    let taken = fold(events: queued + [end(4, took: ["8", "7", "9", ""]), start(5, "other"), user(6, "9")])
-    #expect(taken.loose.map(\.0.id) == [2, 3, 6] && taken.loose.map(\.1) == [.taken, .taken, .taken])
-    guard case .turn = taken.rows.last else { Issue.record(); return }
-    let exit = fold(events: queued + [event(4, .sessionExited(.init())), start(5, "7")])
-    #expect(exit.turns.last?.prompt.isEmpty == true && exit.loose.map(\.1) == [.idle, .idle])
-    guard case .exit = exit.rows[3] else { Issue.record(); return }
+@Test func lateTakeBelongsToTheSettledFailedTurn() {
+    var late = user(5)
+    late.message.inputID = "codex"
+    let feed = fold(events: [start(), call(2), end(3, failed: true), start(4, "next"), late])
+    #expect(feed.users.isEmpty && feed.turns.map(\.end) == [.failed(seq: 3, ms: 3000), .live])
+    #expect(feed.turns.map { $0.prompt.map(\.id) } == [[5], []])
+}
+
+@Test func failureRequiresAnUnclearedRootWorkerErrorOrFailedEnd() {
+    var failure = event(2, .error(.init()))
+    let done = End.done(seq: 4, ms: 4000)
+    #expect(fold(events: [start(), failure, end(4)]).turns.first?.end == done)
+    failure.workerSeq = 2
+    let failed = fold(events: [start(), failure, say(3), end(4), start(5, "new"), end(6, "new")])
+    #expect(failed.turns.map(\.end) == [.failed(seq: 4, ms: 4000), .done(seq: 6, ms: 6000)])
+    #expect(fold(events: [start(), failure, say(3, .assistant), end(4)]).turns.first?.end == done)
+    #expect(fold(events: [start(), failure, end(4, stopped: true)]).turns.first?.end == .stopped(seq: 4, ms: 4000))
+    failure.scopeID = "scope"
+    #expect(fold(events: [start(), failure, end(4)]).turns.first?.end == done)
+    failure.scopeID = ""
+    failure.turnID = "other"
+    #expect(fold(events: [start(), failure, end(4)]).turns.first?.end == done)
 }
 
 @Test func disclosureFollowsTheToolThroughBackfillAndAcceptance() throws {
@@ -485,7 +478,7 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
     for i in 4..<events.count { events[i].incarnation = 99 }
     let feed = fold(events: events)
     #expect(feed.turns.map(\.end) == [.cut(seq: 4, ms: 4000), .live] && feed.scopeCard(id: "s")?.status == .cancelled)
-    #expect(feed.turns.first?.beats.first?.asks.first?.status == .open && feed.loose.first?.1 == .idle)
+    #expect(feed.turns.first?.beats.first?.asks.first?.status == .open && feed.turns.first?.prompt.first?.id == 2)
     #expect(feed.turns.last?.prompt.isEmpty == true && feed.turns.last?.openBeat?.tools.count == 1)
 }
 
@@ -506,7 +499,10 @@ func resolve(_ s: Seq, _ status: Skid_V1_InteractionDisposition = .accepted, req
     let feed = fold(events: events + [event(7, .error(.init()))])
     #expect(feed.turns.map(\.end) == [.done(seq: 6, ms: 6000)])
     #expect(feed.turns.first?.prompt.isEmpty == true && feed.turns.first?.beats.first?.asks.first?.status == .accepted)
-    #expect(feed.prompts.map(\.text) == ["u4"] && feed.loose.map(\.0.id) == [4] && feed.loose.first?.1 == .idle)
+    #expect(feed.prompts.map(\.text) == ["u4"] && feed.users.map(\.id) == [4])
+    events[3].message.inputID = "stale-v6"
+    #expect(fold(events: events).prompts.isEmpty)
+    events[3].message.inputID = ""
     events[4].payload = .sessionExited(.init())
     #expect(fold(events: events).turns.first?.beats.first?.asks.first?.status == .expired)
 }

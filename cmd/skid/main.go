@@ -30,9 +30,11 @@ import (
 	"github.com/NielsdaWheelz/skid2/internal/store"
 	"github.com/NielsdaWheelz/skid2/internal/strictjson"
 	"github.com/NielsdaWheelz/skid2/internal/worker"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type profileConfig struct{ Key, Label, Provider, Home, Binary string }
@@ -136,6 +138,10 @@ func serve(ctx context.Context, c settings) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
+	h, err := hub.New(st)
+	if err != nil {
+		return err
+	}
 	var listeners []net.Listener
 	if c.Unix != "" {
 		ln, err := bindSocket(c.Unix, false)
@@ -166,7 +172,7 @@ func serve(ctx context.Context, c settings) error {
 			return err
 		}
 	}
-	return server.Serve(ctx, hub.New(st), c.Config, jarvis, listeners...)
+	return server.Serve(ctx, h, c.Config, jarvis, listeners...)
 }
 
 func parseProfiles(in []profileConfig) ([]driver.Profile, error) {
@@ -227,10 +233,19 @@ func attachFile(path string, files *[]*pb.AttachmentUpload, total *int64) error 
 	return nil
 }
 
+type uncertainInputError struct {
+	id  string
+	err error
+}
+
+func (e *uncertainInputError) Error() string { return "input_id=" + e.id + ": " + e.err.Error() }
+func (e *uncertainInputError) Unwrap() error { return e.err }
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:]); err != nil && ctx.Err() == nil && !errors.Is(err, flag.ErrHelp) {
+	err := run(ctx, os.Args[1:])
+	if _, uncertain := errors.AsType[*uncertainInputError](err); uncertain || err != nil && ctx.Err() == nil && !errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -248,9 +263,10 @@ func run(ctx context.Context, args []string) error {
 	}
 	command, args := f.Arg(0), f.Args()[1:]
 	textFlags := map[string]string{
-		"hub": "db listen tls-domain", "worker": "host", "mcp": "parent", "start": "host profile cwd model effort title parent", "send": "model effort", "answer": "option", "events": "before",
+		"hub": "db listen tls-domain", "worker": "host", "mcp": "parent", "answer": "option", "events": "before",
+		"start": "host profile cwd model effort title parent input-id", "send": "model effort turn input-id", "input": "input-id",
 	}
-	boolFlags := map[string]string{"ls": "all", "start": "worktree", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children"}
+	boolFlags := map[string]string{"ls": "all", "start": "worktree", "send": "queue", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children"}
 	s, b := map[string]string{}, map[string]*bool{}
 	for _, name := range strings.Fields(textFlags[command]) {
 		f.Func(name, name, func(v string) error { s[name] = v; return nil })
@@ -282,7 +298,7 @@ func run(ctx context.Context, args []string) error {
 	case "answer":
 		f.Func("answers", "question answers json", func(v string) error { return json.Unmarshal([]byte(v), &answer.QuestionAnswers) })
 	}
-	idCount := map[string]int{"memexport": 2, "send": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
+	idCount := map[string]int{"memexport": 2, "send": 1, "withdraw": 1, "drain": 1, "input": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
 	var ids [2]string
 	for i := 0; ; {
 		if err := f.Parse(args); err != nil {
@@ -293,7 +309,7 @@ func run(ctx context.Context, args []string) error {
 			args = f.Args()[1:]
 			continue
 		}
-		if i == idCount {
+		if i == idCount || command == "input" && f.NArg() == 0 && s["input-id"] != "" {
 			break
 		}
 		if f.Arg(0) == "" {
@@ -359,13 +375,27 @@ func run(ctx context.Context, args []string) error {
 	}
 	client, base := endpoint(target)
 	c := rpc.NewSkidServiceClient(client, base)
+	var inputID string
+	if command == "send" || command == "start" && (tail != "" || len(files) > 0) {
+		if raw := s["input-id"]; raw != "" {
+			u, err := uuid.Parse(raw)
+			if err != nil {
+				return err
+			}
+			inputID = u.String()
+		} else {
+			inputID = uuid.NewString()
+		}
+	} else if command == "start" && s["input-id"] != "" {
+		return errors.New("--input-id requires a prompt or attachment")
+	}
 	var r connect.AnyResponse
 	switch command {
 	case "mcp":
 		return server.NewAgent(c, s["parent"]).MCPServer().Run(ctx, &stdioTransport{})
 	case "wait":
 		agent := server.NewAgent(c, os.Getenv("SKID_SESSION_ID"))
-		result, err := agent.WaitChildren(ctx, children, true, timeout)
+		result, err := agent.WaitChildren(ctx, children, nil, true, timeout)
 		if err != nil {
 			return err
 		}
@@ -381,7 +411,7 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		peer := rpc.NewWorkerServiceClient(client, base, connect.WithReadMaxBytes(16<<20))
+		peer := rpc.NewWorkerServiceClient(client, base, connect.WithReadMaxBytes(36<<20))
 		if !strings.HasPrefix(target, "unix:///") && !strings.HasPrefix(target, "https://") {
 			return errors.New("worker hub must use https:// or unix:///")
 		}
@@ -398,14 +428,28 @@ func run(ctx context.Context, args []string) error {
 		r, err = c.GetSnapshot(ctx, connect.NewRequest(q))
 	case "start":
 		q := &pb.StartSessionRequest{HostId: s["host"], ProfileKey: s["profile"], Cwd: s["cwd"], CreateWorktree: *b["worktree"],
-			Model: s["model"], Effort: s["effort"], ManualTitle: s["title"], ParentId: cmp.Or(s["parent"], os.Getenv("SKID_SESSION_ID")), InitialPrompt: tail, Attachments: files}
+			Model: s["model"], Effort: s["effort"], ManualTitle: s["title"], ParentId: cmp.Or(s["parent"], os.Getenv("SKID_SESSION_ID")), InitialPrompt: tail, Attachments: files, InputId: inputID}
 		r, err = c.StartSession(ctx, connect.NewRequest(q))
 	case "send":
-		q := &pb.SendMessageRequest{SessionId: id, Model: s["model"], Text: tail, Attachments: files}
+		if *b["queue"] && s["turn"] != "" {
+			return errors.New("queue cannot target a turn")
+		}
+		q := &pb.SendMessageRequest{SessionId: id, InputId: inputID, Model: s["model"], Text: tail, Attachments: files}
+		if *b["queue"] {
+			q.Dispatch = &pb.SendMessageRequest_Queue{Queue: &emptypb.Empty{}}
+		} else {
+			q.Dispatch = &pb.SendMessageRequest_SteerTurnId{SteerTurnId: s["turn"]}
+		}
 		if effort, ok := s["effort"]; ok {
 			q.Effort = &effort
 		}
 		r, err = c.SendMessage(ctx, connect.NewRequest(q))
+	case "withdraw":
+		r, err = c.WithdrawInput(ctx, connect.NewRequest(&pb.WithdrawInputRequest{InputId: id}))
+	case "drain":
+		r, err = c.DrainQueue(ctx, connect.NewRequest(&pb.DrainQueueRequest{SessionId: id}))
+	case "input":
+		r, err = c.GetInput(ctx, connect.NewRequest(&pb.GetInputRequest{SessionId: id, InputId: s["input-id"]}))
 	case "events":
 		var before int64
 		if raw, ok := s["before"]; ok {
@@ -457,7 +501,27 @@ func run(ctx context.Context, args []string) error {
 		return fmt.Errorf("unknown command %q", command)
 	}
 	if err != nil {
+		if inputID != "" && !hub.IsProvenRefusal(err) {
+			return &uncertainInputError{inputID, err}
+		}
 		return err
+	}
+	if inputID != "" {
+		if *asJSON {
+			out := map[string]any{"input_id": inputID}
+			switch msg := r.Any().(type) {
+			case *pb.StartSessionResponse:
+				data, err := protojson.Marshal(msg.Session)
+				if err != nil {
+					return err
+				}
+				out["session"], out["state"] = json.RawMessage(data), msg.InputState.String()
+			case *pb.SendMessageResponse:
+				out["state"] = msg.State.String()
+			}
+			return json.NewEncoder(os.Stdout).Encode(out)
+		}
+		fmt.Println("input_id:", inputID)
 	}
 	return printMessage(r.Any().(proto.Message), *asJSON)
 }

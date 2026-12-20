@@ -86,14 +86,14 @@ struct AppTheme: Equatable {
 }
 
 enum Glyph: Equatable {
-    case left(Bool), right(Bool), blank, terminal, editor, down, back, plus, send, stop, dots
-    case tick, check, smallSend, cross, refresh, open, copy
+    case left(Bool), right(Bool), blank, terminal, editor, down, back, plus, send, stop
+    case tick, check, cross, refresh, open, copy
     @MainActor func draw(in rect: NSRect, color: NSColor) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let size: CGFloat = switch self {
         case .blank: 6
         case .check, .down, .cross: 8
-        case .tick, .back, .smallSend: 12
+        case .tick, .back: 12
         default: 16
         }
         context.saveGState()
@@ -136,13 +136,8 @@ enum Glyph: Equatable {
             lines((12.75, 3.25), (12.75, 9.25), (3.75, 9.25))
             lines((7.25, 5.75), (3.75, 9.25), (7.25, 12.75))
         case .stop: context.fill(CGRect(x: 3, y: 3, width: 10, height: 10))
-        case .dots:
-            for x: CGFloat in [3.5, 7.5, 11.5] { lines((x, 8.25), (x + 1.5, 8.25)) }
         case .tick: lines((2.25, 6.25), (4.75, 8.75), (9.75, 3.25))
         case .check: lines((1.25, 4.25), (3.25, 6.25), (6.75, 2.25))
-        case .smallSend:
-            lines((9.75, 2.25), (9.75, 7.25), (2.75, 7.25))
-            lines((5.25, 4.75), (2.75, 7.25), (5.25, 9.75))
         case .cross:
             lines((1.25, 1.25), (6.75, 6.75))
             lines((6.75, 1.25), (1.25, 6.75))
@@ -380,7 +375,7 @@ private final class Mark: Panel {
     let glyph: Glyph
     init(_ glyph: Glyph) { self.glyph = glyph; super.init(frame: .zero) }
     required init?(coder: NSCoder) { nil }
-    override func draw(_ dirtyRect: NSRect) { glyph.draw(in: bounds, color: glyph == .smallSend ? t.mid : t.ink) }
+    override func draw(_ dirtyRect: NSRect) { glyph.draw(in: bounds, color: t.ink) }
 }
 
 extension NSView {

@@ -153,15 +153,15 @@ func sendEffortPresence() throws {
 
 @Test func stagedRetiredEffortPresence() throws {
     let profile = Skid_V1_ProfileInfo.with { $0.models = [.with { $0.id = "model"; $0.isDefault = true }] }
-    for currentEffort in ["", "retired"] {
-        let staged = resolveStagedOverride(in: profile, currentModel: "", currentEffort: currentEffort,
-                                           stagedModel: "", stagedEffort: "", canChangeSettings: true)
+    for effort: String? in [nil, ""] {
+        let staged = resolveStagedOverride(in: profile, currentModel: "", currentEffort: "retired",
+                                           stagedModel: "", stagedEffort: effort)
         let request = Skid_V1_SendMessageRequest.with {
             $0.model = staged.overrides.model
             if let effort = staged.overrides.effort { $0.effort = effort }
         }
         let decoded = try Skid_V1_SendMessageRequest(serializedBytes: request.serializedData())
         #expect(decoded.model.isEmpty && decoded.effort.isEmpty)
-        #expect(decoded.hasEffort == !currentEffort.isEmpty)
+        #expect(decoded.hasEffort == (effort != nil))
     }
 }

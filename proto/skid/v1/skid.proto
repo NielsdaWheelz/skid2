@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package skid.v1;
 
+import "google/protobuf/empty.proto";
+
 option go_package = "github.com/NielsdaWheelz/skid2/gen/skid/v1;skidv1";
 
 // ============================================================================
@@ -16,6 +18,9 @@ service SkidService {
   rpc StartSession(StartSessionRequest) returns (StartSessionResponse);
   rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  rpc WithdrawInput(WithdrawInputRequest) returns (WithdrawInputResponse);
+  rpc DrainQueue(DrainQueueRequest) returns (DrainQueueResponse);
+  rpc GetInput(GetInputRequest) returns (GetInputResponse);
   rpc AnswerInteraction(AnswerInteractionRequest) returns (AnswerInteractionResponse);
   rpc RenameSession(RenameSessionRequest) returns (RenameSessionResponse);
   rpc CancelTurn(CancelTurnRequest) returns (CancelTurnResponse);
@@ -151,6 +156,28 @@ message AttachmentMeta {
 // Sessions, events & interactions
 // ============================================================================
 
+enum InputState {
+  INPUT_STATE_UNSPECIFIED = 0;
+  INPUT_STATE_QUEUED = 1;
+  INPUT_STATE_DISPATCHED = 2;
+  INPUT_STATE_TAKEN = 3;
+  INPUT_STATE_WITHDRAWN = 4;
+  INPUT_STATE_REFUSED = 5;
+  INPUT_STATE_UNKNOWN = 6;
+}
+
+message PendingInput {
+  string input_id = 1;
+  InputState state = 2; // QUEUED or DISPATCHED only
+  string preview = 3;   // <= 80 chars (<= 320 UTF-8 bytes), single-line trimmed excerpt or "[attachment]"
+}
+
+message InputUpdate {
+  string session_id = 1;
+  string input_id = 2;
+  InputState state = 3; // WITHDRAWN, REFUSED, or UNKNOWN
+}
+
 message Session {
   string session_id = 1; // uuidv7, stable across process restarts
   string parent_id = 2;
@@ -181,6 +208,7 @@ message Session {
   string client_launch_key = 31;
   int64 attention_seq = 32;
   int64 ack_seq = 33;
+  repeated PendingInput pending_inputs = 34;
 }
 
 message ActiveScope {
@@ -304,6 +332,8 @@ message SessionEvent {
     WorktreeBoundEvent worktree_bound = 19;
     TurnLifecycleEvent turn_lifecycle = 20;
     ScopeLifecycleEvent scope_lifecycle = 21;
+    string input_taken_id = 22;
+    string input_refused_id = 23;
   }
 }
 
@@ -312,6 +342,7 @@ message MessageEvent {
   string text = 2;
   bool partial = 3;
   repeated AttachmentMeta attachments = 4;
+  string input_id = 5;
 }
 
 message ToolCallEvent {
@@ -368,7 +399,9 @@ message ScopeLifecycleEvent {
 message TurnLifecycleEvent {
   bool started = 1; // true = turn started, false = turn completed
   bool stopped = 2; // interrupted end only
-  repeated string took = 3; // end only, queued input ids consumed by this turn
+  reserved 3;
+  reserved "took";
+  bool failed = 4; // failed end only
 }
 
 // ============================================================================
@@ -435,6 +468,7 @@ message SubscribeEventsResponse {
     ResyncRequired resync_required = 7;
     GetSnapshotResponse snapshot = 8;
     GetQuotaResponse usage_replaced = 9;
+    InputUpdate input_updated = 10;
   }
 }
 
@@ -454,6 +488,7 @@ message StartSessionRequest {
   reserved 13;
   reserved "resume_native_id";
   string client_launch_key = 14;
+  string input_id = 15;
 }
 
 message GetSessionRequest {
@@ -466,7 +501,9 @@ message GetSessionResponse {
 
 message StartSessionResponse {
   Session session = 1;
-  string turn_id = 2;
+  reserved 2;
+  reserved "turn_id";
+  InputState input_state = 3;
 }
 
 // A message to an ended or failed session wakes it in place if a native id was bound.
@@ -476,11 +513,50 @@ message SendMessageRequest {
   repeated AttachmentUpload attachments = 3;
   string model = 4;
   optional string effort = 5; // absent inherits, empty clears
+  string input_id = 6;
+  oneof dispatch {
+    string steer_turn_id = 7; // "" = idle start/wake; non-empty = target turn
+    google.protobuf.Empty queue = 8; // explicit FIFO queue
+  }
 }
 
 message SendMessageResponse {
-  string turn_id = 1;
-  int64 incarnation = 2; // run selected at submission
+  reserved 1, 2;
+  reserved "turn_id", "incarnation";
+  InputState state = 3;
+}
+
+message WithdrawInputRequest {
+  string input_id = 1;
+}
+
+message WithdrawInputResponse {
+  string text = 1;
+  repeated AttachmentUpload attachments = 2;
+  string model = 3;
+  optional string effort = 4;
+}
+
+message DrainQueueRequest {
+  string session_id = 1;
+}
+
+message DrainQueueResponse {
+  string input_id = 1;
+  InputState state = 2;
+}
+
+message GetInputRequest {
+  string session_id = 1;
+  string input_id = 2;
+}
+
+message GetInputResponse {
+  string session_id = 1;
+  string input_id = 2;
+  InputState state = 3;
+  int64 incarnation = 4;
+  string turn_id = 5;
 }
 
 message AnswerInteractionRequest {
@@ -638,6 +714,7 @@ message SendInputCommand {
   repeated AttachmentUpload attachments = 3;
   string model = 4;
   optional string effort = 5; // absent inherits, empty clears
+  string expected_turn_id = 6;
 }
 
 message CancelTurnCommand {
@@ -680,8 +757,9 @@ message ReportCommandResultRequest {
   string command_id = 3;
   RefusalCode error_code = 4;
   string error_message = 5;
+  reserved 6;
+  reserved "turn_id";
   oneof result {
-    string turn_id = 6;
     DiffPayload diff = 7;
     UsageReading reading = 9;
   }

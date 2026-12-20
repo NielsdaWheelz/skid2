@@ -2,6 +2,7 @@
 {"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
 {"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{"account":{"apiProvider":"firstParty","email":"user@example.invalid","organization":"redacted","subscriptionType":null}},"subtype":"success"},"type":"control_response"}}
 {"in":{"type":"user","uuid":"$capture:first","message":{"content":[{"type":"text","text":"go"}],"role":"user"}}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:first","state":"started"}}
 {"out":{"isReplay":true,"message":{"content":[{"type":"text","text":"go"}],"role":"user"},"parent_tool_use_id":null,"session_id":"$var:NATIVE_ID","type":"user","uuid":"$var:first"}}
 {"out":{"type":"assistant","message":{"content":[{"type":"text","text":"foreign"}]},"isReplay":true}}
 {"out":{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"foreign"}]},"isReplay":true}}
@@ -16,6 +17,7 @@
 {"out":{"type":"assistant","message":{"model":"root","content":[],"usage":{"input_tokens":3,"cache_read_input_tokens":10,"cache_creation_input_tokens":11}}}}
 {"out":{"type":"result","subtype":"success","modelUsage":{"helper":{"contextWindow":100000},"root":{"contextWindow":1000000}}}}
 {"in":{"type":"user","uuid":"$capture:second","message":{"content":[{"type":"text","text":"go"}],"role":"user"}}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:second","state":"started"}}
 {"out":{"isReplay":true,"message":{"content":[{"type":"text","text":"go"}],"role":"user"},"parent_tool_use_id":null,"session_id":"$var:NATIVE_ID","type":"user","uuid":"$var:second"}}
 {"out":{"type":"assistant","message":{"model":"root","content":[],"usage":{"input_tokens":10,"cache_read_input_tokens":10,"cache_creation_input_tokens":10}}}}
 {"out":{"type":"assistant","message":{"model":"<synthetic>","content":[],"usage":{"input_tokens":900,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}
@@ -25,6 +27,7 @@
 {"in":{"type":"control_request","request_id":"3","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":null}}}}
 {"out":{"type":"control_response","response":{"request_id":"3","subtype":"success"}}}
 {"in":{"type":"user","uuid":"$capture:third","message":{"content":[{"type":"text","text":"go"}],"role":"user"}}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:third","state":"started"}}
 {"out":{"isReplay":true,"message":{"content":[{"type":"text","text":"go"}],"role":"user"},"parent_tool_use_id":null,"session_id":"$var:NATIVE_ID","type":"user","uuid":"$var:third"}}
 {"out":{"type":"assistant","message":{"model":"root","content":[],"usage":{"input_tokens":12,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}
 {"out":{"type":"assistant","message":{"model":"new","content":[],"usage":{"input_tokens":19,"cache_read_input_tokens":11,"cache_creation_input_tokens":20}}}}

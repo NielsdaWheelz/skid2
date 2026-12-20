@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"google.golang.org/protobuf/proto"
@@ -326,28 +327,50 @@ func scopedEvents(t *testing.T, r *stdioProc, id string, want int) []*pb.Session
 	return events
 }
 
+func testProc(t *testing.T, stdin io.Writer) *stdioProc {
+	life, halt := context.WithCancel(t.Context())
+	t.Cleanup(halt)
+	return &stdioProc{life: life, halt: halt, stdin: json.NewEncoder(stdin), wrapCall: rpcCall,
+		writes: make(chan struct{}, 1), read: make(chan struct{}), events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]pendingReq)}
+}
+
+func testAgy(p *stdioProc) *agyRun {
+	return &agyRun{stdioProc: p, tools: make(map[string]agyToolInfo), options: map[string]*agyOption{
+		"model": {configReady: make(chan struct{})}, "thought_level": {configReady: make(chan struct{})},
+	}}
+}
+
+func claudeLifecycle(id, state string) object {
+	return object{"type": "command_lifecycle", "command_uuid": id, "state": state}
+}
+
 func TestClaudeBackgroundTask(t *testing.T) {
-	// claude/frames.jsonl:376,140,392,414,406. Fold a replay and finish the parent mid-tool.
+	// claude/frames.jsonl:376,140,392,414,406. Inject lifecycle takes, then finish the parent mid-tool.
 	const turn = "id-1"
 	const task = "a2ff657a3a5e1bfaa"
 	const tool = "toolu_01XDaiki48WdQ4YqCXKR6sRw"
 	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1)},
-		tools: make(map[string][2]string), toolToTask: make(map[string]string),
-		queued: []claudeInput{{id: "pending"}, {id: turn}, {id: "id-2"}}}
+		tools: make(map[string][2]string), toolToTask: make(map[string]string)}
+	for _, id := range []string{turn, "id-2"} {
+		r.buffered = &claudeBuffered{id: id, ack: make(chan error, 1)}
+		r.frame(claudeLifecycle(id, "started"))
+	}
+	r.buffered = &claudeBuffered{id: "pending", ack: make(chan error, 1)}
 	r.scan(strings.NewReader(`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-1","timestamp":"2026-12-17T00:07:34.265Z","isReplay":true}
 {"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"id-4","parent_tool_use_id":null,"uuid":"id-2","timestamp":"2026-12-17T00:06:33.653Z","isReplay":true}
 {"type":"system","subtype":"task_started","task_id":"a2ff657a3a5e1bfaa","run_id":"0mxqsvooa-2534d6e3","tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","description":"Run sleep probe","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the bash command `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with only `+"`"+`BG_OK`+"`"+`.","accepts_messages":true,"uuid":"id-5","session_id":"id-3","written_at":"2026-12-17T00:07:35.339Z"}
 {"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6KkLdntBUe5termMYRD","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_01K3np1F7NqpVURePYkxqqKY","name":"Bash","input":{"command":"sleep 2 && echo BG_OK","description":"Sleep 2 seconds then echo marker"},"caller":{"type":"direct"}}],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":12904,"cache_read_input_tokens":26405,"cache_creation":{"ephemeral_5m_input_tokens":12904,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"id-3","uuid":"id-6","timestamp":"2026-12-17T00:07:38.149Z","request_id":"req_011Ci6KkLa5WHGjDoYEPEmMH","subagent_type":"general-purpose","task_description":"Run sleep probe"}
 {"duration_api_ms":1645,"stop_reason":"end_turn","session_id":"id-3","total_cost_usd":0,"usage":{"input_tokens":4,"cache_creation_input_tokens":5311,"cache_read_input_tokens":71584,"output_tokens":144,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":5311,"ephemeral_5m_input_tokens":0},"inference_geo":"global","iterations":[{"input_tokens":2,"output_tokens":9,"cache_read_input_tokens":35792,"cache_creation_input_tokens":5311,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5311},"type":"message"}],"speed":"standard","fallback_credit":null},"modelUsage":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":144,"cacheReadInputTokens":71584,"cacheCreationInputTokens":5311,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":5311,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"permission_denials":[],"terminal_reason":"completed","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","subagent_stats":{"spawned":1,"requested":{"background":1,"foreground":0,"unset":0},"started_in_background":1,"max_depth":1,"spawned_by_subagents":0,"completed":0,"failed":0,"killed":{"parent":0,"user":0,"system":0},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{"general-purpose":1}},"safety_stops":0,"is_error":false,"num_turns":2,"subtype":"success","api_error_status":null,"result":"LAUNCHED","ttft_ms":1089,"type":"result","duration_ms":1812,"uuid":"id-7","begun_message_ids":["msg_011Ci6Kk93Xvfzau7Kf8mbno","msg_011Ci6KkDb8NQeaPgXWQpvJk"],"ttft_stream_ms":745,"time_to_request_ms":162,"first_content_frame_ms":745,"user_message_uuid":"id-1","user_message_uuids":["id-1"],"request_sent_wall_ms":1797466054409,"first_request_input_tokens":35794,"first_request_cache_read_input_tokens":35792,"queued_turn_count":0,"result_index":0,"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":144,"cacheReadInputTokens":71584,"cacheCreationInputTokens":5311,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":5311,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"credential_expires_at":null,"written_at":"2026-12-17T00:07:36.059Z"}`), r.frame)
-	e := takeEvents(t, r.stdioProc, 5)
-	use := e[2]
-	if !e[0].GetTurnLifecycle().GetStarted() || e[0].TurnId != turn || e[1].ScopeId != task || e[1].ItemId != tool ||
-		e[1].GetScopeLifecycle().GetLabel() != "Run sleep probe" || e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
+	e := takeEvents(t, r.stdioProc, 7)
+	use := e[4]
+	if !e[0].GetTurnLifecycle().GetStarted() || e[0].TurnId != turn || e[1].GetInputTakenId() != turn ||
+		e[2].GetInputTakenId() != "id-2" || e[2].TurnId != turn || e[3].ScopeId != task || e[3].ItemId != tool ||
+		e[3].GetScopeLifecycle().GetLabel() != "Run sleep probe" || e[3].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
 		use.ScopeId != task || use.TurnId != turn || use.WorkerSeq == 0 || use.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS ||
 		use.GetToolCall().GetToolName() != "bash" || use.GetToolCall().GetSummary() != "sleep 2 && echo BG_OK" ||
-		e[3].GetMessage().GetText() != "LAUNCHED" || !slices.Equal(e[4].GetTurnLifecycle().GetTook(), []string{"id-2"}) || e[4].TurnId != turn ||
-		r.active != "" || len(r.queued) != 1 || r.queued[0].id != "pending" || r.toolToTask[tool] != task {
-		t.Fatal(e, r.queued, r.toolToTask)
+		e[5].GetMessage().GetText() != "LAUNCHED" || e[6].GetTurnLifecycle() == nil || e[6].TurnId != turn ||
+		r.active != "" || r.buffered.id != "pending" || r.toolToTask[tool] != task {
+		t.Fatal(e, r.buffered, r.toolToTask)
 	}
 
 	// claude/frames.jsonl:416,417,419. The parent has already finished.
@@ -369,15 +392,14 @@ func TestClaudeBackgroundTask(t *testing.T) {
 	id := e[0].TurnId
 	if !e[0].GetTurnLifecycle().GetStarted() || id == "" || id == turn || id == "pending" ||
 		!e[1].GetMessage().GetPartial() || e[1].TurnId != id || e[2].TurnId != id || e[2].GetMessage().GetPartial() ||
-		e[3].TurnId != id || e[3].GetTurnLifecycle() == nil || r.active != "" || len(r.queued) != 1 || r.queued[0].id != "pending" {
-		t.Fatal(e, r.queued)
+		e[3].TurnId != id || e[3].GetTurnLifecycle() == nil || r.active != "" || r.promotableTurnID != id || r.buffered.id != "pending" {
+		t.Fatal(e, r.buffered)
 	}
 
-	// claude/frames.jsonl:377. A matching uuid also owns the turn without a replay.
-	r.queued = append(r.queued, claudeInput{id: turn})
+	// claude/frames.jsonl:377. An output UUID alone cannot claim a buffered input.
 	r.scan(strings.NewReader(`{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":35792,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null}},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-14","ttft_ms":583,"thinking_display":"updates","api_message_id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","user_message_uuid":"id-1","user_message_uuids":["id-1"],"owed_rows":[]}`), r.frame)
-	if e := takeEvents(t, r.stdioProc, 1)[0]; e.TurnId != turn || !e.GetTurnLifecycle().GetStarted() || len(r.queued) != 1 || r.queued[0].id != "pending" {
-		t.Fatal(e, r.queued)
+	if e := takeEvents(t, r.stdioProc, 1)[0]; e.TurnId == turn || e.TurnId == id || !e.GetTurnLifecycle().GetStarted() || r.buffered.id != "pending" {
+		t.Fatal(e, r.buffered)
 	}
 }
 
@@ -417,10 +439,9 @@ func TestAgySubagents(t *testing.T) {
 	const call = "call_13974668591308113163"
 	const launch = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"tool_call","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"in_progress","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"completed","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}`
-	r := &agyRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), life: t.Context(), wrapCall: rpcCall,
-		pending: make(map[string]pendingReq), writes: make(chan struct{}, 1), stdin: json.NewEncoder(io.Discard), read: make(chan struct{})}, tools: make(map[string]agyToolInfo)}
-	r.counter.Store(4) // recorded prompt reply id is 5
-	if err := r.startPrompt(t.Context(), agyPrompt{id: "parent"}); err != nil {
+	r := testAgy(testProc(t, io.Discard))
+	// Substitute the input ID for the capture's decimal prompt ID.
+	if err := r.SendTurn(t.Context(), "", "parent", TurnInput{}); err != nil {
 		t.Fatal(err)
 	}
 	// Insert a permission request without a name between the captured call and its acknowledgement.
@@ -428,21 +449,22 @@ func TestAgySubagents(t *testing.T) {
 	r.scan(strings.NewReader(start), r.frame)
 	r.scan(strings.NewReader(`{"jsonrpc":"2.0","id":6,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"`+call+`","kind":"other"},"options":[]}}`), r.frame)
 	r.scan(strings.NewReader(ack), r.frame)
-	e := takeEvents(t, r.stdioProc, 3)
-	open := e[1].GetScopeLifecycle()
-	if !e[0].GetTurnLifecycle().GetStarted() || e[1].ScopeId != call || e[1].ItemId != call || e[1].WorkerSeq == 0 ||
+	e := takeEvents(t, r.stdioProc, 4)
+	open := e[2].GetScopeLifecycle()
+	if !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTakenId() != "parent" || e[2].ScopeId != call || e[2].ItemId != call || e[2].WorkerSeq == 0 ||
 		open.GetLabel() != "Quick Responder" || open.GetModel() != "flash_lite" || open.GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
-		e[2].GetInteractionOpened().GetPermission().GetToolName() != "invoke_subagent" || r.tools[call].name != "invoke_subagent" {
+		e[3].GetInteractionOpened().GetPermission().GetToolName() != "invoke_subagent" || r.tools[call].name != "invoke_subagent" {
 		t.Fatal(e, r.tools)
+	}
+	if err := r.Answer(t.Context(), e[3].GetInteractionOpened().ProviderRequestId, &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}}); err != nil {
+		t.Fatal(err)
 	}
 	r.scan(strings.NewReader(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting"},"messageId":"step-3"}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" for the `+"`"+`research`+"`"+` subagent to reply..."},"messageId":"step-3"}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"usage_update","used":10283,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":12498,"outputTokens":247,"cachedReadTokens":7506,"cachedWriteTokens":0,"thoughtTokens":176,"totalTokens":20251}}}}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nSUBAGENT_42"},"messageId":"step-5"}}}
 {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"usage_update","used":10443,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}}}}}}
-{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}},"id":5}`), r.frame)
-	close(r.read)
-	r.work.Wait()
+{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}},"id":"parent"}`), r.frame)
 	e = takeEvents(t, r.stdioProc, 8)
 	if !strings.HasSuffix(e[5].GetMessage().GetText(), "SUBAGENT_42") || e[5].GetMessage().GetPartial() || e[6].ScopeId != call ||
 		e[6].TurnId != "parent" || e[6].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_COMPLETED ||
@@ -457,13 +479,13 @@ func TestAgySubagents(t *testing.T) {
 		t.Fatal(e, r.tools)
 	}
 	r.scan(strings.NewReader(launch), r.frame)
-	r.finishPrompt("parent", "cancelled", nil)
+	r.finishPromptLocked("cancelled", nil)
 	if e := takeEvents(t, r.stdioProc, 3); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED || !e[2].GetTurnLifecycle().GetStopped() {
 		t.Fatal(e)
 	}
 	r.active = "parent"
 	r.scan(strings.NewReader(launch), r.frame)
-	r.finishPrompt("parent", "cancelled", errors.New("prompt failed"))
+	r.finishPromptLocked("cancelled", errors.New("prompt failed"))
 	if e := takeEvents(t, r.stdioProc, 4); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_FAILED || e[2].GetError() == nil || e[3].GetTurnLifecycle().GetStopped() {
 		t.Fatal(e)
 	}
@@ -471,7 +493,7 @@ func TestAgySubagents(t *testing.T) {
 
 func TestCodexSubagents(t *testing.T) {
 	const parent = "id-20"
-	r := &codexRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), active: parent}, scopes: make(map[string]struct{})}
+	r := &codexRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), active: parent, promotableTurnID: parent}, scopes: make(map[string]struct{})}
 
 	// codex/frames.jsonl:329,331,340,355,357,365,367,368,370,372. Interrupt has no completed activity.
 	const child = "id-21"
@@ -561,9 +583,9 @@ func TestProviderFaultWireSize(t *testing.T) {
 }
 
 func TestOversizedInteraction(t *testing.T) {
-	// A short enough frame can expand past the event budget when a value
-	// doubles as the option label or a question doubles as its own ID.
-	text := strings.Repeat("a", 8<<20)
+	// Duplicating the option label or question ID leaves 32 KiB of
+	// headroom, enough for framing alone but short of the 64 KiB reserve.
+	text := strings.Repeat("a", (8<<20)-(16<<10))
 	for _, tc := range []struct {
 		method string
 		params object
@@ -737,11 +759,7 @@ func TestAbortedTurns(t *testing.T) {
 		r := &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}
 		switch tc.provider {
 		case "agy":
-			a := &agyRun{stdioProc: r, queue: []agyPrompt{{id: "queued"}}}
-			a.finishPrompt("turn", tc.reason, nil)
-			if len(a.queue) > 0 {
-				t.Fatal(a.queue)
-			}
+			(&agyRun{stdioProc: r}).finishPromptLocked(tc.reason, nil)
 		case "codex":
 			(&codexRun{stdioProc: r}).frame(object{"method": "turn/completed", "params": object{"turn": object{"id": "turn", "status": tc.reason}}})
 		case "claude":
@@ -749,7 +767,7 @@ func TestAbortedTurns(t *testing.T) {
 		}
 		events := r.NextEvents()
 		end := events[len(events)-1].GetTurnLifecycle()
-		if r.active != "" || end == nil || end.Started || end.Stopped != tc.stopped || tc.stopped && len(events) != 1 || !tc.stopped && (len(events) != 2 || events[0].GetError() == nil) {
+		if r.active != "" || end == nil || end.Started || end.Stopped != tc.stopped || end.Failed == tc.stopped || tc.stopped && len(events) != 1 || !tc.stopped && (len(events) != 2 || events[0].GetError() == nil) {
 			t.Fatal(tc, events)
 		}
 	}
@@ -927,27 +945,27 @@ func TestAgySparseToolFrames(t *testing.T) {
 
 func TestAgyBlockedCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r := &agyRun{stdioProc: &stdioProc{active: "turn", life: t.Context(), writes: make(chan struct{}, 1)}, queue: []agyPrompt{{id: "queued"}}}
+		r := &agyRun{stdioProc: &stdioProc{active: "turn", life: t.Context(), writes: make(chan struct{}, 1)}}
 		r.writes <- struct{}{} // Another frame owns stdin.
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var err error
 		go func() { err = r.Cancel(ctx, "turn") }()
 		synctest.Wait()
-		if r.cancelled || len(r.queue) != 1 {
-			t.Fatal(r.cancelled, r.queue)
+		if r.cancelling {
+			t.Fatal(r.cancelling)
 		}
 		cancel()
 		synctest.Wait()
-		if !errors.Is(err, context.Canceled) || r.cancelled || len(r.queue) != 1 || r.queue[0].id != "queued" {
-			t.Fatal(err, r.cancelled, r.queue)
+		if ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED || r.cancelling {
+			t.Fatal(err, r.cancelling)
 		}
 	})
 }
 
 func TestAgyFailedToolAfterCancel(t *testing.T) {
 	r := &agyRun{stdioProc: &stdioProc{active: "turn", life: t.Context(), events: make(chan []*pb.SessionEvent, 1),
-		writes: make(chan struct{}, 1), stdin: json.NewEncoder(io.Discard)}, tools: map[string]agyToolInfo{}, queue: []agyPrompt{{id: "queued"}}}
+		writes: make(chan struct{}, 1), stdin: json.NewEncoder(io.Discard)}, tools: map[string]agyToolInfo{}}
 	for id, name := range map[string]string{"a": "run_command", "b": "run_command", "c": "run_command", "d": "read_file"} {
 		u := object{"sessionUpdate": "tool_call", "toolCallId": id, "name": name, "status": "in_progress"}
 		r.frame(object{"method": "session/update", "params": object{"update": u}})
@@ -958,19 +976,19 @@ func TestAgyFailedToolAfterCancel(t *testing.T) {
 		r.frame(object{"method": "session/update", "params": object{"update": u}})
 		return takeEvents(t, r.stdioProc, 1)[0].GetToolCall().Status
 	}
-	if err := r.Cancel(t.Context(), "other"); err == nil || r.cancelled || len(r.queue) != 1 {
-		t.Fatal(err, r.cancelled, r.queue)
+	if err := r.Cancel(t.Context(), "other"); err == nil || r.cancelling {
+		t.Fatal(err, r.cancelling)
 	}
 	if got := failed("a", nil); got != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
 		t.Fatal(got)
 	}
-	if err := r.Cancel(t.Context(), "turn"); err != nil || !r.cancelled || len(r.queue) != 0 {
-		t.Fatal(err, r.cancelled, r.queue)
+	if err := r.Cancel(t.Context(), "turn"); err != nil || !r.cancelling {
+		t.Fatal(err, r.cancelling)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := r.Cancel(ctx, "turn"); !errors.Is(err, context.Canceled) || !r.cancelled {
-		t.Fatal(err, r.cancelled)
+	if err := r.Cancel(ctx, "turn"); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED || !r.cancelling {
+		t.Fatal(err, r.cancelling)
 	}
 	if got := failed("b", object{"output": ""}); got != pb.ToolCallStatus_TOOL_CALL_STATUS_STOPPED {
 		t.Fatal(got)
@@ -984,8 +1002,8 @@ func TestAgyFailedToolAfterCancel(t *testing.T) {
 	if got := failed("unseen", nil); got != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
 		t.Fatal(got)
 	}
-	r.finishPrompt("turn", "cancelled", nil)
-	if r.cancelled {
+	r.finishPromptLocked("cancelled", nil)
+	if r.cancelling {
 		t.Fatal("cancellation carried past the turn end")
 	}
 }
@@ -1001,22 +1019,29 @@ func TestCodexToolStop(t *testing.T) {
 }
 
 func TestClaudeFoldOrder(t *testing.T) {
-	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1)}, queued: []claudeInput{{id: "a"}, {id: "b"}, {id: "c"}, {id: "d"}, {id: "e"}}}
+	r := &claudeRun{stdioProc: testProc(t, io.Discard)}
+	for _, id := range []string{"a", "b", "c", "d"} {
+		r.buffered = &claudeBuffered{id: id, ack: make(chan error, 1)}
+		r.frame(claudeLifecycle(id, "started"))
+	}
 	for _, id := range []string{"a", "d", "d", "c", "unknown"} {
 		r.frame(object{"type": "user", "isReplay": true, "uuid": id})
 	}
 	r.frame(object{"type": "result", "user_message_uuids": []any{"a", "c", "b", "b", "unknown"}, "terminal_reason": "aborted_tools", "is_error": true})
+	r.buffered = &claudeBuffered{id: "e", ack: make(chan error, 1)}
+	r.frame(claudeLifecycle("e", "started"))
 	r.frame(object{"type": "result", "user_message_uuid": "e", "user_message_uuids": []any{"e", "b"}})
-	e := takeEvents(t, r.stdioProc, 4)
-	for i, id := range []string{"a", "e"} {
-		start, end := e[2*i], e[2*i+1]
-		if start.TurnId != id || end.TurnId != id || !proto.Equal(start.GetTurnLifecycle(), &pb.TurnLifecycleEvent{Started: true}) {
+	e := takeEvents(t, r.stdioProc, 9)
+	for i, id := range []string{"a", "b", "c", "d"} {
+		if e[i+1].GetInputTakenId() != id || e[i+1].TurnId != "a" {
 			t.Fatal(e)
 		}
 	}
-	if !proto.Equal(e[1].GetTurnLifecycle(), &pb.TurnLifecycleEvent{Stopped: true, Took: []string{"b", "c", "d"}}) ||
-		!proto.Equal(e[3].GetTurnLifecycle(), &pb.TurnLifecycleEvent{}) || len(r.queued) > 0 {
-		t.Fatal(e, r.queued)
+	if !e[0].GetTurnLifecycle().GetStarted() || e[0].TurnId != "a" || e[5].TurnId != "a" ||
+		!proto.Equal(e[5].GetTurnLifecycle(), &pb.TurnLifecycleEvent{Stopped: true}) ||
+		!e[6].GetTurnLifecycle().GetStarted() || e[6].TurnId != "e" || e[7].GetInputTakenId() != "e" || e[7].TurnId != "e" ||
+		!proto.Equal(e[8].GetTurnLifecycle(), &pb.TurnLifecycleEvent{}) || e[8].TurnId != "e" || r.buffered != nil {
+		t.Fatal(e, r.buffered)
 	}
 }
 
@@ -1155,4 +1180,971 @@ func TestQuotaFrames(t *testing.T) {
 	if err != nil || q.Week.UsedMilliPercent != 60_000 || q.FiveHour.UsedMilliPercent != 90_000 {
 		t.Fatal(q, err)
 	}
+}
+
+// Drive the real encoder and scanner. synctest lets us pause a caller at
+// stdin or at its reply without depending on scheduler timing.
+func asyncErr(f func() error) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	synctest.Wait()
+	return done
+}
+
+func nextWrite(t *testing.T, out *bytes.Buffer) object {
+	t.Helper()
+	synctest.Wait()
+	var m object
+	if err := json.Unmarshal(out.Next(bytes.IndexByte(out.Bytes(), '\n')+1), &m); err != nil {
+		t.Fatal("expected a complete stdin frame", err)
+	}
+	return m
+}
+
+func checkCode(t *testing.T, err error, code pb.RefusalCode) {
+	t.Helper()
+	if err == nil || ErrorCode(err) != code {
+		t.Fatalf("got %v (%v), want %v", err, ErrorCode(err), code)
+	}
+}
+
+func TestTurnOutcomeAndPendingOwnership(t *testing.T) {
+	r := testProc(t, io.Discard)
+	r.startTurn("old")
+	r.ask(1, &pb.Interaction{}, nil)
+	if r.endTurn("old", false) || r.hasBlockingPending() {
+		t.Fatal("nonblocking request prevented completion")
+	}
+	r.startTurn("new")
+	r.ask(2, &pb.Interaction{IsBlocking: true}, nil)
+	r.fail(errors.New(""))
+	for _, m := range []struct {
+		turn, scope string
+		role        pb.MessageRole
+		partial     bool
+	}{
+		{"old", "", pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false},
+		{"new", "child", pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false},
+		{"new", "", pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true},
+		{"new", "", pb.MessageRole_MESSAGE_ROLE_THOUGHT, false},
+	} {
+		r.message(m.turn, m.scope, "", "text", m.role, m.partial)
+	}
+	if !r.hasBlockingPending() || r.promotableTurnID != "" || !r.endTurn("new", false) {
+		t.Fatal("lost active failure")
+	}
+	e := takeEvents(t, r, 12)
+	if e[10].TurnId != "new" || e[10].GetInteractionResolved().GetProviderRequestId() != e[4].GetInteractionOpened().ProviderRequestId ||
+		e[10].GetInteractionResolved().GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED ||
+		!e[11].GetTurnLifecycle().GetFailed() || len(r.pending) != 1 || r.hasBlockingPending() {
+		t.Fatal(e, r.pending)
+	}
+	r.startTurn("next")
+	r.resolved(1, pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
+	r.fail(errors.New("transient"))
+	r.message("next", "", "", "answer", pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
+	if r.endTurn("next", false) || r.promotableTurnID != "next" || !errors.Is(r.prepareSteerLocked("next", true), errPromote) {
+		t.Fatal("final answer did not restore promotion")
+	}
+	e = takeEvents(t, r, 5)
+	if e[1].TurnId != "old" || e[1].GetInteractionResolved().GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED ||
+		len(r.pending) != 0 || e[4].GetTurnLifecycle().GetFailed() {
+		t.Fatal(e)
+	}
+}
+
+func TestAwaitAck(t *testing.T) {
+	for _, eof := range []bool{true, false} {
+		p := testProc(t, io.Discard)
+		ctx, cancel := context.WithCancel(t.Context())
+		want := context.Canceled
+		if eof {
+			close(p.read)
+			want = io.EOF
+		} else {
+			cancel()
+		}
+		ch := make(chan error, 1)
+		if err := p.awaitAck(ctx, ch); err != want {
+			t.Fatal(err)
+		}
+		for _, ack := range []error{nil, errors.New("refused")} {
+			ch <- ack
+			if err := p.awaitAck(ctx, ch); err != ack {
+				t.Fatal(err)
+			}
+		}
+		cancel()
+	}
+}
+
+func testProvider(name string, p *stdioProc) (RunHandle, func(object)) {
+	switch name {
+	case "agy":
+		r := testAgy(p)
+		return r, r.frame
+	case "claude":
+		p.wrapCall = claudeControl
+		r := &claudeRun{stdioProc: p}
+		return r, r.frame
+	default:
+		r := &codexRun{stdioProc: p}
+		return r, r.frame
+	}
+}
+
+func TestSendTurnEligibility(t *testing.T) {
+	for _, name := range []string{"agy", "claude", "codex"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out bytes.Buffer
+				p := testProc(t, &out)
+				h, frame := testProvider(name, p)
+				refuse := func(target string, in TurnInput) {
+					t.Helper()
+					checkCode(t, h.SendTurn(t.Context(), target, "reject", in), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+					if out.Len() != 0 {
+						t.Fatal(out.String())
+					}
+				}
+				p.startTurn("a")
+				refuse("", TurnInput{})
+				refuse("stale", TurnInput{})
+				refuse("a", TurnInput{Model: "different"})
+				p.ask(1, &pb.Interaction{IsBlocking: true}, nil)
+				refuse("a", TurnInput{})
+				p.endTurn("a", false)
+				refuse("a", TurnInput{})
+				refuse("", TurnInput{})
+				p.resolved(1, pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
+				p.startTurn("b")
+				if !p.endTurn("b", true) {
+					t.Fatal("stopped turn marked done")
+				}
+				refuse("b", TurnInput{})
+				p.startTurn("c")
+				p.fail(errors.New("failed"))
+				p.endTurn("c", false)
+				refuse("c", TurnInput{})
+				p.startTurn("d")
+				p.writes <- struct{}{}
+				sent := asyncErr(func() error { return h.SendTurn(t.Context(), "d", "next", TurnInput{Text: "go"}) })
+				if len(sent) != 0 || out.Len() > 0 {
+					t.Fatal("skipped stdin serialization")
+				}
+				p.endTurn("d", false)
+				p.NextEvents()
+				<-p.writes
+				m := nextWrite(t, &out)
+				switch name {
+				case "agy":
+					if m["method"] != "session/prompt" || m["id"] != "next" {
+						t.Fatal(m)
+					}
+				case "claude":
+					if m["type"] != "user" || m["uuid"] != "next" {
+						t.Fatal(m)
+					}
+					frame(claudeLifecycle("next", "started"))
+				case "codex":
+					if m["method"] != "turn/start" {
+						t.Fatal(m)
+					}
+					frame(rpcResult(m["id"])(object{"turn": object{"id": "turn"}}))
+				}
+				if err := <-sent; err != nil {
+					t.Fatal(err)
+				}
+				e := takeEvents(t, p, 2)
+				if !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTakenId() != "next" || e[1].TurnId != p.active || p.active == "d" {
+					t.Fatal(e)
+				}
+				refuse("d", TurnInput{})
+				p.endTurn(p.active, false)
+				refuse("d", TurnInput{})
+			})
+		})
+	}
+}
+
+type writeFunc func([]byte) (int, error)
+
+func (f writeFunc) Write(b []byte) (int, error) { return f(b) }
+
+func TestCancelOwnership(t *testing.T) {
+	for _, name := range []string{"agy", "claude", "codex"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out bytes.Buffer
+				p := testProc(t, &out)
+				h, frame := testProvider(name, p)
+				p.startTurn("a")
+				p.promptMu.Lock()
+				checkCode(t, h.Cancel(t.Context(), "stale"), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+				first := asyncErr(func() error { return h.Cancel(t.Context(), "a") })
+				p.promptMu.Unlock()
+				m := nextWrite(t, &out)
+				if !p.cancelling {
+					t.Fatal("interrupt not armed")
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				checkCode(t, h.Cancel(ctx, "a"), pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
+				if err := h.Cancel(t.Context(), "a"); err != nil || !p.cancelling || out.Len() != 0 {
+					t.Fatal("duplicate interrupt", err, out.String())
+				}
+				checkCode(t, h.SendTurn(t.Context(), "a", "s", TurnInput{}), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+				switch name {
+				case "agy":
+					if m["method"] != "session/cancel" || <-first != nil {
+						t.Fatal(m)
+					}
+				case "claude":
+					if req := obj(m["request"]); req["cancel_queued"] != true || jsonText(req["for_user_message_uuids"]) != `["a"]` {
+						t.Fatal(m)
+					}
+					frame(object{"type": "control_response", "response": object{"request_id": m["request_id"], "subtype": "error", "error": "failed"}})
+				case "codex":
+					if m["method"] != "turn/interrupt" || obj(m["params"])["turnId"] != "a" {
+						t.Fatal(m)
+					}
+					frame(object{"id": m["id"], "error": object{"code": -32600, "message": "failed"}})
+				}
+				if name != "agy" && (<-first == nil || p.cancelling) {
+					t.Fatal("failed interrupt kept ownership")
+				}
+				p.endTurn("a", true)
+				p.startTurn("b")
+				p.stdin = json.NewEncoder(writeFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe }))
+				if err := h.Cancel(t.Context(), "b"); !errors.Is(err, io.ErrClosedPipe) || p.cancelling {
+					t.Fatal("failed write kept ownership", err)
+				}
+			})
+		})
+	}
+}
+
+// ACP has no start ack. Inject stdout while the first Encode is still running.
+func TestAgyOpening(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		r := testAgy(testProc(t, io.Discard))
+		r.stdin = json.NewEncoder(writeFunc(func(b []byte) (int, error) {
+			r.scan(strings.NewReader(`{"method":"session/update","params":{"update":{"sessionUpdate":"config_option_update"}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"session_info_update","title":"ready"}}}`), r.frame)
+			if e := takeEvents(t, r.stdioProc, 1); e[0].GetTitleUpdated() == nil || r.active != "" {
+				t.Fatal(e)
+			}
+			if fail {
+				return 0, io.ErrClosedPipe
+			}
+			r.frame(object{"method": "elicitation/create", "id": 1, "params": object{"requestedSchema": object{}}})
+			e := takeEvents(t, r.stdioProc, 3)
+			if !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTakenId() != "first" || e[2].GetInteractionOpened() == nil || e[2].TurnId != "first" {
+				t.Fatal(e)
+			}
+			return len(b), nil
+		}))
+		err := r.SendTurn(t.Context(), "", "first", TurnInput{})
+		if fail {
+			if _, ok := r.calls.Load("first"); ok || r.ownerRPC != "" || r.active != "" || !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatal(r.ownerRPC, r.active, err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		takeEvents(t, r.stdioProc, 0)
+	}
+}
+
+func TestAgyDoubleSteer(t *testing.T) {
+	// agy_edge.jsonl:17-22. Inject chunks on both sides of the first
+	// reply and deliver it before the overlapping write returns.
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r := testAgy(testProc(t, &out))
+		if err := r.SendTurn(t.Context(), "", "p1", TurnInput{}); err != nil || nextWrite(t, &out)["id"] != "p1" {
+			t.Fatal(err)
+		}
+		takeEvents(t, r.stdioProc, 2)
+		r.stdin = json.NewEncoder(writeFunc(func(b []byte) (int, error) {
+			r.scan(strings.NewReader(`{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"first"}}}}
+{"id":"p1","jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"cachedReadTokens":0,"cachedWriteTokens":0,"inputTokens":10927,"outputTokens":46,"thoughtTokens":0,"totalTokens":10973}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"second"}}}}`), r.frame)
+			if r.ownerRPC != "p1" || len(r.pendingSteer.staged) != 2 || !takeEvents(t, r.stdioProc, 1)[0].GetMessage().GetPartial() {
+				t.Fatal("lost staging boundary")
+			}
+			return out.Write(b)
+		}))
+		if err := r.SendTurn(t.Context(), "p1", "p2", TurnInput{}); err != nil || nextWrite(t, &out)["id"] != "p2" {
+			t.Fatal(err)
+		}
+		r.stdin = json.NewEncoder(&out)
+		done := asyncErr(func() error { return r.SendTurn(t.Context(), "p1", "p3", TurnInput{}) })
+		if len(done) != 0 || nextWrite(t, &out)["id"] != "p3" {
+			t.Fatal("returned before handoff")
+		}
+		r.scan(strings.NewReader(`{"id":"p2","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-1","update":{"content":{"text":"third","type":"text"},"messageId":"step-5","sessionUpdate":"agent_message_chunk"}}}`), r.frame)
+		if err := <-done; err != nil || r.ownerRPC != "p3" {
+			t.Fatal(err, r.ownerRPC)
+		}
+		r.frame(rpcResult("p3")(object{"stopReason": "end_turn"}))
+		e := takeEvents(t, r.stdioProc, 8)
+		for i, text := range []string{"first", "second", "third"} {
+			msg := e[i*3].GetMessage()
+			if msg.GetPartial() || msg.GetText() != text {
+				t.Fatal(e)
+			}
+		}
+		if e[1].GetInputTakenId() != "p2" || e[4].GetInputTakenId() != "p3" || e[7].GetTurnLifecycle() == nil || r.promotableTurnID != "p1" {
+			t.Fatal(e)
+		}
+		for _, event := range e {
+			if event.TurnId != "p1" {
+				t.Fatal(event)
+			}
+		}
+	})
+}
+
+func TestAgySteerSettlement(t *testing.T) {
+	for _, scenario := range []string{"write failed", "refusal at EOF", "cancelled", "error then settled", "no handoff"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := testAgy(testProc(t, io.Discard))
+				if err := r.SendTurn(t.Context(), "", "p4", TurnInput{}); err != nil {
+					t.Fatal(err)
+				}
+				takeEvents(t, r.stdioProc, 2)
+				var out bytes.Buffer
+				r.stdin = json.NewEncoder(writeFunc(func(b []byte) (int, error) {
+					if bytes.Contains(b, []byte("session/cancel")) {
+						return out.Write(b)
+					}
+					switch scenario {
+					case "write failed":
+						r.frame(rpcResult("p4")(object{"stopReason": "end_turn"}))
+						return 0, io.ErrClosedPipe
+					case "refusal at EOF":
+						// agy_edge.jsonl:30. Make EOF simultaneous with the rejection.
+						r.scan(strings.NewReader(`{"error":{"code":-32603,"message":"Can't add this prompt to session id-1: the running prompt is being cancelled; wait for it to finish, then send this prompt again"},"id":"p5","jsonrpc":"2.0"}`), r.frame)
+						close(r.read)
+					case "cancelled":
+						r.frame(rpcResult("p4")(object{"stopReason": "cancelled"}))
+					case "error then settled":
+						// Both replies are staged. The abort becomes stale before it owns stdin.
+						r.frame(object{"id": "p4", "error": object{"code": -1, "message": "failed"}})
+						r.frame(rpcResult("p5")(object{"stopReason": "cancelled"}))
+					case "no handoff":
+						r.frame(rpcResult("p5")(object{"stopReason": "end_turn"}))
+					}
+					return len(b), nil
+				}))
+				done := asyncErr(func() error { return r.SendTurn(t.Context(), "p4", "p5", TurnInput{}) })
+				if scenario == "cancelled" {
+					if nextWrite(t, &out)["method"] != "session/cancel" || len(done) != 0 {
+						t.Fatal("missing abort")
+					}
+					r.scan(strings.NewReader(`{"id":"p5","result":{"stopReason":"cancelled"}}`), r.frame)
+				}
+				err := <-done
+				r.work.Wait()
+				if _, ok := r.calls.Load("p5"); ok || r.pendingSteer != nil || out.Len() != 0 {
+					t.Fatal("unsettled steer or late abort", out.String())
+				}
+				switch scenario {
+				case "write failed":
+					if !errors.Is(err, io.ErrClosedPipe) || r.promotableTurnID != "p4" || takeEvents(t, r.stdioProc, 1)[0].GetTurnLifecycle() == nil {
+						t.Fatal(err)
+					}
+				case "refusal at EOF":
+					checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+					if !strings.Contains(err.Error(), "running prompt is being cancelled") || r.ownerRPC != "p4" {
+						t.Fatal(err)
+					}
+				case "cancelled", "error then settled":
+					checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
+					count := 1
+					if scenario == "error then settled" {
+						count = 2
+					}
+					e := takeEvents(t, r.stdioProc, count)
+					end := e[count-1].GetTurnLifecycle()
+					if end == nil || end.Stopped != (scenario == "cancelled") || end.Failed == end.Stopped || r.active != "" {
+						t.Fatal(e)
+					}
+				case "no handoff":
+					checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
+				}
+				takeEvents(t, r.stdioProc, 0)
+			})
+		})
+	}
+}
+
+// Vary the reply and timing at the config boundary in
+// fault_deferred_config_and_partial_switch.jsonl and fault_rejected_switch.jsonl.
+func TestPrePromptFailures(t *testing.T) {
+	for _, name := range []string{"agy", "claude"} {
+		for _, fault := range []string{"rejected", "cancel", "EOF", "ask"} {
+			t.Run(name+"/"+fault, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var out bytes.Buffer
+					p := testProc(t, &out)
+					h, frame := testProvider(name, p)
+					if a, ok := h.(*agyRun); ok {
+						a.config(object{"configOptions": []any{object{"category": "model", "id": "m", "currentValue": "first"}}})
+					}
+					send := func(ctx context.Context) <-chan error {
+						return asyncErr(func() error { return h.SendTurn(ctx, "", "input", TurnInput{Model: "second"}) })
+					}
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					done := send(ctx)
+					m := nextWrite(t, &out)
+					if len(done) != 0 {
+						t.Fatal("config ack skipped")
+					}
+					switch fault {
+					case "cancel":
+						cancel()
+						checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
+					case "EOF":
+						close(p.read)
+						if err := <-done; err != io.EOF {
+							t.Fatal(err)
+						}
+					case "ask":
+						p.ask("q", &pb.Interaction{IsBlocking: true}, nil)
+						if name == "agy" {
+							frame(rpcResult(m["id"])(object{}))
+						} else {
+							frame(claudeResponse(m))
+						}
+						checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+					case "rejected":
+						if name == "agy" {
+							frame(object{"id": m["id"], "error": object{"code": -32000, "message": "signed out"}})
+							checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED)
+							done = send(ctx)
+							frame(object{"id": nextWrite(t, &out)["id"], "error": object{"code": -32602, "message": "unknown model"}})
+						} else {
+							frame(object{"type": "control_response", "response": object{"request_id": m["request_id"], "subtype": "error", "error": "unknown model"}})
+						}
+						checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+					}
+					if _, ok := p.calls.Load("1"); ok || out.Len() != 0 || p.active != "" {
+						t.Fatal("config failure leaked callback or wrote input", out.String())
+					}
+				})
+			})
+		}
+	}
+}
+
+func claudeResponse(m object) object {
+	return object{"type": "control_response", "response": object{"request_id": m["request_id"], "subtype": "success"}}
+}
+
+func TestClaudeSubmitStartRejectsBufferedBeforeWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := &claudeRun{stdioProc: testProc(t, io.Discard), model: "first", desync: true,
+			buffered: &claudeBuffered{id: "pending", model: "second", setSettings: true}}
+		// The buffered input could commit new settings while another start waits for stdin.
+		r.writes <- struct{}{}
+		done := asyncErr(func() error { return r.submitStart(t.Context(), "", "next", TurnInput{}) })
+		if len(done) == 0 {
+			t.Error("buffered start waited for stdin")
+		}
+		<-r.writes
+		checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+	})
+}
+
+func TestClaudeIdleSettings(t *testing.T) {
+	for _, step := range []string{"before model", "before effort", "before user", "stale promotion", "ask", "recovery", "cancelled", "started"} {
+		t.Run(step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out bytes.Buffer
+				p := testProc(t, &out)
+				p.wrapCall = claudeControl
+				r := &claudeRun{stdioProc: p, model: "first", effort: "low"}
+				r.promotableTurnID = "old"
+				// The scanner may observe a continuation between any two writes.
+				if step == "before model" {
+					p.writes <- struct{}{}
+					done := asyncErr(func() error { return r.SendTurn(t.Context(), "", "input", TurnInput{Model: "second"}) })
+					r.frame(object{"type": "assistant"})
+					<-p.writes
+					checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+					if out.Len() != 0 || r.desync {
+						t.Fatal(out.String())
+					}
+					return
+				}
+				done := asyncErr(func() error { return r.SendTurn(t.Context(), "old", "input", TurnInput{Model: "second"}) })
+				model := nextWrite(t, &out)
+				if obj(model["request"])["subtype"] != "set_model" {
+					t.Fatal(model)
+				}
+				if step == "before effort" {
+					r.frame(object{"type": "assistant"})
+				}
+				r.frame(claudeResponse(model))
+				if step != "before effort" {
+					effort := nextWrite(t, &out)
+					if obj(effort["request"])["subtype"] != "apply_flag_settings" {
+						t.Fatal(effort)
+					}
+					switch step {
+					case "before user":
+						r.frame(object{"type": "assistant"})
+					case "stale promotion":
+						r.frame(object{"type": "result"})
+					case "ask":
+						r.ask("q", &pb.Interaction{IsBlocking: true}, nil)
+					case "recovery":
+						r.frame(object{"type": "control_response", "response": object{"request_id": effort["request_id"], "subtype": "error", "error": "effort rejected"}})
+					}
+					if step != "recovery" {
+						r.frame(claudeResponse(effort))
+					}
+				}
+				if step == "cancelled" || step == "started" {
+					if m := nextWrite(t, &out); m["uuid"] != "input" {
+						t.Fatal(m)
+					}
+					r.frame(claudeLifecycle("input", "queued"))
+					if err := <-done; err != nil || r.model != "first" || r.effort != "low" || !r.desync {
+						t.Fatal("queued input committed settings", err, r.model, r.effort)
+					}
+					r.frame(claudeLifecycle("input", step))
+					if step == "started" {
+						if r.model != "second" || r.effort != "" || r.desync {
+							t.Fatal("started input did not commit settings", r.model, r.effort)
+						}
+						return
+					}
+				} else {
+					checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+				}
+				if !r.desync || r.model != "first" || r.effort != "low" || r.buffered != nil || out.Len() != 0 {
+					t.Fatal("lost partial change or wrote a stale prompt", out.String())
+				}
+				if step != "recovery" && step != "cancelled" {
+					return
+				}
+				done = asyncErr(func() error { return r.SendTurn(t.Context(), "", "recover", TurnInput{}) })
+				model = nextWrite(t, &out)
+				if obj(model["request"])["model"] != "first" {
+					t.Fatal(model)
+				}
+				r.frame(claudeResponse(model))
+				effort := nextWrite(t, &out)
+				if obj(obj(effort["request"])["settings"])["effortLevel"] != "low" {
+					t.Fatal(effort)
+				}
+				r.frame(claudeResponse(effort))
+				if m := nextWrite(t, &out); m["uuid"] != "recover" {
+					t.Fatal(m)
+				}
+				r.frame(claudeLifecycle("recover", "started"))
+				if err := <-done; err != nil || r.desync || r.active != "recover" {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+func TestClaudeLifecycleAck(t *testing.T) {
+	for _, state := range []string{"queued", "started", "cancelled", "EOF", "write failed"} {
+		r := &claudeRun{stdioProc: testProc(t, io.Discard)}
+		r.stdin = json.NewEncoder(writeFunc(func(b []byte) (int, error) {
+			// claude_interrupt.jsonl:5-6. Deliver both before SendTurn can read,
+			// or substitute a fault, then close stdout at the same instant.
+			switch state {
+			case "queued", "started":
+				r.scan(strings.NewReader(`{"command_uuid":"id-1","session_id":"id-2","state":"queued","type":"command_lifecycle","uuid":"id-3","written_at":"2026-12-17T18:58:48.913Z"}`), r.frame)
+				if state == "started" {
+					r.scan(strings.NewReader(`{"command_uuid":"id-1","session_id":"id-2","state":"started","type":"command_lifecycle","uuid":"id-4","written_at":"2026-12-17T18:58:48.914Z"}`), r.frame)
+				}
+			case "cancelled":
+				r.frame(claudeLifecycle("id-1", "cancelled"))
+			case "write failed":
+				return 0, io.ErrClosedPipe
+			}
+			close(r.read)
+			return len(b), nil
+		}))
+		err := r.SendTurn(t.Context(), "", "id-1", TurnInput{})
+		switch state {
+		case "queued":
+			if err != nil || r.active != "" || r.buffered == nil {
+				t.Fatal(err)
+			}
+			takeEvents(t, r.stdioProc, 0)
+		case "started":
+			if err != nil || r.buffered != nil || takeEvents(t, r.stdioProc, 2)[1].GetInputTakenId() != "id-1" {
+				t.Fatal(err)
+			}
+		case "cancelled":
+			checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+			if r.buffered != nil || takeEvents(t, r.stdioProc, 1)[0].GetInputRefusedId() != "id-1" {
+				t.Fatal(err)
+			}
+		case "EOF":
+			if err != io.EOF {
+				t.Fatal(err)
+			}
+		case "write failed":
+			if !errors.Is(err, io.ErrClosedPipe) || r.buffered != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// Interrupt and answer while a steer is waiting for its provider ack.
+func TestControlsDuringSteer(t *testing.T) {
+	for _, name := range []string{"agy", "claude", "codex"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out bytes.Buffer
+				p := testProc(t, &out)
+				h, frame := testProvider(name, p)
+				if name == "agy" {
+					if err := h.SendTurn(t.Context(), "", "t", TurnInput{}); err != nil {
+						t.Fatal(err)
+					}
+					nextWrite(t, &out)
+				} else {
+					p.startTurn("t")
+					p.promptMu.Lock()
+					defer p.promptMu.Unlock()
+				}
+				p.NextEvents()
+				sent := asyncErr(func() error { return h.SendTurn(t.Context(), "t", "s", TurnInput{}) })
+				steer := nextWrite(t, &out)
+				if len(sent) != 0 {
+					t.Fatal("missing ack wait")
+				}
+				q := &pb.Interaction{IsBlocking: true}
+				p.ask(1, q, func(*pb.InteractionAnswer) (object, error) { return rpcResult(1)(object{}), nil })
+				cancelled := asyncErr(func() error { return h.Cancel(t.Context(), "t") })
+				cancel := nextWrite(t, &out)
+				if err := h.Answer(t.Context(), q.ProviderRequestId, &pb.InteractionAnswer{}); err != nil || nextWrite(t, &out)["result"] == nil {
+					t.Fatal(err)
+				}
+				switch name {
+				case "agy":
+					frame(object{"id": "s", "error": object{"code": -32603, "message": "cancelling"}})
+					frame(rpcResult("t")(object{"stopReason": "cancelled"}))
+				case "claude":
+					// claude_interrupt.jsonl:38-44, with the steer ack delayed.
+					frame(claudeLifecycle("s", "cancelled"))
+					frame(claudeResponse(cancel))
+					frame(object{"type": "result", "terminal_reason": "aborted_tools"})
+					frame(claudeLifecycle("t", "cancelled"))
+				case "codex":
+					frame(rpcResult(cancel["id"])(object{}))
+					frame(object{"id": steer["id"], "error": object{"code": -32600, "message": "interrupted"}})
+					frame(codexTurn("turn/completed", "t", "interrupted"))
+				}
+				checkCode(t, <-sent, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+				if err := <-cancelled; err != nil || p.cancelling {
+					t.Fatal(err)
+				}
+				p.work.Wait()
+				e := p.NextEvents()
+				if name == "claude" {
+					if e[1].GetInputRefusedId() != "s" {
+						t.Fatal(e)
+					}
+					e = e[1:]
+				}
+				if out.Len() != 0 || len(e) != 2 || !e[1].GetTurnLifecycle().GetStopped() {
+					t.Fatal(e, out.String())
+				}
+			})
+		})
+	}
+}
+
+func TestClaudeBufferedContinuation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r := &claudeRun{stdioProc: testProc(t, &out)}
+		r.wrapCall = claudeControl
+		sent := asyncErr(func() error { return r.SendTurn(t.Context(), "", "q", TurnInput{}) })
+		nextWrite(t, &out)
+		r.frame(claudeLifecycle("q", "queued"))
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+		r.frame(claudeLifecycle("other", "started"))
+		r.frame(object{"type": "assistant"})
+		u := r.active
+		if u == "" || u == "q" || r.promotableTurnID != u {
+			t.Fatal(u)
+		}
+		checkCode(t, r.SendTurn(t.Context(), u, "second", TurnInput{}), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+		r.frame(claudeLifecycle("q", "started"))
+		if e := takeEvents(t, r.stdioProc, 2); e[1].GetInputTakenId() != "q" || e[1].TurnId != u {
+			t.Fatal(e)
+		}
+
+		// Hold stdin inside the targeted interrupt. A steer arriving now must
+		// recheck cancelling when the interrupt releases stdin.
+		reader, writer := io.Pipe()
+		r.stdin = json.NewEncoder(writer)
+		cancelled := asyncErr(func() error { return r.Cancel(t.Context(), u) })
+		sent = asyncErr(func() error { return r.SendTurn(t.Context(), u, "s", TurnInput{}) })
+		if len(sent) != 0 || !r.cancelling {
+			t.Fatal("steer bypassed stdin")
+		}
+		var interrupt object
+		if err := json.NewDecoder(reader).Decode(&interrupt); err != nil {
+			t.Fatal(err)
+		}
+		checkCode(t, <-sent, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+		res := claudeResponse(interrupt)
+		obj(res["response"])["response"] = object{"turn": "spared"}
+		r.frame(res)
+		checkCode(t, <-cancelled, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+		if r.cancelling || r.active != u {
+			t.Fatal("spared continuation must remain active")
+		}
+	})
+}
+
+func TestClaudeInterruptSurvivingSteer(t *testing.T) {
+	for _, reason := range []string{"aborted_tools", "aborted_streaming", "failure", "midturn error"} {
+		synctest.Test(t, func(t *testing.T) {
+			var out bytes.Buffer
+			r := &claudeRun{stdioProc: testProc(t, &out)}
+			r.startTurn("t")
+			done := asyncErr(func() error { return r.SendTurn(t.Context(), "t", "s", TurnInput{}) })
+			if m := nextWrite(t, &out); m["uuid"] != "s" {
+				t.Fatal(m)
+			}
+			r.frame(claudeLifecycle("s", "queued"))
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			switch reason {
+			case "midturn error":
+				r.fail(errors.New(""))
+				r.frame(object{"type": "result"})
+			case "failure":
+				r.frame(object{"type": "result", "is_error": true})
+			default:
+				r.frame(object{"type": "result", "terminal_reason": reason})
+			}
+			r.work.Wait()
+			req := obj(nextWrite(t, &out)["request"])
+			if req["subtype"] != "interrupt" || req["cancel_queued"] != nil || jsonText(req["for_user_message_uuids"]) != `["s"]` || r.buffered == nil {
+				t.Fatal(reason, req)
+			}
+			r.frame(claudeLifecycle("s", "started"))
+			e := r.NextEvents()
+			if e[len(e)-1].GetInputTakenId() != "s" || r.active != "s" {
+				t.Fatal(e)
+			}
+		})
+	}
+}
+
+func codexTurn(method, id, status string) object {
+	return object{"method": method, "params": object{"turn": object{"id": id, "status": status}}}
+}
+
+func TestCodexTakeAtReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r := &codexRun{stdioProc: testProc(t, &out)}
+		r.promptMu.Lock()
+		defer r.promptMu.Unlock()
+		send := func(ctx context.Context, target, id string, in TurnInput) <-chan error {
+			return asyncErr(func() error { return r.SendTurn(ctx, target, id, in) })
+		}
+		for _, scenario := range []string{"reject", "missing id", "cancelled caller"} {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := send(ctx, "", "input", TurnInput{Model: "new"})
+			m := nextWrite(t, &out)
+			if m["method"] != "turn/start" || len(done) != 0 {
+				t.Fatal(m)
+			}
+			switch scenario {
+			case "reject":
+				// fault_initial_turn.jsonl:10, with this request's ID.
+				r.frame(object{"id": m["id"], "error": object{"code": -32600, "message": "rejected initial attachment"}})
+				checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+			case "missing id":
+				r.frame(rpcResult(m["id"])(object{"turn": object{}}))
+				checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
+			case "cancelled caller":
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				r.frame(codexTurn("turn/started", "early", "inProgress"))
+				r.frame(codexTurn("turn/completed", "early", "completed"))
+				r.frame(rpcResult(m["id"])(object{"turn": object{"id": "early"}}))
+				e := takeEvents(t, r.stdioProc, 3)
+				if e[2].GetInputTakenId() != "input" || e[2].TurnId != "early" || r.model != "new" || r.active != "" {
+					t.Fatal(e)
+				}
+			}
+			cancel()
+			if _, ok := r.calls.Load(m["id"]); ok || r.active != "" || scenario != "cancelled caller" && r.model != "" {
+				t.Fatal("invalid reply committed state or leaked registration")
+			}
+			takeEvents(t, r.stdioProc, 0)
+		}
+		done := send(t.Context(), "", "next", TurnInput{})
+		m := nextWrite(t, &out)
+		r.frame(rpcResult(m["id"])(object{"turn": object{"id": "turn"}}))
+		r.frame(codexTurn("turn/started", "turn", "inProgress"))
+		if err := <-done; err != nil || takeEvents(t, r.stdioProc, 2)[1].GetInputTakenId() != "next" {
+			t.Fatal(err)
+		}
+		r.frame(object{"method": "item/tool/requestUserInput", "id": 41, "params": object{"isBlocking": false}})
+		// codex/turn_events.jsonl:76-77. A nonblocking ask permits steering.
+		done = send(t.Context(), "turn", "accepted", TurnInput{})
+		m = nextWrite(t, &out)
+		r.frame(rpcResult(m["id"])(object{"turnId": "turn"}))
+		if err := <-done; err != nil || takeEvents(t, r.stdioProc, 2)[1].GetInputTakenId() != "accepted" {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done = send(ctx, "turn", "steer", TurnInput{})
+		m = nextWrite(t, &out)
+		if m["method"] != "turn/steer" || obj(m["params"])["expectedTurnId"] != "turn" {
+			t.Fatal(m)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		r.frame(rpcResult(m["id"])(object{}))
+		e := takeEvents(t, r.stdioProc, 1)[0]
+		if e.GetInputTakenId() != "steer" || e.TurnId != "turn" {
+			t.Fatal(e)
+		}
+	})
+}
+
+func TestCodexSteerVsEnd(t *testing.T) {
+	// codex_race.jsonl:30-32, also reversing the two outputs or omitting completion.
+	for _, scenario := range []string{"completed first", "completed", "failed", "interrupted", "timeout", "other rejection", "other code", "exit"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out bytes.Buffer
+				r := &codexRun{stdioProc: testProc(t, &out)}
+				r.startTurn("t")
+				takeEvents(t, r.stdioProc, 1)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := asyncErr(func() error { return r.SendTurn(ctx, "t", "steer", TurnInput{}) })
+				m := nextWrite(t, &out)
+				if r.turnEnded != nil || len(done) != 0 {
+					t.Fatal("premature completion wait")
+				}
+				fault := object{"code": -32600, "message": "NO ACTIVE TURN to steer"}
+				switch scenario {
+				case "completed first", "exit":
+					r.frame(codexTurn("turn/completed", "t", "completed"))
+				case "other rejection":
+					fault["message"] = "invalid input"
+					fault["data"] = "no active turn"
+				case "other code":
+					fault["code"] = -32603
+				}
+				if scenario == "exit" {
+					// Exit cancels the run before the scanner drains the last reply.
+					r.halt()
+					cancel()
+					if <-done != context.Canceled {
+						t.Fatal("exit fabricated refusal")
+					}
+					r.frame(object{"id": m["id"], "error": fault})
+					close(r.read)
+					if e := takeEvents(t, r.stdioProc, 1); e[0].GetTurnLifecycle() == nil {
+						t.Fatal(e)
+					}
+					return
+				}
+				r.frame(object{"id": m["id"], "error": fault})
+				synctest.Wait()
+				switch scenario {
+				case "other rejection", "other code":
+					if len(done) != 1 || r.turnEnded != nil {
+						t.Fatal("unrelated error delayed")
+					}
+				case "completed first":
+				default:
+					r.mu.Lock()
+					waiting := r.turnEnded != nil
+					r.mu.Unlock()
+					if !waiting || len(done) != 0 {
+						t.Fatal("missing bounded completion wait")
+					}
+					if scenario == "timeout" {
+						time.Sleep(5*time.Second - time.Millisecond)
+						if len(done) != 0 {
+							t.Fatal("short wait")
+						}
+						time.Sleep(time.Millisecond)
+					} else {
+						r.scan(strings.NewReader(jsonText(codexTurn("turn/completed", "t", scenario))), r.frame)
+					}
+				}
+				synctest.Wait()
+				if r.turnEnded != nil {
+					t.Fatal("waiter survived settlement")
+				}
+				switch scenario {
+				case "completed", "completed first":
+					start := nextWrite(t, &out)
+					if start["method"] != "turn/start" {
+						t.Fatal(start)
+					}
+					r.frame(rpcResult(start["id"])(object{"turn": object{"id": "next"}}))
+					if err := <-done; err != nil || r.active != "next" || takeEvents(t, r.stdioProc, 3)[2].GetInputTakenId() != "steer" {
+						t.Fatal(err)
+					}
+				case "other code":
+					checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
+				default:
+					checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+				}
+				if out.Len() != 0 {
+					t.Fatal("unexpected promotion", out.String())
+				}
+			})
+		})
+	}
+}
+
+func TestLateCancelFailureSparesSuccessor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r := &codexRun{stdioProc: testProc(t, &out)}
+		r.startTurn("a")
+		old := asyncErr(func() error { return r.Cancel(t.Context(), "a") })
+		a := nextWrite(t, &out)
+		r.frame(codexTurn("turn/completed", "a", "completed"))
+		r.frame(codexTurn("turn/started", "b", "inProgress"))
+		current := asyncErr(func() error { return r.Cancel(t.Context(), "b") })
+		b := nextWrite(t, &out)
+		r.frame(object{"id": a["id"], "error": object{"code": -32600, "message": "turn already ended"}})
+		if <-old == nil || !r.cancelling {
+			t.Fatal("old interrupt disarmed the new turn")
+		}
+		r.frame(rpcResult(b["id"])(object{}))
+		if err := <-current; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

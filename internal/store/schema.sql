@@ -61,16 +61,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_events_worker_seq
 
 -- migrate: triggers
 -- Worker metadata and its ledger entry commit together. Hub title events describe a manual rename.
-CREATE TRIGGER IF NOT EXISTS apply_worker_metadata AFTER INSERT ON events
+CREATE TRIGGER apply_worker_metadata AFTER INSERT ON events
 WHEN NEW.worker_seq IS NOT NULL AND (NEW.kind IN ('native_id_bound', 'worktree_bound', 'title_updated')
-    OR (NEW.kind = 'turn_lifecycle' AND NEW.turn_id != '' AND coalesce(NEW.event_json->>'$.scopeId','') = ''))
+    OR (NEW.kind = 'turn_lifecycle' AND NEW.turn_id != '' AND (NEW.event_json->>'$.scopeId') IS NULL))
 BEGIN
     UPDATE sessions SET
         native_id = iif(NEW.kind = 'native_id_bound', nullif(NEW.event_json->>'$.nativeIdBound.nativeId',''), native_id),
         worktree_path = iif(NEW.kind = 'worktree_bound', coalesce(NEW.event_json->>'$.worktreeBound.worktreePath',''), worktree_path),
         auto_title = iif(NEW.kind = 'title_updated', coalesce(NEW.event_json->>'$.titleUpdated.title',''), auto_title),
-        attention_seq = iif(NEW.kind = 'turn_lifecycle' AND NOT coalesce(NEW.event_json->>'$.turnLifecycle.started',0)
-                            AND active_turn = NEW.turn_id AND parent_id IS NULL AND client_launch_key IS NULL, NEW.seq, attention_seq),
+        attention_seq = iif(NEW.kind = 'turn_lifecycle' AND (NEW.event_json->>'$.turnLifecycle.started') IS NOT TRUE
+                            AND active_turn = NEW.turn_id AND parent_id IS NULL AND client_launch_key IS NULL
+                            AND lifecycle != 'closing', NEW.seq, attention_seq),
         active_turn = CASE WHEN NEW.kind != 'turn_lifecycle' THEN active_turn
                            WHEN NEW.event_json->>'$.turnLifecycle.started' THEN NEW.turn_id
                            WHEN active_turn = NEW.turn_id THEN '' ELSE active_turn END,
@@ -80,16 +81,24 @@ BEGIN
         updated_at_ms = CAST(round(unixepoch('subsec')*1000) AS INTEGER)
     WHERE id = NEW.session_id AND (NEW.kind != 'native_id_bound' OR native_id IN ('', NEW.event_json->>'$.nativeIdBound.nativeId'));
     SELECT CASE WHEN changes() = 0 THEN raise(ABORT, 'native id already bound') END;
+    DELETE FROM pending_interactions
+    WHERE (NEW.event_json->>'$.turnLifecycle.stopped' OR NEW.event_json->>'$.turnLifecycle.failed')
+      AND session_id = NEW.session_id
+      AND EXISTS(
+          SELECT 1 FROM events e
+          WHERE e.session_id = NEW.session_id AND e.turn_id = NEW.turn_id
+            AND e.event_json->>'$.interactionOpened.providerRequestId' = pending_interactions.provider_request_id
+      );
 END;
 
-CREATE TRIGGER IF NOT EXISTS apply_session_metrics AFTER INSERT ON events
+CREATE TRIGGER apply_session_metrics AFTER INSERT ON events
 WHEN NEW.kind = 'usage_updated'
-  OR (NEW.kind IN ('error','session_exited') AND coalesce(NEW.event_json->>'$.scopeId','') = '')
+  OR (NEW.kind IN ('error','session_exited') AND (NEW.event_json->>'$.scopeId') IS NULL)
 BEGIN
     UPDATE sessions SET
         attention_seq = iif(NEW.kind != 'usage_updated' AND client_launch_key IS NULL
-                            AND (NOT coalesce(NEW.event_json->>'$.sessionExited.ok',0)
-                                 OR (parent_id IS NULL AND lifecycle != 'closing')),
+                            AND ((NEW.kind = 'session_exited' AND (NEW.event_json->>'$.sessionExited.ok') IS NOT TRUE)
+                                 OR (lifecycle != 'closing' AND (NEW.kind = 'error' OR parent_id IS NULL))),
                             NEW.seq, attention_seq),
         context_used = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextUsed' AS INTEGER),0)), context_used),
         context_size = iif(NEW.kind = 'usage_updated', max(0,coalesce(CAST(NEW.event_json->>'$.usageUpdated.contextSize' AS INTEGER),0)), context_size)
@@ -143,8 +152,32 @@ END;
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sessions_launch_key ON sessions(client_launch_key);
 
+CREATE TABLE inputs (
+    admit_seq         INTEGER PRIMARY KEY,
+    input_id          TEXT NOT NULL UNIQUE CHECK(input_id != ''),
+    session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    text              TEXT NOT NULL,
+    attachments_json  TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(attachments_json)),
+    attachments_blob  BLOB,
+    model             TEXT NOT NULL DEFAULT '',
+    effort            TEXT, -- NULL inherits, '' clears
+    state             TEXT NOT NULL CHECK(state IN ('queued','dispatched','taken','withdrawn','refused','unknown')),
+    incarnation       INTEGER CHECK(incarnation >= 0),
+    dispatch_seq      INTEGER CHECK(dispatch_seq > 0),
+
+    CHECK((state IN ('queued','withdrawn')) = (incarnation IS NULL)),
+    CHECK((incarnation IS NULL) = (dispatch_seq IS NULL)),
+    CHECK(state = 'queued' OR attachments_blob IS NULL)
+) STRICT;
+
+CREATE INDEX idx_inputs_session ON inputs(session_id);
+CREATE UNIQUE INDEX uq_inputs_one_dispatched
+    ON inputs(session_id) WHERE state = 'dispatched';
+CREATE UNIQUE INDEX uq_inputs_dispatch_seq
+    ON inputs(session_id, dispatch_seq);
+
 -- The lifecycle fence, current turn and blocking requests determine the public phase.
-CREATE VIEW IF NOT EXISTS session_snapshots AS
+CREATE VIEW session_snapshots AS
 SELECT id, parent_id, host_id, client_launch_key, lifecycle, created_at_ms, json_object(
     'sessionId',id,'parentId',parent_id,'hostId',host_id,'provider','PROVIDER_'||upper(provider),
     'clientLaunchKey',coalesce(client_launch_key, ''),
@@ -161,6 +194,11 @@ SELECT id, parent_id, host_id, client_launch_key, lifecycle, created_at_ms, json
                                 'model',coalesce(e.event_json->>'$.scopeLifecycle.model',''))
                                 ORDER BY a.opening_seq, a.scope_id)
                         FROM active_scopes a JOIN events e ON e.seq=a.opening_seq WHERE a.session_id=state.id)),
+    'pendingInputs',json((SELECT json_group_array(json_object(
+                            'inputId',i.input_id,'state','INPUT_STATE_'||upper(i.state),
+                            'preview',coalesce(nullif(trim(replace(replace(substr(i.text,1,80),char(10),' '),char(13),' ')),''),'[attachment]'))
+                            ORDER BY i.admit_seq)
+                        FROM inputs i WHERE i.session_id=state.id AND i.state IN ('queued','dispatched'))),
     'pendingInteractions',json((SELECT json_group_array(json(payload_json) ORDER BY created_at_ms,provider_request_id)
                                FROM pending_interactions WHERE session_id=state.id))
 ) AS snapshot
@@ -172,4 +210,4 @@ FROM (
     FROM sessions
 ) AS state;
 
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;

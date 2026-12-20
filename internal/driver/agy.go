@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
@@ -37,9 +36,10 @@ func (s *loginSniffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-type agyPrompt struct {
-	id      string
-	content []object
+type agySteer struct {
+	inputID string
+	staged  []object // Non-nil until the overlapping write returns.
+	done    chan error
 }
 
 const agyHomeEnv = "HOME"
@@ -56,11 +56,10 @@ type agyToolInfo struct {
 
 type agyRun struct {
 	*stdioProc
-	queue         []agyPrompt
+	ownerRPC      string
+	pendingSteer  *agySteer
 	tools         map[string]agyToolInfo
-	cancelled     bool
 	options       map[string]*agyOption
-	closing       atomic.Bool
 	text          strings.Builder
 	role          pb.MessageRole
 	item          string
@@ -185,7 +184,7 @@ func (r *agyRun) setConfig(ctx context.Context, model, effort string) error {
 		select {
 		case <-o.configReady:
 		case <-ctx.Done():
-			return ctx.Err()
+			return prePromptErr(ctx.Err())
 		case <-r.life.Done():
 			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "agy session closed during setup"}
 		case <-time.After(time.Second):
@@ -206,7 +205,7 @@ func (r *agyRun) setConfig(ctx context.Context, model, effort string) error {
 			r.config(reply)
 			return nil
 		}); err != nil {
-			return err
+			return prePromptErr(err)
 		}
 	}
 	return nil
@@ -232,6 +231,16 @@ func (r *agyRun) config(m object) {
 }
 
 func (r *agyRun) frame(m object) {
+	// Keep the owner's reply and everything after it in wire order until
+	// the write decides whether that reply ends the turn or hands it off.
+	ownerReply := m["id"] != nil && m["method"] == nil && fmt.Sprint(m["id"]) == r.ownerRPC
+	if s := r.pendingSteer; s != nil && s.staged != nil && (len(s.staged) > 0 || ownerReply) {
+		s.staged = append(s.staged, m)
+		return
+	}
+	if ownerReply {
+		r.commitOpening()
+	}
 	if r.resolveRPC(m, -32000) {
 		return
 	}
@@ -243,9 +252,11 @@ func (r *agyRun) frame(m object) {
 	}
 	switch str(m["method"]) {
 	case "elicitation/create":
+		r.commitOpening()
 		i, respond := form(m["id"], obj(params["requestedSchema"]), str(params["message"]), true)
 		r.ask(m["id"], i, respond)
 	case "session/request_permission":
+		r.commitOpening()
 		tool := obj(params["toolCall"])
 		id := str(tool["toolCallId"])
 		var prior agyToolInfo
@@ -283,6 +294,7 @@ func (r *agyRun) frame(m object) {
 				r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: title}}})
 			}
 		case "agent_message_chunk", "agent_thought_chunk":
+			r.commitOpening()
 			text := str(obj(u["content"])["text"])
 			if text == "" || r.active == "" {
 				return
@@ -298,6 +310,7 @@ func (r *agyRun) frame(m object) {
 			r.text.WriteString(text)
 			r.message(r.active, "", r.item, text, role, true)
 		case "tool_call", "tool_call_update":
+			r.commitOpening()
 			id := str(u["toolCallId"])
 			var prior agyToolInfo
 			if id != "" {
@@ -320,7 +333,7 @@ func (r *agyRun) frame(m object) {
 			} else {
 				nameStatus := strings.ToUpper(str(u["status"]))
 				// Agy 1.5.31 reports a failed command before acknowledging session/cancel.
-				if nameStatus == "CANCELLED" || (nameStatus == "FAILED" && r.cancelled && prior.emitted && info.name == "bash" && obj(u["rawOutput"])["exit_code"] == nil) {
+				if nameStatus == "CANCELLED" || (nameStatus == "FAILED" && r.cancelling && prior.emitted && info.name == "bash" && obj(u["rawOutput"])["exit_code"] == nil) {
 					nameStatus = "STOPPED"
 				}
 				status := cmp.Or(pb.ToolCallStatus(pb.ToolCallStatus_value["TOOL_CALL_STATUS_"+nameStatus]), pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
@@ -331,6 +344,7 @@ func (r *agyRun) frame(m object) {
 				r.tools[id] = info
 			}
 		case "usage_update":
+			r.commitOpening()
 			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(u["used"])), ContextSize: int64(num(u["size"]))}}})
 		}
 	default:
@@ -373,99 +387,142 @@ func (r *agyRun) agyTool(u object, info agyToolInfo) agyToolInfo {
 	return info
 }
 
-func (r *agyRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if r.closing.Load() || r.life.Err() != nil {
-		return "", &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "agy session is closing"}
-	}
-	r.mu.Lock()
-	active := r.active
-	model, effort := resolveModelEffort(r.model, r.effort, m.Model, m.Effort)
-	changed := model != r.model || effort != r.effort
-	r.mu.Unlock()
-	if active != "" && changed {
-		return "", &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "cannot change model or effort during an active agy turn"}
-	}
-	blocks := inputBlocks(m, func(a StagedAttachment) object {
+func (r *agyRun) prompt(inputID string, in TurnInput) object {
+	blocks := inputBlocks(in, func(a StagedAttachment) object {
 		return inlineImage(a, func(data string) object {
 			return object{"type": "image", "mimeType": a.MimeType, "data": data}
 		})
 	})
-	p := agyPrompt{id: strconv.FormatUint(r.counter.Add(1), 10), content: blocks}
-	if active != "" {
-		r.queue = append(r.queue, p)
-		return p.id, nil
+	return rpcCall(inputID, "session/prompt", object{"sessionId": r.nativeID, "prompt": blocks})
+}
+
+func (r *agyRun) commitOpening() {
+	if r.ownerRPC != "" && r.active == "" {
+		r.startTurn(r.ownerRPC)
+		r.inputTaken(r.ownerRPC, r.ownerRPC)
 	}
+}
+
+func (r *agyRun) startTurnLocked(ctx context.Context, inputID string, in TurnInput) error {
+	r.mu.Lock()
+	busy := r.active != "" || r.pendingSteer != nil || r.hasBlockingPending()
+	r.mu.Unlock()
+	if busy {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy session is not idle"}
+	}
+	model, effort := resolveModelEffort(r.model, r.effort, in.Model, in.Effort)
 	if err := r.setConfig(ctx, model, effort); err != nil {
-		return "", err
-	}
-	if err := r.startPrompt(ctx, p); err != nil {
-		return "", err
-	}
-	r.mu.Lock()
-	r.model, r.effort = model, effort
-	r.mu.Unlock()
-	return p.id, nil
-}
-
-func (r *agyRun) Cancel(ctx context.Context, id string) error {
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	return r.writeFrame(ctx, nil, func() (object, error) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if r.active == "" || (id != "" && r.active != id) {
-			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy turn is no longer active"}
-		}
-		r.cancelled = true
-		r.queue = nil
-		return object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": r.nativeID}}, nil
-	})
-}
-
-func (r *agyRun) Close(ctx context.Context) error {
-	r.closing.Store(true)
-	if r.promptMu.TryLock() {
-		r.queue = nil
-		closeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-		_, _ = r.call(closeCtx, "session/close", object{"sessionId": r.nativeID})
-		cancel()
-		r.promptMu.Unlock()
-	}
-	r.stop()
-	return nil
-}
-
-// promptMu orders the write and queued advancement. The reader only takes mu.
-func (r *agyRun) startPrompt(ctx context.Context, p agyPrompt) error {
-	r.mu.Lock()
-	r.startTurn(p.id)
-	r.mu.Unlock()
-	wait, err := r.startCall(ctx, "session/prompt", object{"sessionId": r.nativeID, "prompt": p.content})
-	if err != nil {
-		r.finishPrompt(p.id, "", err)
 		return err
 	}
-	r.work.Go(func() {
-		reply, err := wait(context.Background()) // read closes after the last reply.
-		stop := str(reply["stopReason"])
-		r.promptMu.Lock()
-		defer r.promptMu.Unlock()
-		r.finishPrompt(p.id, stop, err)
-		if len(r.queue) > 0 && !r.closing.Load() && r.life.Err() == nil {
-			next := r.queue[0]
-			r.queue = slices.Delete(r.queue, 0, 1)
-			_ = r.startPrompt(r.life, next)
+	frame := r.prompt(inputID, in)
+	err := r.writeFrame(ctx, nil, func() (object, error) {
+		if r.hasBlockingPending() {
+			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "pending blocking interaction"}
 		}
+		r.ownerRPC = inputID
+		r.calls.Store(inputID, r.onPromptReply(inputID))
+		return frame, nil
 	})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		r.ownerRPC = ""
+		r.calls.Delete(inputID)
+		return err
+	}
+	r.model, r.effort = model, effort
+	r.commitOpening()
 	return nil
 }
 
-func (r *agyRun) finishPrompt(id, stop string, err error) {
+func (r *agyRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
+	r.promptMu.Lock()
+	defer r.promptMu.Unlock()
+	if expectedTurnID == "" {
+		return r.startTurnLocked(ctx, inputID, in)
+	}
+	frame := r.prompt(inputID, in)
+	var steer *agySteer
+	writeErr := r.writeFrame(ctx, nil, func() (object, error) {
+		if r.pendingSteer != nil {
+			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy steer pending"}
+		}
+		if err := r.prepareSteerLocked(expectedTurnID, in.settingsChanged(r.model, r.effort)); err != nil {
+			return nil, err
+		}
+		steer = &agySteer{inputID: inputID, staged: []object{}, done: make(chan error, 1)}
+		r.pendingSteer = steer
+		r.calls.Store(inputID, r.onPromptReply(inputID))
+		return frame, nil
+	})
+	if errors.Is(writeErr, errPromote) {
+		return r.startTurnLocked(ctx, inputID, in)
+	}
+	if steer == nil {
+		return writeErr
+	}
+	r.mu.Lock()
+	if r.pendingSteer == steer {
+		staged := steer.staged
+		steer.staged = nil
+		if writeErr != nil {
+			r.pendingSteer = nil
+			r.calls.Delete(inputID)
+		}
+		for _, msg := range staged {
+			r.frame(msg)
+		}
+		if writeErr != nil {
+			r.mu.Unlock()
+			return writeErr
+		}
+	}
+	r.mu.Unlock()
+	return r.awaitAck(ctx, steer.done)
+}
+
+func (r *agyRun) onPromptReply(rpcID string) func(object, error) {
+	return func(reply object, err error) {
+		steer := r.pendingSteer
+		if steer != nil && rpcID == steer.inputID {
+			r.pendingSteer = nil
+			switch {
+			case err != nil && num(reply["code"]) == -32603:
+				steer.done <- &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, err.Error()}
+			case r.active == "":
+				steer.done <- &RefusalError{pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, "steer aborted after turn ended"}
+			default:
+				steer.done <- cmp.Or[error](err, &RefusalError{pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, "steer completed without handoff"})
+			}
+			return
+		}
+		stop := str(reply["stopReason"])
+		if steer != nil && err == nil && stop == "end_turn" {
+			r.flush()
+			r.inputTaken(steer.inputID, r.active)
+			r.ownerRPC = steer.inputID
+			steer.done <- nil
+			r.pendingSteer = nil
+			return
+		}
+		r.finishPromptLocked(stop, err)
+		if steer != nil {
+			// ACP cancellation is session-wide. A late abort must spare a successor.
+			r.work.Go(func() {
+				_ = r.writeFrame(r.life, nil, func() (object, error) {
+					if r.pendingSteer != steer {
+						return nil, errors.New("steer already settled")
+					}
+					return r.cancelFrame(), nil
+				})
+			})
+		}
+	}
+}
+
+func (r *agyRun) finishPromptLocked(stop string, err error) {
+	r.ownerRPC = ""
+	r.flush()
 	status := pb.ScopeStatus_SCOPE_STATUS_COMPLETED
 	switch {
 	case err == nil && stop == "cancelled":
@@ -476,13 +533,6 @@ func (r *agyRun) finishPrompt(id, stop string, err error) {
 			err = fmt.Errorf("agy prompt ended with stopReason %q", stop)
 		}
 	}
-	if status != pb.ScopeStatus_SCOPE_STATUS_COMPLETED {
-		r.queue = nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.cancelled = false
-	r.flush()
 	for call, tool := range r.tools {
 		if tool.name == "invoke_subagent" {
 			r.scope(call, "", &pb.ScopeLifecycleEvent{Status: status})
@@ -492,7 +542,36 @@ func (r *agyRun) finishPrompt(id, stop string, err error) {
 	if err != nil {
 		r.fail(err)
 	}
-	r.endTurn(id, status == pb.ScopeStatus_SCOPE_STATUS_CANCELLED, nil)
+	r.endTurn(r.active, status == pb.ScopeStatus_SCOPE_STATUS_CANCELLED)
+}
+
+func (r *agyRun) cancelFrame() object {
+	return object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": r.nativeID}}
+}
+
+func (r *agyRun) Cancel(ctx context.Context, expectedTurnID string) error {
+	return r.cancelTurn(expectedTurnID, func(arm func() error) error {
+		return r.writeFrame(ctx, nil, func() (object, error) {
+			if r.life.Err() != nil {
+				return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "agy session is closing"}
+			}
+			if r.ownerRPC == expectedTurnID {
+				r.commitOpening()
+			}
+			if err := arm(); err != nil {
+				return nil, err
+			}
+			return r.cancelFrame(), nil
+		})
+	})
+}
+
+func (r *agyRun) Close(ctx context.Context) error {
+	closeCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	_, _ = r.call(closeCtx, "session/close", object{"sessionId": r.nativeID})
+	cancel()
+	r.stop()
+	return nil
 }
 
 func agyOutput(ctx context.Context, p Profile, args ...string) ([]byte, error) {

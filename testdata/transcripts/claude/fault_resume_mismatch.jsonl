@@ -2,5 +2,6 @@
 {"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
 {"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{"account":{"apiProvider":"firstParty","email":"user@example.invalid","organization":"redacted","subscriptionType":null}},"subtype":"success"},"type":"control_response"}}
 {"in":{"type":"user","uuid":"$capture:wake","message":{"content":[{"type":"text","text":"wake"}],"role":"user"}}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:wake","state":"started"}}
 {"wait":"mismatch"}
 {"out":{"type":"system","subtype":"init","session_id":"stranger"}}

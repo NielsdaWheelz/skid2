@@ -33,7 +33,7 @@ private func loadAttachment(from url: URL, remaining: Int) throws -> Skid_V1_Att
 
 extension AppController {
     fileprivate func attach(_ name: String, read: @escaping @Sendable (Int) throws -> Skid_V1_AttachmentUpload) {
-        guard let store, activeBuffer.delivery != .sending, selectedSession?.canCompose != false else { return }
+        guard let store, selectedSession?.canCompose != false else { return }
         let id = store.selectedSessionID, token = UUID()
         guard activeBuffer.enqueueAttachment(id: token, named: name) else {
             statusNotice = .error("at most \(AttachmentLimits.files) attachments per message.")
@@ -163,6 +163,9 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
             if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { return false }
             model.send()
             return true
+        case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            model.send(queue: true)
+            return true
         case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
             let older = selector == #selector(NSResponder.moveUp(_:))
             guard let store = model.store, let id = store.selectedSessionID else { return false }
@@ -177,7 +180,6 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
                 Task {
                     await store.waitForInitialSync(forVisit: visit)
                     while model.store === store, store.visitID == visit,
-                          model.activeBuffer.delivery != .sending,
                           model.activeBuffer.text == draftBefore,
                           model.sessionDrafts[id]?.recallCursor == cursorBefore,
                           model.focus == .composer, model.overlay == .none {
@@ -245,10 +247,9 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
         insertionPointColor = t.ink
         if !hasMarkedText() {
             let replace = !string.utf8.elementsEqual(buffer.text.utf8)
-            let color = buffer.delivery == .sending || buffer.delivery.isUncertain ? t.mid : t.ink
-            if replace || textColor != color || defaultParagraphStyle?.minimumLineHeight != 22 {
+            if replace || textColor != t.ink || defaultParagraphStyle?.minimumLineHeight != 22 {
                 var attributes = TypeStyle(14, 22, 550).attributes
-                attributes[.foregroundColor] = color
+                attributes[.foregroundColor] = t.ink
                 defaultParagraphStyle = attributes[.paragraphStyle] as? NSParagraphStyle
                 if replace {
                     string = buffer.text
@@ -358,11 +359,12 @@ private extension Panel {
 
     func render(_ store: SkidStore, _ layout: PageShellLayout) -> CGFloat {
         let session = store.selectedSession, buffer = model.activeBuffer, t = view.t, w = layout.blockW
-        let ask = model.activeCard, sending = buffer.delivery == .sending, canSend = model.canSendNow
+        let ask = model.activeCard, canSend = model.canSendNow
         let failed = session?.isTerminal == true && session?.canCompose == false
-        let editable = !sending && session?.canCompose != false
-        let pitch = 40 + t.bw + t.snap, active = session?.hasActiveTurn == true, keys = (active ? 3 : 2) * pitch
-        let timer: CGFloat = active && ask == nil && (session?.activeTurnStartedAtUnixMs ?? 0) > 0 ? 62 : 0
+        let editable = session?.canCompose != false
+        let showStop = session?.isOpen == true && session?.activeTurnID.isEmpty == false
+        let pitch = 40 + t.bw + t.snap, keys = (showStop ? 3 : 2) * pitch
+        let timer: CGFloat = showStop && ask == nil && (session?.activeTurnStartedAtUnixMs ?? 0) > 0 ? 62 : 0
         let width = w - keys - timer - 28, textH = editor.update(buffer, editable: editable, width: width)
         let chips: CGFloat = buffer.attachments.isEmpty ? 0 : 28, composeH = failed ? 44 : 22 + textH + chips
         var top: CGFloat = 0
@@ -371,11 +373,13 @@ private extension Panel {
             card = ask.map(InteractionCardView.init)
         }
         controls.subviews = []
-        updateTurnClock()
+        if showStop || ask != nil { updateTurnClock() } else { stopClock() }
+        let tray = inputTray(store, width: w)
         if let card {
-            frame.put(card, t.bw, t.bw, w - 2 * t.bw, card.frame.height)
-            top = card.render(model, store, clock, layout.H - 120 - composeH) + t.bw
+            frame.put(card, t.bw, tray + t.bw, w - 2 * t.bw, card.frame.height)
+            top = card.render(model, store, clock, layout.H - 120 - composeH - tray) + t.bw
         }
+        top += tray
         let h = top + composeH
         view.put(frame, 0, 0, w, h).needsDisplay = true
         frame.put(controls, 0, 0, w, h)
@@ -383,10 +387,10 @@ private extension Panel {
         status()
         input.isHidden = failed
         if failed {
-            controls.box(0, 0, w, 44, t.paper, border: t.bad).label("session failed before starting", 14, 0, w - 28, 44, 14, 400, t.bad)
+            controls.box(0, top, w, 44, t.paper, border: t.bad).label("session failed before starting", 14, 0, w - 28, 44, 14, 400, t.bad)
             return h + 32
         }
-        if top > 0 { controls.box(0, top, w, t.bw, t.ink) }
+        if card != nil { controls.box(0, top, w, t.bw, t.ink) }
         if chips > 0 {
             let doc = controls.horizontal(14, top + 10, width, 22)
             var x: CGFloat = 0
@@ -396,7 +400,7 @@ private extension Panel {
                 case .ready(_, let upload): (upload.filename, upload.data.count.formatted(.byteCount(style: .file)).lowercased())
                 }
                 let chip = doc.box(x, 0, 0, 22, t.tint)
-                let label = chip.label(name, 8, 0, 0, 22, 12, 550, sending || buffer.delivery.isUncertain ? t.mid : t.ink)
+                let label = chip.label(name, 8, 0, 0, 22, 12, 550, t.ink)
                 label.sizeToFit()
                 let bytes = chip.label(size, label.frame.maxX + 6, 0, 0, 22, 12, 400, t.mid)
                 bytes.sizeToFit()
@@ -421,11 +425,65 @@ private extension Panel {
             controls.box(x, y, t.bw, t.keyH, t.ink)
         }
         if timer > 0 { controls.put(clock, w - keys - timer, y + 14, timer, 16).textColor = t.mid }
-        if active { key(3, .stop, "stop the turn", model.cancellableTurn != nil, model.cancelTurn) }
+        if showStop { key(3, .stop, "stop the turn", model.cancellableTurn != nil, model.cancelTurn) }
         key(2, .plus, "attach files", editable, model.chooseAttachments)
-        key(1, sending ? .dots : .send, "send", canSend, filled: sending || canSend, model.send)
+        key(1, .send, "send", canSend, filled: canSend) { [model] in model.send() }
         if composeH > 44 { controls.box(w - keys - timer - t.bw, y, keys + timer, t.bw, t.ink) }
         return h + 32
+    }
+
+    private func inputTray(_ store: SkidStore, width: CGFloat) -> CGFloat {
+        let session = store.selectedSession, sid = store.selectedSessionID
+        // I4: the snapshot alone supplies FIFO order. Unary replies can precede it.
+        let pending = session?.pendingInputs.map(\.inputID) ?? []
+        let inputs = store.inputs.filter { $0.value.sessionID == (sid ?? "") && !$0.value.dismissed }
+        let restores = model.restores.filter { $0.value.payload.sessionID == sid }
+        guard !inputs.isEmpty || !restores.isEmpty else { return 0 }
+        let doc = controls.horizontal(14, 8, width - 28, 24), t = view.t
+        var x: CGFloat = 0
+        if let session, session.phase == .idle || (session.isTerminal && isWakeCandidate(session, hosts: store.hosts)),
+           session.pendingInputs.contains(where: { $0.state == .queued }),
+           !session.pendingInputs.contains(where: { $0.state == .dispatched }) {
+            doc.button("paused · ▶ send next", x, 0, 134, 24, size: 12, weight: 550, fill: t.tint2,
+                       enabled: model.hostOnline && store.connection == .connected) { [model] _ in model.drainQueue() }
+            x += 140
+        }
+        func chip(_ badge: String, _ preview: String, _ color: NSColor, edit: (() -> Void)? = nil, remove: (() -> Void)? = nil) {
+            let box = doc.box(x, 0, 0, 24, t.tint)
+            let tag = box.label(badge, 8, 0, 0, 24, 12, 700, color)
+            tag.sizeToFit()
+            let label = box.label(preview, tag.frame.maxX + 6, 0, 0, 24, 12)
+            label.sizeToFit()
+            label.frame.size.width = min(200, label.frame.width)
+            let end = label.frame.maxX + 8
+            if let edit { box.button("", 0, 0, end, 24, help: preview, hover: t.tint) { _ in edit() } }
+            if let remove { box.button("", end, 0, 20, 24, glyph: .cross, help: "discard") { _ in remove() } }
+            box.frame.size.width = end + (remove == nil ? 0 : 20)
+            x = box.frame.maxX + 6
+        }
+        let unlisted = inputs.keys.filter { !pending.contains($0) }.sorted()
+        for id in unlisted + pending {
+            guard let input = inputs[id] else { continue }
+            let preview = input.preview
+            switch input.state {
+            case .queued:
+                chip("next", preview, t.ink, edit: { [model] in model.withdraw(id, discard: false) },
+                     remove: { [model] in model.withdraw(id, discard: true) })
+            case .optimistic, .dispatched:
+                let steering = input.state == .dispatched && session?.phase == .working
+                chip(steering ? "interjecting…" : "sending…", preview, t.mid)
+            case .localUnknown, .unknown, .refused:
+                let refused = input.state == .refused
+                chip(refused ? "not sent" : "uncertain · may have arrived", preview, refused ? t.bad : .systemOrange,
+                     remove: { [model] in store.dismissInput(id); model.render() })
+            }
+        }
+        for (id, restore) in restores.sorted(by: { $0.key < $1.key }) {
+            chip(restore.label, InputChip.preview(restore.payload.buffer.text), t.bad,
+                 edit: { [model] in model.restore(id) }, remove: { [model] in model.restores[id] = nil; model.render() })
+        }
+        doc.frame.size.width = x
+        return 34
     }
 
     func status() {
@@ -442,31 +500,25 @@ private extension Panel {
         else if case .error(let msg) = model.statusNotice { line.failure(msg, y: 0, width: w) }
         else if case .info(let msg) = model.statusNotice { line.label(msg, 14, 0, w - 28, 16, 12, 400, t.mid) }
         else if let store = model.store {
-            switch model.activeBuffer.delivery {
-            case .sending: break
-            case .uncertain(let host):
-                line.failure("no receipt from \(host). it may have arrived.", y: 0, width: w - 190)
-                line.label("edit the words to send them again", w - 204, 0, 190, 16, 12, 400, t.mid, align: .right)
-            case .refused(let message): line.failure("not sent: " + message, y: 0, width: w)
-            case .idle:
-                var x: CGFloat = 14, end = w - 14
-                if model.selectedSession == nil && store.connection == .connected && !model.blockers.isEmpty {
-                    line.box(14, 5, 6, 6, .clear, border: t.ink, line: t.bw)
-                    x += 11
-                }
-                if let id = store.selectedSessionID, let staged = model.staged, staged.hasUserChanges {
-                    let diff = [staged.overrides.model, staged.overrides.effort ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-                    end -= min(w - 40, 240)
-                    line.label("sends with  " + diff, end, 0, w - end - 34, 16, 12, 550, t.ink, align: .right).toolTip = diff
-                    line.button("", w - 30, 0, 16, 16, glyph: .cross, enabled: model.canEditSettings, help: "clear staged changes") { [model] _ in
-                        model.sessionDrafts[id]?.stagedModel = ""
-                        model.sessionDrafts[id]?.stagedEffort = ""
-                        model.render()
-                    }
-                }
-                let reason = reason(store)
-                line.label(reason, x, 0, end - x, 16, 12, 400, t.mid).toolTip = reason
+            var x: CGFloat = 14, end = w - 14
+            if model.selectedSession == nil && store.connection == .connected && !model.blockers.isEmpty {
+                line.box(14, 5, 6, 6, .clear, border: t.ink, line: t.bw)
+                x += 11
             }
+            if let id = store.selectedSessionID, let staged = model.staged, staged.hasUserChanges {
+                let effort = staged.hasEffortChange ? (staged.effort.isEmpty ? "clear effort override" : staged.effort) : ""
+                let diff = [staged.overrides.model, effort].filter { !$0.isEmpty }.joined(separator: " · ")
+                end -= min(w - 40, 240)
+                let verb = model.selectedSession?.phase == .working ? "queues with  " : "sends with  "
+                line.label(verb + diff, end, 0, w - end - 34, 16, 12, 550, t.ink, align: .right).toolTip = diff
+                line.button("", w - 30, 0, 16, 16, glyph: .cross, enabled: model.canEditSettings, help: "clear staged changes") { [model] _ in
+                    model.sessionDrafts[id]?.stagedModel = ""
+                    model.sessionDrafts[id]?.stagedEffort = nil
+                    model.render()
+                }
+            }
+            let reason = reason(store)
+            line.label(reason, x, 0, end - x, 16, 12, 400, t.mid).toolTip = reason
         }
     }
 
@@ -477,11 +529,13 @@ private extension Panel {
             let scope = dir.isEmpty ? "" : " in " + (dir as NSString).lastPathComponent
             return "what should \(agent) do\(scope)?"
         }
-        if model.activeDiff.openFile != nil { return "tell it what to change" }
-        if case .planExit = session.answerableCard?.kind { return "or say what to change" }
-        if session.answerableCard != nil { return "or tell it something else" }
-        if session.isTerminal && isWakeCandidate(session, hosts: store.hosts) { return "wake it with a message" }
-        if session.hasActiveTurn { return session.steersActiveTurn ? "interject" : "queue for the turn's end" }
+        if session.phase == .awaitingInteraction { return "⌥↩ queues behind this ask" }
+        if session.phase == .working {
+            return model.staged?.hasUserChanges == true ? "queues with staged settings · ↩" : "interject · ⌥↩ queues"
+        }
+        if session.isTerminal && isWakeCandidate(session, hosts: store.hosts) {
+            return session.pendingInputs.isEmpty ? "wake it with a message" : "send next or withdraw to wake"
+        }
         return "what next?"
     }
 
@@ -660,12 +714,11 @@ private final class InteractionCardView: Panel {
             }
             buttons.frame.size.width = x
         } else {
-            let full = !model.activeBuffer.text.isEmpty
             let live = model.canSubmitAnswer(draft), filled = live || draft.delivery == .sending(optionIndex: nil)
-            let end = plan ? max(w - key, full ? 606 : 438) : max(w - key, full ? 246 : 78)
+            let end = max(w - key, plan ? 438 : 78)
             if plan {
                 buttons.box(0, 0, 52, 32, t.ink).label("plan", 0, 0, 52, 32, 12, 550, t.paper, align: .center)
-                let width = end - 172 - (full ? 168 : 0)
+                let width = end - 172
                 if pending.isEmpty, let latestPlan, !latestPlan.isLast {
                     buttons.button("ready · jump to plan", 52, 0, width, 32) { _ in
                         model.jumpToPlan(card.providerRequestID)
@@ -680,11 +733,6 @@ private final class InteractionCardView: Panel {
             buttons.button(plan ? "keep planning" : "dismiss", plan ? end - 120 : 0, 0, plan ? 120 : 78, 32, enabled: enabled) { _ in model.answer(draft, cancel: true) }
             buttons.box(plan ? end - 120 : 78, 0, t.bw, 32, t.ink)
             if !collision {
-                if full {
-                    let x = end - (plan ? 276 : 156)
-                    buttons.icon(.smallSend, x, 10)
-                    buttons.label("sends your words first", x + 18, 0, 138, 32, 12, 400, t.mid)
-                }
                 let parent = plan ? chrome : buttons, x = plan ? w - key : end, y = plan ? top : 0
                 parent.button(plan ? "⌘↩   approve" : "⌘↩   answer", x, y, key, 32, weight: filled ? 550 : 400,
                               color: filled ? t.paper : t.mid, fill: filled ? t.ink : nil, enabled: live) { _ in model.answer(draft) }

@@ -23,6 +23,7 @@ const codexHomeEnv = "CODEX_HOME"
 type codexRun struct {
 	*stdioProc
 	lastCompleted, model, effort string
+	turnEnded                    chan struct{}
 	scopes                       map[string]struct{}
 }
 
@@ -75,54 +76,109 @@ func codexOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 	return r, nil
 }
 
-func (r *codexRun) SendTurn(ctx context.Context, m TurnInput) (string, error) {
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	r.mu.Lock()
-	active := r.active
-	model, effort := resolveModelEffort(r.model, r.effort, m.Model, m.Effort)
-	changed := model != r.model || effort != r.effort
-	r.mu.Unlock()
-	if active != "" && changed {
-		return "", &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "cannot change model or effort during an active codex turn"}
-	}
-	blocks := inputBlocks(m, func(a StagedAttachment) object {
+// Once written, keep the take callback through cancellation. Only the
+// scanner knows whether the provider accepted input before EOF.
+func (r *codexRun) turnRPC(ctx context.Context, method string, in TurnInput, prepare func(object) error, taken func(object) error) error {
+	blocks := inputBlocks(in, func(a StagedAttachment) object {
 		return object{"type": "localImage", "path": a.HostPath}
 	})
-	params := object{"threadId": r.nativeID, "input": blocks}
-	if active != "" {
-		params["expectedTurnId"] = active
-		result, err := r.call(ctx, "turn/steer", params)
-		return str(result["turnId"]), err
+	id := strconv.FormatUint(r.counter.Add(1), 10)
+	done := make(chan error, 1)
+	err := r.writeFrame(ctx, nil, func() (object, error) {
+		params := object{"threadId": r.nativeID, "input": blocks}
+		if err := prepare(params); err != nil {
+			return nil, err
+		}
+		r.calls.Store(id, func(result object, err error) {
+			if err == nil {
+				err = taken(result)
+			} else if num(result["code"]) == -32600 {
+				err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, cmp.Or(str(result["message"]), err.Error())}
+			}
+			done <- err
+		})
+		return rpcCall(id, method, params), nil
+	})
+	if err != nil {
+		r.calls.Delete(id)
+		return err
 	}
-	params["model"], params["effort"] = model, effort
-	maps.DeleteFunc(params, func(_ string, v any) bool { return v == "" })
-	// Install the turn ID before the reader observes a subsequent completion.
-	result, err := r.call(ctx, "turn/start", params, func(result object) error {
+	return r.awaitAck(ctx, done)
+}
+
+func (r *codexRun) submitStart(ctx context.Context, inputID string, in TurnInput) error {
+	var model, effort string
+	return r.turnRPC(ctx, "turn/start", in, func(params object) error {
+		if r.active != "" || r.hasBlockingPending() {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "codex session is not idle"}
+		}
+		model, effort = resolveModelEffort(r.model, r.effort, in.Model, in.Effort)
+		params["model"], params["effort"] = model, effort
+		maps.DeleteFunc(params, func(_ string, v any) bool { return v == "" })
+		return nil
+	}, func(result object) error {
 		id := str(obj(result["turn"])["id"])
 		if id == "" {
 			return errors.New("turn/start returned no turn id")
 		}
-		if id != r.lastCompleted {
-			r.active = id
+		if id != r.lastCompleted && r.active != id {
+			r.startTurn(id)
 		}
+		r.inputTaken(inputID, id)
 		r.model, r.effort = model, effort
 		return nil
 	})
-	return str(obj(result["turn"])["id"]), err
 }
 
-func (r *codexRun) Cancel(ctx context.Context, id string) error {
-	r.promptMu.Lock()
-	defer r.promptMu.Unlock()
-	r.mu.Lock()
-	active := r.active
-	r.mu.Unlock()
-	if active == "" || (id != "" && id != active) {
-		return nil
+func (r *codexRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
+	if expectedTurnID == "" {
+		return r.submitStart(ctx, inputID, in)
 	}
-	_, err := r.call(ctx, "turn/interrupt", object{"threadId": r.nativeID, "turnId": active})
+	err := r.turnRPC(ctx, "turn/steer", in, func(params object) error {
+		params["expectedTurnId"] = expectedTurnID
+		return r.prepareSteerLocked(expectedTurnID, in.settingsChanged(r.model, r.effort))
+	}, func(result object) error {
+		r.inputTaken(inputID, cmp.Or(str(result["turnId"]), expectedTurnID))
+		return nil
+	})
+	if errors.Is(err, errPromote) {
+		return r.submitStart(ctx, inputID, in)
+	}
+	if ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || !strings.Contains(strings.ToLower(err.Error()), "no active turn") {
+		return err
+	}
+
+	// A stale-steer reply carries no outcome. Wait only for the missing
+	// completion, with a bound below the hub's command deadline.
+	r.mu.Lock()
+	if r.active == expectedTurnID {
+		ch := make(chan struct{})
+		r.turnEnded = ch
+		r.mu.Unlock()
+		t := time.NewTimer(5 * time.Second)
+		defer t.Stop()
+		select {
+		case <-ch:
+		case <-t.C:
+		case <-r.read:
+		case <-ctx.Done():
+		}
+		r.mu.Lock()
+		r.turnEnded = nil
+	}
+	promote := r.active == "" && r.promotableTurnID == expectedTurnID && !r.hasBlockingPending()
+	r.mu.Unlock()
+	if promote {
+		return r.submitStart(ctx, inputID, in)
+	}
 	return err
+}
+
+func (r *codexRun) Cancel(ctx context.Context, expectedTurnID string) error {
+	return r.cancelTurn(expectedTurnID, func(arm func() error) error {
+		_, err := r.callPrepared(ctx, arm, "turn/interrupt", object{"threadId": r.nativeID, "turnId": expectedTurnID})
+		return err
+	})
 }
 
 func (r *codexRun) openScope(child, item, label, model string) {
@@ -169,14 +225,20 @@ func (r *codexRun) frame(m object) {
 	}
 	switch method {
 	case "turn/started":
-		r.startTurn(str(obj(p["turn"])["id"]))
+		if id := str(obj(p["turn"])["id"]); r.active != id {
+			r.startTurn(id)
+		}
 	case "turn/completed":
 		t := obj(p["turn"])
 		if t["status"] == "failed" {
 			r.fail(errors.New(cmp.Or(str(obj(t["error"])["message"]), "codex turn failed")))
 		}
 		r.lastCompleted = str(t["id"])
-		r.endTurn(r.lastCompleted, t["status"] == "interrupted", nil)
+		r.endTurn(r.lastCompleted, t["status"] == "interrupted")
+		if r.turnEnded != nil {
+			close(r.turnEnded)
+			r.turnEnded = nil
+		}
 	case "item/agentMessage/delta", "item/plan/delta":
 		r.message(turn, "", item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
