@@ -6,5 +6,5 @@
 {"out":{"id":"2","result":{"account":{"email":"user@example.invalid","planType":"promax","type":"chatgpt","workspaceName":null},"requiresOpenaiAuth":true,"userId":"redacted","workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"id-2"}}}}
 {"in":{"id":"3","jsonrpc":"2.0","method":"thread/start","params":{"approvalPolicy":"never","cwd":"$var:CWD","sandbox":"danger-full-access"}}}
 {"out":{"id":"3","result":{"thread":{"id":"thread"}}}}
-{"in":{"jsonrpc":"2.0","id":"4","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"$suffix:/1-0-file]"}]}}}
+{"in":{"jsonrpc":"2.0","id":"4","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"$suffix:-0-file]"}]}}}
 {"out":{"id":"4","error":{"code":-32600,"message":"rejected initial attachment"}}}

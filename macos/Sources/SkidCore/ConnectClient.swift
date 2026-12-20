@@ -66,6 +66,9 @@ public final class SkidClient: Sendable {
     public func getSnapshot(_ req: Skid_V1_GetSnapshotRequest) async throws -> Skid_V1_GetSnapshotResponse { try await unary("GetSnapshot", req) }
     public func startSession(_ req: Skid_V1_StartSessionRequest) async throws -> Skid_V1_StartSessionResponse { try await unary("StartSession", req) }
     public func sendMessage(_ req: Skid_V1_SendMessageRequest) async throws -> Skid_V1_SendMessageResponse { try await unary("SendMessage", req) }
+    public func getInput(_ req: Skid_V1_GetInputRequest) async throws -> Skid_V1_GetInputResponse { try await unary("GetInput", req) }
+    public func withdrawInput(_ req: Skid_V1_WithdrawInputRequest) async throws -> Skid_V1_WithdrawInputResponse { try await unary("WithdrawInput", req) }
+    public func drainQueue(_ req: Skid_V1_DrainQueueRequest) async throws -> Skid_V1_DrainQueueResponse { try await unary("DrainQueue", req) }
     public func answerInteraction(_ req: Skid_V1_AnswerInteractionRequest) async throws -> Skid_V1_AnswerInteractionResponse { try await unary("AnswerInteraction", req) }
     public func renameSession(_ req: Skid_V1_RenameSessionRequest) async throws -> Skid_V1_RenameSessionResponse { try await unary("RenameSession", req) }
     public func cancelTurn(_ req: Skid_V1_CancelTurnRequest) async throws -> Skid_V1_CancelTurnResponse { try await unary("CancelTurn", req) }

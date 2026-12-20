@@ -21,7 +21,7 @@ public enum FragmentID: Hashable, Sendable {
 public enum TextStyle: Equatable, Sendable { case body, heading, leadIn, meta }
 
 public enum BoxKind: Equatable, Sendable {
-    case user(Standing), quote, code(language: String)
+    case user, quote, code(language: String)
 }
 
 public enum MarginKind: Equatable, Sendable {
@@ -129,7 +129,7 @@ private func livePartials(_ partials: [Skid_V1_MessageRole: String]) -> (thought
 
 public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: String], pendingIDs: Set<RawUTF8>,
                               openLedgers: Set<Seq>, includeClosedLedgers: Bool,
-                              nowMs: Int64, blockWidth: CGFloat, isFailed: Bool, isWakeable: Bool) -> [ProjectedFragment] {
+                              nowMs: Int64, blockWidth: CGFloat, isWakeable: Bool) -> [ProjectedFragment] {
     let (thoughtPartial, answerPartial, hasPartials) = livePartials(partials)
     var result: [ProjectedFragment] = []
     var turnID: Seq?
@@ -142,9 +142,8 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
         if result.last?.box != nil { before += 10 }
         if box != nil { before += 10 }
         if case .code(let language) = box, !language.isEmpty { before += 14 }
-        if case .user(let standing) = box, case .text(let seq, _) = id {
+        if case .user = box, case .text(let seq, _) = id {
             if case .text(seq, _) = result.last?.id { before = gap } // Same prompt box.
-            else if standing != .idle { before += 20 }
         }
         result.append(.init(id: id, turnID: turnID, tempLedgerID: temp, text: text + "\n", style: style, runs: runs,
                             tableCells: cells, isWorking: working, isThought: thought,
@@ -153,14 +152,14 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
         gap = 14
     }
 
-    func prompt(_ speech: Speech, _ standing: Standing, working: Bool = false) {
+    func prompt(_ speech: Speech, working: Bool = false) {
         let (quote, body) = splitLeadingQuote(speech.text)
         if let quote {
-            emit(.text(speech.id, -1), quote, working: working, box: .user(standing))
+            emit(.text(speech.id, -1), quote, working: working, box: .user)
             gap = 4
         }
         if !body.isEmpty {
-            emit(.text(speech.id, 0), body, working: working, box: .user(standing))
+            emit(.text(speech.id, 0), body, working: working, box: .user)
             gap = 6
         }
         if !speech.files.isEmpty {
@@ -171,7 +170,7 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
                 text += file.filename
                 runs.append(InlineRun(range: NSRange(location: start, length: file.filename.utf16.count), intent: [], link: nil))
             }
-            emit(.text(speech.id, 1), text, runs: runs, working: working, box: .user(standing))
+            emit(.text(speech.id, 1), text, runs: runs, working: working, box: .user)
         }
         gap = working ? 14 : 20
     }
@@ -264,19 +263,19 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
         gap = 28
         turnID = nil
         switch row {
-        case .loose(let speech, let standing): prompt(speech, standing)
+        case .user(let speech): prompt(speech)
         case .scopeCard(let seq, let card): scope(seq, card)
         case .error(let seq, let message):
             emit(.text(seq, 0), message, margin: .error)
         case .exit(let seq, let exit, let ms):
             let last = index == feed.rows.count - 1, wake = last && isWakeable
             let date = Date(timeIntervalSince1970: Double(ms) / 1000)
-            let stamp = (last && isFailed ? "failed " : "ended ") + date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+            let stamp = (!exit.ok ? "failed " : "ended ") + date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
             if exit.reason.isEmpty { emit(.band(.exit, seq), band: .exit(stamp: stamp, wakeable: wake)) }
             else { emit(.text(seq, 0), exit.reason, margin: .exit(stamp: stamp, wakeable: wake)) }
         case .turn(let turn):
             turnID = turn.id
-            for speech in turn.prompt { prompt(speech, .idle) }
+            for speech in turn.prompt { prompt(speech) }
             let provisional = turn.provisionalAnswer
             for work in turn.work {
                 switch work {
@@ -290,7 +289,7 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
                         if !said.isEmpty { gap = 1 }
                         marks(beat, start: turn.startMs)
                     }
-                case .interjection(let speech): prompt(speech, .idle, working: true)
+                case .interjection(let speech): prompt(speech, working: true)
                 case .scopeCard(let seq, let card): scope(seq, card)
                 case .error(let seq, let message): emit(.text(seq, 0), message, working: true, margin: .error)
                 case .plan(let seq, _, let status):
@@ -302,7 +301,11 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
             if let end = turn.end.ms, let endSeq = turn.end.seq {
                 let answered = !turn.answer.isEmpty
                 for speech in turn.answer { markdown(speech.id, working: false) }
-                let label = if case .stopped = turn.end { "stopped" } else { answered ? "" : "ended" }
+                let label = switch turn.end {
+                case .stopped: "stopped"
+                case .failed: "failed"
+                default: answered ? "" : "ended"
+                }
                 let elapsed = formatElapsed(seconds: Int((end - turn.startMs) / 1000))
                 if answered { gap = 0 }
                 emit(.band(.footer, endSeq), band: .footer(label: label, elapsed: elapsed, hasAnswer: answered))

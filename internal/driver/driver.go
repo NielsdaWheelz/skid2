@@ -67,7 +67,7 @@ type TurnInput struct {
 type RunHandle interface {
 	NextEvents() []*pb.SessionEvent
 	Done() <-chan struct{}
-	SendTurn(context.Context, TurnInput) (string, error)
+	SendTurn(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error
 	Cancel(context.Context, string) error
 	Answer(context.Context, string, *pb.InteractionAnswer) error
 	Close(context.Context) error
@@ -201,7 +201,8 @@ func str(v any) string      { s, _ := v.(string); return s }
 func num(v any) float64     { f, _ := strconv.ParseFloat(fmt.Sprint(v), 64); return f }
 func jsonText(v any) string { b, _ := json.Marshal(v); return string(b) }
 
-func truncateUTF8(s string, limit int) string {
+// TruncateUTF8 bounds a wire string in bytes without splitting a rune.
+func TruncateUTF8(s string, limit int) string {
 	if len(s) > limit {
 		s = strings.Clone(s[:limit]) // Don't retain a large provider frame in the event queue.
 	}
@@ -244,11 +245,18 @@ func resolveModelEffort(curModel, curEffort, inModel string, inEffort *string) (
 	return model, effort
 }
 
+func (in TurnInput) settingsChanged(model, effort string) bool {
+	nextModel, nextEffort := resolveModelEffort(model, effort, in.Model, in.Effort)
+	return nextModel != model || nextEffort != effort
+}
+
 type answerFunc func(*pb.InteractionAnswer) (object, error)
 
 type pendingReq struct {
-	raw     string
-	respond answerFunc
+	raw      string
+	respond  answerFunc
+	blocking bool
+	turnID   string
 }
 
 type stdioProc struct {
@@ -262,17 +270,19 @@ type stdioProc struct {
 	stdin                    *json.Encoder
 	writes                   chan struct{}
 	work                     sync.WaitGroup
-	// promptMu orders prompt writes, cancellation and advancement independently of scan.
+	// Join Agy's post-write events before closing the event stream.
 	promptMu sync.Mutex
 	counter  atomic.Uint64
 	calls    sync.Map // request id to reply handler
 	// mu orders notifications, asynchronous replies, answers and their events.
-	mu       sync.Mutex
-	active   string
-	pending  map[string]pendingReq
-	seq      int64
-	events   chan []*pb.SessionEvent
-	wrapCall func(string, string, object) object
+	mu               sync.Mutex
+	active           string
+	promotableTurnID string // Active without an outstanding error, then last natural completion.
+	cancelling       bool
+	pending          map[string]pendingReq
+	seq              int64
+	events           chan []*pb.SessionEvent
+	wrapCall         func(string, string, object) object
 }
 
 func (r *stdioProc) spawn(ctx context.Context, c StartConfig, binary, homeKey string, argv, env, unset []string,
@@ -323,7 +333,7 @@ func (r *stdioProc) spawn(ctx context.Context, c StartConfig, binary, homeKey st
 		_ = feed.Close()
 		halt()
 		<-r.read
-		// Join any prompt being submitted before waiting on its reply worker.
+		// Agy may still be committing an opening or replaying a handoff.
 		r.promptMu.Lock()
 		r.promptMu.Unlock()
 		r.work.Wait()
@@ -371,15 +381,31 @@ func (r *stdioProc) bind(id string) error {
 }
 
 func (r *stdioProc) startTurn(id string) {
-	r.active = id
+	r.active, r.promotableTurnID = id, id
 	r.emit(&pb.SessionEvent{TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
 }
 
-func (r *stdioProc) endTurn(id string, stopped bool, took []string) {
-	if r.active == id {
-		r.active = ""
+func (r *stdioProc) inputTaken(inputID, turnID string) {
+	r.emit(&pb.SessionEvent{TurnId: turnID, Payload: &pb.SessionEvent_InputTakenId{InputTakenId: inputID}})
+}
+
+func (r *stdioProc) endTurn(id string, stopped bool) bool {
+	failed := false
+	if id != "" && r.active == id {
+		failed = !stopped && r.promotableTurnID != id
+		r.active, r.cancelling = "", false
 	}
-	r.emit(&pb.SessionEvent{TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Stopped: stopped, Took: took}}})
+	bad := stopped || failed
+	if bad && r.active == "" {
+		r.promotableTurnID = ""
+		for key, p := range r.pending {
+			if p.turnID == id {
+				r.resolvePending(key, p, pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
+			}
+		}
+	}
+	r.emit(&pb.SessionEvent{TurnId: id, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Stopped: stopped, Failed: failed}}})
+	return bad
 }
 
 func (r *stdioProc) scope(id, item string, event *pb.ScopeLifecycleEvent) {
@@ -390,6 +416,9 @@ func (r *stdioProc) scope(id, item string, event *pb.ScopeLifecycleEvent) {
 }
 
 func (r *stdioProc) message(turn, scope, item, text string, role pb.MessageRole, partial bool) {
+	if r.active != "" && turn == r.active && scope == "" && !partial && role == pb.MessageRole_MESSAGE_ROLE_ASSISTANT {
+		r.promotableTurnID = r.active
+	}
 	event := &pb.MessageEvent{Text: text, Role: role, Partial: partial}
 	r.emit(&pb.SessionEvent{TurnId: turn, ScopeId: scope, ItemId: item, Payload: &pb.SessionEvent_Message{Message: event}})
 }
@@ -404,25 +433,88 @@ func (r *stdioProc) tool(turn, scope, item, name, summary, intent string, status
 }
 
 func (r *stdioProc) fail(err error) {
-	event := &pb.ErrorEvent{Code: ErrorCode(err), Message: truncateUTF8(err.Error(), 64<<10)}
+	if r.active != "" {
+		r.promotableTurnID = ""
+	}
+	event := &pb.ErrorEvent{Code: ErrorCode(err), Message: TruncateUTF8(err.Error(), 64<<10)}
 	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_Error{Error: event}})
 }
 
+var (
+	errAlreadyCancelling = errors.New("already cancelling")
+	errPromote           = errors.New("start after natural completion")
+)
+
+func (r *stdioProc) prepareSteerLocked(expectedTurnID string, settingsChanged bool) error {
+	if r.hasBlockingPending() {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "pending blocking interaction"}
+	}
+	if r.active == "" && r.promotableTurnID == expectedTurnID {
+		return errPromote
+	}
+	if r.active != expectedTurnID || r.cancelling || settingsChanged {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "steer requires the active, uncancelled turn and unchanged settings"}
+	}
+	return nil
+}
+
+// Only the interrupt that acquired the turn under the stdin lock can disarm it.
+func (r *stdioProc) cancelTurn(expectedTurnID string, send func(arm func() error) error) error {
+	armed := false
+	err := send(func() error {
+		if r.active != expectedTurnID {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "turn is no longer active"}
+		}
+		if r.cancelling {
+			return errAlreadyCancelling
+		}
+		r.cancelling, armed = true, true
+		return nil
+	})
+	if errors.Is(err, errAlreadyCancelling) {
+		return nil
+	}
+	if err != nil && armed {
+		r.mu.Lock()
+		if r.active == expectedTurnID {
+			r.cancelling = false
+		}
+		r.mu.Unlock()
+	}
+	return err
+}
+
+func prePromptErr(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, "session ended"}
+	}
+	if e, ok := errors.AsType[*RefusalError](err); ok && e.Code == pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, e.Message}
+	}
+	return err
+}
+
+// Prepare under mu only after acquiring stdin. Never hold mu across I/O.
 func (r *stdioProc) writeFrame(ctx context.Context, frame object, prepare ...func() (object, error)) error {
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return prePromptErr(ctx.Err())
 	case <-r.life.Done():
 		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "session is closing"}
 	case r.writes <- struct{}{}:
 	}
 	defer func() { <-r.writes }()
-	err := ctx.Err()
-	if err == nil && len(prepare) > 0 {
-		frame, err = prepare[0]()
+	if err := ctx.Err(); err != nil {
+		return prePromptErr(err)
 	}
-	if err != nil {
-		return err
+	var err error
+	if len(prepare) > 0 {
+		r.mu.Lock()
+		frame, err = prepare[0]()
+		r.mu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 	// Cancellation can truncate a frame. Stop the process before reusing its stdin.
 	stop := context.AfterFunc(ctx, r.halt)
@@ -437,39 +529,54 @@ func (r *stdioProc) writeFrame(ctx context.Context, frame object, prepare ...fun
 func (r *stdioProc) reply(frame object) { r.work.Go(func() { _ = r.writeFrame(r.life, frame) }) }
 
 func (r *stdioProc) call(ctx context.Context, method string, params object, after ...func(object) error) (object, error) {
-	wait, err := r.startCall(ctx, method, params, after...)
-	if err != nil {
-		return nil, err
-	}
-	return wait(ctx)
+	return r.callPrepared(ctx, nil, method, params, after...)
 }
 
-// Register before writing. Agy releases the caller after the write and waits on run life.
-func (r *stdioProc) startCall(ctx context.Context, method string, params object, after ...func(object) error) (func(context.Context) (object, error), error) {
+func (r *stdioProc) callPrepared(ctx context.Context, before func() error, method string, params object, after ...func(object) error) (object, error) {
 	id := strconv.FormatUint(r.counter.Add(1), 10)
-	ready, fault := make(chan struct{}), error(io.EOF)
+	done := make(chan error, 1)
 	var result object
 	r.calls.Store(id, func(m object, err error) {
-		result, fault = m, err
+		result = m
 		if err == nil && len(after) > 0 {
-			fault = after[0](m)
+			err = after[0](m)
 		}
-		close(ready)
+		done <- err
 	})
-	if err := r.writeFrame(ctx, r.wrapCall(id, method, params)); err != nil {
-		r.calls.Delete(id)
+	defer r.calls.Delete(id)
+	if err := r.writeFrame(ctx, nil, func() (object, error) {
+		if before != nil {
+			if err := before(); err != nil {
+				return nil, err
+			}
+		}
+		return r.wrapCall(id, method, params), nil
+	}); err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context) (object, error) {
-		defer r.calls.Delete(id)
-		select {
-		case <-ready:
-		case <-r.read:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		return result, fault
-	}, nil
+	if err := r.awaitAck(ctx, done); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (r *stdioProc) awaitAck(ctx context.Context, ch <-chan error) error {
+	var err error
+	select {
+	case err = <-ch:
+		return err
+	case <-r.read:
+		err = io.EOF
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	// The scanner may have delivered a definitive reply just before EOF.
+	select {
+	case err = <-ch:
+		return err
+	default:
+		return err
+	}
 }
 
 func (r *stdioProc) resolveCall(id any, body object, err error) {
@@ -482,15 +589,17 @@ func (r *stdioProc) resolveRPC(m object, unauthCode float64) bool {
 	if m["id"] == nil || m["method"] != nil {
 		return false
 	}
+	body := obj(m["result"])
 	var err error
 	if fault := m["error"]; fault != nil {
+		body = obj(fault) // Keep the structured RPC code for prompt callbacks.
 		code := pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
-		if unauthCode != 0 && num(obj(fault)["code"]) == unauthCode {
+		if unauthCode != 0 && num(body["code"]) == unauthCode {
 			code = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED
 		}
 		err = &RefusalError{code, jsonText(fault)}
 	}
-	r.resolveCall(m["id"], obj(m["result"]), err)
+	r.resolveCall(m["id"], body, err)
 	return true
 }
 
@@ -551,15 +660,30 @@ func answerFrame(cancel object, encode answerFunc, wrap func(object) object) ans
 func (r *stdioProc) ask(id any, i *pb.Interaction, respond answerFunc) {
 	key := fmt.Sprintf("%d:%d", r.incarnation, r.counter.Add(1))
 	i.ProviderRequestId, i.SessionId, i.CreatedAtUnixMs = key, r.sessionID, time.Now().UnixMilli()
-	// Reserve room for SessionEvent framing before registering a durable request.
-	if proto.Size(i)+len(r.sessionID)+len(r.active)+64 > 16<<20 {
+	// Reserve room for framing and the session's pending inputs.
+	if proto.Size(i)+len(r.sessionID)+len(r.active)+(64<<10) > 16<<20 {
 		frame, _ := respond(&pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}})
 		r.reply(frame)
 		r.fail(errors.New("provider interaction exceeds 16 MiB"))
 		return
 	}
-	r.pending[key] = pendingReq{jsonText(id), respond}
+	r.pending[key] = pendingReq{raw: jsonText(id), respond: respond, blocking: i.IsBlocking, turnID: r.active}
 	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
+}
+
+func (r *stdioProc) hasBlockingPending() bool {
+	for _, p := range r.pending {
+		if p.blocking {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *stdioProc) resolvePending(id string, p pendingReq, d pb.InteractionDisposition) {
+	delete(r.pending, id)
+	e := &pb.InteractionResolvedEvent{ProviderRequestId: id, Disposition: d}
+	r.emit(&pb.SessionEvent{TurnId: p.turnID, Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: e}})
 }
 
 func (r *stdioProc) resolved(raw any, d pb.InteractionDisposition) {
@@ -569,9 +693,7 @@ func (r *stdioProc) resolved(raw any, d pb.InteractionDisposition) {
 	encoded := jsonText(raw)
 	for id, p := range r.pending {
 		if p.raw == encoded {
-			delete(r.pending, id)
-			e := &pb.InteractionResolvedEvent{ProviderRequestId: id, Disposition: d}
-			r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: e}})
+			r.resolvePending(id, p, d)
 		}
 	}
 }
@@ -580,8 +702,6 @@ func (r *stdioProc) Answer(ctx context.Context, id string, a *pb.InteractionAnsw
 	// Claim the request only when its reply owns stdin. A provider may announce
 	// resolution as soon as it reads the reply, before the write itself returns.
 	return r.writeFrame(ctx, nil, func() (object, error) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
 		if p, ok := r.pending[id]; ok {
 			frame, err := p.respond(a)
 			if err == nil {
@@ -599,7 +719,7 @@ type permissionChoice struct {
 }
 
 func permission(p *pb.PermissionPrompt, choices []permissionChoice, cancel object, wrap func(object) object) (*pb.Interaction, answerFunc) {
-	p.RawInputJson = truncateUTF8(p.RawInputJson, 16<<10)
+	p.RawInputJson = TruncateUTF8(p.RawInputJson, 16<<10)
 	permissionLabels := map[pb.PermissionOptionKind]string{
 		pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ONCE: "allow once", pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS: "always allow",
 		pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ONCE: "deny once", pb.PermissionOptionKind_PERMISSION_OPTION_KIND_REJECT_ALWAYS: "always deny",
@@ -844,7 +964,7 @@ func normalizeToolName(name string) string {
 const singleQuoted = `'(?:[^']|'\\'')*'`
 
 func toolLine(s string) string {
-	return strings.TrimRight(truncateUTF8(strings.Join(strings.Fields(s), " "), 160), " ")
+	return strings.TrimRight(TruncateUTF8(strings.Join(strings.Fields(s), " "), 160), " ")
 }
 
 func mcpSummary(server, tool string) string {

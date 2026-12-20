@@ -63,6 +63,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     let store = offlineStore { event in
         guard let s = observed else { return }
         switch event {
+        case .inputsChanged: events.append("inputs")
         case .connectionChanged: events.append("conn:\(s.connection == .connected)")
         case .hostsOrQuotasChanged(let host): events.append("\(host?.hostID ?? "hq"):\(s.accounts.first?.profileKey ?? "")")
         case .sessionsChanged(_, let snap): events.append("sess:\(snap)")
@@ -318,12 +319,16 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.selectSession(id)
     #expect(selected == id)
     try await waitUntil { store.selectedDocument?.hasOlder != nil && !store.isSyncing }
-    let turn = try await client.sendMessage(.with { $0.sessionID = id; $0.text = "run echo hello and reply ok" })
+    let input = UUID().uuidString.lowercased()
+    _ = try await client.sendMessage(.with {
+        $0.sessionID = id; $0.text = "run echo hello and reply ok"; $0.inputID = input; $0.steerTurnID = ""
+    })
     try await waitUntil { store.selectedSession?.isWaiting == true }
     let ask = try #require(store.selectedSession?.answerableCard)
     let text = "i’ll run `echo hello`."
     #expect(partials.first == "i" && partials.last == text && store.selectedPartials[.assistant] == text)
-    #expect(store.selectedSession?.activeTurnID == turn.turnID && notices == [.interactionOpened(ask)])
+    let taken = try await client.getInput(.with { $0.sessionID = id; $0.inputID = input })
+    #expect(taken.state == .taken && store.selectedSession?.activeTurnID == taken.turnID && notices == [.interactionOpened(ask)])
     #expect(store.selectedEvents.allSatisfy { !$0.message.partial })
 
     // Hold the seed's initial page across a visit switch; cancelled task never mutates or clears successor.
@@ -364,7 +369,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     try await waitUntil { store.connection == .connected }
     let id = try await client.startSession(.with {
         $0.hostID = "host"; $0.profileKey = "claude"; $0.cwd = stack.repo_dir
-        $0.initialPrompt = "run echo hello and reply ok"
+        $0.inputID = UUID().uuidString.lowercased(); $0.initialPrompt = "run echo hello and reply ok"
     }).session.sessionID
     try await waitUntil { store.sessions[id]?.isWaiting == true }
     store.selectSession(id)
@@ -394,10 +399,15 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(store.selectedSession?.hasUnackedAttention == false)
     let exit = try #require(store.selectedEvents.last?.seq)
     #expect(store.selectedSession?.incarnation == exit && store.selectedSession?.contextUsed == first.contextUsed)
-    let wake = try await client.sendMessage(.with { $0.sessionID = id; $0.text = "reply with one word ok"; $0.model = "haiku" })
+    let input = UUID().uuidString.lowercased()
+    _ = try await client.sendMessage(.with {
+        $0.sessionID = id; $0.text = "reply with one word ok"; $0.model = "haiku"; $0.inputID = input; $0.steerTurnID = ""
+    })
     try await waitUntil { store.selectedSession?.phase == .idle && store.selectedEvents.contains {
-        $0.turnID == wake.turnID && $0.incarnation == exit && $0.message.role == .assistant && $0.message.text == "ok"
+        $0.incarnation == exit && $0.message.role == .assistant && $0.message.text == "ok"
     } }
+    let taken = try #require(store.selectedEvents.first { $0.message.inputID == input })
+    #expect(!taken.turnID.isEmpty && store.selectedEvents.contains { $0.turnID == taken.turnID && $0.message.text == "ok" })
     #expect(store.selectedSession?.nativeID == first.nativeID && store.selectedSession?.incarnation == exit)
     #expect(store.selectedSession?.contextUsed == 20259 && store.selectedSession?.contextSize == 1_000_000)
     #expect(store.selectedSession?.hasUnackedAttention == true)
@@ -483,11 +493,73 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store2.selectSession(nil)
 }
 
-@Test func steerHintIsClosed() {
-    for provider: Skid_V1_Provider in [.codex, .claude, .agy, .unspecified] {
-        let session = Skid_V1_Session.with { $0.provider = provider; $0.phase = .working }
-        #expect(session.steersActiveTurn == (provider == .codex))
+@Test(arguments: [false, true]) @MainActor func inputCustodyOutranksTimeoutInEitherOrder(timeoutFirst: Bool) {
+    var changes = 0
+    let store = offlineStore { if case .inputsChanged = $0 { changes += 1 } }
+    let id = store.beginInput(sessionID: "a", text: "one\n two")
+    #expect(store.inputs[id]?.state == .optimistic && store.inputs[id]?.preview == "one two")
+    if timeoutFirst {
+        #expect(store.sendFailed(id, error: URLError(.timedOut)) == nil)
+        #expect(store.inputs[id]?.state == .localUnknown)
     }
+    var s = row()
+    s.pendingInputs = [.with { $0.inputID = id; $0.state = .queued; $0.preview = "hub" }]
+    store.receive(.sessionUpsert(s))
+    #expect(store.sendFailed(id, error: URLError(.timedOut)) == nil)
+    #expect(store.inputs[id]?.state == .queued && store.inputs[id]?.preview == "hub")
+    store.recordInput(id, sessionID: "a", state: .dispatched)
+    store.receive(.snapshot(.with { $0.sessions = [s] }))
+    #expect(store.inputs[id]?.state == .dispatched)
+    store.receive(.inputUpdated(.with { $0.inputID = id; $0.sessionID = "a"; $0.state = .unknown }))
+    store.recordInput(id, sessionID: "a", state: .dispatched)
+    #expect(store.inputs[id]?.state == .unknown && store.inputs[id]?.preview == "hub" && changes == 1)
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.message.role = .user }))
+    #expect(changes == 1)
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.message.role = .user; $0.message.inputID = id }))
+    #expect(store.inputs[id] == nil && changes == 2)
+    store.receive(.inputUpdated(.with { $0.inputID = id; $0.sessionID = "a"; $0.state = .unknown }))
+    #expect(store.inputs[id] == nil)
+}
+
+@Test @MainActor func terminalInputsAbsorbStaleResultsAndUnseenUpdatesUseShortIDs() {
+    let store = offlineStore()
+    for state: Skid_V1_InputState in [.unknown, .refused] {
+        let id = "abcdefgh-\(state.rawValue)"
+        store.receive(.inputUpdated(.with { $0.inputID = id; $0.sessionID = "a"; $0.state = state }))
+        #expect(store.inputs[id]?.preview == "abcdefgh")
+        #expect(store.inputs[id]?.state == (state == .unknown ? .unknown : .refused))
+    }
+    for state: Skid_V1_InputState in [.taken, .withdrawn, .refused] {
+        let id = store.beginInput(sessionID: "a", text: "payload")
+        store.recordInput(id, sessionID: "a", state: .unknown)
+        store.dismissInput(id)
+        store.recordInput(id, sessionID: "a", state: .unknown)
+        #expect(store.inputs[id]?.dismissed == true)
+        store.recordInput(id, sessionID: "a", state: state)
+        #expect(store.sendFailed(id, error: URLError(.timedOut)) == nil)
+        store.recordInput(id, sessionID: "a", state: .queued)
+        store.recordInput(id, sessionID: "a", state: .dispatched)
+        store.receive(.inputUpdated(.with { $0.inputID = id; $0.sessionID = "a"; $0.state = .unknown }))
+        if state == .refused {
+            #expect(store.inputs[id]?.state == .refused && store.inputs[id]?.preview == "payload")
+            #expect(store.inputs[id]?.dismissed == false)
+            store.dismissInput(id)
+        }
+        store.recordInput(id, sessionID: "a", state: .unknown)
+        #expect(store.inputs[id] == nil)
+    }
+}
+
+@Test @MainActor func lateTakeDuringClosingSettlesTheFailedTurn() throws {
+    let store = offlineStore()
+    store.receive(.sessionUpsert(.with { $0.sessionID = "a"; $0.phase = .closing }))
+    store.selectSession("a")
+    var events = [start(), end(2, failed: true), say(3, .user, "late")]
+    events[2].message.inputID = "input"
+    for var e in events { e.sessionID = "a"; store.receive(.event(e)) }
+    let turn = try #require(store.feed.turns.first)
+    #expect(turn.end == .failed(seq: 2, ms: 2000) && turn.prompt.first?.text == "late")
+    #expect(store.feed.rows.count == 1)
 }
 
 @Test @MainActor func staleImplicitEndPreservesActiveTurnPartialAndNeverMatchesCut() {
@@ -514,13 +586,14 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(store2.firstPartialClearSeq(for: .assistant, after: 1) == nil)
 }
 
-@Test @MainActor func matchingImplicitEndClearsPartialsWithoutAttention() {
+@Test(arguments: [false, true]) @MainActor func matchingImplicitEndClearsPartialsWithoutAttention(failed: Bool) {
     let store = offlineStore()
     store.receive(.sessionUpsert(row()))
     store.selectSession("a")
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.message.role = .thought; $0.message.text = "thinking" }))
     store.receive(.event(partialReply))
-    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.turnID = "t"; $0.turnLifecycle.started = false }))
-    #expect(store.feed.turns.first?.end == .done(seq: 2, ms: 0) && store.selectedPartials.isEmpty)
+    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.turnID = "t"; $0.turnLifecycle.failed = failed }))
+    let expected = failed ? End.failed(seq: 2, ms: 0) : .done(seq: 2, ms: 0)
+    #expect(store.feed.turns.first?.end == expected && store.selectedPartials.isEmpty)
     #expect(store.firstPartialClearSeq(for: .assistant, after: 1) == 2)
 }

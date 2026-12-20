@@ -579,17 +579,18 @@ private func session(_ id: String, phase: Skid_V1_SessionPhase = .idle, attentio
     let footerOffAfter = root.bandRect(newFooter, at: root.origin).minY - scroll.contentView.bounds.minY
     #expect(abs(footerOffAfter - footerOffBefore) < 2.0)
 
-    // Ephemeral .band(.liveAnchor, _) at viewport top must NOT be captured as durable anchor when queued prompt sits below (I7).
+    // A consumed interjection anchors the viewport as the ephemeral live tail becomes a partial.
     let momStart = try wheelEvent(dy: -5, momentum: 1)
     let momEnd = try wheelEvent(dy: 0, momentum: 3)
-    let longQueued = (1...80).map { "queued line \($0)" }.joined(separator: "\n")
-    var queuedEvt = msg(20, longQueued, role: .user, turn: "t-queued")
-    queuedEvt.tsUnixMs = 20_000
-    seedPage(controller, store, [turnStart(10, "t-live"), queuedEvt], hasOlder: true)
-    let liveAnchor = try #require(root.fragments.first { if case .band(.liveAnchor, _) = $0.fragment.id { true } else { false } })
-    let queuedFrag = try #require(root.item(.text(20, 0)))
-    liveScroll(scroll, to: root.bandRect(liveAnchor, at: root.origin).minY)
-    let queuedOffBefore = root.rect(queuedFrag.range).minY - scroll.contentView.bounds.minY
+    let text = (1...80).map { "steer line \($0)" }.joined(separator: "\n")
+    var steer = msg(20, text, role: .user, turn: "t-live")
+    steer.message.inputID = "taken"
+    seedPage(controller, store, [turnStart(10, "t-live"), msg(11, "prompt", role: .user, turn: "t-live"),
+                                 msg(12, "work", role: .thought, turn: "t-live"), steer], hasOlder: true)
+    let prompt = try #require(root.item(.text(20, 0)))
+    #expect(prompt.fragment.box == .user && prompt.fragment.isWorking && root.fragments.last?.fragment.band == .liveAnchor)
+    liveScroll(scroll, to: root.rect(prompt.range).minY + 40)
+    let promptOffset = root.rect(prompt.range).minY - scroll.contentView.bounds.minY
     scroll.scrollWheel(with: momStart)
     _ = store.mergeSelectedEvents((1...8).map { msg(Int64($0), "older \($0)") })
     var livePartial = msg(0, "live partial replaces anchor")
@@ -597,9 +598,9 @@ private func session(_ id: String, phase: Skid_V1_SessionPhase = .idle, attentio
     store.receive(.event(livePartial))
     controller.mainWindow.transcript.cancelPartialTask()
     controller.mainWindow.sendEvent(momEnd)
-    let queuedAfter = try #require(root.item(.text(20, 0)))
-    let queuedOffAfter = root.rect(queuedAfter.range).minY - scroll.contentView.bounds.minY
-    #expect(root.item(.partial(.assistant)) != nil && abs(queuedOffAfter - queuedOffBefore) < 2.0)
+    let afterSteer = try #require(root.item(.text(20, 0)))
+    let offsetAfter = root.rect(afterSteer.range).minY - scroll.contentView.bounds.minY
+    #expect(root.item(.partial(.assistant)) != nil && abs(offsetAfter - promptOffset) < 2.0)
 
     // holdDocument during reconnect .sync holds displayedFeed coherent across window resize!
     let seqBeforeSync = root.displayedFeed.lastEventSeq

@@ -5,7 +5,7 @@
 {"out":{"id":"2","jsonrpc":"2.0","result":{}}}
 {"in":{"jsonrpc":"2.0","id":"3","method":"session/new","params":{"cwd":"$var:CWD","mcpServers":[]}}}
 {"out":{"id":"3","jsonrpc":"2.0","result":{"sessionId":"stock"}}}
-{"in":{"jsonrpc":"2.0","id":"5","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"review"},{"type":"image","mimeType":"image/png","data":"aW1hZ2U="},{"type":"text","text":"$suffix:/1-1-notes.txt]"}]}}}
+{"in":{"jsonrpc":"2.0","id":"$capture:prompt1","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"review"},{"type":"image","mimeType":"image/png","data":"aW1hZ2U="},{"type":"text","text":"$suffix:-1-notes.txt]"}]}}}
 {"out":{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"sessionId":"stock","toolCall":{"toolCallId":"cmd","kind":"execute","rawInput":{"command":"echo   hi"}},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"allow_always","optionId":"always"},{"kind":"reject_once","optionId":"no"}]}}}
 {"in":{"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"selected","optionId":"yes"}}}}
 {"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed"}}}}
@@ -16,9 +16,9 @@
 {"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"session_info_update","title":"reviewed"}}}}
 {"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"agent_thought_chunk","content":{"text":"hmm","type":"text"}}}}}
 {"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok","type":"text"}}}}}
-{"out":{"id":"5","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
-{"in":{"jsonrpc":"2.0","id":"11","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"queued"}]}}}
+{"out":{"id":"$var:prompt1","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"$capture:prompt2","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"queued"}]}}}
 {"out":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stock","update":{"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed"}}}}
-{"out":{"id":"11","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
-{"in":{"jsonrpc":"2.0","id":"12","method":"session/close","params":{"sessionId":"stock"}}}
-{"out":{"id":"12","jsonrpc":"2.0","result":{}}}
+{"out":{"id":"$var:prompt2","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"$capture:close","method":"session/close","params":{"sessionId":"stock"}}}
+{"out":{"id":"$var:close","jsonrpc":"2.0","result":{}}}

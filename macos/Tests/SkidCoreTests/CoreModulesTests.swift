@@ -441,8 +441,8 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
     let uncertain = "no receipt from h. the ask still stands."
     for code in Skid_V1_RefusalCode.allCases + [.UNRECOGNIZED(101)] {
         let error = SkidError.refusal(code, "reason")
-        let send: DeliveryState = common.contains(code) || code == .spawnFailed ? .refused("reason") : .uncertain(hostID: "h")
-        #expect(classifySendError(error, hostID: "h") == send)
+        let send = common.contains(code) || code == .spawnFailed ? "reason" : nil
+        #expect(isProvenSendRefusal(error) == send)
         let answer = common.contains(code) || code == .interactionNotPending ? "reason" : uncertain
         #expect(classifyAnswerError(error, hostID: "h") == answer)
     }
@@ -450,85 +450,35 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
                               SkidError.rpc(code: "500", message: ""), SkidError.rpc(code: "503", message: ""),
                               SkidError.http(status: 403, message: ""), SkidError.protocolError("eof"), URLError(.timedOut)]
     for error in failures {
-        #expect(classifySendError(error, hostID: "h") == .uncertain(hostID: "h"))
+        #expect(isProvenSendRefusal(error) == nil)
         #expect(classifyAnswerError(error, hostID: "h") == uncertain)
     }
 }
 
-@Test func stagingNeverSubstitutesForAnUnchangedModel() {
-    let profile = Skid_V1_ProfileInfo.with {
-        $0.models = [.with { $0.id = "old"; $0.efforts = ["low", "high"] },
-                     .with { $0.id = "new"; $0.efforts = ["low", "high"]; $0.defaultEffort = "low" },
-                     .with { $0.id = "bare" }]
+@Test func stagingPreservesExplicitOverridesAndUsesRawModelBytes() {
+    let profile = Skid_V1_ProfileInfo.with { $0.models = [.with { $0.id = "m"; $0.isDefault = true }] }
+    let cases: [(String, String, String?, String)] = [
+        ("old", "", nil, "high"), ("old", "", "high", "high"), ("old", "old", nil, "high"),
+        ("old", "new", nil, ""), ("old", "new", "retired", "retired"), ("old", "", "", ""),
+        ("", "m", nil, ""), ("", "", nil, "high"), (nfd, nfc, nil, ""), (nfc, nfc, nil, "high"),
+        (nfc, nfd, nfd, nfd),
+    ]
+    for (current, model, effort, expected) in cases {
+        let result = resolveStagedOverride(in: profile, currentModel: current, currentEffort: "high",
+                                           stagedModel: model, stagedEffort: effort)
+        #expect(RawUTF8(result.effort) == RawUTF8(expected))
+        #expect(RawUTF8(result.overrides.model) == RawUTF8(model))
+        #expect(result.overrides.effort.map(RawUTF8.init) == effort.map(RawUTF8.init))
+        #expect(result.hasModelChange == !model.isEmpty && result.hasEffortChange == (effort != nil))
     }
-    func resolve(_ model: String, _ effort: String, current: String = "high", unlocked: Bool = true) -> StagedOverride {
-        resolveStagedOverride(in: profile, currentModel: "old", currentEffort: current,
-                              stagedModel: model, stagedEffort: effort, canChangeSettings: unlocked)
-    }
-    for result in [resolve("", ""), resolve("old", ""), resolve("", "high"), resolve("", "retired"),
-                   resolve("retired", "low"), resolve("new", "low", unlocked: false), resolve("", "low", unlocked: false)] {
-        #expect(result.model == "old" && result.effort == "high" && !result.hasUserChanges)
-        #expect(result.overrides.model == "" && result.overrides.effort == nil)
-    }
-    let retired = resolve("", "", current: "retired")
-    #expect(retired.effort == "retired" && !retired.hasUserChanges)
-    for (model, effort, expected) in [("new", "", "high"), ("new", "low", "low"), ("new", "gone", "low"), ("bare", "high", "")] {
-        let changed = resolve(model, effort)
-        #expect(changed.hasUserChanges && changed.model == model && changed.effort == expected)
-        #expect(changed.overrides.model == model && changed.overrides.effort == expected)
-    }
-    for model in ["", "old"] {
-        let effort = resolve(model, "low")
-        #expect(effort.hasUserChanges && effort.model == "old" && effort.effort == "low")
-        #expect(effort.overrides.model.isEmpty && effort.overrides.effort == "low")
-    }
-    let missing = resolveStagedOverride(in: nil, currentModel: "old", currentEffort: "retired",
-                                        stagedModel: "new", stagedEffort: "low", canChangeSettings: true)
-    #expect(!missing.hasUserChanges && missing.effort == "retired")
+    let model = Skid_V1_ModelInfo.with { $0.efforts = ["low", nfc]; $0.defaultEffort = nfd }
+    #expect(profile.model("m") != nil && !model.supportsEffort(nfd))
+    #expect(model.preferredEffort(keeping: nfd) == "low")
+    #expect(RawUTF8(model.preferredEffort(keeping: nfc)) == RawUTF8(nfc))
 }
 
-@Test func stagingUsesWireBytes() {
-    let profile = Skid_V1_ProfileInfo.with {
-        $0.models = [.with { $0.id = nfc; $0.efforts = ["low", nfc]; $0.defaultEffort = nfd }]
-    }
-    func stage(_ model: String, _ effort: String, current: String = nfc, level: String = "low") -> StagedOverride {
-        resolveStagedOverride(in: profile, currentModel: current, currentEffort: level,
-                              stagedModel: model, stagedEffort: effort, canChangeSettings: true)
-    }
-    #expect(!stage(nfd, "low", current: "other").hasUserChanges)
-    #expect(!stage("", nfc, current: nfd).hasUserChanges)
-    #expect(!stage("", nfd).hasUserChanges)
-    #expect(stage("", nfc, level: nfd).overrides.effort.map(RawUTF8.init) == RawUTF8(nfc))
-    let changed = stage(nfc, nfd, current: nfd)
-    #expect(RawUTF8(changed.overrides.model) == RawUTF8(nfc))
-    #expect(changed.overrides.effort == "low")
-}
-
-@Test func uncertainUntilSendableContentChanges() {
-    var buffer = ComposerBuffer()
-    buffer.edit(text: "go")
+@Test func draftParentMustBeOpen() {
     var draft = DraftManifest()
-    draft.hostID = "h"
-    buffer.delivery = classifySendError(URLError(.timedOut), hostID: draft.hostID)
-    draft.hostID = "other"
-    buffer.edit(text: "go")
-    #expect(buffer.delivery == .uncertain(hostID: "h") && !buffer.isReady)
-    let ids = [UUID(), UUID(), UUID()]
-    for id in ids {
-        let queued = buffer.enqueueAttachment(id: id, named: "file")
-        #expect(queued && buffer.delivery == .uncertain(hostID: "h"))
-    }
-    buffer.removeAttachment(id: ids[0])
-    #expect(buffer.delivery == .uncertain(hostID: "h"))
-    let rejected = buffer.finishAttachment(id: ids[1], upload: .with { $0.data = Data(count: 13 << 20) })
-    #expect(!rejected && buffer.delivery == .uncertain(hostID: "h"))
-    let accepted = buffer.finishAttachment(id: ids[2], upload: .with { $0.data = Data([1]) })
-    #expect(accepted && buffer.delivery == .idle && buffer.isReady)
-    // Bytewise edit (NFC -> NFD) is a genuine edit and clears .uncertain.
-    buffer.edit(text: nfc)
-    buffer.delivery = .uncertain(hostID: "h")
-    buffer.edit(text: nfd)
-    #expect(buffer.delivery == .idle && RawUTF8(buffer.text) == RawUTF8(nfd))
     draft.hostID = "h"; draft.profileKey = "p"; draft.cwd = "/tmp"; draft.parentID = "closed"
     let hosts: [RawUTF8: Skid_V1_HostInfo] = [RawUTF8("h"): .with { $0.hostID = "h"; $0.online = true; $0.profiles = [.with { $0.key = "p" }] }]
     let openSessions: [String: Skid_V1_Session] = ["open": session("open", .idle), "closed": session("closed", .ended)]
@@ -549,22 +499,17 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
     #expect(buffer.attachments == [.reading(id: c, filename: "file")])
 }
 
-@Test func attachmentFIFOAndDelivery() {
+@Test func attachmentFIFOAndReadiness() {
     var buffer = ComposerBuffer()
     #expect(!buffer.isReady)
     buffer.edit(text: "go")
-    buffer.delivery = .sending
-    buffer.edit(text: "changed")
-    #expect(buffer.text == "go" && !buffer.isReady)
-    let ids = (0..<9).map { _ in UUID() }
-    let locked = buffer.enqueueAttachment(id: ids[0], named: "locked")
-    #expect(!locked)
-    buffer.delivery = .refused("reason")
     #expect(buffer.isReady)
-    buffer.delivery = .uncertain(hostID: "h")
-    #expect(!buffer.isReady)
+    buffer.edit(text: nfc)
+    buffer.edit(text: nfd)
+    #expect(RawUTF8(buffer.text) == RawUTF8(nfd))
     buffer.edit(text: " ")
-    #expect(buffer.delivery == .idle && !buffer.isReady)
+    #expect(!buffer.isReady)
+    let ids = (0..<9).map { _ in UUID() }
     let admitted = ids.map { buffer.enqueueAttachment(id: $0, named: "file") }
     #expect(admitted == Array(repeating: true, count: 8) + [false])
     let first = Skid_V1_AttachmentUpload.with { $0.filename = "file"; $0.data = Data(count: 12 << 20) }
@@ -582,9 +527,8 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
     #expect(!failed)
     for id in ids[4...] { buffer.removeAttachment(id: id) }
     #expect(buffer.attachments == [.ready(id: ids[1], upload: first)] && buffer.isReady)
-    buffer.delivery = .uncertain(hostID: "h")
     buffer.removeAttachment(id: ids[1])
-    #expect(buffer.delivery == .idle && !buffer.isReady)
+    #expect(!buffer.isReady)
 }
 
 @Test func recallWalk() throws {
@@ -941,10 +885,10 @@ private let usageCalendar: Calendar = {
 
 private func project(_ feed: TurnFeed, partials: [Skid_V1_MessageRole: String] = [:], pending: Set<RawUTF8> = [],
                      open: Set<Seq> = [], closed: Bool = false, now: Int64 = 7000,
-                     failed: Bool = false, wakeable: Bool = false) -> [ProjectedFragment] {
+                     wakeable: Bool = false) -> [ProjectedFragment] {
     projectTranscript(feed: feed, partials: partials, pendingIDs: pending, openLedgers: open,
                       includeClosedLedgers: closed, nowMs: now, blockWidth: 324,
-                      isFailed: failed, isWakeable: wakeable)
+                      isWakeable: wakeable)
 }
 
 private func r(_ location: Int, _ length: Int = 0) -> NSRange { NSRange(location: location, length: length) }
@@ -1002,14 +946,16 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
 @Test func transcriptTailOrderingAndCopy() {
     let events = [start(), say(2, .assistant, "A"), say(3, .thought, "T"), say(4, .assistant, "B\n\nb"), say(5, .assistant, "C")]
     let live = fold(events: events)
-    let streaming = project(fold(events: events + [say(6, .user, "later", id: "q")]),
-                            partials: [.assistant: "D", .thought: "t"])
+    let streaming = project(live, partials: [.assistant: "D", .thought: "t"])
     #expect(streaming.map(\.id) == [.text(2, 0), .text(3, 0), .partial(.thought), .text(4, 0), .text(4, 1),
-                                   .text(5, 0), .partial(.assistant), .text(6, 0)])
-    #expect(streaming.map(\.isWorking) == [true, true, true, false, false, false, false, false])
+                                   .text(5, 0), .partial(.assistant)])
+    #expect(streaming.map(\.isWorking) == [true, true, true, false, false, false, false])
     #expect(streaming.filter(\.isThought).map(\.text) == ["T\n", "t\n"])
-    #expect(streaming.last?.box == .user(.waiting) && streaming.last?.turnID == nil)
-    #expect(streaming.dropLast().allSatisfy { $0.turnID == 1 && $0.text.hasSuffix("\n") })
+    #expect(streaming.allSatisfy { $0.turnID == 1 && $0.text.hasSuffix("\n") })
+    let detached = project(fold(events: [say(1, .user, "legacy")]))
+    #expect(detached.count == 1 && detached.first?.box == .user && detached.first?.turnID == nil)
+    let failed = project(fold(events: events + [end(6, failed: true)]))
+    #expect(failed.last?.band == .footer(label: "failed", elapsed: "0:05", hasAnswer: false))
     let settled = project(fold(events: events + [end(6)]))
     #expect(settled.last?.id == .band(.footer, 6))
     #expect(settled.last?.band == .footer(label: "", elapsed: "0:05", hasAnswer: true))
@@ -1024,7 +970,7 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
 
 @Test func transcriptClipboardBandsCodeAndQuote() {
     let events = [start(), say(2, .assistant, "~~~go\n  x\u{FFFC}\n\n~~~"), end(3), event(4, .sessionExited(.init()))]
-    let doc = project(fold(events: events), failed: true, wakeable: true)
+    let doc = project(fold(events: events), wakeable: true)
     #expect(doc.map(\.id) == [.text(2, 0), .band(.footer, 3), .band(.exit, 4)])
     #expect(doc[0].isCode && doc[0].box == .code(language: "go"))
     #expect(doc.map(\.text) == ["  x\u{FFFC}\n\n", "\u{FFFC}\n", "\u{FFFC}\n"])
@@ -1034,6 +980,9 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
     #expect(findTranscriptMatches(in: doc, query: "\u{FFFC}").matches.map(\.range) == [r(3, 1)])
     guard case .exit(let stamp, true) = doc.last?.band else { Issue.record(); return }
     #expect(stamp.hasPrefix("failed "))
+    let woke = project(fold(events: events + [start(5, "new"), event(6, .sessionExited(.with { $0.ok = true }))]))
+    guard case .exit(let old, false) = woke[2].band, case .exit(let last, false) = woke.last?.band else { Issue.record(); return }
+    #expect(old.hasPrefix("failed ") && last.hasPrefix("ended "))
     #expect(formatQuoteInReply("x\n\ny\n", existingDraft: "") == "> x\n> \n> y\n> \n\n")
     #expect(formatQuoteInReply("x", existingDraft: "draft") == "\n> x\n\n")
     #expect(formatQuoteInReply("x", existingDraft: "draft\n") == "> x\n\n")
@@ -1062,7 +1011,7 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
     let doc = project(live, pending: [RawUTF8("p")])
     #expect(doc.map(\.id) == [.text(2, -1), .text(2, 0), .text(2, 1), .text(3, -1), .text(3, 0), .text(3, 1),
                              .band(.scope, 4), .text(5, 0)])
-    #expect(doc.prefix(3).allSatisfy { $0.box == .user(.idle) })
+    #expect(doc.prefix(3).allSatisfy { $0.box == .user })
     #expect(doc.dropFirst(3).allSatisfy { $0.isWorking })
     #expect(doc.prefix(4).map(\.topGap) == [0, 4, 6, 30])
     #expect(doc[3...5].map(\.style) == [.meta, .heading, .body])
@@ -1070,7 +1019,7 @@ private func clipboard(_ projected: [ProjectedFragment], _ ranges: [NSRange]? = 
     #expect(doc[7].margin == .error)
     #expect(clipboard(doc) == "old\nbody\nnotes\nplan\ntitle\n– go\noops")
     let failed = project(fold(events: events + [event(6, .sessionExited(.with { $0.reason = "closed" }))]),
-                         failed: true, wakeable: true)
+                         wakeable: true)
     #expect(failed[6].band != doc[6].band && failed.last?.text == "closed\n")
     guard case .exit(let stamp, true) = failed.last?.margin else { Issue.record(); return }
     #expect(stamp.hasPrefix("failed "))
@@ -1260,8 +1209,8 @@ private func remap(_ selection: NSRange, from old: [ProjectedFragment], to new: 
 
 @Test func transcriptMovedPromptSelection() {
     let events = [say(2, .user, "> Q\n\nR"), say(3, .assistant, "A\n\nB\n\nC")]
-    let old = project(fold(events: events, activeTurnID: "t"))
-    let new = project(fold(events: [start(1, "t")] + events, activeTurnID: "t"))
+    let new = project(fold(events: [start()] + events)).filter { $0.band != .liveAnchor }
+    let old = [new[2], new[3], new[4], new[0], new[1]]
     #expect(old.map(\.text).joined() == "A\nB\nC\nQ\nR\n")
     #expect(new.map(\.text).joined() == "Q\nR\nA\nB\nC\n")
     #expect(remap(r(6, 3), from: old, to: new) == [r(0, 3)])
@@ -1271,9 +1220,9 @@ private func remap(_ selection: NSRange, from old: [ProjectedFragment], to new: 
 }
 
 @Test func transcriptUnselectedAnswerMovesBetweenPrompts() {
-    let events = [say(2, .user, "> Q\n\nR"), say(3, .assistant, "A"), say(5, .user, "S", id: "next")]
-    let old = project(fold(events: events, activeTurnID: "t"))
-    let new = project(fold(events: [start(1, "t")] + events, activeTurnID: "t"))
+    let events = [say(2, .user, "> Q\n\nR"), say(3, .assistant, "A"), say(5, .user, "S")]
+    let new = project(fold(events: [start()] + events)).filter { $0.band != .liveAnchor }
+    let old = [new[2], new[0], new[1], new[3]]
     #expect(old.map(\.text) == ["A\n", "Q\n", "R\n", "S\n"])
     #expect(new.map(\.text) == ["Q\n", "R\n", "A\n", "S\n"])
     let selection = remap(r(2, 5), from: old, to: new)
@@ -1293,9 +1242,8 @@ private func remap(_ selection: NSRange, from old: [ProjectedFragment], to new: 
 @Test func transcriptMovedPromptOverlapsLedgerClock() {
     var read = call(716, "c")
     read.toolCall.summary = "foo"
-    let feed = fold(events: [start(), read, call(721, "c", .completed), say(722, .assistant, "A\n\nB"),
-                             say(723, .user, "12:00", id: "next")])
-    let old = project(feed, open: [716])
+    let feed = fold(events: [start(), read, call(721, "c", .completed), say(722, .assistant, "A\n\nB")])
+    let old = project(feed, open: [716]) + project(fold(events: [say(723, .user, "12:00")]))
     #expect(old.map(\.text) == ["\u{FFFC}\n", "read\nfoo\n5s\n12:00\n", "A\n", "B\n", "12:00\n"])
     let new = [old[0], old[4], old[2], old[3]]
     #expect(remap(r(14, 15), from: old, to: new) == [r(2, 10)])
@@ -1312,8 +1260,8 @@ private func remap(_ selection: NSRange, from old: [ProjectedFragment], to new: 
 @Test func transcriptSelectAllAcrossBandsAndMovedPrompt() {
     let scope = event(4, .scopeLifecycle(.with { $0.status = .running }), scope: "s")
     let events = [say(2, .user, "Q"), call(3), scope]
-    let old = project(fold(events: events, activeTurnID: "t"))
-    let new = project(fold(events: [start(1, "t")] + events, activeTurnID: "t"))
+    let new = project(fold(events: [start()] + events)).filter { $0.band != .liveAnchor }
+    let old = [new[1], new[2], new[0]]
     #expect(old.map(\.id) == [.band(.marks, 3), .band(.scope, 4), .text(2, 0)])
     #expect(new.map(\.id) == [.text(2, 0), .band(.marks, 3), .band(.scope, 4)])
     #expect(clipboard(old, [r(0, 6)]) == "Q")
@@ -1325,10 +1273,10 @@ private func remap(_ selection: NSRange, from old: [ProjectedFragment], to new: 
 @Test(arguments: [true, false]) func transcriptMovedPromptToSurvivingPrompt(bands: Bool) {
     let scope = event(4, .scopeLifecycle(.with { $0.status = .running }), scope: "s")
     let middle = bands ? [call(3), scope] : [say(3, .assistant, "A\n\nB")]
-    let events = [say(2, .user, "Q")] + middle + [say(5, .user, "S", id: "next")]
-    let old = project(fold(events: events, activeTurnID: "t"))
-    let new = project(fold(events: [start(1, "t")] + events, activeTurnID: "t"))
+    let events = [say(2, .user, "Q")] + middle + [say(5, .user, "S")]
+    let new = project(fold(events: [start()] + events)).filter { $0.band != .liveAnchor }
     let ids: [FragmentID] = bands ? [.band(.marks, 3), .band(.scope, 4)] : [.text(3, 0), .text(3, 1)]
+    let old = [new[1], new[2], new[0], new[3]]
     #expect(old.map(\.id) == ids + [.text(2, 0), .text(5, 0)])
     #expect(new.map(\.id) == [.text(2, 0)] + ids + [.text(5, 0)])
     let selection = remap(r(4, 3), from: old, to: new)

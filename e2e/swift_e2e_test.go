@@ -26,6 +26,7 @@ import (
 	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
 	"github.com/NielsdaWheelz/skid2/internal/server"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -139,12 +140,13 @@ func swiftStack(t *testing.T, opts url.Values) object {
 		// The Agy sign-out probe is held until Swift observes the zero balance.
 		eventually(t, func() bool { return len(snapshot(t, s).Hosts) == 1 })
 	}
+	inputID := uuid.NewString()
 	seed, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
-		HostId: "host", ProfileKey: "codex", Cwd: dir, Model: "gpt-6.2-sol", Effort: "low", InitialPrompt: "run echo hello and reply ok",
+		HostId: "host", ProfileKey: "codex", Cwd: dir, Model: "gpt-6.2-sol", Effort: "low", InitialPrompt: "run echo hello and reply ok", InputId: inputID,
 	}))
 	check(t, err)
 	id := seed.Msg.Session.SessionId
-	completedTurn(t, s, id, seed.Msg.TurnId)
+	completedTurn(t, s, id, takenTurn(t, s, id, inputID))
 	result["hub_url"], result["session_id"] = s.url, id
 	return result
 }

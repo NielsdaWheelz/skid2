@@ -260,12 +260,12 @@ extension AppController: NSTextFieldDelegate {
     var manifestFields: [ManifestField] {
         var fields: [ManifestField] = selectedSession?.effectiveDir.isEmpty == false ? [.terminal, .editor] : []
         guard layout.rightOpen else { return fields }
-        if selectedSession == nil && newDraft.buffer.delivery != .sending { fields += [.host, .profile, .dir, .worktree] }
+        if selectedSession == nil { fields += [.host, .profile, .dir, .worktree] }
         if canEditSettings {
             fields.append(.model)
             if !levels.isEmpty { fields.append(.effort) }
         }
-        if selectedSession == nil && !newDraft.manifest.parentID.isEmpty && newDraft.buffer.delivery != .sending { fields.append(.parent) }
+        if selectedSession == nil && !newDraft.manifest.parentID.isEmpty { fields.append(.parent) }
         return fields
     }
 
@@ -339,7 +339,7 @@ extension AppController: NSTextFieldDelegate {
         if case .manifest(let field) = focus, manifestFields.contains(field), manifestKey(event, field) { return true }
         if case .question = focus, questionKey(event) { return true }
         if focus == .title && (event.keyCode == 36 || event.keyCode == 49), canRunCommand(.rename) { run(.rename); return true }
-        guard focus == nil, overlay == .none, canCompose, activeBuffer.delivery != .sending,
+        guard focus == nil, overlay == .none, canCompose,
               let first = event.characters?.unicodeScalars.first, first != " ", !CharacterSet.controlCharacters.contains(first),
               !(0xf700...0xf8ff).contains(first.value) else { return false }
         focusComposer()

@@ -47,6 +47,13 @@ const (
 	SkidServiceGetSessionProcedure = "/skid.v1.SkidService/GetSession"
 	// SkidServiceSendMessageProcedure is the fully-qualified name of the SkidService's SendMessage RPC.
 	SkidServiceSendMessageProcedure = "/skid.v1.SkidService/SendMessage"
+	// SkidServiceWithdrawInputProcedure is the fully-qualified name of the SkidService's WithdrawInput
+	// RPC.
+	SkidServiceWithdrawInputProcedure = "/skid.v1.SkidService/WithdrawInput"
+	// SkidServiceDrainQueueProcedure is the fully-qualified name of the SkidService's DrainQueue RPC.
+	SkidServiceDrainQueueProcedure = "/skid.v1.SkidService/DrainQueue"
+	// SkidServiceGetInputProcedure is the fully-qualified name of the SkidService's GetInput RPC.
+	SkidServiceGetInputProcedure = "/skid.v1.SkidService/GetInput"
 	// SkidServiceAnswerInteractionProcedure is the fully-qualified name of the SkidService's
 	// AnswerInteraction RPC.
 	SkidServiceAnswerInteractionProcedure = "/skid.v1.SkidService/AnswerInteraction"
@@ -85,6 +92,9 @@ type SkidServiceClient interface {
 	StartSession(context.Context, *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error)
 	GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error)
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
+	WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error)
+	DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error)
+	GetInput(context.Context, *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error)
 	AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error)
 	RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error)
 	CancelTurn(context.Context, *connect.Request[v1.CancelTurnRequest]) (*connect.Response[v1.CancelTurnResponse], error)
@@ -133,6 +143,24 @@ func NewSkidServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			httpClient,
 			baseURL+SkidServiceSendMessageProcedure,
 			connect.WithSchema(skidServiceMethods.ByName("SendMessage")),
+			connect.WithClientOptions(opts...),
+		),
+		withdrawInput: connect.NewClient[v1.WithdrawInputRequest, v1.WithdrawInputResponse](
+			httpClient,
+			baseURL+SkidServiceWithdrawInputProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("WithdrawInput")),
+			connect.WithClientOptions(opts...),
+		),
+		drainQueue: connect.NewClient[v1.DrainQueueRequest, v1.DrainQueueResponse](
+			httpClient,
+			baseURL+SkidServiceDrainQueueProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("DrainQueue")),
+			connect.WithClientOptions(opts...),
+		),
+		getInput: connect.NewClient[v1.GetInputRequest, v1.GetInputResponse](
+			httpClient,
+			baseURL+SkidServiceGetInputProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("GetInput")),
 			connect.WithClientOptions(opts...),
 		),
 		answerInteraction: connect.NewClient[v1.AnswerInteractionRequest, v1.AnswerInteractionResponse](
@@ -187,6 +215,9 @@ type skidServiceClient struct {
 	startSession      *connect.Client[v1.StartSessionRequest, v1.StartSessionResponse]
 	getSession        *connect.Client[v1.GetSessionRequest, v1.GetSessionResponse]
 	sendMessage       *connect.Client[v1.SendMessageRequest, v1.SendMessageResponse]
+	withdrawInput     *connect.Client[v1.WithdrawInputRequest, v1.WithdrawInputResponse]
+	drainQueue        *connect.Client[v1.DrainQueueRequest, v1.DrainQueueResponse]
+	getInput          *connect.Client[v1.GetInputRequest, v1.GetInputResponse]
 	answerInteraction *connect.Client[v1.AnswerInteractionRequest, v1.AnswerInteractionResponse]
 	renameSession     *connect.Client[v1.RenameSessionRequest, v1.RenameSessionResponse]
 	cancelTurn        *connect.Client[v1.CancelTurnRequest, v1.CancelTurnResponse]
@@ -219,6 +250,21 @@ func (c *skidServiceClient) GetSession(ctx context.Context, req *connect.Request
 // SendMessage calls skid.v1.SkidService.SendMessage.
 func (c *skidServiceClient) SendMessage(ctx context.Context, req *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
 	return c.sendMessage.CallUnary(ctx, req)
+}
+
+// WithdrawInput calls skid.v1.SkidService.WithdrawInput.
+func (c *skidServiceClient) WithdrawInput(ctx context.Context, req *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error) {
+	return c.withdrawInput.CallUnary(ctx, req)
+}
+
+// DrainQueue calls skid.v1.SkidService.DrainQueue.
+func (c *skidServiceClient) DrainQueue(ctx context.Context, req *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error) {
+	return c.drainQueue.CallUnary(ctx, req)
+}
+
+// GetInput calls skid.v1.SkidService.GetInput.
+func (c *skidServiceClient) GetInput(ctx context.Context, req *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error) {
+	return c.getInput.CallUnary(ctx, req)
 }
 
 // AnswerInteraction calls skid.v1.SkidService.AnswerInteraction.
@@ -263,6 +309,9 @@ type SkidServiceHandler interface {
 	StartSession(context.Context, *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error)
 	GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error)
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
+	WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error)
+	DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error)
+	GetInput(context.Context, *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error)
 	AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error)
 	RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error)
 	CancelTurn(context.Context, *connect.Request[v1.CancelTurnRequest]) (*connect.Response[v1.CancelTurnResponse], error)
@@ -307,6 +356,24 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 		SkidServiceSendMessageProcedure,
 		svc.SendMessage,
 		connect.WithSchema(skidServiceMethods.ByName("SendMessage")),
+		connect.WithHandlerOptions(opts...),
+	)
+	skidServiceWithdrawInputHandler := connect.NewUnaryHandler(
+		SkidServiceWithdrawInputProcedure,
+		svc.WithdrawInput,
+		connect.WithSchema(skidServiceMethods.ByName("WithdrawInput")),
+		connect.WithHandlerOptions(opts...),
+	)
+	skidServiceDrainQueueHandler := connect.NewUnaryHandler(
+		SkidServiceDrainQueueProcedure,
+		svc.DrainQueue,
+		connect.WithSchema(skidServiceMethods.ByName("DrainQueue")),
+		connect.WithHandlerOptions(opts...),
+	)
+	skidServiceGetInputHandler := connect.NewUnaryHandler(
+		SkidServiceGetInputProcedure,
+		svc.GetInput,
+		connect.WithSchema(skidServiceMethods.ByName("GetInput")),
 		connect.WithHandlerOptions(opts...),
 	)
 	skidServiceAnswerInteractionHandler := connect.NewUnaryHandler(
@@ -363,6 +430,12 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 			skidServiceGetSessionHandler.ServeHTTP(w, r)
 		case SkidServiceSendMessageProcedure:
 			skidServiceSendMessageHandler.ServeHTTP(w, r)
+		case SkidServiceWithdrawInputProcedure:
+			skidServiceWithdrawInputHandler.ServeHTTP(w, r)
+		case SkidServiceDrainQueueProcedure:
+			skidServiceDrainQueueHandler.ServeHTTP(w, r)
+		case SkidServiceGetInputProcedure:
+			skidServiceGetInputHandler.ServeHTTP(w, r)
 		case SkidServiceAnswerInteractionProcedure:
 			skidServiceAnswerInteractionHandler.ServeHTTP(w, r)
 		case SkidServiceRenameSessionProcedure:
@@ -404,6 +477,18 @@ func (UnimplementedSkidServiceHandler) GetSession(context.Context, *connect.Requ
 
 func (UnimplementedSkidServiceHandler) SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.SendMessage is not implemented"))
+}
+
+func (UnimplementedSkidServiceHandler) WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.WithdrawInput is not implemented"))
+}
+
+func (UnimplementedSkidServiceHandler) DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.DrainQueue is not implemented"))
+}
+
+func (UnimplementedSkidServiceHandler) GetInput(context.Context, *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetInput is not implemented"))
 }
 
 func (UnimplementedSkidServiceHandler) AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error) {

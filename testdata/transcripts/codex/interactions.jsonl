@@ -6,7 +6,7 @@
 {"out":{"id":"2","result":{"account":{"email":"user@example.invalid","planType":"promax","type":"chatgpt","workspaceName":null},"requiresOpenaiAuth":true,"userId":"redacted","workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"id-2"}}}}
 {"in":{"id":"3","jsonrpc":"2.0","method":"thread/start","params":{"approvalPolicy":"never","cwd":"$var:CWD","sandbox":"danger-full-access"}}}
 {"out":{"id":"3","result":{"thread":{"id":"thread"}}}}
-{"in":{"jsonrpc":"2.0","id":"4","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"review"},{"type":"localImage","path":"$suffix:/1-0-picture.png"},{"type":"text","text":"$suffix:/1-1-notes.txt]"}]}}}
+{"in":{"jsonrpc":"2.0","id":"4","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"review"},{"type":"localImage","path":"$suffix:-0-picture.png"},{"type":"text","text":"$suffix:-1-notes.txt]"}]}}}
 {"out":{"id":"4","result":{"turn":{"id":"turn"}}}}
 {"out":{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn"}}}}
 {"out":{"id":96,"method":"item/permissions/requestApproval","params":{"threadId":"thread","itemId":"policy","permissions":{"network":{"enabled":true}},"reason":"network"}}}

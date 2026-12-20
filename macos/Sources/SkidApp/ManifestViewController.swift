@@ -14,11 +14,25 @@ extension AppController {
     fileprivate var level: String { staged?.effort ?? draftEffort }
     var levels: [String] { activeProfile?.model(chosenModel)?.efforts ?? [] }
 
-    fileprivate func pickEffort(_ effort: String) {
+    func pickModel(_ m: Skid_V1_ModelInfo) {
+        if let id = store?.selectedSessionID {
+            var draft = sessionDrafts[id] ?? SessionComposer()
+            draft.stagedModel = m.id
+            if draft.stagedEffort != "" {
+                let picked = m.preferredEffort(keeping: draft.stagedEffort ?? selectedSession?.effort ?? "")
+                draft.stagedEffort = picked.isEmpty ? nil : picked
+            }
+            sessionDrafts[id] = draft
+        } else {
+            newDraft.manifest.model = m.id
+            newDraft.manifest.effort = m.preferredEffort(keeping: newDraft.manifest.effort)
+        }
+    }
+
+    func pickEffort(_ effort: String) {
         focus = .manifest(.effort)
         if let id = store?.selectedSessionID {
-            sessionDrafts[id, default: .init()].stagedModel = staged?.overrides.model ?? ""
-            sessionDrafts[id]?.stagedEffort = effort
+            sessionDrafts[id, default: .init()].stagedEffort = effort
         } else { newDraft.manifest.effort = effort }
     }
 
@@ -113,13 +127,7 @@ extension AppController {
             }
         case .model:
             for m in activeProfile?.models ?? [] {
-                choice(m.label.isEmpty ? m.id : m.label, m.id, model) { [self] in
-                    if let id { sessionDrafts[id, default: .init()].stagedModel = m.id }
-                    else {
-                        newDraft.manifest.model = m.id
-                        newDraft.manifest.effort = m.preferredEffort(keeping: draft.effort)
-                    }
-                }
+                choice(m.label.isEmpty ? m.id : m.label, m.id, model) { self.pickModel(m) }
             }
         case .effort:
             for effort in levels {
@@ -235,13 +243,13 @@ extension AppController {
         let staged = app.staged, model = app.chosenModel, level = app.level, levels = app.levels
         let modelChange = staged?.hasModelChange == true, effortChange = staged?.hasEffortChange == true
         let modelRow = row("model", .model, enabled: editable, changed: modelChange)
-        let fixed = s?.canSendMessage == true && s?.canChangeSettings == false
+        let hint = s?.hasActiveTurn == true ? "on next queued turn" : "on next send"
         value(modelRow, model.isEmpty ? "default" : model, mono: true, muted: model.isEmpty,
-              hint: fixed ? "fixed until idle" : modelChange ? "on next send" : "")
+              hint: modelChange ? hint : "")
         let scale = row("effort", .effort, enabled: editable && !levels.isEmpty, changed: effortChange)
         let target = levels.firstIndex { $0.utf8.elementsEqual(level.utf8) } ?? -1
         let previous = levels.firstIndex { $0.utf8.elementsEqual((s?.effort ?? level).utf8) } ?? target
-        scale.label((level.isEmpty ? "—" : level) + (effortChange ? " · on next send" : ""), 6, 0, 164 - CGFloat(10 * levels.count), 26)
+        scale.label((level.isEmpty ? "—" : level) + (effortChange ? " · " + hint : ""), 6, 0, 164 - CGFloat(10 * levels.count), 26)
         for (i, name) in levels.enumerated() {
             let delta = (i <= target) != (i <= previous)
             let step = fields[.effort]?.button("", 178 - CGFloat(10 * (levels.count - i)), 0, 10, 26, enabled: editable, help: name) { _ in

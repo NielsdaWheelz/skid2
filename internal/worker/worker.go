@@ -58,10 +58,9 @@ type session struct {
 	cancel                 context.CancelFunc
 	jobs                   chan *pb.WorkerCommand
 	h                      driver.RunHandle
-	ordinal                int
 	incarnation            int64
 	dir, journal           string
-	published              bool // guarded by w.mu, true once the handle is journaled
+	loopDone               chan struct{} // non-nil once w.mu publishes the journaled handle
 	writerDone, eventsDone chan struct{}
 	closeErr               error // read after eventsDone
 }
@@ -109,7 +108,7 @@ func (w *worker) registration() *pb.OpenCommandStreamRequest {
 	defer w.mu.Unlock()
 	q := &pb.OpenCommandStreamRequest{HostId: w.host, WorkerBootId: w.boot, Profiles: w.info, CatalogRevision: w.catalogRevision}
 	for id, r := range w.runs {
-		if r.published {
+		if r.loopDone != nil {
 			q.LiveRuns = append(q.LiveRuns, &pb.LiveRun{SessionId: id, Incarnation: r.incarnation})
 			continue
 		}
@@ -351,12 +350,24 @@ func (w *worker) report(ctx context.Context, res *pb.ReportCommandResultRequest,
 	w.wg.Go(func() { w.postResult(ctx, res, err) })
 }
 
+func isProvenRefusalCode(code pb.RefusalCode) bool {
+	switch code {
+	case pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING,
+		pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, pb.RefusalCode_REFUSAL_CODE_NOT_FOUND,
+		pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED,
+		pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED, pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED:
+		return true
+	}
+	return false
+}
+
 func (w *worker) postResult(ctx context.Context, res *pb.ReportCommandResultRequest, err error) {
 	res.HostId, res.WorkerBootId = w.host, w.boot
 	if err != nil {
-		res.ErrorCode, res.ErrorMessage = driver.ErrorCode(err), err.Error()
+		res.ErrorCode, res.ErrorMessage = driver.ErrorCode(err), driver.TruncateUTF8(err.Error(), 64<<10)
 	}
-	post(ctx, strings.HasPrefix(res.CommandId, "stop:"), func(attempt context.Context) error {
+	durable := strings.HasPrefix(res.CommandId, "stop:") || (strings.HasPrefix(res.CommandId, "input:") && isProvenRefusalCode(res.ErrorCode))
+	post(ctx, durable, func(attempt context.Context) error {
 		_, err := w.client.ReportCommandResult(attempt, connect.NewRequest(res))
 		return err
 	})
@@ -417,7 +428,29 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 	case start != nil && (r == nil || r.incarnation < start.Incarnation):
 		w.start(ctx, c)
 	case r == nil || r.ctx.Err() != nil || start != nil:
-		w.report(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session unavailable"})
+		if r != nil && c.GetSendInput() != nil {
+			// A refusal can release the next queued input. Publish exit first.
+			w.wg.Go(func() {
+				<-r.eventsDone
+				w.postResult(ctx, res, sessionEnded())
+			})
+		} else {
+			w.report(ctx, res, sessionEnded())
+		}
+	case c.GetCancelTurn() != nil || c.GetAnswerInteraction() != nil:
+		if r.loopDone == nil {
+			w.report(ctx, res, sessionEnded())
+			return
+		}
+		w.wg.Go(func() {
+			var err error
+			if a := c.GetAnswerInteraction(); a != nil {
+				err = r.h.Answer(r.ctx, a.ProviderRequestId, a.Answer)
+			} else {
+				err = r.h.Cancel(r.ctx, c.GetCancelTurn().TurnId)
+			}
+			w.postResult(ctx, res, err)
+		})
 	default:
 		select {
 		case r.jobs <- c:
@@ -477,7 +510,7 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 	w.runs[id] = r
 	w.draining[r] = struct{}{}
 	w.wg.Go(func() {
-		worktreeDir, loopDone, err := w.runSession(ctx, r, cmd, wait)
+		worktreeDir, failCmdID, err := w.runSession(ctx, r, cmd, wait)
 		r.cancel()
 		cleanup := context.WithoutCancel(ctx)
 		var closeErr error
@@ -486,8 +519,8 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 		}
 		closeErr = errors.Join(closeErr, os.RemoveAll(r.journal), os.RemoveAll(r.dir))
 		close(r.writerDone)
-		if r.published {
-			<-loopDone
+		if r.loopDone != nil {
+			<-r.loopDone
 		} else if worktreeDir != "" {
 			closeErr = errors.Join(closeErr, removeWorktree(cleanup, c.Cwd, worktreeDir))
 		}
@@ -501,67 +534,73 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 		w.mu.Unlock()
 		close(r.eventsDone)
 		if err != nil {
-			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: cmd.CommandId}, errors.Join(err, closeErr))
+			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: failCmdID}, errors.Join(err, closeErr))
 		}
 		for job := range r.jobs {
-			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: job.CommandId}, r.ctx.Err())
+			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: job.CommandId}, sessionEnded())
 		}
 	})
 }
 
-func (r *session) execute(c *pb.WorkerCommand) (string, error) {
-	if err := r.ctx.Err(); err != nil {
-		return "", err
+func sessionEnded() error {
+	return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session ended"}
+}
+
+func isTerminalSessionRefusal(err error) bool {
+	switch driver.ErrorCode(err) {
+	case pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED:
+		return true
+	}
+	return false
+}
+
+func (r *session) execute(c *pb.WorkerCommand) error {
+	if r.ctx.Err() != nil {
+		return sessionEnded()
+	}
+	inputID, ok := strings.CutPrefix(c.CommandId, "input:")
+	if !ok {
+		return nil // promptless start
 	}
 	input := c.GetSendInput()
 	if start := c.GetStartRun(); start != nil {
-		if start.InitialPrompt == "" && len(start.Attachments) == 0 {
-			return "", nil
-		}
 		input = &pb.SendInputCommand{Text: start.InitialPrompt, Attachments: start.Attachments}
 	}
-	if a := c.GetAnswerInteraction(); a != nil {
-		return "", r.h.Answer(r.ctx, a.ProviderRequestId, a.Answer)
-	}
-	if cancel := c.GetCancelTurn(); cancel != nil {
-		return "", r.h.Cancel(r.ctx, cancel.TurnId)
-	}
-	r.ordinal++
 	msg := driver.TurnInput{Text: input.Text, Model: input.Model, Effort: input.Effort}
 	for i, upload := range input.Attachments {
 		name := unsafeFilename.ReplaceAllString(filepath.Base(upload.GetFilename()), "")
 		if !validID(name) {
 			name = "file"
 		}
-		path := filepath.Join(r.dir, fmt.Sprintf("%d-%d-%.64s", r.ordinal, i, name))
+		path := filepath.Join(r.dir, fmt.Sprintf("%s-%d-%.64s", inputID, i, name))
 		if err := os.WriteFile(path, upload.GetData(), 0600); err != nil {
-			return "", err
+			return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED, Message: err.Error()}
 		}
 		msg.Attachments = append(msg.Attachments, driver.StagedAttachment{MimeType: upload.GetMimeType(), HostPath: path, Data: upload.GetData()})
 	}
-	return r.h.SendTurn(r.ctx, msg)
+	return r.h.SendTurn(r.ctx, input.ExpectedTurnId, inputID, msg)
 }
 
-func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerCommand, wait []<-chan struct{}) (string, <-chan struct{}, error) {
+func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerCommand, wait []<-chan struct{}) (string, string, error) {
 	for _, ch := range wait {
 		if !waitFor(r.ctx, ch) {
-			return "", nil, r.ctx.Err()
+			break
 		}
 	}
-	if err := r.ctx.Err(); err != nil {
-		return "", nil, err
+	if r.ctx.Err() != nil {
+		return "", cmd.CommandId, sessionEnded()
 	}
 	c := cmd.GetStartRun()
 	p := w.profiles[c.ProfileKey].Profile
 	if p.Home == "" {
-		return "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
+		return "", cmd.CommandId, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
 	}
 	cfg := driver.StartConfig{SessionID: c.SessionId, Control: w.control, CWD: c.Cwd, HomeDir: w.homeDir, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
 		NativeID: c.ResumeNativeId, Incarnation: c.Incarnation, BaseWorkerSeq: c.BaseWorkerSeq,
 		OnStart: func(pid int) error { return os.WriteFile(r.journal, []byte(strconv.Itoa(pid)), 0600) }}
 	if c.Cwd != "" {
 		if fi, err := os.Stat(c.Cwd); err != nil || !fi.IsDir() {
-			return "", nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: fmt.Sprintf("working directory unavailable: %s", c.Cwd)}
+			return "", cmd.CommandId, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: fmt.Sprintf("working directory unavailable: %s", c.Cwd)}
 		}
 	}
 	var worktreeDir string
@@ -570,41 +609,41 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 		worktreeDir, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId)
 		cfg.CWD = worktreeDir
 	}
-	if err == nil {
+	if err != nil {
+		err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, Message: err.Error()}
+	} else {
 		r.h, err = w.open(r.ctx, cfg)
+		if e, ok := errors.AsType[*driver.RefusalError](err); ok && e.Code == pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
+			err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, Message: e.Message}
+		}
 	}
 	w.mu.Lock()
 	if r.ctx.Err() != nil {
-		err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: "session ended"}
+		err = sessionEnded()
 	} else if err == nil {
-		r.published = true
+		r.loopDone = make(chan struct{})
 	}
 	w.mu.Unlock()
 	if err != nil {
-		return worktreeDir, nil, err
+		return worktreeDir, cmd.CommandId, err
 	}
 	w.wg.Go(func() { <-r.h.Done(); r.cancel() })
-	loopDone := make(chan struct{})
 	w.wg.Go(func() {
-		defer close(loopDone)
+		defer close(r.loopDone)
 		for batch := r.h.NextEvents(); batch != nil; batch = r.h.NextEvents() {
 			w.deliver(ctx, r, batch)
 		}
 	})
 	for job := cmd; ; {
-		turn, err := r.execute(job)
-		if job == cmd && err != nil {
-			return worktreeDir, loopDone, err
+		err := r.execute(job)
+		if err != nil && (job == cmd || isTerminalSessionRefusal(err)) {
+			return worktreeDir, job.CommandId, err
 		}
-		res := &pb.ReportCommandResultRequest{CommandId: job.CommandId}
-		if turn != "" {
-			res.Result = &pb.ReportCommandResultRequest_TurnId{TurnId: turn}
-		}
-		w.report(ctx, res, err)
+		w.report(ctx, &pb.ReportCommandResultRequest{CommandId: job.CommandId}, err)
 		select {
 		case job = <-r.jobs:
 		case <-r.ctx.Done():
-			return worktreeDir, loopDone, nil
+			return worktreeDir, "", nil
 		}
 	}
 }

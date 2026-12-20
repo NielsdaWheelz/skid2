@@ -18,25 +18,23 @@ extension Skid_V1_SessionEvent {
 public typealias Seq = Int64
 
 public enum Row: Sendable {
-    case turn(Turn), loose(Speech, Standing), scopeCard(Seq, ScopeCard)
+    case turn(Turn), user(Speech), scopeCard(Seq, ScopeCard)
     case exit(Seq, Skid_V1_SessionExitedEvent, ms: Int64), error(Seq, String)
 }
 
-public enum Standing: Equatable, Sendable { case waiting, idle, taken }
-
 public enum End: Equatable, Sendable {
-    case live, done(seq: Seq, ms: Int64), stopped(seq: Seq, ms: Int64), cut(seq: Seq, ms: Int64)
+    case live, done(seq: Seq, ms: Int64), stopped(seq: Seq, ms: Int64), failed(seq: Seq, ms: Int64), cut(seq: Seq, ms: Int64)
 
     public var seq: Seq? {
         switch self {
         case .live: nil
-        case .done(let s, _), .stopped(let s, _), .cut(let s, _): s
+        case .done(let s, _), .stopped(let s, _), .failed(let s, _), .cut(let s, _): s
         }
     }
     public var ms: Int64? {
         switch self {
         case .live: nil
-        case .done(_, let t), .stopped(_, let t), .cut(_, let t): t
+        case .done(_, let t), .stopped(_, let t), .failed(_, let t), .cut(_, let t): t
         }
     }
     public var isLive: Bool { self == .live }
@@ -309,37 +307,30 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
     var lastMs: Int64 = 0
     var currentIncarnation: Int64?
     var fenceSeq: Seq = .min
-    var turns: [RawUTF8: Seq] = [:], took: [RawUTF8: Seq] = [:]
-    var adoptedOnly: Set<Seq> = []
-    var trail: [Speech] = [], looseIDs: [Seq: RawUTF8] = [:]
+    var turns: [RawUTF8: Seq] = [:]
+    var turnHasError = false
     var toolSlots: [RawUTF8: ToolSlot] = [:], asksByID: [RawUTF8: AskTarget] = [:]
     var scopes: [RawUTF8: (turn: Seq?, card: Seq)] = [:]
 
     func key(_ id: String) -> RawUTF8? { id.isEmpty ? nil : RawUTF8(id) }
 
-    func begin(_ event: Skid_V1_SessionEvent, implicit: Bool, prompt: [Speech] = []) {
+    func begin(_ event: Skid_V1_SessionEvent, implicit: Bool) {
+        turnHasError = false
         let id = key(event.turnID)
-        open = Turn(id: event.seq, turnID: id, implicit: implicit, prompt: prompt, startMs: event.tsUnixMs)
+        open = Turn(id: event.seq, turnID: id, implicit: implicit, prompt: [], startMs: event.tsUnixMs)
         if let id, turns[id] == nil { turns[id] = event.seq }
         lastMs = event.tsUnixMs
     }
 
-    // Insertions before a turn can move it. Only opening sequences survive the move.
-    func rowIndex(_ id: Seq) -> Int {
-        if open?.id == id { return rows.endIndex }
-        return rows.lastIndex { if case .turn(let t) = $0 { t.id == id } else { false } }!
-    }
-
     func editTurn(_ id: Seq, _ edit: (inout Turn) -> Void) {
         if open?.id == id { edit(&open!); return }
-        let i = rowIndex(id)
+        let i = rows.lastIndex { if case .turn(let t) = $0 { t.id == id } else { false } }!
         guard case .turn(var turn) = rows[i] else { preconditionFailure() }
         edit(&turn)
         rows[i] = .turn(turn)
     }
 
     func append(_ work: Work, at ms: Int64) {
-        adoptedOnly.remove(open!.id)
         open!.closeBeat(at: ms)
         open!.work.append(work)
         lastMs = ms
@@ -347,7 +338,6 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
 
     func takeBeat(_ event: Skid_V1_SessionEvent, narration: Bool = false) -> Beat {
         if open == nil { begin(event, implicit: true) }
-        adoptedOnly.remove(open!.id)
         lastMs = event.tsUnixMs
         if let beat = open!.openBeat {
             if !narration || beat.deeds.isEmpty {
@@ -395,55 +385,22 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
         settle(.cut(seq: prevFeedSeq, ms: ms))
     }
 
-    func giveUp(before seq: Seq? = nil, at index: Int) {
-        let prefix = trail.prefix { m in seq.map { m.id < $0 } ?? true }
-        rows.insert(contentsOf: prefix.map { .loose($0, .idle) }, at: index)
-        trail.removeFirst(prefix.count)
-    }
-
-    func reclaim(_ ids: Set<RawUTF8>) -> [Speech] {
-        var result: [Speech] = []
-        func take(_ m: Speech) -> Bool {
-            guard let id = looseIDs[m.id], ids.contains(id) else { return false }
-            looseIDs[m.id] = nil
-            result.append(m)
-            return true
-        }
-        rows.removeAll { if case .loose(let m, .idle) = $0 { take(m) } else { false } }
-        trail.removeAll(where: take)
-        return result.sorted { $0.id < $1.id }
-    }
-
     func placeUser(_ m: Speech, _ id: RawUTF8?) {
-        if let id {
-            if let owner = turns[id] {
-                var prompt = false
-                editTurn(owner) { turn in
-                    if !turn.implicit && (turn.prompt.isEmpty || adoptedOnly.contains(owner)) {
-                        turn.prompt.append(m)
-                        adoptedOnly.remove(owner)
-                        prompt = true
-                    }
+        if let id, let owner = turns[id] {
+            editTurn(owner) { turn in
+                if turn.prompt.isEmpty || turn.work.isEmpty { turn.prompt.append(m) }
+                else {
+                    turn.closeBeat(at: m.ms)
+                    turn.work.append(.interjection(m))
                 }
-                if prompt {
-                    giveUp(before: m.id, at: rowIndex(owner))
-                    if owner == open?.id { lastMs = m.ms }
-                } else if owner == open?.id { append(.interjection(m), at: m.ms) }
-                else { rows.append(.loose(m, .idle)) }
-            } else if let owner = took[id] {
-                var i = rowIndex(owner) + 1
-                while i < rows.count, case .loose(_, .taken) = rows[i] { i += 1 }
-                rows.insert(.loose(m, .taken), at: i)
-            } else {
-                looseIDs[m.id] = id
-                trail.append(m)
             }
+            if owner == open?.id { lastMs = m.ms }
         } else if let turn = open {
             if turn.work.isEmpty {
                 open!.prompt.append(m)
                 lastMs = m.ms
             } else { append(.interjection(m), at: m.ms) }
-        } else { trail.append(m) }
+        } else { rows.append(.user(m)) }
     }
 
     func updateScope(_ key: RawUTF8, _ edit: (inout ScopeCard) -> Void) {
@@ -467,12 +424,8 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
 
     func resetScopesAndIDs(_ status: Skid_V1_ScopeStatus) {
         for id in scopes.keys { updateScope(id) { $0.status = status } }
-        giveUp(at: rows.endIndex)
         scopes.removeAll()
         turns.removeAll()
-        took.removeAll()
-        adoptedOnly.removeAll()
-        looseIDs.removeAll()
         for case .plan(let owner, let plan) in asksByID.values {
             editTurn(owner) { turn in
                 let i = turn.work.lastIndex { $0.id == plan }!
@@ -522,7 +475,7 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
     for event in events {
         let stale = event.incarnation < (currentIncarnation ?? event.incarnation)
         if stale {
-            guard case .message(let message) = event.payload, message.role == .user else { continue }
+            guard case .message(let message) = event.payload, message.role == .user, message.inputID.isEmpty else { continue }
         } else {
             if let currentIncarnation, event.incarnation > currentIncarnation {
                 cut()
@@ -562,10 +515,11 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
             if message.role == .user {
                 let speech = Speech(id: seq, voice: .you, text: message.text, ms: ms, files: message.attachments)
                 if !message.text.isEmpty { prompts.append((seq, message.text)) }
-                if stale { rows.append(.loose(speech, .idle)) }
+                if stale { rows.append(.user(speech)) }
                 else { placeUser(speech, id) }
                 continue
             }
+            if scopeID.isEmpty, message.role == .assistant { turnHasError = false }
             guard !message.text.allSatisfy(\.isWhitespace), message.role == .thought || message.role == .assistant else { continue }
             var beat = takeBeat(event, narration: true)
             beat.said.append(Speech(id: seq, voice: message.role == .thought ? .thought : .said, text: message.text, ms: ms, files: []))
@@ -664,27 +618,19 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
             }
 
         case .error(let error):
+            if scopeID.isEmpty, event.workerSeq > 0, id == open?.turnID { turnHasError = true }
             if open != nil { append(.error(seq, error.message), at: ms) }
             else { rows.append(.error(seq, error.message)) }
 
         case .turnLifecycle(let life) where life.started:
-            guard let id else { continue }
+            guard id != nil else { continue }
             cut(at: event)
-            var prompt = reclaim([id])
-            if prompt.isEmpty {
-                prompt = trail.filter { looseIDs[$0.id] == nil }
-                trail.removeAll { looseIDs[$0.id] == nil }
-                if !prompt.isEmpty { adoptedOnly.insert(seq) }
-            }
-            if let newest = prompt.last { giveUp(before: newest.id, at: rows.endIndex) }
-            begin(event, implicit: false, prompt: prompt)
+            begin(event, implicit: false)
 
         case .turnLifecycle(let life):
             guard let id, let turn = open, turn.turnID == nil || turn.turnID == id else { continue }
-            settle(life.stopped ? .stopped(seq: seq, ms: ms) : .done(seq: seq, ms: ms))
-            let ids = Set(life.took.compactMap(key))
-            for id in ids { took[id] = turn.id }
-            if !ids.isEmpty { rows += reclaim(ids).map { .loose($0, .taken) } }
+            settle(life.stopped ? .stopped(seq: seq, ms: ms) :
+                   (life.failed || turnHasError) ? .failed(seq: seq, ms: ms) : .done(seq: seq, ms: ms))
 
         case .sessionExited(let exit):
             if scopeID.isEmpty { cut(at: event) }
@@ -709,6 +655,5 @@ public func fold(events: [Skid_V1_SessionEvent], activeTurnID: String = "", scop
     }
     if let turn = open, turn.implicit, turn.turnID == nil || turn.turnID != key(activeTurnID) { cut() }
     if let open { rows.append(.turn(open)) }
-    rows += trail.map { .loose($0, open == nil ? .idle : .waiting) }
     return TurnFeed(rows: rows, blocks: blocks, prompts: prompts, lastEventSeq: events.last?.seq ?? 0)
 }

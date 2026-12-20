@@ -56,3 +56,19 @@ func (j Jarvis) CancelTurn(ctx context.Context, req *connect.Request[pb.CancelTu
 func (j Jarvis) CloseSession(ctx context.Context, req *connect.Request[pb.CloseSessionRequest]) (*connect.Response[pb.CloseSessionResponse], error) {
 	return j.Hub.closeSession(ctx, req.Msg, true)
 }
+
+func (j Jarvis) SendMessage(ctx context.Context, req *connect.Request[pb.SendMessageRequest]) (*connect.Response[pb.SendMessageResponse], error) {
+	return j.Hub.sendMessage(ctx, req.Msg, true)
+}
+
+func (j Jarvis) WithdrawInput(ctx context.Context, req *connect.Request[pb.WithdrawInputRequest]) (*connect.Response[pb.WithdrawInputResponse], error) {
+	return j.Hub.withdrawInput(ctx, req.Msg, true)
+}
+
+func (j Jarvis) DrainQueue(ctx context.Context, req *connect.Request[pb.DrainQueueRequest]) (*connect.Response[pb.DrainQueueResponse], error) {
+	return j.Hub.drainQueue(ctx, req.Msg, true)
+}
+
+func (j Jarvis) GetInput(ctx context.Context, req *connect.Request[pb.GetInputRequest]) (*connect.Response[pb.GetInputResponse], error) {
+	return j.Hub.getInput(ctx, req.Msg, true)
+}

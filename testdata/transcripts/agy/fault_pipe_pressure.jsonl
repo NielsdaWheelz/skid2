@@ -5,11 +5,11 @@
 {"out":{"id":"2","jsonrpc":"2.0","result":{}}}
 {"in":{"id":"3","jsonrpc":"2.0","method":"session/new","params":{"cwd":"$var:CWD","mcpServers":[]}}}
 {"out":{"id":"3","jsonrpc":"2.0","result":{"sessionId":"stock"}}}
-{"in":{"jsonrpc":"2.0","id":"5","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"first"}]}}}
+{"in":{"jsonrpc":"2.0","id":"$capture:prompt1","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"text","text":"first"}]}}}
 {"wait":"queued"}
-{"out":{"jsonrpc":"2.0","id":"5","result":{"stopReason":"end_turn"}}}
-{"in":{"jsonrpc":"2.0","id":"7","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"image","mimeType":"image/png","data":"$var:image"}]}}}
+{"out":{"jsonrpc":"2.0","id":"$var:prompt1","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"$capture:prompt2","method":"session/prompt","params":{"sessionId":"stock","prompt":[{"type":"image","mimeType":"image/png","data":"$var:image"}]}}}
 {"in":{"jsonrpc":"2.0","id":"extension","error":{"code":-32601,"message":"unsupported method: future/extension"}}}
-{"out":{"jsonrpc":"2.0","id":"7","result":{"stopReason":"end_turn"}}}
-{"in":{"jsonrpc":"2.0","id":"8","method":"session/close","params":{"sessionId":"stock"}}}
-{"out":{"jsonrpc":"2.0","id":"8","result":{}}}
+{"out":{"jsonrpc":"2.0","id":"$var:prompt2","result":{"stopReason":"end_turn"}}}
+{"in":{"jsonrpc":"2.0","id":"$capture:close","method":"session/close","params":{"sessionId":"stock"}}}
+{"out":{"jsonrpc":"2.0","id":"$var:close","result":{}}}

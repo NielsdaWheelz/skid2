@@ -69,7 +69,9 @@ func openHub(t *testing.T) *hub.Hub {
 	db, err := store.Open(filepath.Join(t.TempDir(), "hub.sqlite"))
 	check(t, err)
 	t.Cleanup(func() { check(t, db.Close()) })
-	return hub.New(db)
+	h, err := hub.New(db)
+	check(t, err)
+	return h
 }
 
 func serveStack(t *testing.T, profiles []driver.Profile, hook func(http.Handler) http.Handler, cfg server.Config, extra ...net.Listener) *stack {
@@ -121,7 +123,7 @@ func (s *stack) addWorker(t *testing.T, host string, profiles []driver.Profile) 
 	tr := &http.Transport{Protocols: new(http.Protocols)}
 	tr.Protocols.SetUnencryptedHTTP2(true)
 	t.Cleanup(tr.CloseIdleConnections)
-	client := rpc.NewWorkerServiceClient(&http.Client{Transport: tr}, s.url, connect.WithReadMaxBytes(16<<20))
+	client := rpc.NewWorkerServiceClient(&http.Client{Transport: tr}, s.url, connect.WithReadMaxBytes(36<<20))
 	done := make(chan error, 1)
 	binary, err := os.Executable()
 	check(t, err)
@@ -168,6 +170,26 @@ func events(t *testing.T, c rpc.SkidServiceClient, id string) []*pb.SessionEvent
 	r, err := c.GetEvents(t.Context(), connect.NewRequest(&pb.GetEventsRequest{SessionId: id, Limit: 500}))
 	check(t, err)
 	return r.Msg.Events
+}
+
+func getInput(t *testing.T, s *stack, id, inputID string) *pb.GetInputResponse {
+	t.Helper()
+	r, err := s.GetInput(t.Context(), connect.NewRequest(&pb.GetInputRequest{SessionId: id, InputId: inputID}))
+	check(t, err)
+	return r.Msg
+}
+
+func takenTurn(t *testing.T, s *stack, id, inputID string) string {
+	t.Helper()
+	var in *pb.GetInputResponse
+	eventually(t, func() bool {
+		in = getInput(t, s, id, inputID)
+		return in.State == pb.InputState_INPUT_STATE_TAKEN
+	})
+	if in.TurnId == "" || in.InputId != inputID || in.SessionId != id {
+		t.Fatal(in)
+	}
+	return in.TurnId
 }
 
 type replayConfig struct {

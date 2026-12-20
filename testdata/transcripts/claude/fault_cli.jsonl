@@ -1,19 +1,31 @@
-{"cli_version":"2.1.347 (Claude Code)","ignore_term":false,"note":"from session_full, vary effort, keep a plan pending during child closes, then reject and interrupt","provenance":"fault","provider":"claude","scenario":"fault_cli"}
+{"cli_version":"2.1.347 (Claude Code)","ignore_term":false,"note":"from session_full, vary effort, keep a plan pending during child closes, then reject, interject, interrupt and drain","provenance":"fault","provider":"claude","scenario":"fault_cli"}
 {"in":{"request":{"subtype":"initialize"},"request_id":"1","type":"control_request"}}
 {"out":{"response":{"pending_permission_requests":[],"pending_user_dialog_requests":[],"request_id":"1","response":{"account":{"apiProvider":"firstParty","email":"user@example.invalid","organization":"redacted","subscriptionType":null}},"subtype":"success"},"type":"control_response"}}
+{"in":{"message":{"content":[{"text":"open","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:birth"}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:birth","state":"started"}}
+{"out":{"type":"result","subtype":"success"}}
 {"in":{"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:first"}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:first","state":"started"}}
 {"out":{"isReplay":true,"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"parent_tool_use_id":null,"session_id":"$var:NATIVE_ID","type":"user","uuid":"$var:first"}}
 {"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:first"]}}
 {"in":{"request":{"settings":{"effortLevel":null},"subtype":"apply_flag_settings"},"request_id":"2","type":"control_request"}}
 {"out":{"response":{"request_id":"2","subtype":"success"},"type":"control_response"}}
 {"in":{"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:second"}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:second","state":"started"}}
 {"out":{"isReplay":true,"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"parent_tool_use_id":null,"session_id":"$var:NATIVE_ID","type":"user","uuid":"$var:second"}}
 {"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:second"]}}
 {"in":{"request":{"settings":{"effortLevel":"high"},"subtype":"apply_flag_settings"},"request_id":"3","type":"control_request"}}
 {"out":{"response":{"request_id":"3","subtype":"success"},"type":"control_response"}}
 {"in":{"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:third"}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:third","state":"started"}}
 {"out":{"isReplay":true,"message":{"content":[{"text":"hello","type":"text"}],"role":"user"},"parent_tool_use_id":null,"session_id":"$var:NATIVE_ID","type":"user","uuid":"$var:third"}}
 {"out":{"type":"control_request","request_id":"plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"go"}}}}
 {"in":{"type":"control_response","response":{"request_id":"plan","subtype":"success","response":{"behavior":"deny","message":"user declined"}}}}
-{"in":{"request":{"subtype":"interrupt"},"request_id":"5","type":"control_request"}}
-{"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:third"]}}
+{"in":{"message":{"content":[{"text":"interject","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:steer"}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:steer","state":"started"}}
+{"in":{"request":{"subtype":"interrupt","for_user_message_uuids":["$var:third"],"cancel_queued":true},"request_id":"5","type":"control_request"}}
+{"out":{"type":"control_response","response":{"request_id":"5","subtype":"success","response":{"still_queued":[]}}}}
+{"out":{"type":"result","subtype":"success","session_id":"$var:NATIVE_ID","is_error":false,"result":"","user_message_uuids":["$var:third","$var:steer"],"terminal_reason":"aborted_tools"}}
+{"in":{"message":{"content":[{"text":"next","type":"text"}],"role":"user"},"type":"user","uuid":"$capture:next"}}
+{"out":{"type":"command_lifecycle","command_uuid":"$var:next","state":"started"}}
+{"out":{"type":"result","subtype":"success"}}

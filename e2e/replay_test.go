@@ -193,13 +193,13 @@ func runReplay(home string, args []string) {
 			want := step["in"].(object)
 			if !probe && cfg.FaultMode == "pipe_pressure" {
 				response, _ := want["response"].(object)
-				if want["method"] == "session/prompt" && want["id"] == "7" || response["request_id"] == "question" {
+				if want["method"] == "session/prompt" && want["params"].(object)["prompt"].([]any)[0].(object)["type"] == "image" || response["request_id"] == "question" {
 					input = pipePressure(args[0] == "acp")
 				}
 			}
 			if !input.Scan() {
 				must(input.Err())
-				// ListModels stops after initialize. Agy close is best effort (TryLock).
+				// ListModels stops after initialize. Agy close is best effort.
 				if probe && args[0] == "--print" && want["request"].(object)["subtype"] == "get_usage" ||
 					args[0] == "acp" && want["method"] == "session/close" && len(steps) == 2 && steps[1]["out"] != nil {
 					done()

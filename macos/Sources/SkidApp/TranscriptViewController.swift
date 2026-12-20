@@ -16,8 +16,7 @@ private extension ProjectedFragment {
     var overhang: CGFloat {
         switch box {
         case .code(let language): language.isEmpty ? 10 : 24
-        case .user(let standing): standing == .idle ? 10 : 30
-        case .quote: 10
+        case .user, .quote: 10
         case nil: 0
         }
     }
@@ -47,7 +46,6 @@ enum SurfaceNav: Equatable {
 
 struct SurfaceChrome: Equatable {
     let pendingIDs: Set<RawUTF8>
-    let isFailed: Bool
     let isWakeable: Bool
 }
 
@@ -153,7 +151,7 @@ private enum DetachedAnchor {
     private(set) var displayedScopeSig: (eventCount: Int, activeTurn: RawUTF8)?
     private(set) var displayedPartials: [Skid_V1_MessageRole: String] = [:]
     private(set) var displayedPartialGen = 0
-    private(set) var displayedChrome = SurfaceChrome(pendingIDs: [], isFailed: false, isWakeable: false)
+    private(set) var displayedChrome = SurfaceChrome(pendingIDs: [], isWakeable: false)
     private(set) var displayedBlockX: CGFloat = 0
     private(set) var origin: NSPoint = .zero
     private(set) var fragments: [EmittedFragment] = []
@@ -368,12 +366,11 @@ private enum DetachedAnchor {
     }
 
     private func currentChrome() -> SurfaceChrome {
-        guard let store = controller.store else { return SurfaceChrome(pendingIDs: [], isFailed: false, isWakeable: false) }
+        guard let store = controller.store else { return SurfaceChrome(pendingIDs: [], isWakeable: false) }
         let session = store.selectedSession
         let ids = Set((session?.pendingInteractions ?? []).map { RawUTF8($0.providerRequestID) })
-        if !isRoot { return SurfaceChrome(pendingIDs: ids, isFailed: false, isWakeable: false) }
-        return SurfaceChrome(pendingIDs: ids, isFailed: session?.phase == .failed,
-                             isWakeable: session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true)
+        return SurfaceChrome(pendingIDs: ids,
+                             isWakeable: isRoot && session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true)
     }
 
     private func currentFindState() -> (open: Bool, query: String, index: Int?) {
@@ -743,7 +740,7 @@ private enum DetachedAnchor {
         let projected = projectTranscript(feed: displayedFeed, partials: displayedPartials,
             pendingIDs: displayedChrome.pendingIDs, openLedgers: openLedgers,
             includeClosedLedgers: !query.isEmpty, nowMs: now, blockWidth: w,
-            isFailed: displayedChrome.isFailed, isWakeable: displayedChrome.isWakeable)
+            isWakeable: displayedChrome.isWakeable)
         let found = findTranscriptMatches(in: projected, query: query)
         let previous = activeHit
         matches = found.matches
@@ -835,11 +832,11 @@ private enum DetachedAnchor {
         p.headIndent = 14; p.tailIndent = -14
         if f.style == .meta { size = 12; height = 16; weight = 550; color = t.mid }
         if f.isCode { size = 12.5; height = 20; p.headIndent = 20 }
-        if case .user(let standing) = f.box, case .text(_, let part) = f.id {
+        if case .user = f.box, case .text(_, let part) = f.id {
             p.headIndent = (width < 600 ? 48 : 96) + (part == -1 ? 34 : 14)
             if part != 0 { size = 12 }
             if part == -1 { height = 16; color = t.mid }
-            else { weight = 550; color = standing == .waiting ? t.mid : t.ink }
+            else { weight = 550; color = t.ink }
         }
         if f.band != nil {
             height = 0
@@ -1237,16 +1234,14 @@ extension TranscriptSurface {
             let group = groupEnd.map { NSUnionRange(span, $0.range) } ?? span
             guard NSIntersectionRange(group, chars).length > 0 else { continue }
             let r = rect(span, at: origin), y = r.minY
-            if case .user(let standing) = f.box, case .text(_, let part) = f.id {
+            if case .user = f.box, case .text(_, let part) = f.id {
                 let left = x + (w < 600 ? 48 : 96)
                 if let last = groupEnd {
                     let box = NSRect(x: left, y: y - f.overhang, width: x + w - left, height: rect(last.range, at: origin).maxY - y + f.overhang + 10)
-                    if standing != .waiting { t.tint2.setFill(); box.fill() }
-                    (standing == .waiting ? t.mid : t.ink).set(); box.frame(withWidth: standing == .waiting ? 1 : t.bw)
-                    if standing != .idle {
-                        label(standing == .waiting ? "queued" : "read during the turn above",
-                              NSRect(x: left + 14, y: box.minY + 10, width: box.width - 28, height: 16), t.mid)
-                    }
+                    t.tint2.setFill()
+                    box.fill()
+                    t.ink.set()
+                    box.frame(withWidth: t.bw)
                 }
                 guard NSIntersectionRange(span, chars).length > 0 else { continue }
                 if part == -1 { label("re", NSRect(x: left + 12, y: y, width: 18, height: 16), t.mid) }

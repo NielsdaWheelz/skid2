@@ -17,6 +17,8 @@ import (
 	"connectrpc.com/connect"
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
+	"github.com/google/uuid"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func TestProviderSignOut(t *testing.T) {
@@ -44,7 +46,7 @@ func TestSubscriptionAccounts(t *testing.T) {
 			}
 			s := newStack(t, []driver.Profile{profile(t, name, "fault_api_key")}, nil)
 			_, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
-				HostId: "host", ProfileKey: name, Cwd: t.TempDir(), InitialPrompt: "must not run",
+				HostId: "host", ProfileKey: name, Cwd: t.TempDir(), InitialPrompt: "must not run", InputId: uuid.NewString(),
 			}))
 			if connect.CodeOf(err) != connect.CodeUnauthenticated {
 				t.Fatalf("launch: %v", err)
@@ -94,19 +96,50 @@ func startFault(t *testing.T, p driver.Profile, model, effort string) (*stack, s
 	return s, id
 }
 
+func steer(id, turn, text string) *pb.SendMessageRequest {
+	return &pb.SendMessageRequest{SessionId: id, InputId: uuid.NewString(), Text: text, Dispatch: &pb.SendMessageRequest_SteerTurnId{SteerTurnId: turn}}
+}
+
 func sendTurn(t *testing.T, s *stack, id, text, model string, effort *string) string {
 	t.Helper()
-	r, err := s.SendMessage(t.Context(), connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Text: text, Model: model, Effort: effort}))
+	q := steer(id, "", text)
+	q.Model, q.Effort = model, effort
+	return submitTurn(t, s, q)
+}
+
+func submitTurn(t *testing.T, s *stack, q *pb.SendMessageRequest) string {
+	t.Helper()
+	_, err := s.SendMessage(t.Context(), connect.NewRequest(q))
 	check(t, err)
-	if r.Msg.TurnId == "" {
-		t.Fatal("missing turn", text)
+	return takenTurn(t, s, q.SessionId, q.InputId)
+}
+
+func queue(t *testing.T, s *stack, id, text string) string {
+	t.Helper()
+	q := &pb.SendMessageRequest{SessionId: id, InputId: uuid.NewString(), Text: text, Dispatch: &pb.SendMessageRequest_Queue{Queue: &emptypb.Empty{}}}
+	r, err := s.SendMessage(t.Context(), connect.NewRequest(q))
+	check(t, err)
+	if r.Msg.State != pb.InputState_INPUT_STATE_QUEUED {
+		t.Fatal(r.Msg)
 	}
-	return r.Msg.TurnId
+	return q.InputId
+}
+
+func withdrawParked(t *testing.T, s *stack, id, inputID, text string) {
+	t.Helper()
+	if in := getInput(t, s, id, inputID); in.State != pb.InputState_INPUT_STATE_QUEUED {
+		t.Fatal(in)
+	}
+	r, err := s.WithdrawInput(t.Context(), connect.NewRequest(&pb.WithdrawInputRequest{InputId: inputID}))
+	check(t, err)
+	if r.Msg.Text != text || getInput(t, s, id, inputID).State != pb.InputState_INPUT_STATE_WITHDRAWN {
+		t.Fatal(r.Msg)
+	}
 }
 
 func completedTurn(t *testing.T, s *stack, id, turn string) []*pb.SessionEvent {
 	t.Helper()
-	// ACP numbers turns per process. A wake may reuse the birth turn id.
+	// A wake may reuse a provider turn id.
 	incarnation := session(t, s, id).Incarnation
 	var history []*pb.SessionEvent
 	eventually(t, func() bool {
@@ -147,10 +180,12 @@ func TestProviderInteractions(t *testing.T) {
 			if !live.Receive() || live.Msg().GetSnapshot() == nil {
 				t.Fatal("missing initial snapshot", live.Err())
 			}
-			r, err := s.SendMessage(t.Context(), connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Text: "review", Attachments: []*pb.AttachmentUpload{
+			q := steer(id, "", "review")
+			q.Attachments = []*pb.AttachmentUpload{
 				{Filename: "picture.png", MimeType: "image/png", Data: []byte("image")},
 				{Filename: "notes.txt", MimeType: "text/plain", Data: []byte("notes")},
-			}}))
+			}
+			_, err = s.SendMessage(t.Context(), connect.NewRequest(q))
 			check(t, err)
 			pending := func(count int) []*pb.Interaction {
 				t.Helper()
@@ -209,7 +244,8 @@ func TestProviderInteractions(t *testing.T) {
 				}
 				answer(i, &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: &pb.QuestionAnswerMap{Answers: values}}}, pb.InteractionDisposition_INTERACTION_DISPOSITION_ANSWERED)
 			}
-			turn := r.Msg.TurnId
+			first := takenTurn(t, s, id, q.InputId)
+			turn := first
 			switch name {
 			case "codex":
 				permit("perms", "network", "policy", "decline", deny, 4)
@@ -253,8 +289,13 @@ func TestProviderInteractions(t *testing.T) {
 				check(t, os.WriteFile(filepath.Join(p.Home, "withdraw"), nil, 0600))
 			case "agy":
 				permit("bash", "echo hi", "cmd", "yes", once, 3)
-				turn = sendTurn(t, s, id, "queued", "", nil)
+				queued := queue(t, s, id, "queued")
 				question(map[string]*pb.QuestionAnswer{"color": {Values: []string{"ochre"}}, "sizes": {}, "enabled": {Values: []string{"true"}}, "count": {Values: []string{"7"}}, "scale": {Values: []string{"1.5"}}})
+				completedTurn(t, s, id, first)
+				turn = takenTurn(t, s, id, queued)
+				if turn == first {
+					t.Fatal("queued prompt folded into first turn")
+				}
 			}
 			history := completedTurn(t, s, id, turn)
 			if row := session(t, s, id); len(row.PendingInteractions) != 0 || row.Title != "reviewed" {
@@ -263,7 +304,7 @@ func TestProviderInteractions(t *testing.T) {
 			for role, text := range map[pb.MessageRole]string{pb.MessageRole_MESSAGE_ROLE_THOUGHT: "hmm", pb.MessageRole_MESSAGE_ROLE_ASSISTANT: "ok"} {
 				if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
 					m := e.GetMessage()
-					return e.TurnId == r.Msg.TurnId && m.GetRole() == role && !m.Partial && m.Text == text
+					return e.TurnId == first && m.GetRole() == role && !m.Partial && m.Text == text
 				}) {
 					t.Fatal("missing committed message", role, text)
 				}
@@ -275,7 +316,7 @@ func TestProviderInteractions(t *testing.T) {
 					break
 				}
 				if m := e.GetMessage(); m.GetPartial() {
-					if e.Seq != 0 || e.WorkerSeq != 0 || e.ScopeId != "" || e.TurnId != r.Msg.TurnId {
+					if e.Seq != 0 || e.WorkerSeq != 0 || e.ScopeId != "" || e.TurnId != first {
 						t.Fatal(e)
 					}
 					partial = append(partial, m.Text)
@@ -321,7 +362,7 @@ func TestProviderInteractions(t *testing.T) {
 				t.Fatal("missing attachment metadata")
 			}
 			dir := filepath.Join(s.cache, "skid", "attach", id+"-0")
-			for file, want := range map[string]string{"1-0-picture.png": "image", "1-1-notes.txt": "notes"} {
+			for file, want := range map[string]string{q.InputId + "-0-picture.png": "image", q.InputId + "-1-notes.txt": "notes"} {
 				data, err := os.ReadFile(filepath.Join(dir, file))
 				check(t, err)
 				if string(data) != want {
@@ -343,9 +384,11 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 	for name, scenario := range map[string]string{"codex": "fault_switch_and_filter", "claude": "fault_rejected_switch", "agy": "fault_deferred_config_and_partial_switch"} {
 		t.Run(name, func(t *testing.T) {
 			s, id := startFault(t, profile(t, name, scenario), "first", "low")
-			refuse := func(model string, effort *string, code connect.Code) {
+			refuse := func(turn, model string, effort *string, code connect.Code) {
 				t.Helper()
-				_, err := s.SendMessage(t.Context(), connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Text: "reject", Model: model, Effort: effort}))
+				q := steer(id, turn, "reject")
+				q.Model, q.Effort = model, effort
+				_, err := s.SendMessage(t.Context(), connect.NewRequest(q))
 				if connect.CodeOf(err) != code {
 					t.Fatalf("switch %q: %v", model, err)
 				}
@@ -353,25 +396,37 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 					t.Fatal(row)
 				}
 			}
-			refuse("missing", nil, connect.CodeFailedPrecondition)
-			if name != "codex" {
-				refuse("second", new("high"), connect.CodeFailedPrecondition)
+			var first string
+			if name == "codex" {
+				refuse("", "missing", nil, connect.CodeFailedPrecondition)
+				first = sendTurn(t, s, id, "recover", "", nil)
+			} else {
+				refuse("", "missing", nil, connect.CodeInvalidArgument)
+				refuse("", "second", new("high"), connect.CodeInvalidArgument)
+				// A rejected config must leave idle queue dispatch eligible.
+				q := &pb.SendMessageRequest{SessionId: id, InputId: uuid.NewString(), Text: "recover", Dispatch: &pb.SendMessageRequest_Queue{Queue: &emptypb.Empty{}}}
+				first = submitTurn(t, s, q)
 			}
-			first := sendTurn(t, s, id, "recover", "", nil)
 			eventually(t, func() bool { return session(t, s, id).ActiveTurnId == first })
-			if name != "claude" {
-				refuse("second", nil, connect.CodeInvalidArgument)
-				refuse("", new(""), connect.CodeInvalidArgument)
-				follow := sendTurn(t, s, id, "follow", "", nil)
-				if (first == follow) != (name == "codex") {
-					t.Fatal(first, follow)
+			refuse(first, "second", nil, connect.CodeInvalidArgument)
+			refuse(first, "", new(""), connect.CodeInvalidArgument)
+			var queued string
+			switch name {
+			case "codex":
+				if submitTurn(t, s, steer(id, first, "follow")) != first {
+					t.Fatal("steer changed turn")
 				}
+			case "agy":
+				queued = queue(t, s, id, "follow")
 			}
 			_, err := s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: first}))
 			check(t, err)
 			history := completedTurn(t, s, id, first)
+			cancellation(t, history, first)
+			if name == "agy" {
+				withdrawParked(t, s, id, queued, "follow")
+			}
 			if name == "codex" {
-				cancellation(t, history, first)
 				var scoped []*pb.SessionEvent
 				for _, e := range history {
 					if e.ScopeId == "" {
@@ -389,6 +444,14 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 			}
 			for _, step := range []struct{ text, model, effort string }{{"switch", "second", "high"}, {"clear", "", ""}} {
 				turn := sendTurn(t, s, id, step.text, step.model, &step.effort)
+				if name == "codex" && step.text == "clear" {
+					// The stale reply races a natural end. The same input starts a successor.
+					next := submitTurn(t, s, steer(id, turn, "stale steer"))
+					if next == turn {
+						t.Fatal("stale steer folded into completed turn")
+					}
+					turn = next
+				}
 				history := completedTurn(t, s, id, turn)
 				if row := session(t, s, id); row.Model != "second" || row.Effort != step.effort {
 					t.Fatal(row)
@@ -415,7 +478,7 @@ func TestCodexMalformedAndFailedResume(t *testing.T) {
 	}) {
 		t.Fatal("no malformed frame error")
 	}
-	_, err := s.SendMessage(t.Context(), connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Text: "wake"}))
+	_, err := s.SendMessage(t.Context(), connect.NewRequest(steer(id, "", "wake")))
 	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "-32600") {
 		t.Fatal(err)
 	}
@@ -495,7 +558,7 @@ func TestAgySignInAndRefusal(t *testing.T) {
 	check(t, err)
 	id := r.Msg.Session.SessionId
 	turn := sendTurn(t, s, id, "go", "", nil)
-	sendTurn(t, s, id, "discard", "", nil)
+	discard := queue(t, s, id, "discard")
 	check(t, os.WriteFile(filepath.Join(p.Home, "refuse"), nil, 0600))
 	history := completedTurn(t, s, id, turn)
 	if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
@@ -503,6 +566,7 @@ func TestAgySignInAndRefusal(t *testing.T) {
 	}) {
 		t.Fatal(history)
 	}
+	withdrawParked(t, s, id, discard, "discard")
 	history = completedTurn(t, s, id, sendTurn(t, s, id, "fresh", "", nil))
 	var titles []string
 	for _, e := range history {
@@ -556,9 +620,14 @@ func TestRecordedProviders(t *testing.T) {
 			if tc.name == "agy" {
 				prompt = "only run echo hello in this empty directory and reply ok. no memory, file reads or other tools."
 			}
-			start, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: repo, CreateWorktree: true, Model: tc.model, Effort: tc.effort, InitialPrompt: prompt}))
+			inputID := uuid.NewString()
+			start, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{InputId: inputID, HostId: "host", ProfileKey: p.Key, Cwd: repo, CreateWorktree: true, Model: tc.model, Effort: tc.effort, InitialPrompt: prompt}))
 			check(t, err)
-			id, turn := start.Msg.Session.SessionId, start.Msg.TurnId
+			if start.Msg.InputState != pb.InputState_INPUT_STATE_TAKEN && start.Msg.InputState != pb.InputState_INPUT_STATE_DISPATCHED {
+				t.Fatal(start.Msg)
+			}
+			id := start.Msg.Session.SessionId
+			turn := takenTurn(t, s, id, inputID)
 			history := completedTurn(t, s, id, turn)
 			row := session(t, s, id)
 			worktree := filepath.Join(repo, ".skid-worktrees", id)
@@ -669,13 +738,14 @@ func TestPipePressure(t *testing.T) {
 	defer cancel()
 	first := sendTurn(t, s, id, "first", "", nil)
 	eventually(t, func() bool { return session(t, s, id).ActiveTurnId == first })
-	r, err := s.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, Attachments: []*pb.AttachmentUpload{{Filename: "large.png", MimeType: "image/png", Data: make([]byte, 256<<10)}}}))
+	inputID := uuid.NewString()
+	r, err := s.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, InputId: inputID, Dispatch: &pb.SendMessageRequest_Queue{Queue: &emptypb.Empty{}}, Attachments: []*pb.AttachmentUpload{{Filename: "large.png", MimeType: "image/png", Data: make([]byte, 256<<10)}}}))
 	check(t, err)
-	if first == r.Msg.TurnId || session(t, s, id).ActiveTurnId != first {
+	if r.Msg.State != pb.InputState_INPUT_STATE_QUEUED || session(t, s, id).ActiveTurnId != first {
 		t.Fatal("follow-up was not queued")
 	}
 	check(t, os.WriteFile(filepath.Join(p.Home, "queued"), nil, 0600))
-	for _, e := range completedTurn(t, s, id, r.Msg.TurnId) {
+	for _, e := range completedTurn(t, s, id, takenTurn(t, s, id, inputID)) {
 		if e.GetError() != nil {
 			t.Fatal(e)
 		}
@@ -702,6 +772,55 @@ func TestDescendantLock(t *testing.T) {
 	}
 }
 
+func TestAgyPromptHandoff(t *testing.T) {
+	replayEnv(t)
+	s, id := startFault(t, profile(t, "agy", "steer"), "gemini-4-carbon", "low")
+	for i, pair := range [][2]string{
+		{"No memory or MCP. Use run_command with WaitMsBeforeAsync 10000 to run `sleep 4 && echo first`, then reply exactly the word first. No other tools.", "Change of plan: reply with ONLY the single word second. No tools."},
+		{"No memory or MCP. Use run_command with WaitMsBeforeAsync 30000 to run `sleep 20`. No other tools.", "Instead run `sleep 20 && echo steered` with WaitMsBeforeAsync 30000."},
+	} {
+		turn := sendTurn(t, s, id, pair[0], "", nil)
+		if submitTurn(t, s, steer(id, turn, pair[1])) != turn {
+			t.Fatal("handoff changed turn")
+		}
+		if i == 1 {
+			_, err := s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: turn}))
+			check(t, err)
+			cancellation(t, completedTurn(t, s, id, turn), turn)
+		} else if !slices.ContainsFunc(completedTurn(t, s, id, turn), func(e *pb.SessionEvent) bool {
+			return e.TurnId == turn && e.GetMessage().GetText() == "second"
+		}) {
+			t.Fatal("missing steered reply")
+		}
+	}
+}
+
+func TestClaudeBufferedSteer(t *testing.T) {
+	replayEnv(t)
+	s, id := startFault(t, profile(t, "claude", "interrupt"), "sonnet", "low")
+	turn := sendTurn(t, s, id, "Use Bash to run exactly `sleep 30` in the foreground. No other tools.", "", nil)
+	q := steer(id, turn, "Reply exact word mango. No tools.")
+	r, err := s.SendMessage(t.Context(), connect.NewRequest(q))
+	check(t, err)
+	if r.Msg.State != pb.InputState_INPUT_STATE_DISPATCHED {
+		t.Fatal(r.Msg)
+	}
+	_, err = s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: turn}))
+	check(t, err)
+	history := completedTurn(t, s, id, turn)
+	cancellation(t, history, turn)
+	if in := getInput(t, s, id, q.InputId); in.State != pb.InputState_INPUT_STATE_REFUSED || slices.ContainsFunc(history, func(e *pb.SessionEvent) bool { return e.GetMessage().GetInputId() == q.InputId }) {
+		t.Fatal("cancelled steer", in)
+	}
+	turn = sendTurn(t, s, id, "Write the numbers 1 through 40 separated by spaces on one line. No tools.", "", nil)
+	next := submitTurn(t, s, steer(id, turn, "Now reply with ONLY the single word apple. No tools."))
+	if next == turn || !slices.ContainsFunc(completedTurn(t, s, id, next), func(e *pb.SessionEvent) bool {
+		return e.TurnId == next && e.GetMessage().GetText() == "apple"
+	}) {
+		t.Fatal("finishing steer did not start a new turn")
+	}
+}
+
 func TestRecordedTurnEvents(t *testing.T) {
 	replayEnv(t)
 	const (
@@ -719,6 +838,12 @@ func TestRecordedTurnEvents(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s, id := startFault(t, profile(t, name, "turn_events"), model, "low")
 			send := func(text string) string { return sendTurn(t, s, id, text, "", nil) }
+			interject := func(turn string) {
+				t.Helper()
+				if submitTurn(t, s, steer(id, turn, "Reply second instead.")) != turn {
+					t.Fatal("steer changed turn")
+				}
+			}
 			running := func(text string) string {
 				t.Helper()
 				turn := send(text)
@@ -729,7 +854,7 @@ func TestRecordedTurnEvents(t *testing.T) {
 				})
 				return turn
 			}
-			finish := func(turn string, stop bool, took []string, want ...tool) {
+			finish := func(turn string, stop bool, want ...tool) {
 				t.Helper()
 				var calls []tool
 				slots := map[string]int{}
@@ -749,14 +874,8 @@ func TestRecordedTurnEvents(t *testing.T) {
 						}
 						calls = append(calls, tool{slots[e.ItemId], c.ToolName, c.Summary, c.Intent, c.Status})
 					}
-					if turn := e.GetTurnLifecycle(); turn != nil {
-						if turn.Started {
-							if turn.Stopped || len(turn.Took) != 0 {
-								t.Fatal(e)
-							}
-						} else if turn.Stopped != stop || !slices.Equal(turn.Took, took) {
-							t.Fatal(e)
-						}
+					if end := e.GetTurnLifecycle(); end != nil && (end.Failed || end.Stopped != (!end.Started && stop)) {
+						t.Fatal(e)
 					}
 				}
 				if !slices.Equal(calls, want) {
@@ -773,34 +892,29 @@ func TestRecordedTurnEvents(t *testing.T) {
 			switch name {
 			case "codex":
 				first := send("Run exactly these three separate shell commands, one at a time: `cat sample.txt`, `rg needle .`, `ls`. Then reply ok. No other tools.")
-				finish(first, false, nil, tool{1, "read", "sample.txt", "", active}, tool{1, "read", "sample.txt", "", done},
+				finish(first, false, tool{1, "read", "sample.txt", "", active}, tool{1, "read", "sample.txt", "", done},
 					tool{2, "grep", "rg needle .", "", active}, tool{2, "grep", "rg needle .", "", done},
 					tool{3, "grep", "ls", "", active}, tool{3, "grep", "ls", "", done})
 				turn := running("Run exactly `sleep 2` in the shell and wait, then reply first. No other tools.")
-				if send("Reply second instead.") != turn {
-					t.Fatal("steer changed turn")
-				}
-				finish(turn, false, nil, tool{1, "bash", "sleep 2", "", active}, tool{1, "bash", "sleep 2", "", done})
+				interject(turn)
+				finish(turn, false, tool{1, "bash", "sleep 2", "", active}, tool{1, "bash", "sleep 2", "", done})
 				// No item/completed for this command on 0.177.3.
-				finish(cancel(interrupt), true, nil, tool{1, "bash", "sleep 30", "", active})
+				finish(cancel(interrupt), true, tool{1, "bash", "sleep 30", "", active})
 			case "claude":
 				turn := running("Use Bash to run exactly `sleep 2 && echo first` in the foreground, then reply first. No other tools.")
-				folded := send("Reply second instead.")
-				if folded == turn {
-					t.Fatal("missing queued id")
-				}
-				finish(turn, false, []string{folded}, tool{1, "bash", "sleep 2 && echo first", "Sleep then echo first", active}, tool{1, "bash", "sleep 2 && echo first", "", done})
+				interject(turn)
+				finish(turn, false, tool{1, "bash", "sleep 2 && echo first", "Sleep then echo first", active}, tool{1, "bash", "sleep 2 && echo first", "", done})
 				for range 2 {
-					finish(cancel(interrupt), true, nil, tool{1, "bash", "sleep 30", "Sleep for 30 seconds", active}, tool{1, "bash", "sleep 30", "", stopped})
+					finish(cancel(interrupt), true, tool{1, "bash", "sleep 30", "Sleep for 30 seconds", active}, tool{1, "bash", "sleep 30", "", stopped})
 				}
 			case "agy":
 				first := send("No memory or MCP. This is a tool test. First call grep_search to search the current directory for needle, then read_file on sample.txt, then run_command for `wc -l sample.txt`. Make these three distinct tool calls even if redundant. Reply ok.")
-				finish(first, false, nil, tool{1, "read", "sample.txt", "", active}, tool{1, "read", "sample.txt", "", done},
+				finish(first, false, tool{1, "read", "sample.txt", "", active}, tool{1, "read", "sample.txt", "", done},
 					tool{2, "bash", `grep -rn "needle" .`, "Search for needle", active}, tool{2, "bash", `grep -rn "needle" .`, "", done},
 					tool{3, "bash", "wc -l sample.txt", "Count lines in sample.txt", active}, tool{3, "bash", "wc -l sample.txt", "", done})
 				// 1.5.31 reported a failed tool but a cancelled prompt.
 				turn := cancel("No memory or MCP. Use run_command with WaitMsBeforeAsync 30000. " + interrupt)
-				finish(turn, true, nil, tool{1, "bash", "sleep 30", "Sleep for 30 seconds", active}, tool{1, "bash", "sleep 30", "", stopped})
+				finish(turn, true, tool{1, "bash", "sleep 30", "Sleep for 30 seconds", active}, tool{1, "bash", "sleep 30", "", stopped})
 			}
 		})
 	}

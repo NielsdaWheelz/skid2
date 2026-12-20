@@ -1,90 +1,71 @@
 -------------------------- MODULE SessionDispatch --------------------------
-EXTENDS Naturals
 CONSTANT Weak
-Clients == {"a", "b"}
-Options == {"allow_once", "allow_always", "reject_once", "reject_always"}
-Decision(opt) == IF opt \in {"allow_once", "allow_always"} THEN "accepted" ELSE "declined"
+VARIABLES pending, accepted, disposition, receipt
 
-\* One parent starts with an interaction and a deferred report. Clients can
-\* observe the same pending row before either provider command completes.
-VARIABLES phase, online, blocking, report, sends, sentEarly, pending,
-          candidates, accepted, choice, disposition, receipt
-vars == <<phase, online, blocking, report, sends, sentEarly, pending,
-          candidates, accepted, choice, disposition, receipt>>
-Ready == phase = "active" /\ online /\ ~(pending /\ blocking)
+Options == {"allow_always", "reject"}
+Init == pending = TRUE /\ accepted = "none" /\ disposition = "pending" /\ receipt = "none"
 
-Init ==
-    /\ phase = "starting" /\ online \in BOOLEAN /\ blocking \in BOOLEAN
-    /\ report = TRUE /\ sends = 0 /\ sentEarly = FALSE
-    /\ pending = TRUE /\ candidates = {} /\ accepted = {} /\ choice = "none"
-    /\ disposition = "pending" /\ receipt = "none"
+ProviderAccept(opt) ==
+    /\ pending /\ (accepted = "none" \/ Weak = "double-answer")
+    /\ (Weak = "drop-reject-answer" => opt = "allow_always")
+    /\ accepted' = (IF accepted = "none" THEN opt ELSE "double")
+    /\ receipt' = opt /\ UNCHANGED <<pending, disposition>>
 
-Start ==
-    /\ phase = "starting" /\ phase' = "active"
-    /\ UNCHANGED <<online, blocking, report, sends, sentEarly, pending,
-                   candidates, accepted, choice, disposition, receipt>>
-ToggleHost ==
-    /\ online' = ~online
-    /\ UNCHANGED <<phase, blocking, report, sends, sentEarly, pending,
-                   candidates, accepted, choice, disposition, receipt>>
-
-\* Pop and publish once. A lost delivery has no durable replay state.
-Drain ==
-    /\ (Ready \/ Weak = "early-drain") /\ report /\ sends < 2
-    /\ report' = (Weak = "keep-report") /\ sends' = sends + 1 /\ sentEarly' = ~Ready
-    /\ UNCHANGED <<phase, online, blocking, pending, candidates, accepted, choice, disposition, receipt>>
-
-Request(c) ==
-    /\ online /\ pending /\ phase # "exited" /\ c \notin candidates
-    /\ candidates' = candidates \cup {c}
-    /\ UNCHANGED <<phase, online, blocking, report, sends, sentEarly, pending,
-                   accepted, choice, disposition, receipt>>
-ProviderAccept(c,opt) ==
-    /\ c \in candidates /\ pending /\ c \notin accepted
-    /\ (accepted = {} \/ Weak = "double-answer")
-    /\ accepted' = accepted \cup {c} /\ choice' = opt /\ receipt' = "ok"
-    /\ UNCHANGED <<phase, online, blocking, report, sends, sentEarly, pending,
-                   candidates, disposition>>
 Settle ==
-    /\ pending /\ receipt = "ok" /\ disposition = "pending"
-    /\ pending' = (Weak = "keep-interaction")
-    /\ disposition' = IF Weak = "misclassify-always" /\ choice = "allow_always"
-                      THEN "declined" ELSE Decision(choice)
-    /\ UNCHANGED <<phase, online, blocking, report, sends, sentEarly,
-                   candidates, accepted, choice, receipt>>
-\* The provider accepted the answer, but the hub never received its receipt.
+    /\ (Weak = "settle-requires-pending" => pending) /\ receipt \in Options
+    /\ pending' = (pending /\ Weak = "keep-interaction") /\ receipt' = "none"
+    /\ disposition' = (CASE receipt = "allow_always" -> (IF Weak = "misclassify-always" THEN "declined" ELSE "accepted")
+                         [] OTHER -> (IF Weak = "misclassify-reject" THEN "accepted" ELSE "declined"))
+    /\ UNCHANGED accepted
+
 LoseReceipt ==
-    /\ receipt = "ok" /\ pending /\ receipt' = "lost" /\ candidates' = {}
-    /\ UNCHANGED <<phase, online, blocking, report, sends, sentEarly, pending,
-                   accepted, choice, disposition>>
+    /\ (Weak = "no-post-clear-loss" => pending) /\ receipt \in Options
+    /\ Weak # "drop-lose-receipt"
+    /\ pending' = (pending /\ Weak # "lose-clears-pending") /\ receipt' = "lost"
+    /\ disposition' = (IF pending THEN "pending" ELSE "unknown")
+    /\ accepted' = (IF pending /\ Weak # "loss-forgets-acceptance" THEN "allow_always" ELSE "none")
 
-\* A retry after a new preflight receives INTERACTION_NOT_PENDING. The provider
-\* does not return the earlier disposition. Deleting the row makes Drain eligible.
-RetryStale(c) ==
-    /\ online /\ pending /\ receipt = "lost" /\ c \in candidates
-    /\ receipt' = "refused" /\ pending' = (Weak = "ignore-stale")
-    /\ disposition' = IF pending' THEN disposition ELSE "unknown"
-    /\ UNCHANGED <<phase, online, blocking, report, sends, sentEarly,
-                   candidates, accepted, choice>>
-Cancel ==
-    /\ pending /\ accepted = {} /\ disposition = "pending"
-    /\ disposition' = "cancelled" /\ pending' = (Weak = "keep-interaction")
-    /\ UNCHANGED <<phase, online, blocking, report, sends, sentEarly,
-                   candidates, accepted, choice, receipt>>
+RetryStale ==
+    /\ pending /\ receipt = "lost" /\ Weak # "drop-stale-retry"
+    /\ pending' = (Weak = "ignore-stale") /\ disposition' = "unknown"
+    /\ accepted' = "none" /\ UNCHANGED receipt
+
+BadEndClear ==
+    /\ pending /\ receipt \in Options /\ pending' = FALSE
+    /\ receipt' = (CASE Weak = "bad-end-drops-answer" -> "none"
+                     [] Weak = "bad-end-swaps-answer" -> "reject"
+                     [] Weak = "bad-end-loses-answer" -> "lost"
+                     [] OTHER -> receipt)
+    /\ UNCHANGED <<accepted, disposition>>
+
 Exit ==
-    /\ phase # "exited" /\ phase' = "exited" /\ pending' = FALSE /\ report' = FALSE
-    /\ disposition' = IF pending THEN "expired" ELSE disposition
-    /\ UNCHANGED <<online, blocking, sends, sentEarly, candidates, accepted, choice, receipt>>
+    /\ disposition = "pending" /\ (Weak = "no-post-clear-exit" => pending)
+    /\ (Weak = "no-lost-receipt-exit" => receipt # "lost")
+    /\ pending' = FALSE /\ disposition' = "aborted"
+    /\ receipt' = (IF Weak = "exit-keeps-receipt" THEN receipt ELSE "none")
+    /\ accepted' = (IF Weak = "cancel-always" THEN accepted ELSE "none")
 
-Next == Start \/ ToggleHost \/ Drain \/ LoseReceipt \/ Settle \/ Cancel \/ Exit
-        \/ \E c \in Clients : Request(c) \/ RetryStale(c) \/ (\E opt \in Options : ProviderAccept(c,opt))
-Spec == Init /\ [][Next]_vars /\ WF_vars(Drain)
+Done == disposition # "pending" /\ UNCHANGED <<pending, accepted, disposition, receipt>>
+Next == (\E opt \in Options : ProviderAccept(opt)) \/ Settle \/ LoseReceipt \/ RetryStale
+        \/ BadEndClear \/ Exit \/ Done
 
-RetryClearsStaleRow == receipt = "refused" => ~pending
-AtMostOnceAnswer == accepted # Clients
-ResolutionDeletes == (disposition = "pending") = pending
-AllowAlwaysRecordedAccepted == choice = "allow_always" => disposition # "declined"
-AtMostOnceReport == sends <= 1
-DrainedWhenReady == ~sentEarly
-ReadyReportDrains == (<>[]Ready) => <>~report
+RetryClearsStaleRow ==
+    (pending /\ receipt = "lost") => ENABLED (Next /\ ~pending' /\ disposition' = "unknown")
+AtMostOnceAnswer ==
+    accepted # "double" /\ ((pending /\ receipt = "lost") => accepted \in Options)
+ResolutionDeletes == (disposition # "pending") => ~pending
+AllowAlwaysRecordedAccepted ==
+    /\ ((pending /\ accepted = "none") => \A opt \in Options :
+          ENABLED (Next /\ pending' /\ accepted' = opt /\ receipt' = opt /\ disposition' = "pending"))
+    /\ ((accepted \in Options /\ disposition # "pending") =>
+          ((accepted = "allow_always" /\ disposition = "accepted")
+           \/ (accepted = "reject" /\ disposition = "declined")))
+AcceptedPreserved ==
+    /\ ((disposition = "pending") =>
+          ENABLED (Next /\ ~pending' /\ disposition' = "aborted" /\ receipt' = "none"))
+    /\ ((accepted \in Options /\ disposition = "pending" /\ receipt # "lost") =>
+          (receipt = accepted /\ ENABLED (Next /\ disposition' \in {"accepted", "declined"})
+           /\ ENABLED (Next /\ pending' = pending /\ receipt' = "lost"
+                       /\ disposition' = (IF pending THEN "pending" ELSE "unknown"))
+           /\ (pending => ENABLED (Next /\ ~pending' /\ receipt' = accepted /\ disposition' = "pending"))))
 =============================================================================

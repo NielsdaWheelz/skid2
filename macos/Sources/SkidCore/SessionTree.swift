@@ -17,8 +17,6 @@ public extension Skid_V1_Session {
     var hasActiveTurn: Bool { phase == .working || phase == .awaitingInteraction }
     var canCompose: Bool { isOpen || (isTerminal && !nativeID.isEmpty) }
     var canSendMessage: Bool { canCompose && phase != .starting }
-    var steersActiveTurn: Bool { provider == .codex }
-    var canChangeSettings: Bool { provider == .claude || !hasActiveTurn }
 }
 
 public func isWakeCandidate(_ session: Skid_V1_Session, hosts: [RawUTF8: Skid_V1_HostInfo]) -> Bool {

@@ -419,7 +419,7 @@ func TestLateBirthStopRetriesOnlyItsReceipt(t *testing.T) {
 		})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		run := &session{sessionID: "s", incarnation: 31, ctx: ctx, cancel: cancel, published: true}
+		run := &session{sessionID: "s", incarnation: 31, ctx: ctx, cancel: cancel, loopDone: make(chan struct{})}
 		w.runs["s"], w.draining[run] = run, struct{}{}
 		w.stop(t.Context(), "s", 0, "stop:s:0")
 		w.wg.Wait()
@@ -474,9 +474,9 @@ func TestWorkerCWD(t *testing.T) {
 	for _, cwd := range []string{filepath.Join(dir, "missing"), file} {
 		for _, tree := range []bool{false, true} {
 			start := &pb.StartRunCommand{ProfileKey: "test", Cwd: cwd, CreateWorktree: tree}
-			cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_StartRun{StartRun: start}}
-			_, _, err := w.runSession(t.Context(), &session{ctx: t.Context()}, cmd, nil)
-			if driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || err.Error() != "working directory unavailable: "+cwd {
+			cmd := &pb.WorkerCommand{CommandId: "input:cwd", Kind: &pb.WorkerCommand_StartRun{StartRun: start}}
+			_, failed, err := w.runSession(t.Context(), &session{ctx: t.Context()}, cmd, nil)
+			if failed != cmd.CommandId || driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || err.Error() != "working directory unavailable: "+cwd {
 				t.Fatal(err)
 			}
 		}
@@ -674,4 +674,342 @@ func TestReportEventsWireSize(t *testing.T) {
 	if !slices.Equal(batches, []int{1, 1, 1, 2}) {
 		t.Fatal(batches)
 	}
+}
+
+func startCommand(id string) *pb.WorkerCommand {
+	start := &pb.StartRunCommand{SessionId: "s", ProfileKey: "test"}
+	return &pb.WorkerCommand{CommandId: id, Kind: &pb.WorkerCommand_StartRun{StartRun: start}}
+}
+
+func sendCommand(id string) *pb.WorkerCommand {
+	return &pb.WorkerCommand{CommandId: "input:" + id, Kind: &pb.WorkerCommand_SendInput{SendInput: &pb.SendInputCommand{SessionId: "s", Text: id}}}
+}
+
+type slowRun struct {
+	barrier
+	release chan struct{}
+}
+
+func (r *slowRun) SendTurn(context.Context, string, string, driver.TurnInput) error {
+	time.Sleep(10 * time.Second)
+	return nil
+}
+
+func (r *slowRun) Cancel(_ context.Context, turn string) error {
+	if turn == "hold" {
+		<-r.release
+	}
+	return nil
+}
+
+func (r *slowRun) Answer(_ context.Context, req string, _ *pb.InteractionAnswer) error {
+	if req == "hold" {
+		<-r.release
+	}
+	return nil
+}
+
+func TestControlsBypassSubmissionAndEachOther(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, results := barrierWorker(t)
+		open := make(chan struct{})
+		run := &slowRun{barrier: barrier{done: make(chan struct{})}, release: make(chan struct{})}
+		w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) {
+			<-open
+			return run, nil
+		}
+		ctx := t.Context()
+		controls := func(id string) {
+			w.command(ctx, &pb.WorkerCommand{CommandId: "cancel-" + id, Kind: &pb.WorkerCommand_CancelTurn{CancelTurn: &pb.CancelTurnCommand{SessionId: "s", TurnId: id}}})
+			w.command(ctx, &pb.WorkerCommand{CommandId: "answer-" + id, Kind: &pb.WorkerCommand_AnswerInteraction{AnswerInteraction: &pb.AnswerInteractionCommand{SessionId: "s", ProviderRequestId: id}}})
+		}
+		start := startCommand("input:first")
+		start.GetStartRun().InitialPrompt = "first"
+		w.command(ctx, start)
+		controls("before")
+		for range 2 {
+			if res := <-results; res.ErrorCode != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED {
+				t.Fatal(res)
+			}
+		}
+		close(open)
+		synctest.Wait()
+		now := time.Now()
+		controls("hold")
+		synctest.Wait()
+		controls("free")
+		results.expect(t, map[string]bool{"cancel-free": false, "answer-free": false})
+		close(run.release)
+		results.expect(t, map[string]bool{"cancel-hold": false, "answer-hold": false})
+		if time.Since(now) != 0 || len(results) != 0 {
+			t.Fatal("control blocked on prompt")
+		}
+		results.expect(t, map[string]bool{"input:first": false})
+		if time.Since(now) != 10*time.Second {
+			t.Fatal("missing provider delay")
+		}
+		w.stop(ctx, "s", 0, "")
+		w.wg.Wait()
+	})
+}
+
+// Hold the second dispatch and exit delivery independently.
+type terminalRun struct {
+	barrier
+	events  chan []*pb.SessionEvent
+	failure chan error
+}
+
+func (r *terminalRun) NextEvents() []*pb.SessionEvent { return <-r.events }
+func (r *terminalRun) SendTurn(context.Context, string, string, driver.TurnInput) error {
+	return <-r.failure
+}
+
+func TestTerminalRefusalAfterExit(t *testing.T) {
+	for _, code := range []pb.RefusalCode{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED} {
+		t.Run(code.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				results := make(receipts, 4)
+				deliver := make(chan struct{})
+				attempts := 0
+				w := workerAt(t, func(m proto.Message, _ *http.Response) error {
+					if batch, ok := m.(*pb.ReportEventsRequest); ok {
+						if batch.Events[0].GetSessionExited() == nil {
+							t.Error(batch)
+						}
+						<-deliver
+						return nil
+					}
+					res := m.(*pb.ReportCommandResultRequest)
+					if res.CommandId == "input:failed" {
+						select {
+						case <-deliver:
+						default:
+							t.Error("refusal before exit delivery")
+						}
+						attempts++
+						if attempts == 1 {
+							return connect.NewError(connect.CodeUnavailable, io.EOF)
+						}
+					}
+					results <- res
+					return nil
+				})
+				h := &terminalRun{events: make(chan []*pb.SessionEvent, 1), failure: make(chan error)}
+				h.done = make(chan struct{})
+				h.beforeClose = func() error {
+					h.events <- []*pb.SessionEvent{{SessionId: "s", Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{}}}}
+					close(h.events)
+					return errors.New("cleanup")
+				}
+				w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) { return h, nil }
+				ctx := t.Context()
+				w.command(ctx, startCommand("plain"))
+				results.expect(t, map[string]bool{"plain": false})
+				w.command(ctx, sendCommand("failed"))
+				w.command(ctx, sendCommand("leftover"))
+				h.failure <- &driver.RefusalError{Code: code, Message: "terminal"}
+				synctest.Wait()
+				w.command(ctx, sendCommand("late"))
+				synctest.Wait()
+				if len(results) != 0 || len(w.registration().LiveRuns) != 1 {
+					t.Fatal("terminal refusal overtook exit")
+				}
+				close(deliver)
+				synctest.Wait()
+				if len(w.registration().LiveRuns) != 0 {
+					t.Fatal("exit left a stale registration")
+				}
+				w.wg.Wait()
+				want := map[string]pb.RefusalCode{"input:failed": code, "input:leftover": pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, "input:late": pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED}
+				for range 3 {
+					res := <-results
+					if res.ErrorCode != want[res.CommandId] || res.CommandId == "input:failed" && res.ErrorMessage != "terminal\ncleanup" {
+						t.Fatal(res)
+					}
+					delete(want, res.CommandId)
+				}
+				if len(want) != 0 || attempts != 2 {
+					t.Fatal(want, attempts)
+				}
+				w.command(ctx, sendCommand("gone"))
+				if res := <-results; res.ErrorCode != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED {
+					t.Fatal(res)
+				}
+				w.wg.Wait()
+			})
+		})
+	}
+}
+
+func TestStartRefusalRetryAndWireBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		prefix := strings.Repeat("a", (64<<10)-1)
+		message := prefix + "界" + strings.Repeat("b", 17<<20)
+		attempts := map[string]int{}
+		w := workerAt(t, func(m proto.Message, _ *http.Response) error {
+			res := m.(*pb.ReportCommandResultRequest)
+			if res.ErrorMessage != prefix || res.HostId != "host" || res.WorkerBootId != "boot" {
+				t.Errorf("bad refusal envelope, %d bytes", len(res.ErrorMessage))
+			}
+			attempts[res.CommandId]++
+			if attempts[res.CommandId] == 1 {
+				return connect.NewError(connect.CodeUnavailable, io.EOF)
+			}
+			return nil
+		})
+		w.boot = "boot"
+		w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) {
+			return nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, Message: message}
+		}
+		start := startCommand("input:failed")
+		start.GetStartRun().InitialPrompt = "first"
+		w.command(t.Context(), start)
+		synctest.Wait()
+		if len(w.registration().LiveRuns) != 0 {
+			t.Fatal("failed start still registered")
+		}
+		w.wg.Wait()
+		w.postResult(t.Context(), &pb.ReportCommandResultRequest{CommandId: "input:unknown"}, errors.New(message))
+		w.postResult(t.Context(), &pb.ReportCommandResultRequest{CommandId: "cancel"}, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: message})
+		if attempts["input:failed"] != 2 || attempts["input:unknown"] != 1 || attempts["cancel"] != 1 {
+			t.Fatal(attempts)
+		}
+	})
+}
+
+func TestBeforeOpen(t *testing.T) {
+	for _, stage := range []string{"waiting", "cancelled", "profile", "mkdir", "worktree", "signed out", "EOF"} {
+		t.Run(stage, func(t *testing.T) {
+			w, _ := barrierWorker(t)
+			cmd := startCommand("input:initial")
+			cmd.GetStartRun().InitialPrompt = "start"
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := &session{ctx: ctx, dir: t.TempDir()}
+			var wait []<-chan struct{}
+			want := pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED
+			switch stage {
+			case "waiting", "cancelled":
+				if stage == "waiting" {
+					wait = append(wait, make(chan struct{}))
+				}
+				cancel()
+				want = pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED
+				if err := r.execute(cmd); driver.ErrorCode(err) != want {
+					t.Fatal(err)
+				}
+			case "profile":
+				cmd.GetStartRun().ProfileKey = "missing"
+				want = pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT
+			case "mkdir":
+				r.dir = filepath.Join(r.dir, "file")
+				check(t, os.WriteFile(r.dir, nil, 0600))
+			case "worktree":
+				cmd.GetStartRun().Cwd, cmd.GetStartRun().CreateWorktree = t.TempDir(), true
+			case "signed out":
+				want = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED
+				w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) {
+					return nil, &driver.RefusalError{Code: want, Message: "signed out"}
+				}
+			case "EOF":
+				want = pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
+				w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) { return nil, io.EOF }
+			}
+			_, id, err := w.runSession(t.Context(), r, cmd, wait)
+			if id != cmd.CommandId || err == nil || driver.ErrorCode(err) != want || r.loopDone != nil {
+				t.Fatal(id, err)
+			}
+		})
+	}
+}
+
+// Only the provider is external. Replay the handshake and resume fault from
+// codex/fault_resume_error.jsonl:2-8, or let a fresh thread wait for input.
+func codexProfile(t *testing.T) driver.Profile {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex")
+	check(t, os.WriteFile(binary, []byte(`#!/bin/sh
+read -r init
+echo '{"id":"1","result":{"codexHome":"/profile/.codex-work","platformFamily":"unix","platformOs":"macos","userAgent":"skid/0.177.3 (Mac OS 27.0.1; arm64) dumb (skid; 1)"}}'
+read -r initialized
+read -r account
+echo '{"id":"2","result":{"account":{"email":"user@example.invalid","planType":"promax","type":"chatgpt","workspaceName":null},"requiresOpenaiAuth":true,"userId":"redacted","workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"id-2"}}}'
+read -r thread
+case "$thread" in
+  *thread/resume*) echo '{"id":"3","error":{"code":-32600,"message":"thread has no turns"}}' ;;
+  *) echo '{"id":"3","result":{"thread":{"id":"thread"}}}'
+     read -r prompt
+     echo '{"id":"4","error":{"code":-32600,"message":"rejected initial attachment"}}' ;;
+esac
+`), 0700))
+	return driver.Profile{Key: "test", Provider: pb.Provider_PROVIDER_CODEX, Home: dir, Binary: binary}
+}
+
+func TestCodexOpenRefusal(t *testing.T) {
+	w, out := barrierWorker(t)
+	w.open = driver.Open
+	w.profiles["test"] = profileSlot{Profile: codexProfile(t)}
+	check(t, os.Mkdir(filepath.Join(w.root, "pgids"), 0700))
+	cmd := startCommand("input:resume")
+	cmd.GetStartRun().InitialPrompt, cmd.GetStartRun().ResumeNativeId = "resume", "thread"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w.command(ctx, cmd)
+	w.wg.Wait()
+	if len(out) != 1 {
+		t.Fatal("missing refusal")
+	}
+	if res := <-out; res.CommandId != cmd.CommandId || res.ErrorCode != pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED || !strings.Contains(res.ErrorMessage, "thread has no turns") {
+		t.Fatal(res)
+	}
+}
+
+type cancelBeforeWrite struct {
+	driver.RunHandle
+	cancel context.CancelFunc
+}
+
+func (h cancelBeforeWrite) SendTurn(ctx context.Context, target, id string, in driver.TurnInput) error {
+	h.cancel()
+	return h.RunHandle.SendTurn(ctx, target, id, in)
+}
+
+func TestExecuteStagedInput(t *testing.T) {
+	const id = "019b0066-1122-7000-8abc-123456789abc"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	h, err := driver.Open(ctx, driver.StartConfig{Profile: codexProfile(t), CWD: dir, SessionID: "s"})
+	check(t, err)
+	defer func() { check(t, h.Close(ctx)) }()
+	r := &session{ctx: ctx, dir: dir, h: h}
+	check(t, r.execute(startCommand("plain")))
+	// A steer on an idle fresh thread proves the worker forwarded the target.
+	cmd := sendCommand(id)
+	cmd.GetSendInput().ExpectedTurnId = "stale"
+	cmd.GetSendInput().Attachments = []*pb.AttachmentUpload{{Filename: "../upload.txt", Data: []byte("one")}, {Filename: "../", Data: []byte("two")}}
+	if err := r.execute(cmd); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || !strings.Contains(err.Error(), "active") {
+		t.Fatal(err)
+	}
+	for suffix, want := range map[string]string{"-0-upload.txt": "one", "-1-file": "two"} {
+		got, err := os.ReadFile(filepath.Join(dir, id+suffix))
+		check(t, err)
+		if string(got) != want {
+			t.Fatal(string(got))
+		}
+	}
+	start := startCommand("input:attachment")
+	start.GetStartRun().Attachments = cmd.GetSendInput().Attachments
+	r.dir = filepath.Join(dir, "missing")
+	if err := r.execute(start); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED {
+		t.Fatal(err)
+	}
+	r.dir = dir
+	r.h = cancelBeforeWrite{h, cancel}
+	if err := r.execute(start); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED {
+		t.Fatal(err)
+	}
+	_, err = os.Stat(filepath.Join(dir, "attachment-0-upload.txt"))
+	check(t, err)
 }

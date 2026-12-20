@@ -1,4 +1,4 @@
-{"cli_version":"codex-cli 0.177.3","ignore_term":false,"note":"session_full with rejected start, foreign thread, steer and interrupt, completion before receipt and explicit effort clear","provenance":"fault","provider":"codex","scenario":"fault_switch_and_filter"}
+{"cli_version":"codex-cli 0.177.3","ignore_term":false,"note":"session_full with rejected start, foreign thread, steer and interrupt, completion before receipt explicit effort clear, stale_steer -32600 before completion, then promotion","provenance":"fault","provider":"codex","scenario":"fault_switch_and_filter"}
 {"in":{"id":"1","jsonrpc":"2.0","method":"initialize","params":{"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated","item/fileChange/outputDelta","item/fileChange/patchUpdated"]},"clientInfo":{"name":"skid","version":"1"}}}}
 {"out":{"id":"1","result":{"codexHome":"/profile/.codex-work","platformFamily":"unix","platformOs":"macos","userAgent":"skid/0.177.3 (Mac OS 27.0.1; arm64) dumb (skid; 1)"}}}
 {"in":{"method":"initialized"}}
@@ -25,4 +25,9 @@
 {"in":{"jsonrpc":"2.0","id":"9","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"clear"}],"model":"second"}}}
 {"out":{"id":"9","result":{"turn":{"id":"three"}}}}
 {"out":{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"three"}}}}
+{"in":{"jsonrpc":"2.0","id":"10","method":"turn/steer","params":{"threadId":"thread","expectedTurnId":"three","input":[{"type":"text","text":"stale steer"}]}}}
+{"out":{"error":{"code":-32600,"message":"no active turn to steer"},"id":"10"}}
 {"out":{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"three"}}}}
+{"in":{"jsonrpc":"2.0","id":"11","method":"turn/start","params":{"threadId":"thread","input":[{"type":"text","text":"stale steer"}],"model":"second"}}}
+{"out":{"id":"11","result":{"turn":{"id":"four"}}}}
+{"out":{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"four","status":"completed"}}}}
