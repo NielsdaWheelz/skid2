@@ -328,13 +328,16 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
         "d": session("d", .failed, parent: "c", attention: 5),
         "e": session("e", .ended, parent: "b"),
     ]
-    sessions["a"]?.activeScopes = [.init()]
-    sessions["c"]?.activeScopes = [.init(), .init()]
+    sessions["a"]?.activeScopes = [.with { $0.scopeID = "a1" }]
+    sessions["c"]?.activeScopes = [.with { $0.scopeID = "c1" }, .with { $0.scopeID = "c2" }]
     let list = buildSessionList(sessions: sessions, selectedSessionID: "b", pinnedInLiveList: false)
     #expect(list.rows == [
         .session(id: "a", depth: 0, matches: []),
+        .scope(parentID: "a", scopeID: RawUTF8("a1"), title: "a1", depth: 1),
         .session(id: "b", depth: 1, matches: []),
         .session(id: "c", depth: 2, matches: []),
+        .scope(parentID: "c", scopeID: RawUTF8("c1"), title: "c1", depth: 3),
+        .scope(parentID: "c", scopeID: RawUTF8("c2"), title: "c2", depth: 3),
         .session(id: "d", depth: 3, matches: []),
         .finishedToggle(parentID: "b", depth: 2, count: 1, expanded: false), .blankDraft,
     ])
@@ -347,6 +350,33 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
     sessions["c"]?.phase = .ended
     sessions["d"]?.ackSeq = 5
     #expect(liveSet(buildSessionList(sessions: sessions, selectedSessionID: "b", pinnedInLiveList: list.rollups["b"]?.membership == .live)) == ["a"])
+}
+
+@Test func nativeScopesFollowTheirSessionInWireOrder() throws {
+    var parent = session("p", .working)
+    parent.activeScopes = [
+        .with { $0.scopeID = nfc; $0.label = "read\nfiles"; $0.model = "small" },
+        .with { $0.scopeID = nfd; $0.label = "check" },
+    ]
+    var child = session("c", .awaitingInteraction, parent: "p")
+    child.activeScopes = [.with { $0.scopeID = "leaf"; $0.label = "p" }]
+    let sessions = ["p": parent, "c": child, "d": session("d", .ended, parent: "p")]
+    let list = buildSessionList(sessions: sessions, filterQuery: " \n")
+    #expect(list.rows == [
+        .session(id: "p", depth: 0, matches: []),
+        .scope(parentID: "p", scopeID: RawUTF8(nfc), title: "read files · small", depth: 1),
+        .scope(parentID: "p", scopeID: RawUTF8(nfd), title: "check", depth: 1),
+        .session(id: "c", depth: 1, matches: []),
+        .scope(parentID: "c", scopeID: RawUTF8("leaf"), title: "p", depth: 2),
+        .finishedToggle(parentID: "p", depth: 1, count: 1, expanded: false), .blankDraft,
+    ])
+    let filtered = buildSessionList(sessions: sessions, filterQuery: " p ")
+    #expect(filtered.rows == [.session(id: "p", depth: 0, matches: [NSRange(location: 0, length: 1)])])
+    for view in [list, filtered] {
+        let total = try #require(view.rollups["p"])
+        #expect(total.liveManaged == 1 && total.liveNative == 3 && total.waiting == 1 && total.failed == 0)
+        #expect(view.waitingSessionOrder == ["c"])
+    }
 }
 
 @Test func deepUnackedChainAndSettledFamily() {
@@ -802,6 +832,10 @@ private let usageCalendar: Calendar = {
     #expect(scopeTitle("", "small", fallback: "s") == "s · small")
     #expect(scopeTitle("reader", "small", fallback: "s") == "reader · small")
     #expect(scopeTitle("", "small") == "small")
+    #expect(scopeTitle("first\nsecond", "") == "first second")
+    #expect(scopeTitle("first\r\nsecond", "") == "first second")
+    #expect(scopeTitle("a\u{2028}b", "") == "a b")
+    #expect(scopeTitle("", "c\r\nd", fallback: "a\n\nb") == "a b · c d")
 }
 
 @Test func titleAndPathFormatting() {

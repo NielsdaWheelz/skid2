@@ -116,7 +116,7 @@ the gloss brackets the work between prompt and answer or receipt inside one cont
 
 the session list preserves parentage through exit with three-state membership (`live`, `stub`, `settled`). ended ancestors group live or `needs_me` descendants without becoming pinned or counting as live workers. disclosure and filtering leave the single `waiting` cycle intact. root rows summarize managed descendants, native scopes, waiting sessions and failures.
 
-native scopes appear inside their session row and as transcript cards keyed by opening sequence. scope output stays out of root streaming and attention. exit stops unfinished scoped tools and marks open cards cancelled on success or failed otherwise. child turn completions refresh diffs silently.
+native scopes appear as rows beneath their session while active and as transcript cards keyed by opening sequence. scope output stays out of root streaming and attention. exit stops unfinished scoped tools and marks open cards cancelled on success or failed otherwise. child turn completions refresh diffs silently.
 
 viewing or scrolling never settles a session; `⌘⇧.` settles open or terminal `needs_me` sessions (arming when working or with live managed children). opening a session hides `root` until page 1 commits, then places it deterministically: in-memory `savedPositions[sessionID]` (captured with `epoch = displayedFeed.lastEventSeq` on switch or implicit eviction, valid while `epoch >= attention_seq`), else `.tail` when `waiting`, else `.attention(attention_seq)` (resolved to the qualifying turn’s answer start or standalone error/exit fragment, paging older history during initial sync if needed), else `.tail`.
 

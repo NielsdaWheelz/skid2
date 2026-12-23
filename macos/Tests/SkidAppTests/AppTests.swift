@@ -1207,6 +1207,133 @@ private struct Stack: Decodable {
     guard case .marks(_, .running("sibling", "25s"), _, _, false, _) = page.marks.last?.fragment.band else { Issue.record(); return }
 }
 
+@Test @MainActor func sidebarScopeInspection() throws {
+    _ = NSApplication.shared
+    let app = AppController()
+    let window = app.mainWindow, sessions = window.sessions
+    let store = app.attachTestStore(SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    defer { app.disconnect(); window.close() }
+
+    let q = Skid_V1_Session.with {
+        $0.sessionID = "q"; $0.phase = .working
+        $0.activeScopes = (0..<48).map { i in .with { $0.scopeID = "q\(i)" } }
+    }
+    let nfc = "é", nfd = "e\u{301}"
+    var parent = Skid_V1_Session.with {
+        $0.sessionID = "p"; $0.phase = .awaitingInteraction; $0.createdAtUnixMs = 1
+        $0.activeScopes = [.with { $0.scopeID = nfc }, .with { $0.scopeID = nfd }]
+    }
+    // Upserts keep the store offline so selecting a session never starts a history request.
+    store.receive(.sessionUpsert(q))
+    store.receive(.sessionUpsert(parent))
+    let table = try #require(sessions.view.visibleViews.compactMap { $0 as? NSTableView }.first)
+    let p = 1 + q.activeScopes.count, t = table.t
+    try #require(app.listedIDs == ["q", "p"] && table.numberOfRows == p + 4 && table.enclosingScrollView?.scrollerStyle == .overlay)
+    try #require(table.rect(ofRow: p).height == 28 && table.rect(ofRow: p + 1).height == 28)
+
+    func click(_ row: Int) throws {
+        let rect = table.rect(ofRow: row)
+        let point = NSPoint(x: 60, y: rect.midY)
+        try #require(table.visibleRect.contains(point))
+        let event = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: table.convert(point, to: nil),
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        table.mouseDown(with: event)
+    }
+    func key(_ code: UInt16, _ chars: String) throws {
+        let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+            isARepeat: false, keyCode: code))
+        try #require(app.key(event))
+    }
+    func checkPaint(_ row: Int, _ body: NSColor, _ rule: NSColor, scope: Bool = false) throws {
+        let rect = table.rect(ofRow: row)
+        // Draw reference swatches in bitmap coordinates before applying the row transform.
+        let image = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 275, pixelsHigh: 28,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        let graphics = try #require(NSGraphicsContext(bitmapImageRep: image))
+        let ctx = graphics.cgContext
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        ctx.clear(CGRect(x: 0, y: 0, width: 275, height: 28))
+        body.setFill()
+        NSRect(x: 272, y: 0, width: 1, height: 28).fill()
+        rule.setFill()
+        NSRect(x: 273, y: 0, width: 1, height: 28).fill()
+        t.good.setFill()
+        NSRect(x: 274, y: 0, width: 1, height: 28).fill()
+        ctx.translateBy(x: 0, y: rect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        table.drawRow(row, clipRect: rect)
+        let fill = try #require(image.colorAt(x: 272, y: 14))
+        let ink = try #require(image.colorAt(x: 273, y: 14))
+        #expect(image.colorAt(x: 6, y: 14) == fill, "row \(row) fill")
+        #expect(image.colorAt(x: 0, y: 0) == ink && image.colorAt(x: 271, y: 27) == ink, "row \(row) rules")
+        if scope {
+            #expect(image.colorAt(x: 29, y: 20) == image.colorAt(x: 274, y: 14), "row \(row) working bar")
+            #expect((42..<64).contains { x in (4..<24).contains { y in image.colorAt(x: x, y: y) != fill } }, "row \(row) title")
+        }
+    }
+
+    table.scrollRowToVisible(p + 2)
+    try click(p + 2)
+    try #require(store.selectedSessionID == "p" && app.inspectedScope == RawUTF8(nfd))
+    try checkPaint(p, .clear, .clear)
+    try checkPaint(p + 1, .clear, .clear, scope: true)
+    try checkPaint(p + 2, t.paper, t.ink, scope: true)
+    try click(p)
+    #expect(app.inspectedScope == nil)
+    try checkPaint(p, t.paper, t.ink)
+    try checkPaint(p + 2, .clear, .clear, scope: true)
+
+    app.selectSession("q")
+    app.run(.jump)
+    try #require(store.selectedSessionID == "p" && app.returnOrigin == .session("q"))
+    table.scrollRowToVisible(p + 2)
+    try click(p + 2)
+    #expect(app.inspectedScope == RawUTF8(nfd) && app.returnOrigin == .session("q"))
+    parent.activeScopes.removeLast()
+    store.receive(.sessionUpsert(parent))
+    #expect(app.inspectedScope == RawUTF8(nfd))
+    try checkPaint(p, t.paper, t.ink)
+    try checkPaint(p + 1, .clear, .clear, scope: true)
+    try click(p)
+    #expect(app.inspectedScope == nil)
+
+    // Filtering hides the inspected row. The cursor and selection now share its parent.
+    app.inspectScope(nfc)
+    app.run(.finder)
+    sessions.finder.stringValue = "p"
+    app.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: sessions.finder))
+    try #require(table.numberOfRows == 1 && app.listedIDs == ["p"])
+    try checkPaint(0, t.paper, t.ink)
+    try key(125, "\u{f701}")
+    try #require(app.highlightedID == "p" && app.inspectedScope == RawUTF8(nfc))
+    try checkPaint(0, t.tint2Side, t.ink)
+    try click(0)
+    try #require(app.finderQuery == nil && app.inspectedScope == nil && store.selectedSessionID == "p")
+    #expect(table.visibleRect.contains(table.rect(ofRow: p)))
+
+    app.run(.finder)
+    try key(125, "\u{f701}")
+    try #require(app.highlightedID == "q" && !table.visibleRect.intersects(table.rect(ofRow: p)))
+    try key(53, "\u{1b}")
+    #expect(app.finderQuery == nil && table.visibleRect.contains(table.rect(ofRow: p)))
+
+    // The transcript can open an absent scope before its session upsert arrives.
+    app.inspectScope(nfd)
+    try #require(app.inspectedScope == RawUTF8(nfd))
+    try checkPaint(p, t.paper, t.ink)
+    table.scrollRowToVisible(0)
+    app.render()
+    try #require(!table.visibleRect.intersects(table.rect(ofRow: p)))
+    parent.activeScopes.append(.with { $0.scopeID = nfd })
+    measure("sidebar scope upsert", window) { store.receive(.sessionUpsert(parent)) }
+    #expect(table.visibleRect.contains(table.rect(ofRow: p + 2)))
+    try checkPaint(p + 2, t.paper, t.ink, scope: true)
+}
+
 @Test @MainActor func usageFooterInspection() throws {
     _ = NSApplication.shared
     let app = AppController(windowActive: { _ in true }, pointerState: { w in

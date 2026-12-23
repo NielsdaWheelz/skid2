@@ -2,6 +2,8 @@ import AppKit
 import CoreText
 import SkidCore
 
+private enum SidebarTarget: Equatable { case draft, session(String, RawUTF8?) }
+
 private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableViewDelegate {
     unowned let app: AppController
     private var rows: [SessionListRow] { app.sessionList.rows }
@@ -25,16 +27,22 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
     func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? { rows[row] }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        switch rows[row] {
-        case .session(let id, _, _): 28 + 24 * CGFloat(app.store?.sessions[id]?.activeScopes.count ?? 0)
-        case .settledToggle: 44
-        default: 28
-        }
+        if case .settledToggle = rows[row] { 44 } else { 28 }
     }
 
-    private func pill(_ index: Int, depth: Int, row: NSRect) -> NSRect {
-        let x = min(CGFloat(30 + 12 * depth), 156)
-        return NSRect(x: x, y: row.minY + CGFloat(28 + 24 * index), width: 256 - x, height: 20)
+    func target(at row: Int) -> SidebarTarget? {
+        switch rows[row] {
+        case .blankDraft: .draft
+        case .session(let id, _, _): .session(id, nil)
+        case .scope(let id, let scope, _, _): .session(id, scope)
+        case .finishedToggle, .settledToggle: nil
+        }
+    }
+    func index(of target: SidebarTarget) -> Int? { rows.indices.first { self.target(at: $0) == target } }
+    var activeTarget: SidebarTarget {
+        guard let id = app.store?.selectedSessionID else { return .draft }
+        if let scope = app.inspectedScope, index(of: .session(id, scope)) != nil { return .session(id, scope) }
+        return .session(id, nil)
     }
 
     private var hoveredRow = -1
@@ -48,18 +56,13 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
     override func mouseMoved(with event: NSEvent) { updateHover(row(at: convert(event.locationInWindow, from: nil))) }
     override func mouseExited(with event: NSEvent) { updateHover(-1) }
     override func mouseDown(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        let index = row(at: point)
+        let index = row(at: convert(event.locationInWindow, from: nil))
         guard index >= 0 else { return }
         switch rows[index] {
-        case .session(let id, let depth, _):
-            let rect = rect(ofRow: index)
-            let scopes = app.store?.sessions[id]?.activeScopes ?? []
-            for (i, scope) in scopes.enumerated() where pill(i, depth: depth, row: rect).contains(point) {
-                if id != app.store?.selectedSessionID { app.selectSession(id) }
-                return app.inspectScope(scope.scopeID)
-            }
-            return app.selectSession(id)
+        case .session(let id, _, _): return app.selectSession(id)
+        case .scope(let parent, let scope, _, _):
+            if parent != app.store?.selectedSessionID { app.selectSession(parent) }
+            return app.inspectScope(scope.raw)
         case .blankDraft: return app.blankDraft()
         case .finishedToggle(let id, _, _, let expanded):
             if expanded { app.expandedFinishedParents.remove(id) } else { app.expandedFinishedParents.insert(id) }
@@ -74,7 +77,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         var id: String, depth: Int
         switch rows[index] {
         case .session(let child, let d, _): id = app.store?.sessions[child]?.parentID ?? ""; depth = d
-        case .finishedToggle(let parent, let d, _, _): id = parent; depth = d
+        case .finishedToggle(let parent, let d, _, _), .scope(let parent, _, _, let d): id = parent; depth = d
         default: return []
         }
         var path: [String] = []
@@ -85,39 +88,31 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
     override func drawRow(_ row: Int, clipRect: NSRect) {
         guard let store = app.store else { return }
         let t = t, rect = rect(ofRow: row), chain = ancestors(row)
-        let y = if case .settledToggle = rows[row] { rect.maxY - 28 } else { rect.minY }
-        let x = CGFloat(14 + chain.count * 12)
+        let y = rect.maxY - 28, x = CGFloat(14 + chain.count * 12)
         func fill(_ rect: NSRect, _ color: NSColor) { color.setFill(); rect.fill() }
-        func word(_ text: String, _ left: CGFloat, _ width: CGFloat, _ size: CGFloat, _ weight: Int, _ color: NSColor,
-                  _ matches: [NSRange] = [], center: CGFloat? = nil) {
+        func word(_ text: String, _ left: CGFloat, _ width: CGFloat, _ font: NSFont, _ color: NSColor, _ matches: [NSRange] = []) {
             let style = NSMutableParagraphStyle()
             style.lineBreakMode = .byTruncatingTail
-            let value = NSMutableAttributedString(string: text, attributes: [
-                .font: TypeStyle(size, 20, weight).font, .foregroundColor: color, .paragraphStyle: style
-            ])
+            let value = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
             for hit in matches { value.addAttribute(.backgroundColor, value: t.tint2Side, range: hit) }
             let h = ceil(value.size().height)
-            value.draw(in: NSRect(x: left, y: (center ?? (y + 14)) - h / 2, width: max(0, width), height: h))
+            value.draw(in: NSRect(x: left, y: y + 14 - h / 2, width: max(0, width), height: h))
         }
         var end: CGFloat = 256
         func trailing(_ text: String, size: CGFloat = 12, tag: NSColor? = nil) {
-            let weight = tag == nil ? 400 : 550
-            let width = min(110, ceil(text.size(withAttributes: [.font: TypeStyle(size, 16, weight).font]).width))
+            let font = TypeStyle(size, 16, tag == nil ? 400 : 550).font
+            let width = min(110, ceil(text.size(withAttributes: [.font: font]).width))
             let inset: CGFloat = tag == nil ? 0 : 6
             end -= width + 2 * inset
             if let tag {
                 let badge = NSRect(x: end, y: y + 4, width: width + 12, height: 20)
                 if tag == t.bad { tag.setFill(); badge.frame(withWidth: 1) } else { fill(badge, tag) }
             }
-            word(text, end + inset, width, size, weight, tag == nil ? t.mid : tag == t.bad ? t.bad : t.paper)
+            word(text, end + inset, width, font, tag == nil ? t.mid : tag == t.bad ? t.bad : t.paper)
             end -= 8
         }
-        let selected: Bool, highlighted: Bool
-        switch rows[row] {
-        case .session(let id, _, _): selected = store.selectedSessionID == id; highlighted = app.highlightedID == id
-        case .blankDraft: selected = store.selectedSessionID == nil; highlighted = false
-        default: selected = false; highlighted = false
-        }
+        let selected = target(at: row) == activeTarget
+        let highlighted = if case .session(let id, _, _) = rows[row] { app.highlightedID == id } else { false }
         if highlighted || (!selected && row == hoveredRow) { fill(rect, t.tint2Side) }
         else if selected { fill(rect, t.paper) }
         if selected {
@@ -137,7 +132,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
             let online = store.hosts[RawUTF8(s.hostID)]?.online == true
             let membership = app.sessionList.rollups[id]?.membership ?? .settled
             let live = membership == .live, stub = membership == .stub, failed = s.phase == .failed && live
-            if failed { word("!", x, 8, 13, 700, t.bad) }
+            if failed { word("!", x, 8, TypeStyle(13, 20, 700).font, t.bad) }
             else if s.phase == .working || s.phase == .starting { fill(working, t.good) }
             else if s.hasUnackedAttention { fill(mark, t.ink) }
             if s.isWaiting { trailing(waitingWord(for: s.answerableCard), size: 11, tag: t.ink) }
@@ -151,24 +146,20 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
                 if !summary.isEmpty { trailing(summary, size: 11) }
             }
             let title = if selected, case .rename(let text, _) = app.overlay { text } else { s.displayTitle }
-            word(title, x + 16, end - x - 16, 13, selected || s.hasUnackedAttention ? 550 : 400,
+            word(title, x + 16, end - x - 16, TypeStyle(13, 20, selected || s.hasUnackedAttention ? 550 : 400).font,
                  stub ? t.mid.withAlphaComponent(0.7) : online && live ? t.ink : t.mid, matches)
-            for (i, scope) in s.activeScopes.enumerated() {
-                let box = pill(i, depth: depth, row: rect)
-                t.tint.setFill()
-                NSBezierPath(roundedRect: box, xRadius: 10, yRadius: 10).fill()
-                word(scopeTitle(scope.label, scope.model, fallback: scope.scopeID), box.minX + 9, box.width - 18,
-                     12, 400, t.ink, center: box.midY)
-            }
+        case .scope(_, _, let title, _):
+            fill(working, t.good)
+            word(title, x + 16, end - x - 16, TypeStyle(13, 20, selected ? 550 : 400, italic: true).font, t.mid)
         case .blankDraft:
             let active = !app.newDraft.buffer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             Glyph.blank.draw(in: mark, color: t.mid)
             trailing("⌘N", size: 11)
-            word(app.draftTitle, 30, end - 30, 13, selected && active ? 550 : 400, active ? t.ink : t.mid)
+            word(app.draftTitle, 30, end - 30, TypeStyle(13, 20, selected && active ? 550 : 400).font, active ? t.ink : t.mid)
         case .finishedToggle(_, _, let count, let expanded), .settledToggle(let count, let expanded):
             if chain.isEmpty { fill(NSRect(x: 14, y: y - 8, width: 242, height: 1), t.faint) }
             trailing(expanded ? "hide" : "show")
-            word("\(count) " + (chain.isEmpty ? "settled" : "finished"), x + 16, end - x - 16, 12, 400, t.mid)
+            word("\(count) " + (chain.isEmpty ? "settled" : "finished"), x + 16, end - x - 16, TypeStyle(12, 20).font, t.mid)
         }
     }
 }
@@ -176,13 +167,14 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
 @MainActor final class SessionListViewController {
     let view = Panel(), finder = NSTextField()
     private let table: SessionTable, scroll = Scroll(), list = Panel()
-    private var revealedID: String?
+    private var revealed: SidebarTarget?
     let footer = UsageFooterView()
     private(set) var tickTimer: Timer?
 
     init(_ controller: AppController) {
         table = SessionTable(controller)
         view.addSubview(footer)
+        scroll.scrollerStyle = .overlay
         scroll.documentView = table
         scroll.onScroll = { [weak self] in self?.pins() }
     }
@@ -235,18 +227,21 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
         renderFooter(store)
         view.put(list, 0, top, 272, max(0, footer.frame.minY - top))
         list.put(scroll, 0, 0, 272, list.bounds.height)
-        let target = app.highlightedID ?? store.selectedSessionID ?? ""
-        if target != revealedID { reveal(target) }
-        else { table.needsDisplay = true }
+        table.needsDisplay = true
+        if app.finderQuery != nil { revealed = nil }
+        else {
+            let target = table.activeTarget
+            if target != revealed, let i = table.index(of: target) {
+                revealed = target
+                table.scrollRowToVisible(i)
+            }
+        }
         pins()
     }
 
-    func reveal(_ target: String) {
-        revealedID = target
+    func reveal(_ id: String) {
         table.needsDisplay = true
-        if let i = table.app.sessionList.rows.firstIndex(where: {
-            switch $0 { case .session(let id, _, _): id == target; case .blankDraft: target.isEmpty; default: false }
-        }) { table.scrollRowToVisible(i) }
+        if let i = table.index(of: .session(id, nil)) { table.scrollRowToVisible(i) }
     }
 
     private func pins() {
