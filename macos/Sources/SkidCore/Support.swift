@@ -18,7 +18,7 @@ public func splitDiffPath(_ path: RawUTF8) -> (directory: Substring, filename: S
 
 public func scopeTitle(_ label: String, _ model: String, fallback: String = "") -> String {
     let name = label.isEmpty ? fallback : label
-    return [name, model].filter { !$0.isEmpty }.joined(separator: " · ")
+    return [name, model].filter { !$0.isEmpty }.joined(separator: " · ").replacing(/\R+/, with: " ")
 }
 
 public func providerName(_ provider: Skid_V1_Provider) -> String {

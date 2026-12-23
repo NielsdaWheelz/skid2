@@ -28,6 +28,7 @@ public func isWakeCandidate(_ session: Skid_V1_Session, hosts: [RawUTF8: Skid_V1
 
 public enum SessionListRow: Equatable, Sendable {
     case session(id: String, depth: Int, matches: [NSRange])
+    case scope(parentID: String, scopeID: RawUTF8, title: String, depth: Int)
     case finishedToggle(parentID: String, depth: Int, count: Int, expanded: Bool)
     case blankDraft
     case settledToggle(count: Int, expanded: Bool)
@@ -91,12 +92,15 @@ public func buildSessionList(sessions: [String: Skid_V1_Session], selectedSessio
     func append(_ session: Skid_V1_Session, depth: Int, expanded: Bool = false) {
         let id = session.sessionID
         let matches = matchRanges(in: session.displayTitle, query: query)
-        if query.isEmpty || !matches.isEmpty {
-            rows.append(.session(id: id, depth: depth, matches: matches))
+        if query.isEmpty || !matches.isEmpty { rows.append(.session(id: id, depth: depth, matches: matches)) }
+        if query.isEmpty {
+            for scope in session.activeScopes {
+                rows.append(.scope(parentID: id, scopeID: RawUTF8(scope.scopeID),
+                                   title: scopeTitle(scope.label, scope.model, fallback: scope.scopeID), depth: depth + 1))
+            }
         }
-        guard let family = children[id] else { return }
         var finished: [Skid_V1_Session] = []
-        for child in family {
+        for child in children[id] ?? [] {
             if inLiveTree(child) { append(child, depth: depth + 1) }
             else { finished.append(child) }
         }
