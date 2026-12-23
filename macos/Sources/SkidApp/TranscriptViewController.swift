@@ -24,6 +24,11 @@ private extension ProjectedFragment {
         NSRect(x: x, y: r.minY - overhang, width: width, height: r.height + overhang + 10)
     }
     var prompt: Seq? { if case .user = box, case .text(let id, _) = id { id } else { nil } }
+    var promptPart: Int? {
+        guard box == .user else { return nil }
+        if case .text(_, let part) = id { return part }
+        return id == .partial(.user) ? 0 : nil
+    }
     var ledger: Bool { if case .ledgerRow = id { true } else { false } }
 }
 
@@ -47,6 +52,7 @@ enum SurfaceNav: Equatable {
 struct SurfaceChrome: Equatable {
     let pendingIDs: Set<RawUTF8>
     let isWakeable: Bool
+    var startingPromptText: String?
 }
 
 // I3, I7: TextKit can measure during an edit, before the new fragment ranges exist.
@@ -209,7 +215,7 @@ private enum DetachedAnchor {
 
     var targetFeed: TurnFeed {
         guard let store = controller.store else { return displayedFeed }
-        let holdDocument = store.connection != .connected || store.isSyncing
+        let holdDocument = store.selectedSession?.isStartingBirth != true && (store.connection != .connected || store.isSyncing)
         return (displayedVisitID == store.visitID && holdDocument) ? displayedFeed : store.feed
     }
 
@@ -366,7 +372,8 @@ private enum DetachedAnchor {
         let session = store.selectedSession
         let ids = Set((session?.pendingInteractions ?? []).map { RawUTF8($0.providerRequestID) })
         return SurfaceChrome(pendingIDs: ids,
-                             isWakeable: isRoot && session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true)
+                             isWakeable: isRoot && session.map { $0.isTerminal && isWakeCandidate($0, hosts: store.hosts) } == true,
+                             startingPromptText: isRoot ? store.selectedDocument?.startingPromptText : nil)
     }
 
     private func currentFindState() -> (open: Bool, query: String, index: Int?) {
@@ -537,7 +544,7 @@ private enum DetachedAnchor {
         guard !scroll.isNativeMotionActive else { host.syncTimer(); return }
         guard let store = controller.store else { host.stopTimer(); return }
         defer { host.syncTimer() }
-        let holdDocument = store.connection != .connected || store.isSyncing
+        let holdDocument = store.selectedSession?.isStartingBirth != true && (store.connection != .connected || store.isSyncing)
         let bounds = host.view.bounds, blockW = max(1, layout.blockW), blockX = layout.blockX - layout.L
         let targetChrome = holdDocument ? displayedChrome : currentChrome()
 
@@ -744,7 +751,7 @@ private enum DetachedAnchor {
         let projected = projectTranscript(feed: displayedFeed, partials: displayedPartials,
             pendingIDs: displayedChrome.pendingIDs, openLedgers: openLedgers,
             includeClosedLedgers: !query.isEmpty, nowMs: now, blockWidth: w,
-            isWakeable: displayedChrome.isWakeable)
+            isWakeable: displayedChrome.isWakeable, startingPromptText: displayedChrome.startingPromptText)
         let found = findTranscriptMatches(in: projected, query: query)
         let previous = activeHit
         matches = found.matches
@@ -836,7 +843,7 @@ private enum DetachedAnchor {
         p.headIndent = 14; p.tailIndent = -14
         if f.style == .meta { size = 12; height = 16; weight = 550; color = t.mid }
         if f.isCode { size = 12.5; height = 20; p.headIndent = 20 }
-        if case .user = f.box, case .text(_, let part) = f.id {
+        if let part = f.promptPart {
             p.headIndent = (width < 600 ? 48 : 96) + (part == -1 ? 34 : 14)
             if part != 0 { size = 12 }
             if part == -1 { height = 16; color = t.mid }
@@ -1006,7 +1013,7 @@ private enum DetachedAnchor {
         let l = layout ?? controller.layout
         guard let store = controller.store,
               !controller.showDiff, controller.inspectedScope == nil,
-              let doc = store.selectedDocument, doc.hasOlder != nil else {
+              let doc = store.selectedDocument, doc.hasOlder != nil || store.selectedSession?.isStartingBirth == true else {
             if !root.scroll.isHidden || !pill.isHidden {
                 root.scroll.isHidden = true
                 pill.isHidden = true
@@ -1242,11 +1249,11 @@ extension TranscriptSurface {
             let groupEnd: EmittedFragment?
             if let prompt = f.prompt, i == 0 || fragments[i - 1].fragment.prompt != prompt {
                 groupEnd = fragments[i...].prefix { $0.fragment.prompt == prompt }.last
-            } else { groupEnd = nil }
+            } else { groupEnd = f.id == .partial(.user) ? entry : nil }
             let group = groupEnd.map { NSUnionRange(span, $0.range) } ?? span
             guard NSIntersectionRange(group, chars).length > 0 else { continue }
             let r = rect(span, at: origin), y = r.minY
-            if case .user = f.box, case .text(_, let part) = f.id {
+            if let part = f.promptPart {
                 let left = x + (w < 600 ? 48 : 96)
                 if let last = groupEnd {
                     let box = NSRect(x: left, y: y - f.overhang, width: x + w - left, height: rect(last.range, at: origin).maxY - y + f.overhang + 10)

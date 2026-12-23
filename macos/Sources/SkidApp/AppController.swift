@@ -27,32 +27,10 @@ struct ActiveDiffState {
     var openFile: (path: RawUTF8, load: DiffLoad<ParsedDiff>)?
 }
 
-struct NewSessionComposer { var buffer = ComposerBuffer(), manifest = DraftManifest() }
-
 struct SavedPosition: Equatable {
     enum Target: Equatable { case tail, fragment(FragmentID, Double) }
     let epoch: Int64
     let target: Target
-}
-
-struct SessionComposer {
-    var buffer = ComposerBuffer()
-    var stagedModel = ""
-    var stagedEffort: String? = nil
-    var recallCursor: RecallCursor?
-}
-
-// I4/I6: the original composer owns recovery, even after a selection change.
-enum SubmittedDraft {
-    case start(NewSessionComposer)
-    case message(String, SessionComposer)
-
-    var sessionID: String? {
-        if case .message(let id, _) = self { id } else { nil }
-    }
-    var buffer: ComposerBuffer {
-        switch self { case .start(let draft): draft.buffer; case .message(_, let draft): draft.buffer }
-    }
 }
 
 @MainActor final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -61,13 +39,17 @@ enum SubmittedDraft {
     private let pointerState: @MainActor (MainWindowController) -> FooterHover?
     let reduceMotion: @MainActor () -> Bool
 
-    init(windowActive: @escaping @MainActor (MainWindowController) -> Bool = {
+    let draftStore: DraftStore
+    var inFlightInputs: Set<String> = []
+    init(draftsDirectory: URL = URL.applicationSupportDirectory.appending(path: "Skid/drafts", directoryHint: .isDirectory),
+         windowActive: @escaping @MainActor (MainWindowController) -> Bool = {
         NSApp.isActive && $0.isKeyWindow && $0.isVisible && !$0.isMiniaturized
     }, pointerState: @escaping @MainActor (MainWindowController) -> FooterHover? = { w in
         w.isVisible ? FooterHover(windowPoint: w.mouseLocationOutsideOfEventStream, optionHeld: NSEvent.modifierFlags.contains(.option)) : nil
     }, reduceMotion: @escaping @MainActor () -> Bool = {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }) {
+        draftStore = DraftStore(directory: draftsDirectory)
         self.windowActive = windowActive
         self.pointerState = pointerState
         self.reduceMotion = reduceMotion
@@ -100,12 +82,23 @@ enum SubmittedDraft {
     private(set) var inspectedScope: RawUTF8?
     private(set) var savedPositions: [String: SavedPosition] = [:]
     private(set) var returnOrigin: ReturnOrigin?
-    private var pendingStartedID: String?
     var leftWanted = true, rightWanted = true, narrowPane = NarrowPane.auto, draftManifestForced = false
     var expandedFinishedParents: Set<String> = [], showSettled = false
-    var newDraft = NewSessionComposer() { didSet { pendingStartedID = nil } }
-    var sessionDrafts: [String: SessionComposer] = [:]
-    var restores: [String: (payload: SubmittedDraft, label: String)] = [:]
+    var newDraft: NewSessionComposer {
+        get { draftStore.newDraft }
+        set {
+            do { try draftStore.save(newValue) }
+            catch { statusNotice = .error(error.localizedDescription) }
+            if !newValue.isEmpty { resolveDeferredStarts() }
+        }
+    }
+    var sessionDrafts: [String: SessionComposer] {
+        get { draftStore.sessionDrafts }
+        set {
+            do { try draftStore.save(newValue) }
+            catch { statusNotice = .error(error.localizedDescription) }
+        }
+    }
     private(set) var interactions: [String: InteractionDraft] = [:]
 
     var selectedSession: Skid_V1_Session? { store?.selectedSession }
@@ -116,13 +109,19 @@ enum SubmittedDraft {
     var activeCard: InteractionDraft? {
         inspectedScope == nil ? selectedSession?.answerableCard.flatMap { interactions[interactionKey($0)] } : nil
     }
+    var unsettleChildren: Bool {
+        guard let store, let s = selectedSession else { return false }
+        return (sessionList.rollups[s.sessionID]?.liveManaged ?? 0) > 0 || store.sessions.values.contains {
+            $0.parentID == s.sessionID && sessionList.rollups[$0.sessionID]?.membership != .settled
+        }
+    }
     var canSettle: Bool {
         guard let store, store.connection == .connected, inspectedScope == nil else { return false }
         switch overlay {
         case .none, .armedClose: break
         default: return false
         }
-        return selectedSession.map { $0.isHumanOwned && ($0.isOpen || $0.needsMe) } == true
+        return selectedSession.map { $0.isHumanOwned && ($0.isOpen || $0.needsMe || unsettleChildren) } == true
     }
     var draftTitle: String {
         let words = sanitizeTitleInput(newDraft.buffer.text.replacingOccurrences(of: "\n", with: " "))
@@ -198,9 +197,11 @@ enum SubmittedDraft {
 
     func connect(_ url: URL, save: Bool = true) {
         guard self.store == nil else { return }
+        do { try draftStore.connect(url) }
+        catch { statusNotice = .error(error.localizedDescription); return }
         hubURL = url.absoluteString
         if save { UserDefaults.standard.set(hubURL, forKey: "hubURL") }
-        let store = SkidStore(client: SkidClient(baseURL: url)) { [weak self] in self?.onEvent($0) }
+        let store = SkidStore(client: SkidClient(baseURL: url), drafts: draftStore) { [weak self] in self?.onEvent($0) }
         self.store = store
         focus = .composer
         runTask = Task { await listen(store) }
@@ -226,9 +227,7 @@ enum SubmittedDraft {
         mainWindow.transcript.reset()
         overlay = .none
         store = nil
-        newDraft = NewSessionComposer()
-        sessionDrafts = [:]
-        restores = [:]
+        draftStore.disconnect()
         interactions = [:]
         returnOrigin = nil
         sessionList = buildSessionList(sessions: [:])
@@ -272,8 +271,8 @@ enum SubmittedDraft {
 
     func setOverlay(_ mode: OverlayMode) {
         let old = finderQuery
-        if mode != .none { pendingStartedID = nil }
         overlay = mode
+        if mode != .none { resolveDeferredStarts() }
         if (old ?? "") != (finderQuery ?? "") { rebuildList() }
     }
     @objc func disarmClose() {
@@ -285,7 +284,12 @@ enum SubmittedDraft {
         switch event {
         case .selectedPartialsChanged:
             mainWindow.transcript.partialsChanged()
-        case .selectedDocumentChanged, .inputsChanged:
+        case .userMessage(let sessionID, let inputID):
+            if draftStore.outbox[inputID] != nil {
+                received(sessionID, inputID)
+                render()
+            }
+        case .selectedDocumentChanged:
             render()
         case .connectionChanged:
             if store.connection != .connected { diffTask?.cancel(); diffTask = nil }
@@ -315,7 +319,6 @@ enum SubmittedDraft {
             if (session?.isOpen != true || old?.incarnation != session?.incarnation), case .rename = overlay {
                 setOverlay(.none)
             }
-            if case .armedClose = overlay, !canSettle { setOverlay(.none) }
             if case .question = focus, session?.answerableCard.map(interactionKey) != old?.answerableCard.map(interactionKey) { focusComposer() }
             var pending = [String: InteractionDraft]()
             for s in store.sessions.values where s.isOpen && s.isHumanOwned {
@@ -329,8 +332,19 @@ enum SubmittedDraft {
             rebuildList()
             notifications.syncSessions(waiting: waitingCount, pending: Set(pending.keys))
             returnOrigin = reconcileReturnOrigin(returnOrigin, selectedSessionID: store.selectedSessionID, sessions: store.sessions)
-            if let pid = pendingStartedID, store.sessions[pid] != nil { selectSession(pid) }
-            if snapshot { resumeFindBackfill() }
+            if case .armedClose = overlay, !canSettle { setOverlay(.none) }
+            if !draftStore.outbox.isEmpty {
+                for row in store.sessions.values {
+                    for input in row.pendingInputs where draftStore.outbox[input.inputID] != nil {
+                        received(row.sessionID, input.inputID)
+                    }
+                }
+                resolveDeferredStarts()
+            }
+            if snapshot {
+                resumeFindBackfill()
+                reconcile(Array(draftStore.outbox.keys), store)
+            }
             render()
         }
     }
@@ -406,11 +420,10 @@ enum SubmittedDraft {
         discardMarkedText()
         mainWindow.dock.editor.undoManager?.removeAllActions()
     }
-    func selectSession(_ id: String?, origin: ReturnOrigin? = nil) {
+    func selectSession(_ id: String?, origin: ReturnOrigin? = nil, startingPromptText: String? = nil) {
         guard let store, id == nil || id.flatMap({ store.sessions[$0] }) != nil else { return }
         discardMarkedText()
         commitRename()
-        pendingStartedID = nil
         statusNotice = nil
         returnOrigin = origin
         draftManifestForced = id == nil && (draftManifestForced || !layout.rightOpen)
@@ -424,7 +437,8 @@ enum SubmittedDraft {
             project(id)
             focus = .composer
             let placement = id.flatMap { store.sessions[$0] }.map(computeInitialPlacement) ?? .tail
-            store.selectSession(id, initialPlacement: placement)
+            store.selectSession(id, initialPlacement: placement, startingPromptText: startingPromptText)
+            resolveDeferredStarts()
             invalidateDiff()
             render()
         } else if inspectedScope != nil {
@@ -511,8 +525,9 @@ enum SubmittedDraft {
     }
 
     #if DEBUG
-    func attachTestStore(_ client: SkidClient) -> SkidStore {
-        let store = SkidStore(client: client, reconnectDelay: .seconds(60)) { [weak self] in self?.onEvent($0) }
+    func attachTestStore(_ client: SkidClient, hubURL: URL) -> SkidStore {
+        try! draftStore.connect(hubURL)
+        let store = SkidStore(client: client, drafts: draftStore, reconnectDelay: .seconds(60)) { [weak self] in self?.onEvent($0) }
         self.store = store
         return store
     }
@@ -543,8 +558,14 @@ extension AppController {
         let s = selectedSession, key = s?.profileKey ?? newDraft.manifest.profileKey
         return activeHost?.profiles.first { $0.key.utf8.elementsEqual(key.utf8) && (s == nil || s?.provider == $0.provider) }
     }
-    var draftModel: Skid_V1_ModelInfo? { activeProfile?.model(newDraft.manifest.model) ?? activeProfile?.defaultModel }
-    var draftEffort: String { draftModel?.preferredEffort(keeping: newDraft.manifest.effort) ?? "" }
+    var draftModel: String {
+        let model = newDraft.manifest.model
+        return model.isEmpty ? activeProfile?.defaultModel?.id ?? "" : model
+    }
+    var draftEffort: String {
+        let effort = newDraft.manifest.effort
+        return effort.isEmpty ? activeProfile?.model(draftModel)?.preferredEffort() ?? "" : effort
+    }
     var blockers: Set<DraftValidation> { newDraft.manifest.blockers(in: store?.hosts ?? [:], sessions: store?.sessions ?? [:]) }
     var staged: StagedOverride? {
         guard let s = selectedSession else { return nil }
@@ -564,6 +585,7 @@ extension AppController {
     func canSend(queue: Bool) -> Bool {
         guard inspectedScope == nil, let store, store.connection == .connected, hostOnline, activeBuffer.isReady else { return false }
         guard let s = selectedSession else { return !queue && blockers.isEmpty }
+        guard s.isHumanOwned else { return false }
         if queue { return s.phase == .idle || s.phase == .working || s.phase == .awaitingInteraction }
         // I3: lifecycle events update the target before the corresponding phase upsert.
         switch s.phase {
@@ -571,136 +593,6 @@ extension AppController {
         case .working: return !s.activeTurnID.isEmpty
         case .ended, .failed: return !s.pendingInputs.contains { $0.state == .queued } && isWakeCandidate(s, hosts: store.hosts)
         default: return false
-        }
-    }
-
-    func send(queue: Bool = false) {
-        guard let store, canSend(queue: queue) else { return }
-        let visit = store.visitID
-        let staged = staged
-        let settings = staged?.overrides ?? (model: draftModel?.id ?? "", effort: draftEffort)
-        let payload: SubmittedDraft
-        let target = selectedSession.map { $0.phase == .working ? $0.activeTurnID : "" } ?? ""
-        // I3/I7: an explicit selection, even of today's value, belongs to the next turn.
-        let enqueue = queue || (!target.isEmpty && staged?.hasUserChanges == true)
-        if let id = store.selectedSessionID {
-            payload = .message(id, sessionDrafts[id]!)
-            sessionDrafts[id] = nil
-        } else {
-            let draft = newDraft
-            payload = .start(draft)
-            newDraft = NewSessionComposer()
-        }
-        let buffer = payload.buffer
-        let inputID = store.beginInput(sessionID: payload.sessionID ?? "", text: buffer.text)
-        focusComposer()
-        render()
-        Task {
-            let files = buffer.attachments.compactMap { if case .ready(_, let file) = $0 { file } else { nil } }
-            do {
-                switch payload {
-                case .message(let id, _):
-                    let response = try await store.client.sendMessage(.with {
-                        $0.inputID = inputID
-                        $0.sessionID = id; $0.text = buffer.text; $0.attachments = files
-                        $0.model = settings.model
-                        if let effort = settings.effort { $0.effort = effort }
-                        $0.dispatch = enqueue ? .queue(.init()) : .steerTurnID(target)
-                    })
-                    guard self.store === store else { return }
-                    store.recordInput(inputID, sessionID: id, state: response.state)
-                case .start(let draft):
-                    let manifest = draft.manifest
-                    let response = try await store.client.startSession(.with {
-                        $0.inputID = inputID
-                        $0.hostID = manifest.hostID; $0.profileKey = manifest.profileKey; $0.parentID = manifest.parentID
-                        $0.cwd = manifest.cwd; $0.createWorktree = manifest.createWorktree
-                        $0.model = settings.model; $0.effort = settings.effort ?? ""
-                        $0.initialPrompt = buffer.text; $0.attachments = files
-                    })
-                    guard self.store === store else { return }
-                    let id = response.session.sessionID
-                    store.recordInput(inputID, sessionID: id, state: response.inputState)
-                    if store.visitID == visit && overlay == .none && composerEmpty(nil) {
-                        if store.sessions[id] != nil { return selectSession(id) }
-                        pendingStartedID = id
-                    }
-                }
-            } catch {
-                guard self.store === store else { return }
-                if let reason = store.sendFailed(inputID, error: error) {
-                    statusNotice = .error(reason)
-                    restoreOrKeepChip(inputID, payload: payload, label: "not sent · restore")
-                } else if case .start = payload, let sid = store.inputs[inputID]?.sessionID, !sid.isEmpty {
-                    if store.visitID == visit && overlay == .none && composerEmpty(nil) && store.sessions[sid] != nil {
-                        return selectSession(sid)
-                    }
-                    statusNotice = .error("start outcome uncertain — check session list")
-                }
-            }
-            render()
-        }
-    }
-
-    private func composerEmpty(_ sessionID: String?) -> Bool {
-        let buffer = self[buffer: sessionID]
-        guard buffer.text.isEmpty && buffer.attachments.isEmpty else { return false }
-        guard let sessionID else { return newDraft.manifest == DraftManifest() }
-        let draft = sessionDrafts[sessionID]
-        return draft?.stagedModel.isEmpty != false && draft?.stagedEffort == nil
-    }
-
-    private func restoreOrKeepChip(_ inputID: String, payload: SubmittedDraft, label: String) {
-        // I4/I6: another withdrawal, keystroke or manifest edit can win the await.
-        guard composerEmpty(payload.sessionID) else {
-            if restores[inputID] != nil { statusNotice = .error("clear composer to restore") }
-            else { restores[inputID] = (payload, label) }
-            return
-        }
-        restores[inputID] = nil
-        switch payload {
-        case .start(let draft): newDraft = draft
-        case .message(let id, let draft): sessionDrafts[id] = draft
-        }
-    }
-
-    func restore(_ inputID: String) {
-        guard let chip = restores[inputID] else { return }
-        restoreOrKeepChip(inputID, payload: chip.payload, label: chip.label)
-        render()
-    }
-
-    func withdraw(_ inputID: String, discard: Bool) {
-        guard let store, let id = store.selectedSessionID else { return }
-        guard discard || composerEmpty(id) else {
-            statusNotice = .error("clear composer to edit queued message")
-            return
-        }
-        Task {
-            do {
-                let reply: Skid_V1_InputPayload?
-                if discard {
-                    _ = try await store.client.dismissInput(.with { $0.inputID = inputID })
-                    reply = nil
-                } else {
-                    reply = try await store.client.withdrawInput(.with { $0.inputID = inputID }).payload
-                }
-                guard self.store === store else { return }
-                if store.inputs[inputID]?.state == .queued {
-                    store.recordInput(inputID, sessionID: id, state: .withdrawn)
-                } else {
-                    store.dismissInput(inputID)
-                }
-                if let reply {
-                    let draft = SessionComposer(buffer: ComposerBuffer(text: reply.text, attachments: reply.attachments),
-                                                stagedModel: reply.model, stagedEffort: reply.hasEffort ? reply.effort : nil)
-                    restoreOrKeepChip(inputID, payload: .message(id, draft), label: "withdrawn · restore")
-                }
-                render()
-            } catch {
-                guard self.store === store else { return }
-                statusNotice = .error(error.localizedDescription)
-            }
         }
     }
 
@@ -789,19 +681,20 @@ extension AppController {
 
     func closeSession() {
         guard let store, let s = selectedSession, canSettle else { return }
-        let liveChildren = (sessionList.rollups[s.sessionID]?.liveManaged ?? 0) > 0
-        if overlay != .armedClose && (liveChildren || (s.phase != .idle && !s.isTerminal)) {
+        let children = unsettleChildren
+        if overlay != .armedClose && (children || (s.phase != .idle && !s.isTerminal)) {
             setOverlay(.armedClose)
             render()
             return
         }
         disarmClose()
-        let id = s.sessionID, ack = maxAttentionInSubtree(s, includeChildren: liveChildren)
+        let id = s.sessionID, ack = maxAttentionInSubtree(s, includeChildren: children)
         Task {
             do {
                 _ = try await store.client.closeSession(.with {
                     $0.sessionID = id
-                    $0.includeChildren = liveChildren
+                    $0.includeChildren = children
+                    $0.clearDescendantInputs_p = children
                     $0.ackThroughSeq = ack
                 })
             } catch {
@@ -811,28 +704,29 @@ extension AppController {
         }
     }
 
-    var cancellableTurn: String? {
-        guard let s = selectedSession, s.isOpen, !s.activeTurnID.isEmpty, hostOnline, store?.connection == .connected else { return nil }
-        return s.activeTurnID
+    var cancellation: Skid_V1_CancelTurnRequest? {
+        guard let s = selectedSession, s.isOpen, store?.connection == .connected,
+              hostOnline || s.nativeID.isEmpty, s.phase == .starting || !s.activeTurnID.isEmpty else { return nil }
+        return .with {
+            $0.sessionID = s.sessionID
+            if s.phase == .starting { $0.startingIncarnation = s.incarnation }
+            else { $0.turnID = s.activeTurnID }
+        }
     }
 
-    func cancelTurn() { if let turn = cancellableTurn { control(.cancel(turn)) } }
+    func cancelTurn() { if let cancellation { control(.cancel(cancellation)) } }
 
     func drainQueue() { control(.drain) }
 
-    private enum Control { case rename(String), cancel(String), drain }
+    private enum Control { case rename(String), cancel(Skid_V1_CancelTurnRequest), drain }
     private func control(_ action: Control) {
         guard let store, let id = store.selectedSessionID else { return }
         Task {
             do {
                 switch action {
-                case .drain:
-                    let reply = try await store.client.drainQueue(.with { $0.sessionID = id })
-                    guard self.store === store else { return }
-                    store.recordInput(reply.inputID, sessionID: id, state: reply.state)
-                    render()
+                case .drain: _ = try await store.client.drainQueue(.with { $0.sessionID = id })
                 case .rename(let title): _ = try await store.client.renameSession(.with { $0.sessionID = id; $0.manualTitle = title })
-                case .cancel(let turn): _ = try await store.client.cancelTurn(.with { $0.sessionID = id; $0.turnID = turn })
+                case .cancel(let request): _ = try await store.client.cancelTurn(request)
                 }
             } catch {
                 guard self.store === store else { return }

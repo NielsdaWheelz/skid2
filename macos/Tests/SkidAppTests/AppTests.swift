@@ -97,7 +97,7 @@ private struct Stack: Decodable {
     let stack = try JSONDecoder().decode(Stack.self, from: data)
 
     try #require(NSApplication.shared.setActivationPolicy(.accessory))
-    try await exercise(AppController(windowActive: { _ in true }), stack)
+    try await exercise(AppController(draftsDirectory: URL.temporaryDirectory.appending(path: UUID().uuidString), windowActive: { _ in true }), stack)
 }
 
 @MainActor private func exercise(_ controller: AppController, _ stack: Stack) async throws {
@@ -1209,9 +1209,10 @@ private struct Stack: Decodable {
 
 @Test(arguments: [false, true]) @MainActor func transcriptClock(reduceMotion: Bool) throws {
     _ = NSApplication.shared
-    let app = AppController(windowActive: { _ in true }, reduceMotion: { reduceMotion })
+    let app = AppController(draftsDirectory: URL.temporaryDirectory.appending(path: UUID().uuidString), windowActive: { _ in true }, reduceMotion: { reduceMotion })
     let window = app.mainWindow, page = window.transcript
-    let store = app.attachTestStore(SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    let hubURL = URL(fileURLWithPath: "/")
+    let store = app.attachTestStore(SkidClient(baseURL: hubURL), hubURL: hubURL)
     defer { app.disconnect(); window.close() }
     store.receive(.snapshot(.with { $0.sessions = [.with { $0.sessionID = "s"; $0.phase = .working }] }))
     selectEmpty(app, store, "s")
@@ -1370,9 +1371,10 @@ private struct Stack: Decodable {
 
 @Test @MainActor func sidebarScopeInspection() throws {
     _ = NSApplication.shared
-    let app = AppController()
+    let app = AppController(draftsDirectory: URL.temporaryDirectory.appending(path: UUID().uuidString))
     let window = app.mainWindow, sessions = window.sessions
-    let store = app.attachTestStore(SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    let hubURL = URL(fileURLWithPath: "/")
+    let store = app.attachTestStore(SkidClient(baseURL: hubURL), hubURL: hubURL)
     defer { app.disconnect(); window.close() }
 
     let q = Skid_V1_Session.with {
@@ -1510,13 +1512,14 @@ private struct Stack: Decodable {
 
 @Test @MainActor func usageFooterInspection() throws {
     _ = NSApplication.shared
-    let app = AppController(windowActive: { _ in true }, pointerState: { w in
+    let app = AppController(draftsDirectory: URL.temporaryDirectory.appending(path: UUID().uuidString), windowActive: { _ in true }, pointerState: { w in
         let point = w.root.convert(NSPoint(x: 55, y: w.root.bounds.maxY - 100), to: nil)
         return FooterHover(windowPoint: point, optionHeld: true)
     })
     let window = app.mainWindow, sessions = window.sessions, ledger = window.ledgerOverlay
     let footer = sessions.footer, scroll = footer.accountScroll, rows = footer.rows
-    let store = app.attachTestStore(SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    let hubURL = URL(fileURLWithPath: "/")
+    let store = app.attachTestStore(SkidClient(baseURL: hubURL), hubURL: hubURL)
     defer { app.disconnect(); window.close() }
     let notification = Notification(name: NSWindow.didBecomeKeyNotification, object: window)
     #expect(footer.isHidden && !window.windowRenderable)
@@ -1833,10 +1836,12 @@ private final class DockRPC: URLProtocol {
 
     init() async {
         _ = NSApplication.shared
-        app = AppController(windowActive: { _ in true })
+        app = AppController(draftsDirectory: URL.temporaryDirectory.appending(path: UUID().uuidString), windowActive: { _ in true })
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [DockRPC.self]
-        store = app.attachTestStore(SkidClient(baseURL: URL(string: "https://dock.test")!, configuration: config, openingTimeout: .seconds(1)))
+        let hubURL = URL(string: "https://dock.test")!
+        let client = SkidClient(baseURL: hubURL, configuration: config, openingTimeout: .seconds(1))
+        store = app.attachTestStore(client, hubURL: hubURL)
         app.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: app.mainWindow))
         let model = Skid_V1_ModelInfo.with { $0.id = "m"; $0.efforts = ["low", "high"]; $0.defaultEffort = "high" }
         host = .with {
@@ -1857,6 +1862,13 @@ private final class DockRPC: URLProtocol {
         try #require(call.request.url?.lastPathComponent == method)
         return call
     }
+    private func fullSnapshot() async throws -> DockRPC {
+        let rpc = try await next("GetSnapshot")
+        let query = try Skid_V1_GetSnapshotRequest(serializedBytes: rpc.body)
+        #expect(query.includeEnded && query.endedLimit == UInt32.max)
+        return rpc
+    }
+
     func wait(_ condition: () -> Bool, at location: SourceLocation = #_sourceLocation) async throws {
         let deadline = ContinuousClock.now + .seconds(3)
         while !condition() {
@@ -1866,7 +1878,7 @@ private final class DockRPC: URLProtocol {
     }
     func buttons() -> [Press] { dock.view.visibleViews.compactMap { $0 as? Press } }
 
-    private func submit(_ text: String, option: Bool = false) async throws -> (DockRPC, Skid_V1_SendMessageRequest) {
+    private func submit(_ text: String, option: Bool = false, preview: String? = nil) async throws -> (DockRPC, Skid_V1_SendMessageRequest) {
         app.activeBuffer.edit(text: text)
         app.render()
         let command = option ? #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) : #selector(NSResponder.insertNewline(_:))
@@ -1876,8 +1888,9 @@ private final class DockRPC: URLProtocol {
             let bitmap = dock.view.bitmapImageRepForCachingDisplay(in: dock.view.bounds)!
             dock.view.cacheDisplay(in: dock.view.bounds, to: bitmap)
         }
-        try #require(editor.string.isEmpty && editor.isEditable && dock.view.labels.contains(text))
-        let id = try #require(store.inputs.first { $0.value.state == .optimistic }?.key)
+        try #require(editor.string.isEmpty && editor.isEditable && dock.view.labels.contains(preview ?? text))
+        #expect(dock.view.labels.contains("sending…") && !dock.view.labels.contains("uncertain · may have arrived"))
+        let id = try #require(app.draftStore.outbox.first { $0.value.draft.buffer.text == text }?.key)
         print("optimistic dock paint \(elapsed)")
         #expect(elapsed < .milliseconds(16))
         #expect(UUID(uuidString: id)?.uuidString.lowercased() == id)
@@ -1923,10 +1936,22 @@ private final class DockRPC: URLProtocol {
         #expect(page.storage.attribute(.foregroundColor, at: settled.range.location, effectiveRange: nil) as? NSColor == text.t.ink)
     }
 
+    @Test func jarvisSessionHasNoComposerOrRecoveryChips() {
+        app.activeBuffer.edit(text: "draft")
+        s.clientLaunchKey = "jarvis"
+        s.pendingInputs = [.with { $0.inputID = "i"; $0.state = .dispatched; $0.preview = "managed" }]
+        store.receive(.sessionUpsert(s))
+        #expect(!s.canCompose && !s.canSendMessage && !app.canCompose && !editor.isEditable)
+        #expect(app.activeBuffer.isReady && !app.canSendNow && !app.canSend(queue: true))
+        #expect(!dock.view.labels.contains("managed") && !dock.view.labels.contains("closing…"))
+        #expect(!buttons().contains { $0.glyph == .send || $0.glyph == .plus })
+    }
+
     @Test func targetCoherenceAndStartingCancellation() async throws {
         app.activeBuffer.edit(text: "draft")
+        s.incarnation = 42
         for (phase, target, send, queue, stop) in [
-            (Skid_V1_SessionPhase.starting, "t", false, false, true),
+            (Skid_V1_SessionPhase.starting, "", false, false, true), (.starting, "t", false, false, true),
             (.idle, "t", false, true, true), (.working, "", false, true, false),
             (.working, "t", true, true, true), (.awaitingInteraction, "t", false, true, true),
             (.closing, "t", false, false, false), (.ended, "", true, false, false), (.idle, "", true, true, false),
@@ -1942,7 +1967,14 @@ private final class DockRPC: URLProtocol {
                 #expect(app.activeBuffer.text == "draft")
                 app.run(.stop)
                 let stop = try await next("CancelTurn")
-                #expect(try Skid_V1_CancelTurnRequest(serializedBytes: stop.body).turnID == "t")
+                let request = try Skid_V1_CancelTurnRequest(serializedBytes: stop.body)
+                #expect(request.hasStartingIncarnation && request.startingIncarnation == 42 && request.turnID.isEmpty)
+                stop.reply(Data())
+            } else if phase == .working && stop {
+                app.cancelTurn()
+                let stop = try await next("CancelTurn")
+                let request = try Skid_V1_CancelTurnRequest(serializedBytes: stop.body)
+                #expect(!request.hasStartingIncarnation && request.turnID == "t")
                 stop.reply(Data())
             }
         }
@@ -1952,9 +1984,14 @@ private final class DockRPC: URLProtocol {
         let (idle, first) = try await submit("first")
         #expect(first.dispatch == .steerTurnID("") && !first.hasEffort)
         idle.reply(try Skid_V1_SendMessageResponse.with { $0.state = .dispatched }.serializedData())
-        try await wait { store.inputs[first.inputID]?.state == .dispatched }
+        try await wait { app.draftStore.outbox[first.inputID] == nil }
+        s.pendingInputs = [.with { $0.inputID = first.inputID; $0.state = .dispatched; $0.preview = "first" }]
+        store.receive(.sessionUpsert(s))
+        #expect(dock.view.labels.contains("sending…"))
         store.receive(.event(.with { $0.sessionID = "s"; $0.seq = 1; $0.message.role = .user; $0.message.inputID = first.inputID }))
-        try await wait { store.inputs.isEmpty }
+        s.pendingInputs = []
+        store.receive(.sessionUpsert(s))
+        #expect(!dock.view.labels.contains("sending…"))
         s.phase = .working
         s.activeTurnID = "t"
         s.pendingInteractions = [.with {
@@ -1966,7 +2003,12 @@ private final class DockRPC: URLProtocol {
         let (steer, interjection) = try await submit("interjection")
         #expect(interjection.dispatch == .steerTurnID("t") && interjection.model.isEmpty && !interjection.hasEffort)
         steer.reply(try Skid_V1_SendMessageResponse.with { $0.state = .dispatched }.serializedData())
-        try await wait { store.inputs[interjection.inputID]?.state == .dispatched }
+        try await wait { app.draftStore.outbox[interjection.inputID] == nil }
+        s.pendingInputs = [.with { $0.inputID = interjection.inputID; $0.state = .dispatched; $0.preview = "interjection" }]
+        store.receive(.sessionUpsert(s))
+        #expect(dock.view.labels.contains("interjecting…"))
+        s.pendingInputs = []
+        store.receive(.sessionUpsert(s))
         store.receive(.event(.with {
             $0.seq = 2; $0.sessionID = "s"; $0.turnID = "t"; $0.message.role = .user; $0.message.inputID = interjection.inputID
         }))
@@ -1986,28 +2028,34 @@ private final class DockRPC: URLProtocol {
         #expect(staged.dispatch == .queue(.init()) && staged.model == "m" && staged.hasEffort && staged.effort == "")
         app.activeBuffer.edit(text: "next draft")
         try queued.refuse(.limitExceeded)
-        try await wait { app.restores[staged.inputID] != nil }
-        app.restore(staged.inputID)
+        try await wait { app.draftStore.outbox[staged.inputID]?.localError == "refused" }
+        app.editLocal(staged.inputID)
         #expect(app.activeBuffer.text == "next draft" && app.statusNotice == .error("clear composer to restore"))
         app.activeBuffer.edit(text: "")
-        app.restore(staged.inputID)
+        app.editLocal(staged.inputID)
         #expect(app.activeBuffer.text == "staged" && app.staged?.overrides.effort == "" && app.staged?.overrides.model == "m")
         let (retry, restored) = try await submit("retry")
         #expect(restored.dispatch == .queue(.init()) && restored.model == "m" && restored.hasEffort && restored.effort == "")
         try retry.refuse(.invalidArgument)
         try await wait { app.activeBuffer.text == "retry" }
-        #expect(store.inputs[restored.inputID] == nil && app.staged?.overrides.effort == "" && app.restores.isEmpty)
+        #expect(app.draftStore.outbox[restored.inputID] == nil && app.staged?.overrides.effort == "")
     }
 
     @Test func providerRefusalAfterAdmissionCanBeDismissed() async throws {
         let (send, input) = try await submit("sent", option: true)
         send.reply(try Skid_V1_SendMessageResponse.with { $0.state = .queued }.serializedData())
-        try await wait { store.inputs[input.inputID]?.state == .queued }
+        try await wait { app.draftStore.outbox[input.inputID] == nil }
         s.pendingInputs = [.with { $0.inputID = input.inputID; $0.state = .refused; $0.preview = "sent" }]
         store.receive(.sessionUpsert(s))
-        #expect(store.inputs[input.inputID]?.state == .refused)
-        store.dismissInput(input.inputID)
-        #expect(store.inputs[input.inputID] == nil && app.activeBuffer.text.isEmpty && app.restores.isEmpty)
+        #expect(dock.view.labels.contains("not sent"))
+        let discard = try #require(buttons().first { $0.toolTip == "discard" && $0.glyph == .cross })
+        discard.run(discard)
+        let dismiss = try await next("DismissInput")
+        #expect(try Skid_V1_DismissInputRequest(serializedBytes: dismiss.body).inputID == input.inputID)
+        dismiss.reply(Data())
+        s.pendingInputs = []
+        store.receive(.sessionUpsert(s))
+        #expect(!dock.view.labels.contains("not sent") && app.activeBuffer.text.isEmpty && app.draftStore.outbox.isEmpty)
     }
 
     @Test func optionReturnQueuesWhileCommandReturnAnswers() async throws {
@@ -2022,7 +2070,7 @@ private final class DockRPC: URLProtocol {
         let (option, pending) = try await submit("behind ask", option: true)
         #expect(pending.dispatch == .queue(.init()))
         option.reply(try Skid_V1_SendMessageResponse.with { $0.state = .queued }.serializedData())
-        try await wait { store.inputs[pending.inputID]?.state == .queued }
+        try await wait { app.draftStore.outbox[pending.inputID] == nil }
         app.editAnswer(0, "yes")
         app.activeBuffer.edit(text: "unsent")
         app.render()
@@ -2047,28 +2095,44 @@ private final class DockRPC: URLProtocol {
         s.pendingInputs = ["a", "b", "c"].map { id in .with { $0.inputID = id; $0.preview = id; $0.state = .queued } }
         store.receive(.sessionUpsert(s))
         #expect(!app.canSendNow && dock.view.labels.contains("next"))
-        app.withdraw("b", discard: false)
+        app.editInput(s.pendingInputs[1])
         #expect(app.statusNotice == .error("clear composer to edit queued message"))
         app.sessionDrafts["s"] = nil
         let body = try #require(buttons().first { $0.toolTip == "a" })
         body.run(body)
         let a = try await next("WithdrawInput")
-        app.withdraw("b", discard: false)
+        app.editInput(s.pendingInputs[1])
         let b = try await next("WithdrawInput")
         #expect(try Skid_V1_WithdrawInputRequest(serializedBytes: a.body).inputID == "a")
         #expect(try Skid_V1_WithdrawInputRequest(serializedBytes: b.body).inputID == "b")
         let file = Skid_V1_AttachmentUpload.with { $0.filename = "note"; $0.data = Data([1, 2]) }
         b.reply(try Skid_V1_WithdrawInputResponse.with { $0.payload.text = "B"; $0.payload.model = "old" }.serializedData())
         try await wait { app.activeBuffer.text == "B" }
-        a.reply(try Skid_V1_WithdrawInputResponse.with { $0.payload.text = "A"; $0.payload.effort = "high"; $0.payload.attachments = [file] }.serializedData())
-        try await wait { app.restores["a"] != nil }
+        let dismissB = try await next("DismissInput")
+        #expect(try Skid_V1_DismissInputRequest(serializedBytes: dismissB.body).inputID == "b")
+        dismissB.reply(Data())
+        let payload = Skid_V1_InputPayload.with { $0.text = "A"; $0.effort = "high"; $0.attachments = [file] }
+        a.reply(try Skid_V1_WithdrawInputResponse.with { $0.payload = payload }.serializedData())
+        s.pendingInputs.remove(at: 1)
+        s.pendingInputs[0].state = .withdrawn
+        store.receive(.sessionUpsert(s))
+        try await wait { app.statusNotice == .error("input kept — clear composer to restore") }
+        #expect(dock.view.labels.contains("withdrawn · restore"))
         #expect(app.activeBuffer.text == "B" && app.staged?.overrides.model == "old" && app.staged?.overrides.effort == nil)
         app.sessionDrafts["s"] = nil
-        app.restore("a")
+        app.editInput(s.pendingInputs[0])
+        let lookup = try await next("GetInput")
+        let query = try Skid_V1_GetInputRequest(serializedBytes: lookup.body)
+        #expect(query.inputID == "a" && query.includePayload)
+        lookup.reply(try Skid_V1_GetInputResponse.with {
+            $0.inputID = "a"; $0.sessionID = "s"; $0.state = .withdrawn; $0.payload = payload
+        }.serializedData())
+        let dismissA = try await next("DismissInput")
+        #expect(try Skid_V1_DismissInputRequest(serializedBytes: dismissA.body).inputID == "a")
+        dismissA.reply(Data())
         #expect(app.activeBuffer.text == "A" && app.staged?.overrides.model == "" && app.staged?.overrides.effort == "high")
         guard case .ready(_, file) = app.activeBuffer.attachments.first else { Issue.record(); return }
-        s.pendingInputs[0].state = .withdrawn
-        s.pendingInputs[1].state = .withdrawn
+        s.pendingInputs.removeFirst()
         store.receive(.sessionUpsert(s))
         let drain = try #require(buttons().first { $0.attributedTitle.string == "paused · ▶ send next" })
         drain.run(drain)
@@ -2076,10 +2140,9 @@ private final class DockRPC: URLProtocol {
         #expect(try Skid_V1_DrainQueueRequest(serializedBytes: sendNext.body).sessionID == "s")
         sendNext.reply(try Skid_V1_DrainQueueResponse.with { $0.inputID = "c"; $0.state = .queued }.serializedData())
         store.receive(.event(.with { $0.sessionID = "s"; $0.seq = 1; $0.message.role = .user; $0.message.inputID = "c" }))
-        try await wait { store.inputs.isEmpty }
         s.pendingInputs.removeLast()
         store.receive(.sessionUpsert(s))
-        #expect(app.canSendNow)
+        #expect(app.canSendNow && !dock.view.labels.contains("next"))
     }
 
     @Test func discardAndAnotherClientsWithdrawal() async throws {
@@ -2095,14 +2158,41 @@ private final class DockRPC: URLProtocol {
         let rpc = try await next("DismissInput")
         #expect(try Skid_V1_DismissInputRequest(serializedBytes: rpc.body).inputID == "discard")
         rpc.reply(Data())
-        try await wait { store.inputs["discard"] == nil }
+        #expect(store.selectedSession?.pendingInputs.first?.inputID == "discard")
         s.pendingInputs.removeFirst()
         s.pendingInputs[0].state = .withdrawn
         store.receive(.sessionUpsert(s))
-        #expect(store.inputs.isEmpty)
+        #expect(dock.view.labels.contains("withdrawn · restore") && dock.view.labels.contains("remote"))
         s.pendingInputs = []
         store.receive(.sessionUpsert(s))
-        #expect(editor.string.isEmpty && app.restores.isEmpty)
+        #expect(editor.string.isEmpty && app.draftStore.outbox.isEmpty && !dock.view.labels.contains("remote"))
+    }
+
+    @Test(arguments: [false, true]) func inputCustodyOutranksTimeoutInEitherOrder(timeoutFirst: Bool) async throws {
+        let (rpc, request) = try await submit("one\n two", option: true, preview: "one two")
+        let id = request.inputID
+        s.pendingInputs = [.with { $0.inputID = id; $0.state = .queued; $0.preview = "hub preview" }]
+        if !timeoutFirst { store.receive(.sessionUpsert(s)) }
+        rpc.client!.urlProtocol(rpc, didFailWithError: URLError(.timedOut))
+        if timeoutFirst {
+            let lookup = try await next("GetInput")
+            let query = try Skid_V1_GetInputRequest(serializedBytes: lookup.body)
+            #expect(query.sessionID == "s" && query.inputID == id && !query.includePayload)
+            #expect(app.draftStore.outbox[id]?.draft.buffer.text == "one\n two")
+            #expect(dock.view.labels.contains("uncertain · may have arrived") && !dock.view.labels.contains("sending…"))
+            store.receive(.sessionUpsert(s))
+            try lookup.refuse(.notFound)
+        }
+        try await wait { !app.inFlightInputs.contains(id) }
+        #expect(app.draftStore.outbox.isEmpty && editor.string.isEmpty)
+        #expect(dock.view.labels.contains("next") && dock.view.labels.contains("hub preview"))
+        #expect(!dock.view.labels.contains("one two") && !dock.view.labels.contains("uncertain · may have arrived"))
+        s.pendingInputs[0].state = .dispatched
+        store.receive(.sessionUpsert(s))
+        #expect(dock.view.labels.contains("sending…") && !dock.view.labels.contains("next"))
+        s.pendingInputs[0].state = .unknown
+        store.receive(.sessionUpsert(s))
+        #expect(dock.view.labels.contains("uncertain · may have arrived") && dock.view.labels.contains("hub preview"))
     }
 
     @Test func reconnectLooksUpOnlyMissingInputsAndCannotUndoALaterTake() async throws {
@@ -2119,7 +2209,7 @@ private final class DockRPC: URLProtocol {
         lookup.reply(try Skid_V1_GetInputResponse.with { $0.inputID = id; $0.sessionID = "s"; $0.state = .dispatched }.serializedData())
         rpc.client!.urlProtocol(rpc, didFailWithError: URLError(.timedOut))
         await store.waitForInitialSync(forVisit: store.visitID)
-        #expect(store.inputs[id] == nil && store.inputs["other"]?.state == .queued)
+        #expect(app.draftStore.outbox[id] == nil && store.selectedSession?.pendingInputs.first?.inputID == "other")
         s.pendingInputs.append(.with { $0.inputID = "12345678-lost"; $0.state = .unknown; $0.preview = "12345678" })
         store.receive(.sessionUpsert(s))
         #expect(dock.view.labels.contains("12345678") && dock.view.labels.contains("uncertain · may have arrived"))
@@ -2141,10 +2231,10 @@ private final class DockRPC: URLProtocol {
         request.reply(try Skid_V1_StartSessionResponse.with {
             $0.session.sessionID = "new"; $0.inputState = .queued
         }.serializedData())
-        try await wait { store.inputs[id]?.state == .queued }
+        try await wait { app.draftStore.outbox[id] == nil }
         store.receive(.sessionUpsert(.with { $0.sessionID = "new"; $0.phase = .starting }))
         #expect(store.selectedSessionID == nil && app.newDraft.buffer.text == "second draft")
-        #expect(store.inputs[id]?.sessionID == "new")
+        #expect(app.listedIDs.contains("new"))
     }
 
     @Test(arguments: [false, true]) func lostStartAfterUpsert(typed: Bool) async throws {
@@ -2157,17 +2247,21 @@ private final class DockRPC: URLProtocol {
         let rpc = try await next("StartSession")
         let id = try Skid_V1_StartSessionRequest(serializedBytes: rpc.body).inputID
         s.sessionID = "new"
+        s.nativeID = ""
         s.phase = .starting
         s.pendingInputs = [.with { $0.inputID = id; $0.state = .queued; $0.preview = "birth" }]
-        store.receive(.sessionUpsert(s))
         if typed { app.activeBuffer.edit(text: "second draft") }
+        store.receive(.sessionUpsert(s))
         rpc.client!.urlProtocol(rpc, didFailWithError: URLError(.timedOut))
+        try await wait { !app.inFlightInputs.contains(id) }
         if typed {
-            try await wait { app.statusNotice == .error("start outcome uncertain — check session list") }
+            #expect(app.draftStore.outbox[id] == nil && app.listedIDs.contains("new"))
             #expect(store.selectedSessionID == nil && app.activeBuffer.text == "second draft")
         } else {
             try await wait { store.selectedSessionID == "new" }
-            #expect(store.inputs[id]?.state == .queued)
+            #expect(app.draftStore.outbox[id] == nil && store.selectedDocument?.startingPromptText == "birth")
+            #expect(app.mainWindow.transcript.has("birth") && !dock.view.labels.contains("next"))
+            s.nativeID = "bound"
             s.phase = .ended
             s.pendingInputs[0].state = .unknown
             store.receive(.sessionUpsert(s))
@@ -2183,31 +2277,367 @@ private final class DockRPC: URLProtocol {
         app.newDraft = draft
         app.send()
         #expect(app.newDraft.buffer.text.isEmpty && app.newDraft.manifest == DraftManifest() && dock.view.labels.contains("birth"))
+        #expect(dock.view.labels.contains("sending…") && !dock.view.labels.contains("uncertain · may have arrived"))
         let start = try await next("StartSession")
         let birth = try Skid_V1_StartSessionRequest(serializedBytes: start.body)
         #expect(birth.model == "m" && birth.effort == "high" && !birth.inputID.isEmpty)
         app.newDraft.manifest.cwd = "/other"
         try start.refuse(.limitExceeded)
-        try await wait { app.restores[birth.inputID] != nil }
+        try await wait { app.draftStore.outbox[birth.inputID]?.localError == "refused" }
         #expect(app.newDraft.manifest.cwd == "/other")
         app.newDraft = NewSessionComposer()
-        app.restore(birth.inputID)
+        app.editLocal(birth.inputID)
         #expect(app.newDraft.manifest == draft.manifest && app.newDraft.buffer.text == "birth")
         app.send()
         let lost = try await next("StartSession")
         let lostID = try Skid_V1_StartSessionRequest(serializedBytes: lost.body).inputID
         lost.client!.urlProtocol(lost, didFailWithError: URLError(.timedOut))
-        try await wait { store.inputs[lostID]?.state == .localUnknown }
-        #expect(dock.view.labels.contains("uncertain · may have arrived"))
-        store.receive(.snapshot(.with { $0.hosts = [host] }))
         let lookup = try await next("GetInput")
         let query = try Skid_V1_GetInputRequest(serializedBytes: lookup.body)
-        #expect(query.sessionID.isEmpty && query.inputID == lostID)
+        #expect(query.sessionID.isEmpty && query.inputID == lostID && !query.includePayload)
+        #expect(dock.view.labels.contains("uncertain · may have arrived"))
         try lookup.refuse(.notFound)
         store.receive(.snapshot(.with { $0.hosts = [host] }))
         let retry = try await next("GetInput")
-        #expect(store.inputs[lostID]?.state == .localUnknown)
+        #expect(app.draftStore.outbox[lostID]?.draft.buffer.text == "birth")
         retry.reply(try Skid_V1_GetInputResponse.with { $0.sessionID = "new"; $0.inputID = lostID; $0.state = .taken }.serializedData())
-        try await wait { store.inputs.isEmpty }
+        let hydrate = try await fullSnapshot()
+        #expect(app.draftStore.outbox[lostID]?.startedSessionID == "new" && store.selectedSessionID == nil)
+        hydrate.reply(try Skid_V1_GetSnapshotResponse.with {
+            $0.sessions = [.with { $0.sessionID = "new"; $0.nativeID = "bound"; $0.phase = .idle }]
+        }.serializedData())
+        try await wait { store.selectedSessionID == "new" && app.draftStore.outbox.isEmpty }
+    }
+    @Test func oldChildDraftHydratesOnlyItsAncestryAndSurvivesReconnect() async throws {
+        app.sessionDrafts["leaf"] = SessionComposer(stagedModel: "legacy", stagedEffort: "")
+        store.receive(.snapshot(.with { $0.hosts = [host]; $0.sessions = [s] }))
+        let hydrate = try await fullSnapshot()
+        var snapshot = Skid_V1_GetSnapshotResponse.with {
+            $0.sessions = [.with { $0.sessionID = "unrelated"; $0.phase = .ended },
+                           .with { $0.sessionID = "parent"; $0.phase = .ended },
+                           .with { $0.sessionID = "leaf"; $0.parentID = "parent"; $0.phase = .ended; $0.nativeID = "id" }]
+        }
+        hydrate.reply(try snapshot.serializedData())
+        try await wait { store.sessions["leaf"] != nil }
+        #expect(store.sessions["unrelated"] == nil && store.sessions["parent"] != nil)
+        app.selectSession("leaf")
+        let visit = store.visitID
+        store.receive(.snapshot(.with { $0.hosts = [host]; $0.sessions = [s] }))
+        #expect(store.visitID == visit && store.selectedSessionID == "leaf" && app.listedIDs.contains("leaf"))
+        let refresh = try await fullSnapshot()
+        snapshot.sessions[2].title = "refreshed"
+        refresh.reply(try snapshot.serializedData())
+        try await wait { store.selectedSession?.title == "refreshed" }
+        #expect(store.visitID == visit && store.selectedSessionID == "leaf" && store.sessions["unrelated"] == nil)
+        #expect(app.staged?.overrides.model == "legacy" && app.staged?.overrides.effort == "")
+    }
+
+    @Test func localDiscardCannotCancelOrResurrectAnInFlightMessage() async throws {
+        let (rpc, request) = try await submit("local")
+        let discard = try #require(buttons().first { $0.toolTip == "discard" && $0.glyph == .cross })
+        discard.run(discard)
+        #expect(app.draftStore.outbox.isEmpty && !dock.view.labels.contains("local"))
+        s.pendingInputs = [.with { $0.inputID = request.inputID; $0.state = .queued; $0.preview = "local" }]
+        store.receive(.sessionUpsert(s))
+        rpc.reply(try Skid_V1_SendMessageResponse.with { $0.state = .queued }.serializedData())
+        #expect(app.draftStore.outbox.isEmpty && dock.view.labels.contains("local") && dock.view.labels.contains("next"))
+    }
+
+    @Test func offlineBirthPaintsBeforeHistoryAndTargetsIncarnationZero() async throws {
+        s.nativeID = ""; s.phase = .starting
+        s.createdAtUnixMs = Int64(Date().timeIntervalSince1970 * 1000) - 65_000
+        s.pendingInputs = [.with { $0.inputID = "i"; $0.state = .queued; $0.preview = "short" }]
+        app.selectSession(nil)
+        store.receive(.sessionUpsert(s))
+        var offline = host
+        offline.online = false
+        store.receive(.hostUpdated(offline))
+        app.selectSession("s")
+        #expect(store.selectedDocument?.hasOlder == nil && !app.mainWindow.transcript.root.scroll.isHidden)
+        #expect(dock.view.labels.contains("starting…") && dock.view.labels.contains { $0.hasPrefix("1:") })
+        #expect(!editor.isEditable && !dock.view.labels.contains("next") && app.canRunCommand(.stop))
+        let get = try await next("GetInput")
+        let req = try Skid_V1_GetInputRequest(serializedBytes: get.body)
+        #expect(req.includePayload && req.inputID == "i")
+        get.reply(try Skid_V1_GetInputResponse.with {
+            $0.inputID = "i"; $0.state = .queued; $0.payload.text = "complete birth prompt"
+        }.serializedData())
+        try await wait { app.mainWindow.transcript.has("complete birth prompt") }
+        s.updatedAtUnixMs = Int64(Date().timeIntervalSince1970 * 1000)
+        store.receive(.sessionUpsert(s))
+        #expect(dock.view.labels.contains { $0.hasPrefix("1:") })
+        let stop = try #require(buttons().first { $0.glyph == .stop && $0.isEnabled })
+        stop.run(stop)
+        let cancel = try await next("CancelTurn")
+        let target = try Skid_V1_CancelTurnRequest(serializedBytes: cancel.body)
+        #expect(target.hasStartingIncarnation && target.startingIncarnation == 0 && target.turnID.isEmpty)
+        cancel.reply(Data())
+        app.selectSession(nil)
+        s.nativeID = "wake"; s.incarnation = 3; s.pendingInputs = []
+        store.receive(.sessionUpsert(s))
+        app.selectSession("s")
+        #expect(app.mainWindow.transcript.root.scroll.isHidden && store.selectedDocument?.startingPromptText == nil)
+        #expect(editor.isEditable && !app.canRunCommand(.stop) && dock.view.labels.contains { $0.hasPrefix("0:") })
+    }
+
+    @Test func queuedWakeKeepsHistoryAndClockAcrossVisitsWithoutFetchingThePrompt() async throws {
+        let page = app.mainWindow.transcript
+        store.receive(.event(.with {
+            $0.sessionID = "s"; $0.seq = 1; $0.message.role = .user; $0.message.text = "earlier question"
+        }))
+        var other = s
+        other.sessionID = "other"
+        store.receive(.sessionUpsert(other))
+        s.phase = .starting; s.incarnation = 3
+        s.createdAtUnixMs = Int64(Date().timeIntervalSince1970 * 1000) - 90_000
+        s.pendingInputs = [.with { $0.inputID = "wake"; $0.state = .queued; $0.preview = "wake prompt" }]
+        store.receive(.sessionUpsert(s))
+        #expect(!page.scroll.isHidden && page.has("earlier question") && !page.has("wake prompt"))
+        #expect(dock.view.labels.contains("0:00"))
+        app.selectSession("other")
+        try await Task.sleep(for: .seconds(1))
+        app.selectSession("s")
+        #expect(page.scroll.isHidden && store.selectedDocument?.hasOlder == nil)
+        #expect(dock.view.labels.contains { $0.hasPrefix("0:") && $0 != "0:00" })
+        await store.waitForInitialSync(forVisit: store.visitID)
+        #expect(!page.scroll.isHidden && !page.has("wake prompt"))
+        #expect(store.selectedDocument?.startingPromptText == nil && page.item(.partial(.user)) == nil)
+        #expect(dock.view.labels.filter { $0 == "wake prompt" }.count == 1 && dock.view.labels.contains("next"))
+        #expect(editor.isEditable && !buttons().contains { $0.attributedTitle.string == "paused · ▶ send next" })
+        // GetEvents and GetDiff are auto-answered. Any GetInput would precede cancellation here.
+        app.run(.stop)
+        let cancel = try await next("CancelTurn")
+        #expect(try Skid_V1_CancelTurnRequest(serializedBytes: cancel.body).startingIncarnation == 3)
+        cancel.reply(Data())
+        s.incarnation += 1
+        store.receive(.sessionUpsert(s))
+        #expect(dock.view.labels.contains("0:00"))
+    }
+
+    @Test(arguments: [false, true]) func startingPromptUsesUserStyleAndAttachmentFallback(attachmentOnly: Bool) async throws {
+        app.blankDraft()
+        app.newDraft.manifest.hostID = "host"
+        app.newDraft.manifest.profileKey = "p"
+        app.newDraft.manifest.cwd = "/tmp"
+        let file = Skid_V1_AttachmentUpload.with { $0.filename = "note"; $0.data = Data([1]) }
+        let text = attachmentOnly ? "" : "first prompt"
+        let files = attachmentOnly ? [file] : []
+        app.newDraft.buffer = ComposerBuffer(text: text, attachments: files)
+        app.send()
+        let start = try await next("StartSession")
+        let request = try Skid_V1_StartSessionRequest(serializedBytes: start.body)
+        #expect(request.initialPrompt == text && request.attachments == files && !request.inputID.isEmpty)
+        s.sessionID = "new"; s.phase = .starting; s.nativeID = ""
+        s.pendingInputs = [.with { $0.inputID = request.inputID; $0.state = .queued }]
+        start.reply(try Skid_V1_StartSessionResponse.with { $0.session = s; $0.inputState = .queued }.serializedData())
+        try await wait { store.selectedSessionID == "new" }
+        let page = app.mainWindow.transcript, expected = attachmentOnly ? "[attachment]" : text
+        #expect(store.selectedDocument?.startingPromptText == expected)
+        #expect(page.has(expected) && !dock.view.labels.contains("next"))
+        #expect(dock.view.labels.contains("0:00"))
+        await store.waitForInitialSync(forVisit: store.visitID)
+        let prompt = try #require(page.item(.partial(.user)))
+        let attrs = page.storage.attributes(at: prompt.range.location, effectiveRange: nil)
+        let style = try #require(attrs[.paragraphStyle] as? NSParagraphStyle)
+        let inset: CGFloat = page.width < 600 ? 48 : 96
+        #expect(prompt.fragment.box == .user && style.headIndent == inset + 14 && style.firstLineHeadIndent == style.headIndent)
+        #expect(attrs[.font] as? NSFont == TypeStyle(14, 22, 550).font)
+        #expect(attrs[.foregroundColor] as? NSColor == page.textView.t.ink)
+        page.root.navigate(to: 0, follow: false)
+        #expect(!page.scroll.following && page.root.captureSavedPosition().target == .tail)
+        page.showFind(expected)
+        #expect(app.findCount == 0)
+        app.dismissOverlay()
+        if !attachmentOnly {
+            // Compare the left border and fill with the same prompt after it becomes durable.
+            func edge(_ range: NSRange) -> Data {
+                page.pixels(NSRect(x: page.origin.x + inset - 2, y: page.rect(range).midY, width: 12, height: 3))
+            }
+            let starting = edge(prompt.range)
+            s.nativeID = "bound"; s.phase = .idle; s.pendingInputs = []
+            store.receive(.sessionUpsert(s))
+            store.receive(.event(.with {
+                $0.sessionID = "new"; $0.seq = 1; $0.message.role = .user
+                $0.message.text = text; $0.message.inputID = request.inputID
+            }))
+            let durable = try #require(page.item(.text(1, 0)))
+            #expect(page.item(.partial(.user)) == nil && edge(durable.range) == starting)
+        }
+    }
+
+    @Test(arguments: [false, true]) func retryRefusalLeavesTheSourceAndNewDraftAlone(typed: Bool) async throws {
+        var draft = NewSessionComposer()
+        if typed {
+            draft.manifest.cwd = "/other"
+            draft.buffer = ComposerBuffer(text: "unrelated", attachments: [.with { $0.filename = "other"; $0.data = Data([2]) }])
+        }
+        app.newDraft = draft
+        s.phase = .failed; s.nativeID = ""; s.cwd = "/repo"; s.endReason = "startup failed"
+        s.pendingInputs = [.with { $0.inputID = "first"; $0.state = .refused; $0.preview = "original" }]
+        store.receive(.sessionUpsert(s))
+        let retry = try #require(buttons().first { $0.attributedTitle.string == "Retry" })
+        retry.run(retry)
+        let get = try await next("GetInput")
+        let query = try Skid_V1_GetInputRequest(serializedBytes: get.body)
+        #expect(query.includePayload && query.sessionID == "s" && query.inputID == "first")
+        get.reply(try Skid_V1_GetInputResponse.with {
+            $0.inputID = "first"; $0.sessionID = "s"; $0.state = .refused; $0.payload.text = "original"
+        }.serializedData())
+        let start = try await next("StartSession")
+        let request = try Skid_V1_StartSessionRequest(serializedBytes: start.body)
+        #expect(request.initialPrompt == "original" && !request.inputID.isEmpty && request.inputID != "first")
+        #expect(app.draftStore.outbox.isEmpty)
+        try start.refuse(.limitExceeded)
+        try await wait { app.statusNotice == .error("refused") }
+        #expect(store.selectedSession == s && dock.view.labels.contains("startup failed"))
+        #expect(buttons().contains { $0.attributedTitle.string == "Retry" })
+        #expect(!buttons().contains { $0.toolTip == "discard" } && !dock.view.labels.contains("not sent · restore"))
+        #expect(app.newDraft.manifest == draft.manifest && app.newDraft.buffer.text == draft.buffer.text)
+        #expect(app.newDraft.buffer.uploads == draft.buffer.uploads && app.draftStore.outbox.isEmpty)
+        app.blankDraft()
+        #expect(!dock.view.labels.contains("original") && !buttons().contains { $0.toolTip == "discard" })
+    }
+
+    @Test(arguments: [false, true]) func retryPreservesBlankAndSettlesOnlyTheSource(prompted: Bool) async throws {
+        app.newDraft.buffer.edit(text: "unrelated")
+        s.nativeID = ""; s.phase = prompted ? .failed : .ended
+        s.endReason = "start stopped"; s.cwd = "/repo"; s.createWorktree = true; s.parentID = "parent"
+        s.model = "retired"; s.effort = "verbatim"; s.attentionSeq = 12
+        store.receive(.sessionUpsert(.with { $0.sessionID = "parent"; $0.phase = .idle; $0.nativeID = "parent" }))
+        if prompted { s.pendingInputs = [.with { $0.inputID = "first"; $0.state = .refused }] }
+        store.receive(.sessionUpsert(s))
+        #expect(dock.view.labels.contains("start stopped") && !editor.isEditable)
+        let retry = try #require(buttons().first { $0.attributedTitle.string == "Retry" })
+        retry.run(retry)
+        if prompted {
+            let read = try await next("GetInput")
+            let request = try Skid_V1_GetInputRequest(serializedBytes: read.body)
+            #expect(request.includePayload && request.inputID == "first")
+            read.reply(try Skid_V1_GetInputResponse.with {
+                $0.inputID = "first"; $0.state = .refused; $0.payload.text = "again"
+                $0.payload.attachments = [.with { $0.filename = "a"; $0.data = Data([1]) }]
+            }.serializedData())
+        }
+        let start = try await next("StartSession")
+        let request = try Skid_V1_StartSessionRequest(serializedBytes: start.body)
+        #expect(request.parentID == "parent" && request.createWorktree && request.cwd == "/repo")
+        #expect(request.model == "retired" && request.effort == "verbatim" && request.profileKey == "p" && request.hostID == "host")
+        #expect(request.inputID.isEmpty == !prompted && request.initialPrompt == (prompted ? "again" : ""))
+        if prompted { #expect(request.attachments.first?.data == Data([1])) }
+        start.reply(try Skid_V1_StartSessionResponse.with {
+            $0.session.sessionID = "new"; $0.session.phase = .starting; $0.session.parentID = "parent"
+        }.serializedData())
+        if prompted {
+            let dismiss = try await next("DismissInput")
+            #expect(try Skid_V1_DismissInputRequest(serializedBytes: dismiss.body).inputID == "first")
+            dismiss.reply(Data())
+        }
+        let close = try await next("CloseSession")
+        let ack = try Skid_V1_CloseSessionRequest(serializedBytes: close.body)
+        #expect(ack.sessionID == "s" && !ack.includeChildren && !ack.clearDescendantInputs_p && ack.ackThroughSeq == 12)
+        close.reply(Data())
+        try await wait { store.selectedSessionID == "new" }
+        #expect(app.newDraft.buffer.text == "unrelated" && app.draftStore.outbox.isEmpty)
+    }
+
+    @Test func legacyBirthEditChecksTheDestinationAgainAndKeepsRemainingInputs() async throws {
+        s.phase = .failed; s.nativeID = ""; s.createWorktree = true; s.cwd = "/tmp"
+        s.pendingInputs = ["one", "two"].map { id in .with { $0.inputID = id; $0.state = .refused; $0.preview = id } }
+        store.receive(.sessionUpsert(s))
+        #expect(!buttons().contains { $0.attributedTitle.string == "Retry" })
+        #expect(buttons().filter { $0.attributedTitle.string == "Edit & Retry" }.count == 2)
+        let raw = try Skid_V1_GetInputResponse.with {
+            $0.inputID = "one"; $0.state = .refused; $0.payload.text = "keep me"
+            $0.payload.model = "missing"; $0.payload.effort = "extreme"
+        }.serializedData()
+        app.recoverBirth(.edit, input: s.pendingInputs[0])
+        let first = try await next("GetInput")
+        app.newDraft.manifest.cwd = "/newer"
+        first.reply(raw)
+        try await wait { app.statusNotice == .error("clear new draft to edit") }
+        #expect(app.newDraft.manifest.cwd == "/newer" && app.newDraft.buffer.text.isEmpty)
+        app.newDraft = .init()
+        app.recoverBirth(.edit, input: s.pendingInputs[0])
+        let second = try await next("GetInput")
+        second.reply(raw)
+        let dismiss = try await next("DismissInput")
+        #expect(app.newDraft.buffer.text == "keep me" && app.newDraft.manifest.createWorktree)
+        dismiss.reply(Data())
+        let refresh = try await fullSnapshot()
+        s.pendingInputs.removeFirst()
+        refresh.reply(try Skid_V1_GetSnapshotResponse.with { $0.sessions = [s] }.serializedData())
+        try await wait { store.selectedSessionID == nil }
+        #expect(app.draftModel == "missing" && app.draftEffort == "extreme")
+        store.receive(.sessionUpsert(s))
+        app.selectSession("s")
+        app.recoverBirth(.discard, input: s.pendingInputs[0])
+        let last = try await next("DismissInput")
+        #expect(try Skid_V1_DismissInputRequest(serializedBytes: last.body).inputID == "two")
+        last.reply(Data())
+        let close = try await next("CloseSession")
+        close.reply(Data())
+        try await wait { store.selectedSessionID == nil }
+        #expect(app.newDraft.buffer.text == "keep me")
+    }
+
+    @Test func legacyBirthClosesWhenAnotherClientDismissedTheOtherInput() async throws {
+        s.phase = .ended; s.nativeID = ""; s.attentionSeq = 12
+        s.pendingInputs = ["one", "two"].map { id in .with { $0.inputID = id; $0.state = .refused } }
+        store.receive(.sessionUpsert(s))
+        app.recoverBirth(.discard, input: s.pendingInputs[0])
+        let dismiss = try await next("DismissInput")
+        #expect(try Skid_V1_DismissInputRequest(serializedBytes: dismiss.body).inputID == "one")
+        dismiss.reply(Data())
+        let refresh = try await fullSnapshot()
+        s.pendingInputs = []
+        refresh.reply(try Skid_V1_GetSnapshotResponse.with { $0.sessions = [s] }.serializedData())
+        let close = try await next("CloseSession")
+        let request = try Skid_V1_CloseSessionRequest(serializedBytes: close.body)
+        #expect(request.sessionID == "s" && request.ackThroughSeq == 12)
+        close.reply(Data())
+    }
+
+    @Test func refusedRecoveryVerifiesReceiptBeforeWritingAndDismissing() async throws {
+        let pending = Skid_V1_PendingInput.with { $0.inputID = "id"; $0.state = .refused }
+        s.pendingInputs = [pending]
+        store.receive(.sessionUpsert(s))
+        var response = Skid_V1_GetInputResponse.with { $0.state = .refused; $0.inputID = "id"; $0.refusalReason = "no model" }
+        for i in 0...2 {
+            app.statusNotice = nil
+            app.editInput(pending)
+            let read = try await next("GetInput")
+            if i == 1 { response.payload.text = "wrong"; response.inputID = "other" }
+            if i == 2 { response.inputID = "id"; response.state = .taken }
+            read.reply(try response.serializedData())
+            try await wait { app.statusNotice == .error("input changed — check the session") }
+            #expect(app.activeBuffer.text.isEmpty)
+        }
+        response.state = .refused; response.payload.text = "old"
+        response.payload.model = "retired"; response.payload.effort = ""
+        app.editInput(pending)
+        let read = try await next("GetInput")
+        read.reply(try response.serializedData())
+        let dismiss = try await next("DismissInput")
+        #expect(app.activeBuffer.text == "old" && app.staged?.overrides.model == "retired" && app.staged?.overrides.effort == "")
+        #expect(app.statusNotice == .error("no model"))
+        dismiss.reply(Data())
+    }
+
+    @Test func settledParentCanClearOnlyAfterConfirmingHiddenGrandchild() async throws {
+        s.phase = .ended
+        store.receive(.sessionUpsert(s))
+        store.receive(.sessionUpsert(.with { $0.sessionID = "middle"; $0.parentID = "s"; $0.phase = .ended }))
+        store.receive(.sessionUpsert(.with {
+            $0.sessionID = "leaf"; $0.parentID = "middle"; $0.phase = .ended
+            $0.pendingInputs = [.with { $0.inputID = "draft"; $0.state = .withdrawn }]
+        }))
+        #expect(app.canSettle && app.sessionList.rollups["middle"]?.membership == .stub)
+        app.closeSession()
+        #expect(app.overlay == .armedClose && dock.view.labels.contains { $0.contains("clears child drafts") })
+        app.closeSession()
+        let close = try await next("CloseSession")
+        let request = try Skid_V1_CloseSessionRequest(serializedBytes: close.body)
+        #expect(request.sessionID == "s" && request.includeChildren && request.clearDescendantInputs_p)
+        close.reply(Data())
     }
 }

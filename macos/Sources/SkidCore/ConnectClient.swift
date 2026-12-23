@@ -26,7 +26,7 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendab
 public final class SkidClient: Sendable {
     private static let streamTimeout: TimeInterval = 86_400 * 365
     private let serviceURL: URL
-    private let session: URLSession
+    private let unarySession: URLSession
     private let openingTimeout: Duration
 
     public convenience init(baseURL: URL) {
@@ -36,13 +36,14 @@ public final class SkidClient: Sendable {
     init(baseURL: URL, configuration: URLSessionConfiguration, openingTimeout: Duration) {
         serviceURL = baseURL.appending(path: "skid.v1.SkidService", directoryHint: .isDirectory)
         self.openingTimeout = openingTimeout
-        configuration.timeoutIntervalForResource = Self.streamTimeout
-        session = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        configuration.timeoutIntervalForRequest = 35
+        configuration.timeoutIntervalForResource = 35
+        unarySession = URLSession(configuration: configuration, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit { unarySession.invalidateAndCancel() }
 
-    public func resetConnections() async { await session.flush() }
+    public func resetConnections() async { await unarySession.flush() }
 
     private func request(_ method: String, contentType: String, timeout: TimeInterval) -> URLRequest {
         var request = URLRequest(url: serviceURL.appending(path: method), timeoutInterval: timeout)
@@ -56,7 +57,7 @@ public final class SkidClient: Sendable {
     private func unary<Req: Message, Res: Message>(_ method: String, _ req: Req) async throws -> Res {
         var request = request(method, contentType: "application/proto", timeout: 35)
         request.httpBody = try req.serializedData()
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await unarySession.data(for: request)
         if let status = try errorStatus(response, expecting: "application/proto") {
             throw httpError(status, data)
         }
@@ -113,7 +114,10 @@ public final class SkidClient: Sendable {
                     let event = try await withTaskCancellationHandler {
                         try Task.checkCancellation()
                         return try await reader.next()
-                    } onCancel: { [task = reader.task] in task.cancel() }
+                    } onCancel: { [task = reader.task, streamSession = reader.streamSession] in
+                        task.cancel()
+                        streamSession.invalidateAndCancel()
+                    }
                     self = event == nil ? .finished : .reading(reader)
                     return event
                 } catch {
@@ -125,20 +129,23 @@ public final class SkidClient: Sendable {
         }
 
         final class Reader {
-            private let client: SkidClient
+            let streamSession: URLSession
             let task: URLSessionDataTask
             private let delegate: ChunkDelegate
             private var chunks: AsyncThrowingStream<Data, Error>.Iterator
             private var framer = ConnectEnvelopeFramer()
 
             init(_ subscription: Subscription) throws {
-                client = subscription.client
+                let client = subscription.client
                 let request = try client.subscriptionRequest(subscription.request)
-                task = client.session.dataTask(with: request)
+                let cfg = subscription.client.unarySession.configuration
+                cfg.timeoutIntervalForRequest = SkidClient.streamTimeout
+                cfg.timeoutIntervalForResource = SkidClient.streamTimeout
                 let (stream, output) = AsyncThrowingStream<Data, Error>.makeStream()
                 chunks = stream.makeAsyncIterator()
                 delegate = ChunkDelegate(output, duration: client.openingTimeout)
-                task.delegate = delegate
+                streamSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+                task = streamSession.dataTask(with: request)
                 if subscription.request.hasSnapshot { delegate.armTimeout() }
             }
 
@@ -171,6 +178,7 @@ public final class SkidClient: Sendable {
             deinit {
                 delegate.cancelTimeout()
                 task.cancel()
+                streamSession.invalidateAndCancel()
             }
         }
     }
@@ -186,6 +194,11 @@ private final class ChunkDelegate: NSObject, URLSessionDataDelegate, @unchecked 
     init(_ output: AsyncThrowingStream<Data, Error>.Continuation, duration: Duration) {
         self.output = output
         self.duration = duration
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
     func armTimeout() {
@@ -228,7 +241,6 @@ private final class ChunkDelegate: NSObject, URLSessionDataDelegate, @unchecked 
                 dataTask.cancel()
             }
         } else {
-            // Pull one chunk at a time, even if the consumer pauses between frames.
             dataTask.suspend()
             output.yield(data)
         }

@@ -26,7 +26,7 @@ public enum AttachmentLimits {
 
 public struct ComposerBuffer: Sendable {
     public private(set) var text = ""
-    public private(set) var attachments: [AttachmentEntry] = []
+    public internal(set) var attachments: [AttachmentEntry] = []
 
     public init(text: String = "", attachments: [Skid_V1_AttachmentUpload] = []) {
         self.text = text
@@ -65,15 +65,6 @@ public struct ComposerBuffer: Sendable {
     }
 }
 
-public func isProvenSendRefusal(_ error: Error) -> String? {
-    guard case let SkidError.refusal(code, detail) = error else { return nil }
-    switch code {
-    case .invalidArgument, .notFound, .permissionDenied, .unauthenticated, .limitExceeded,
-         .sessionClosing, .sessionEnded, .spawnFailed: return detail
-    default: return nil
-    }
-}
-
 public func classifyAnswerError(_ error: Error, hostID: String) -> String {
     if case let SkidError.refusal(code, detail) = error {
         switch code {
@@ -95,7 +86,7 @@ public enum AnswerDelivery: Equatable, Sendable {
     }
 }
 
-public struct DraftManifest: Equatable, Sendable {
+public struct DraftManifest: Codable, Equatable, Sendable {
     public var hostID = "", profileKey = "", cwd = ""
     public var createWorktree = false
     public var model = "", effort = "", parentID = ""

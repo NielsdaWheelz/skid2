@@ -80,7 +80,7 @@ private func turnEnd(_ seq: Int64, _ turn: String, session: String = "s1", scope
 
 private func session(_ id: String, phase: Skid_V1_SessionPhase = .idle, attention: Int64 = 0, ack: Int64 = 0, dir: String = "/tmp/repo") -> Skid_V1_Session {
     .with {
-        $0.sessionID = id; $0.title = id; $0.phase = phase; $0.cwd = dir
+        $0.sessionID = id; $0.title = id; $0.phase = phase; $0.cwd = dir; $0.nativeID = "thread"
         $0.attentionSeq = attention; $0.ackSeq = ack; $0.hostID = "host"
     }
 }
@@ -105,10 +105,11 @@ private func session(_ id: String, phase: Skid_V1_SessionPhase = .idle, attentio
     if NSApplication.shared.activationPolicy() != .accessory {
         _ = NSApplication.shared.setActivationPolicy(.accessory)
     }
-    let controller = AppController(windowActive: { _ in true })
+    let controller = AppController(draftsDirectory: URL.temporaryDirectory.appending(path: UUID().uuidString), windowActive: { _ in true })
     let window = controller.mainWindow
     window.setContentSize(size)
-    let store = controller.attachTestStore(SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    let hubURL = URL(fileURLWithPath: "/")
+    let store = controller.attachTestStore(SkidClient(baseURL: hubURL), hubURL: hubURL)
     controller.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
     store.receive(.snapshot(.with {
         $0.latestSeq = 1000

@@ -15,7 +15,8 @@ public extension Skid_V1_Session {
     var hasReusableCwd: Bool { !cwd.isEmpty && !(isTerminal && nativeID.isEmpty) }
     var isOpen: Bool { !isTerminal && phase != .closing }
     var hasActiveTurn: Bool { phase == .working || phase == .awaitingInteraction }
-    var canCompose: Bool { isOpen || (isTerminal && !nativeID.isEmpty) }
+    var isStartingBirth: Bool { phase == .starting && nativeID.isEmpty }
+    var canCompose: Bool { isHumanOwned && !nativeID.isEmpty && phase != .closing }
     var canSendMessage: Bool { canCompose && phase != .starting }
 }
 
@@ -77,7 +78,8 @@ public func buildSessionList(sessions: [String: Skid_V1_Session], selectedSessio
             if family.membership != .settled { total.membership = .stub }
             if selectedPath.contains(child.sessionID) { selectedPath.insert(id) }
         }
-        if session.isOpen || session.needsMe || (pinnedInLiveList && id == selectedSessionID) {
+        if session.isOpen || session.needsMe || (session.isHumanOwned && !session.pendingInputs.isEmpty) ||
+            (pinnedInLiveList && id == selectedSessionID) {
             total.membership = .live
             total.liveNative += session.activeScopes.count
             if session.phase == .failed { total.failed += 1 }

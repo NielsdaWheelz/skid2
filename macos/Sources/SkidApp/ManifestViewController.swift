@@ -10,7 +10,7 @@ extension Skid_V1_Session {
 }
 
 extension AppController {
-    fileprivate var chosenModel: String { staged?.model ?? draftModel?.id ?? "" }
+    fileprivate var chosenModel: String { staged?.model ?? draftModel }
     fileprivate var level: String { staged?.effort ?? draftEffort }
     var levels: [String] { activeProfile?.model(chosenModel)?.efforts ?? [] }
 

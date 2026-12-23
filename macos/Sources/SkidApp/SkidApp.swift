@@ -121,7 +121,7 @@ extension AppController: NSMenuItemValidation {
         guard overlay == .none else { return false }
         switch command {
         case .child: return selectedSession?.isOpen == true
-        case .stop: return inspectedScope == nil && cancellableTurn != nil
+        case .stop: return inspectedScope == nil && cancellation != nil
         case .rename: return inspectedScope == nil && !showDiff && selectedSession?.isOpen == true
         case .jump: return waitingCount > 0
         case .answer: return activeCard.map(canSubmitAnswer) == true

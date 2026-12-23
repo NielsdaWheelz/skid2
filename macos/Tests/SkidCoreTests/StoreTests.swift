@@ -63,7 +63,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     let store = offlineStore { event in
         guard let s = observed else { return }
         switch event {
-        case .inputsChanged: events.append("inputs")
+        case .userMessage: events.append("user")
         case .connectionChanged: events.append("conn:\(s.connection == .connected)")
         case .hostsOrQuotasChanged(let host): events.append("\(host?.hostID ?? "hq"):\(s.accounts.first?.profileKey ?? "")")
         case .sessionsChanged(_, let snap): events.append("sess:\(snap)")
@@ -493,69 +493,158 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store2.selectSession(nil)
 }
 
-@Test(arguments: [false, true]) @MainActor func inputCustodyOutranksTimeoutInEitherOrder(timeoutFirst: Bool) {
-    var changes = 0
-    let store = offlineStore {
-        switch $0 {
-        case .inputsChanged, .sessionsChanged: changes += 1
-        default: break
-        }
-    }
-    let id = store.beginInput(sessionID: "a", text: "one\n two")
-    #expect(store.inputs[id]?.state == .optimistic && store.inputs[id]?.preview == "one two")
-    if timeoutFirst {
-        #expect(store.sendFailed(id, error: URLError(.timedOut)) == nil)
-        #expect(store.inputs[id]?.state == .localUnknown)
-    }
-    var s = row()
-    s.pendingInputs = [.with { $0.inputID = id; $0.state = .queued; $0.preview = "hub" }]
-    store.receive(.sessionUpsert(s))
-    #expect(store.sendFailed(id, error: URLError(.timedOut)) == nil)
-    #expect(store.inputs[id]?.state == .queued && store.inputs[id]?.preview == "hub")
-    store.recordInput(id, sessionID: "a", state: .dispatched)
-    store.receive(.snapshot(.with { $0.sessions = [s] }))
-    #expect(store.inputs[id]?.state == .dispatched)
-    changes = 0
-    s.pendingInputs[0].state = .unknown
-    store.receive(.sessionUpsert(s))
-    store.recordInput(id, sessionID: "a", state: .dispatched)
-    #expect(store.inputs[id]?.state == .unknown && store.inputs[id]?.preview == "hub" && changes == 1)
-    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.message.role = .user }))
-    #expect(changes == 1)
-    store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.message.role = .user; $0.message.inputID = id }))
-    #expect(store.inputs[id] == nil && changes == 2)
-    s.updatedAtUnixMs += 1
-    store.receive(.sessionUpsert(s))
-    #expect(store.inputs[id] == nil)
+// Hold the unary response while the event stream advances on the main actor.
+private final class HeldStoreRPC: URLProtocol {
+    struct Held: @unchecked Sendable { let call: HeldStoreRPC }
+    static let calls = AsyncStream.makeStream(of: Held.self)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { Self.calls.continuation.yield(Held(call: self)) }
+    override func stopLoading() {}
 }
 
-@Test @MainActor func terminalInputsAbsorbStaleResultsAndUnseenUpdatesUseShortIDs() {
-    let store = offlineStore()
-    for state: Skid_V1_InputState in [.unknown, .refused] {
-        let id = "abcdefgh-\(state.rawValue)"
-        store.recordInput(id, sessionID: "a", state: state)
-        #expect(store.inputs[id]?.preview == "abcdefgh")
-        #expect(store.inputs[id]?.state == (state == .unknown ? .unknown : .refused))
+@Test(.timeLimit(.minutes(1))) @MainActor func omittedClosingDraftsRefreshTogetherUnlessUpserted() async throws {
+    let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let hub = URL(string: "https://store.test")!
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [HeldStoreRPC.self]
+    let client = SkidClient(baseURL: hub, configuration: config, openingTimeout: .seconds(1))
+    let drafts = DraftStore(directory: directory)
+    try drafts.connect(hub)
+    let ids = ["child", "newer", "identical", "missing"]
+    try drafts.save(Dictionary(uniqueKeysWithValues: ids.map { ($0, SessionComposer(buffer: ComposerBuffer(text: $0))) }))
+    let closing = ids.map { id in
+        Skid_V1_Session.with { $0.sessionID = id; $0.parentID = "root"; $0.nativeID = id; $0.phase = .closing }
     }
-    for state: Skid_V1_InputState in [.taken, .withdrawn, .refused] {
-        let id = store.beginInput(sessionID: "a", text: "payload")
-        store.recordInput(id, sessionID: "a", state: .unknown)
-        store.dismissInput(id)
-        store.recordInput(id, sessionID: "a", state: .unknown)
-        #expect(store.inputs[id]?.dismissed == true)
-        store.recordInput(id, sessionID: "a", state: state)
-        #expect(store.sendFailed(id, error: URLError(.timedOut)) == nil)
-        store.recordInput(id, sessionID: "a", state: .queued)
-        store.recordInput(id, sessionID: "a", state: .dispatched)
-        store.recordInput(id, sessionID: "a", state: .unknown)
-        if state == .refused {
-            #expect(store.inputs[id]?.state == .refused && store.inputs[id]?.preview == "payload")
-            #expect(store.inputs[id]?.dismissed == false)
-            store.dismissInput(id)
+    weak var observed: SkidStore?
+    var batches: [Set<String>] = []
+    let store = SkidStore(client: client, drafts: drafts) { event in
+        if case .sessionsChanged = event, let observed {
+            batches.append(Set(observed.sessions.values.filter(\.isTerminal).map(\.sessionID)))
         }
-        store.recordInput(id, sessionID: "a", state: .unknown)
-        #expect(store.inputs[id] == nil)
     }
+    observed = store
+    var root = row("root")
+    store.receive(.snapshot(.with { $0.sessions = [root] + closing.dropLast() }))
+    store.receive(.snapshot(.init()))
+    #expect(store.sessions["child"]?.phase == .closing && store.sessions["root"] == root)
+    let hydration = Task { try await store.hydrateDraftSessions() }
+    var calls = HeldStoreRPC.calls.stream.makeAsyncIterator()
+    let held = await calls.next(isolation: MainActor.shared)
+    let rpc = try #require(held?.call)
+    try #require(rpc.request.url?.lastPathComponent == "GetSnapshot")
+    var newer = closing[1]
+    newer.phase = .idle
+    newer.incarnation += 1
+    store.receive(.sessionUpsert(newer))
+    store.receive(.sessionUpsert(closing[2]))
+    batches.removeAll()
+    var ended = closing
+    for i in ended.indices { ended[i].phase = .ended }
+    let response = HTTPURLResponse(url: rpc.request.url!, statusCode: 200, httpVersion: nil,
+                                   headerFields: ["Content-Type": "application/proto"])!
+    rpc.client!.urlProtocol(rpc, didReceive: response, cacheStoragePolicy: .notAllowed)
+    root.incarnation += 1
+    rpc.client!.urlProtocol(rpc, didLoad: try Skid_V1_GetSnapshotResponse.with {
+        $0.sessions = [root, row("unrelated")] + ended
+    }.serializedData())
+    rpc.client!.urlProtocolDidFinishLoading(rpc)
+    try await hydration.value
+    try await store.hydrateDraftSessions()
+    #expect(batches == [["child", "missing"]])
+    #expect(store.sessions == ["root": root, "child": ended[0], "newer": newer, "identical": closing[2], "missing": ended[3]])
+    #expect(store.sessions["child"]?.canCompose == true)
+
+    // The next snapshot carries only child. A stale reply must leave it eligible for refresh.
+    store.receive(.snapshot(.with { $0.sessions = [closing[0], closing[1]] }))
+    var fresh = ended[0]
+    fresh.incarnation += 1
+    for stale in [true, false] {
+        let responder = Task { @MainActor in
+            for await held in HeldStoreRPC.calls.stream {
+                let call = held.call
+                if stale {
+                    store.receive(.snapshot(.with { $0.sessions = [root, newer, closing[2], ended[3]] }))
+                }
+                call.client!.urlProtocol(call, didReceive: response, cacheStoragePolicy: .notAllowed)
+                call.client!.urlProtocol(call, didLoad: try Skid_V1_GetSnapshotResponse.with {
+                    $0.sessions = stale ? ended : [fresh]
+                }.serializedData())
+                call.client!.urlProtocolDidFinishLoading(call)
+                return
+            }
+        }
+        do {
+            defer { responder.cancel() } // A skipped fetch must not leave the responder waiting.
+            try await store.hydrateDraftSessions()
+        }
+        try await responder.value
+        #expect(store.sessions == ["root": root, "child": stale ? closing[0] : fresh, "newer": newer,
+                                   "identical": closing[2], "missing": ended[3]])
+    }
+}
+
+@Test(arguments: [false, true]) @MainActor func lateStartNeverOverwritesStreamRows(streamFirst: Bool) {
+    var changes = 0
+    let store = offlineStore { if case .sessionsChanged = $0 { changes += 1 } }
+    var stale = row()
+    stale.phase = .starting
+    stale.pendingInputs = [.with { $0.inputID = "input"; $0.state = .queued }]
+    var live = stale
+    live.phase = .failed
+    live.pendingInputs[0].state = .refused
+    if streamFirst { store.receive(.sessionUpsert(live)) }
+    store.insertIfAbsent(stale)
+    #expect(changes == 1)
+    #expect(store.sessions["a"] == (streamFirst ? live : stale))
+    store.receive(.sessionUpsert(live))
+    store.insertIfAbsent(stale)
+    #expect(store.sessions["a"] == live && changes == (streamFirst ? 1 : 2))
+    live.pendingInputs.removeAll()
+    store.receive(.sessionUpsert(live))
+    #expect(store.sessions["a"]?.pendingInputs.isEmpty == true)
+}
+
+@Test @MainActor func onlyDurableRootUserMessagesProveCustodyAcrossVisitsAndPages() {
+    var receipts: [String] = []
+    let store = offlineStore {
+        if case .userMessage(let session, let id) = $0 { receipts.append(session + "/" + id) }
+    }
+    store.receive(.sessionUpsert(row()))
+    store.selectSession("a")
+    var event = reply(1)
+    event.message.inputID = "input"
+    store.receive(.event(event))
+    event.seq = 2; event.message.role = .user; event.scopeID = "scope"
+    store.receive(.event(event))
+    event.scopeID = ""; event.message.partial = true
+    store.receive(.event(event))
+    #expect(receipts.isEmpty)
+    event.message.partial = false
+    store.mergeSelectedEvents([event])
+    event.seq = 3; event.message.inputID = "live"
+    store.receive(.event(event))
+    store.selectSession(nil)
+    event.seq = 4; event.message.inputID = "away"
+    store.receive(.event(event))
+    #expect(receipts == ["a/input", "a/live", "a/away"])
+}
+
+@Test @MainActor func selectedStartupTextBelongsToOneVisit() {
+    let store = offlineStore()
+    var birth = row()
+    birth.phase = .starting
+    store.insertIfAbsent(birth)
+    store.selectSession("a", startingPromptText: "typed")
+    #expect(store.selectedDocument?.startingPromptText == "typed")
+    birth.updatedAtUnixMs = 10
+    store.receive(.sessionUpsert(birth))
+    #expect(store.selectedDocument?.startingPromptText == "typed")
+    store.selectSession(nil)
+    store.selectSession("a")
+    #expect(store.selectedDocument?.startingPromptText == nil)
 }
 
 @Test @MainActor func lateTakeDuringClosingSettlesTheFailedTurn() throws {
