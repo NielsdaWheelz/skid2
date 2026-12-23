@@ -58,16 +58,19 @@ enum SubmittedDraft {
 @MainActor final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     lazy var mainWindow = MainWindowController(self)
     private let windowActive: @MainActor (MainWindowController) -> Bool
-
     private let pointerState: @MainActor (MainWindowController) -> FooterHover?
+    let reduceMotion: @MainActor () -> Bool
 
     init(windowActive: @escaping @MainActor (MainWindowController) -> Bool = {
         NSApp.isActive && $0.isKeyWindow && $0.isVisible && !$0.isMiniaturized
     }, pointerState: @escaping @MainActor (MainWindowController) -> FooterHover? = { w in
         w.isVisible ? FooterHover(windowPoint: w.mouseLocationOutsideOfEventStream, optionHeld: NSEvent.modifierFlags.contains(.option)) : nil
+    }, reduceMotion: @escaping @MainActor () -> Bool = {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }) {
         self.windowActive = windowActive
         self.pointerState = pointerState
+        self.reduceMotion = reduceMotion
     }
 
     var fields: [FocusTarget: NSTextField] = [:]
@@ -155,6 +158,8 @@ enum SubmittedDraft {
     }
     func applicationDidBecomeActive(_ notification: Notification) { visibility() }
     func applicationDidResignActive(_ notification: Notification) { visibility(false) }
+    func applicationDidHide(_ notification: Notification) { visibility(false, hiding: true) }
+    func applicationDidUnhide(_ notification: Notification) { visibility() }
     func windowDidBecomeKey(_ notification: Notification) { visibility() }
     func windowDidResignKey(_ notification: Notification) { visibility(false) }
     func windowWillClose(_ notification: Notification) { visibility(false, hiding: true) }
@@ -166,7 +171,11 @@ enum SubmittedDraft {
         if !isMainWindowKey {
             if case .armedClose = overlay { overlay = .none }
             // AppKit still reports a visible window during windowWillClose.
-            if hiding { mainWindow.sessions.hideFooter(); return }
+            if hiding {
+                mainWindow.sessions.hideFooter()
+                mainWindow.transcript.stopTimer()
+                return
+            }
             mainWindow.sessions.footer.track(nil)
         }
         render()

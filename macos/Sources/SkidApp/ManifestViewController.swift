@@ -285,7 +285,7 @@ extension AppController {
                     if !badge.isEmpty {
                         let bad = !r.isWaiting
                         line.box(116, 3, 60, 20, bad ? .clear : t.ink, border: bad ? t.bad : nil).label(badge, 0, 0, 60, 20, 11, 550, bad ? t.bad : t.paper, align: .center)
-                    } else if r.phase == .working || r.phase == .starting { line.box(168, 18, 8, 2, t.good) }
+                    } else if r.phase == .working || r.phase == .starting { line.box(168, 12, 8, 2, t.good) }
                     else if r.hasUnackedAttention { line.box(170, 10, 6, 6, t.ink) }
                 }
             }
