@@ -8,10 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"github.com/NielsdaWheelz/skid2/internal/store"
@@ -25,10 +25,9 @@ type exporter struct {
 }
 
 type batch struct {
-	ProjectionVersion int          `json:"projection_version"`
-	Stream            string       `json:"stream"`
-	Conversation      conversation `json:"conversation"`
-	Events            []item       `json:"events"`
+	Stream       string       `json:"stream"`
+	Conversation conversation `json:"conversation"`
+	Events       []event      `json:"events"`
 }
 
 func Start(ctx context.Context, st *store.Store, transport *http.Transport) error {
@@ -101,131 +100,82 @@ func (x *exporter) page(ctx context.Context) (bool, error) {
 	return more, x.advance(ctx, last)
 }
 
-func newBatch(s *pb.Session) batch {
-	return batch{2, "session/" + s.SessionId, source(s), []item{}}
-}
-
-// fit returns the largest prefix that fits one request, including its envelope.
-func (b batch) fit() int {
-	items := b.Events
-	b.Events = items[:0]
-	header, _ := json.Marshal(b)
-	// Each item pays for a comma except the first.
-	remaining := (14 << 20) - len(header) + 1
-	for i, v := range items {
-		remaining -= len(v.RawMessage) + 1
-		if i == 64 || remaining < 0 {
-			return i
-		}
-	}
-	return len(items)
-}
-
 func (x *exporter) sendRun(ctx context.Context, s *pb.Session, events []*pb.SessionEvent) error {
-	b := newBatch(s)
+	b := batch{Stream: "session/" + s.SessionId, Conversation: source(s)}
 	for _, e := range events {
-		n := len(b.Events)
 		b.Events = append(b.Events, project(e)...)
-		// Keep rows whole at commit boundaries, even when one needs several POSTs.
-		if n > 0 && b.fit() < len(b.Events) {
-			rest := b.Events[n:]
-			b.Events = b.Events[:n]
-			if err := x.commit(ctx, b); err != nil {
-				return err
-			}
-			b.Events = rest
-		}
 	}
-	if len(b.Events) > 0 {
-		return x.commit(ctx, b)
-	}
-	return nil
-}
-
-type rejection struct {
-	code int
-	body string
-}
-
-func (r rejection) Error() string { return http.StatusText(r.code) }
-
-func (x *exporter) commit(ctx context.Context, b batch) error {
-	first, last := b.Events[0].row, b.Events[len(b.Events)-1].row
-	if err := x.advance(ctx, first.Seq-1); err != nil {
-		return err
-	}
-	err := b.send(ctx, x.transport)
-	if err == nil {
-		return x.advance(ctx, last.Seq)
-	}
-	rejected, ok := err.(rejection)
-	if !ok {
-		return err
-	}
-	if first != last {
-		for rest := b.Events; len(rest) > 0; {
-			n := 1
-			for n < len(rest) && rest[n].row == rest[0].row {
-				n++
-			}
-			b.Events, rest = rest[:n], rest[n:]
-			if err := x.commit(ctx, b); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	gap := event{ID: fmt.Sprintf("%d/gap", first.Seq), Role: "host", Kind: "gap",
-		OccurredAt: occurredAt(first), Attributes: map[string]any{"reason": "unreadable"}}
-	raw, _ := json.Marshal(gap)
-	b.Conversation.Host, b.Conversation.Profile, b.Conversation.NativeID = "", "", ""
-	b.Events = []item{{raw, first, gap.ID}}
-	if err := b.send(ctx, x.transport); err != nil {
-		return err
-	}
-	if err := x.st.QuarantineMemory(ctx, first.Seq, rejected.code, rejected.body); err != nil {
-		return err
-	}
-	x.through = first.Seq
-	return nil
-}
-
-// Replay sends only the quarantined row. It never changes the live cursor.
-func Replay(ctx context.Context, st *store.Store, transport *http.Transport, seq int64) error {
-	r := st.Read(ctx)
-	e, err := r.QuarantinedMemory(seq)
-	if err != nil {
-		return err
-	}
-	s, err := r.HumanRoot(e.SessionId)
-	if err != nil {
-		return err
-	}
-	b := newBatch(s)
-	b.Events = project(e)
-	if err := b.send(ctx, transport); err != nil {
-		return err
-	}
-	return st.ClearMemoryQuarantine(ctx, seq)
-}
-
-// A split row succeeds only after every request has receipts.
-func (b batch) send(ctx context.Context, transport *http.Transport) error {
-	for {
-		n := b.fit()
-		if n == 0 {
-			return errors.New("no memory event fits the request")
-		}
-		rest := b.Events[n:]
-		b.Events = b.Events[:n]
-		if err := b.post(ctx, transport); err != nil {
+	for len(b.Events) > 0 {
+		// The first pending row may already have some attachments acknowledged.
+		if err := x.advance(ctx, b.Events[0].seq-1); err != nil {
 			return err
 		}
-		if len(rest) == 0 {
-			return nil
+		n := b.fit()
+		rest := b.Events[n:]
+		b.Events = b.Events[:n]
+		if err := b.post(ctx, x.transport); err != nil {
+			return err
 		}
 		b.Events = rest
 	}
+	return nil
+}
+
+// fit packs a prefix of events. Only an event too large to send alone is clipped.
+func (b batch) fit() int {
+	events := b.Events
+	b.Events = events[:0]
+	header, _ := json.Marshal(b)
+	budget := (16 << 20) - len(header)
+	remaining := budget + 1 // no comma before the first event
+	for i, e := range events {
+		if i == 64 {
+			return i
+		}
+		raw, _ := json.Marshal(e)
+		remaining -= len(raw) + 1
+		if remaining >= 0 {
+			continue
+		}
+		if i == 0 {
+			e.Text = ""
+			fixed, _ := json.Marshal(e)
+			space := budget - len(fixed)
+			if space < 12 {
+				// Split the budget when MIME leaves too little room for a pair of runes.
+				mime := e.Attributes["media_type"].(string)
+				e.Attributes["media_type"] = ""
+				fixed, _ = json.Marshal(e)
+				space = (budget - len(fixed)) / 2
+				e.Attributes["media_type"] = clipMiddle(mime, space)
+			}
+			events[0].Text = clipMiddle(events[0].Text, space)
+			return 1
+		}
+		return i
+	}
+	return len(events)
+}
+
+// Grow both ends together. A rune costs at most six JSON bytes (\uXXXX),
+// so each side can take budget/12 input bytes, rounding up to a whole rune.
+func clipMiddle(text string, budget int) string {
+	left, right := 0, len(text)
+	for budget >= 12 {
+		n := budget / 12
+		l, r := left+n, right-n
+		for !utf8.RuneStart(text[l]) {
+			l++
+		}
+		for !utf8.RuneStart(text[r]) {
+			r--
+		}
+		head, _ := json.Marshal(text[left:l])
+		tail, _ := json.Marshal(text[r:right])
+		budget -= len(head) + len(tail) - 4 // exclude both pairs of quotes
+		left, right = l, r
+	}
+	return text[:left] + text[right:]
 }
 
 func (b batch) post(ctx context.Context, transport *http.Transport) error {
@@ -245,15 +195,7 @@ func (b batch) post(ctx context.Context, transport *http.Transport) error {
 		return err
 	}
 	defer func() { _ = res.Body.Close() }()
-	switch res.StatusCode {
-	case http.StatusUnprocessableEntity, http.StatusConflict, http.StatusRequestEntityTooLarge:
-		clipped, err := io.ReadAll(io.LimitReader(res.Body, 1024))
-		if err != nil {
-			return err
-		}
-		return rejection{res.StatusCode, string(clipped)}
-	}
-	if res.StatusCode != http.StatusOK {
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return fmt.Errorf("memory ingest status %d", res.StatusCode)
 	}
 	var receipts []json.RawMessage
@@ -262,18 +204,17 @@ func (b batch) post(ctx context.Context, transport *http.Transport) error {
 	}
 	want := make(map[string]bool, len(b.Events))
 	for _, event := range b.Events {
-		want[event.id] = true
+		want[event.ID] = true
 	}
 	for _, raw := range receipts {
-		var id string
-		var parts int
-		if err := strictjson.Object(bytes.NewReader(raw), map[string]any{"event_id": &id, "parts": &parts}); err != nil {
+		var eventID, id string
+		if err := strictjson.Object(bytes.NewReader(raw), map[string]any{"event_id": &eventID, "id": &id}); err != nil {
 			return err
 		}
-		if !want[id] || parts < 1 {
+		if !want[eventID] || id == "" {
 			return errors.New("invalid memory receipt")
 		}
-		delete(want, id)
+		delete(want, eventID)
 	}
 	if len(want) != 0 {
 		return errors.New("incomplete memory receipt")
