@@ -606,11 +606,10 @@ func TestUnpublishedWorktreeCleanup(t *testing.T) {
 			if err == nil || stage == "failed open" && connect.CodeOf(err) != connect.CodeUnauthenticated {
 				t.Fatal(err)
 			}
-			trees, err := os.ReadDir(filepath.Join(dir, ".skid-worktrees"))
-			check(t, err)
-			if len(trees) != 0 || strings.Contains(git(t, dir, "worktree", "list", "--porcelain"), ".skid-worktrees") {
-				t.Fatal("worktree survived failure receipt", trees)
-			}
+			eventually(t, func() bool {
+				trees, err := os.ReadDir(filepath.Join(dir, ".skid-worktrees"))
+				return err == nil && len(trees) == 0 && !strings.Contains(git(t, dir, "worktree", "list", "--porcelain"), ".skid-worktrees")
+			})
 		})
 	}
 }

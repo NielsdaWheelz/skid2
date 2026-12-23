@@ -79,12 +79,8 @@ func checkClaudePreferences(dir, username string) error {
 	return nil
 }
 
-func claudeSettings(c StartConfig) error {
-	home, err := ResolveHome(pb.Provider_PROVIDER_CLAUDE, c.Profile.Home)
-	if err != nil {
-		return err
-	}
-	cwd, err := filepath.EvalSymlinks(c.CWD)
+func claudeProfileSettings(p Profile) error {
+	home, err := ResolveHome(pb.Provider_PROVIDER_CLAUDE, p.Home)
 	if err != nil {
 		return err
 	}
@@ -99,10 +95,8 @@ func claudeSettings(c StartConfig) error {
 			return err
 		}
 	}
-	project := filepath.Join(cwd, ".claude")
 	paths := []string{
 		filepath.Join(home, "settings.json"), filepath.Join(home, "settings.local.json"),
-		filepath.Join(project, "settings.json"), filepath.Join(project, "settings.local.json"),
 		filepath.Join(home, "remote-settings.json"), filepath.Join(home, "state/hybrid-settings.json"),
 		filepath.Join(admin, "managed-settings.json"), filepath.Join(admin, "managed-mcp.json"),
 	}
@@ -122,6 +116,32 @@ func claudeSettings(c StartConfig) error {
 		}
 	}
 	return nil
+}
+
+// CheckProjectSettings checks Claude settings in the effective working directory.
+func CheckProjectSettings(resolvedCWD string) error {
+	project := filepath.Join(resolvedCWD, ".claude")
+	for _, name := range []string{"settings.json", "settings.local.json"} {
+		if err := checkSettings(filepath.Join(project, name), claudeSubscriber); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func claudeSettings(c StartConfig) error {
+	if err := claudeProfileSettings(c.Profile); err != nil {
+		return err
+	}
+	cwd := c.ResolvedCWD
+	if cwd == "" {
+		var err error
+		cwd, err = filepath.EvalSymlinks(c.CWD)
+		if err != nil {
+			return err
+		}
+	}
+	return CheckProjectSettings(cwd)
 }
 
 func claudeControl(id, subtype string, body object) object {
@@ -146,8 +166,10 @@ type claudeRun struct {
 }
 
 func claudeInit(ctx context.Context, c StartConfig, argv []string) (*claudeRun, object, error) {
-	if err := claudeSettings(c); err != nil {
-		return nil, nil, err
+	if !settingsChecked(ctx) {
+		if err := claudeSettings(c); err != nil {
+			return nil, nil, err
+		}
 	}
 	r := &claudeRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort,
 		tools: make(map[string][2]string), toolToTask: make(map[string]string)}
@@ -178,7 +200,7 @@ func claudeInit(ctx context.Context, c StartConfig, argv []string) (*claudeRun, 
 	})
 	if err != nil {
 		r.stop()
-		return nil, nil, err
+		return nil, nil, r.diagnose(err)
 	}
 	return r, init, nil
 }
@@ -220,7 +242,7 @@ func (r *claudeRun) writeUser(ctx context.Context, b *claudeBuffered, in TurnInp
 			return object{"type": "image", "source": object{"type": "base64", "media_type": a.MimeType, "data": data}}
 		})
 	})
-	err := r.writeFrame(ctx, nil, func() (object, error) {
+	err := r.writePrompt(ctx, func() (object, error) {
 		if err := eligible(); err != nil {
 			return nil, err
 		}
@@ -234,9 +256,9 @@ func (r *claudeRun) writeUser(ctx context.Context, b *claudeBuffered, in TurnInp
 			r.buffered = nil
 		}
 		r.mu.Unlock()
-		return err
+		return wrapStep("user", err)
 	}
-	return r.awaitAck(ctx, b.ack)
+	return wrapStep("user", r.awaitAck(ctx, b.ack))
 }
 
 func (r *claudeRun) submitStart(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
@@ -245,6 +267,13 @@ func (r *claudeRun) submitStart(ctx context.Context, expectedTurnID, inputID str
 		if r.active != "" || r.buffered != nil || r.hasBlockingPending() || (expectedTurnID != "" && r.promotableTurnID != expectedTurnID) {
 			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "claude session no longer eligible for this start"}
 		}
+		return nil
+	}
+	markDesync := func() error {
+		if err := idleEligible(); err != nil {
+			return err
+		}
+		r.desync = true
 		return nil
 	}
 	r.mu.Lock()
@@ -256,37 +285,36 @@ func (r *claudeRun) submitStart(ctx context.Context, expectedTurnID, inputID str
 	r.mu.Unlock()
 	model, effort := resolveModelEffort(currentModel, currentEffort, in.Model, in.Effort)
 	if model != currentModel || desync {
-		if _, err := r.callPrepared(ctx, idleEligible, "set_model", object{"model": nullable(model)}, func(object) error {
-			r.contextSize, r.desync = 0, true
+		if _, err := r.callPrepared(ctx, markDesync, "set_model", object{"model": nullable(model)}, func(object) error {
+			r.contextSize = 0
 			return nil
 		}); err != nil {
-			return prePromptErr(err)
+			return r.prePromptErr(err)
 		}
 		desync = true
 	}
 	if desync || effort != currentEffort {
-		if _, err := r.callPrepared(ctx, idleEligible, "apply_flag_settings", object{"settings": object{"effortLevel": nullable(effort)}}, func(object) error {
-			r.desync = true
-			return nil
-		}); err != nil {
-			return prePromptErr(err)
+		if _, err := r.callPrepared(ctx, markDesync, "apply_flag_settings", object{"settings": object{"effortLevel": nullable(effort)}}); err != nil {
+			return r.prePromptErr(err)
 		}
 	}
 	return r.writeUser(ctx, &claudeBuffered{id: inputID, model: model, effort: effort, setSettings: true}, in, idleEligible)
 }
 
 func (r *claudeRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
+	turnCtx, cancel := context.WithTimeout(ctx, promptAckTimeout)
+	defer cancel()
 	if expectedTurnID == "" {
-		return r.submitStart(ctx, "", inputID, in)
+		return r.submitStart(turnCtx, "", inputID, in)
 	}
-	err := r.writeUser(ctx, &claudeBuffered{id: inputID}, in, func() error {
+	err := r.writeUser(turnCtx, &claudeBuffered{id: inputID}, in, func() error {
 		if r.buffered != nil {
 			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "claude input pending"}
 		}
 		return r.prepareSteerLocked(expectedTurnID, in.settingsChanged(r.model, r.effort))
 	})
 	if errors.Is(err, errPromote) {
-		return r.submitStart(ctx, expectedTurnID, inputID, in)
+		return r.submitStart(turnCtx, expectedTurnID, inputID, in)
 	}
 	return err
 }
@@ -319,10 +347,13 @@ func (r *claudeRun) frame(m object) {
 	if output && m["isReplay"] == true {
 		return
 	}
+	permission := kind == "control_request" && req["subtype"] == "can_use_tool"
+	if (output || permission) && r.rejectBeforeBind("claude emitted "+kind+" before session binding") {
+		return
+	}
 	if scope != "" && (kind == "stream_event" || kind == "result") {
 		return
 	}
-	permission := kind == "control_request" && req["subtype"] == "can_use_tool"
 	if scope == "" && r.active == "" && (output || permission) {
 		r.startTurn(uuid.NewString())
 	}

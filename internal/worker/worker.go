@@ -30,6 +30,12 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type probe struct {
+	done     chan struct{}
+	resolved string
+	err      error
+}
+
 type worker struct {
 	host, boot, root string
 	homeDir          string
@@ -43,6 +49,7 @@ type worker struct {
 	catalogRevision  int64
 	wg               sync.WaitGroup
 	mu               sync.Mutex
+	probes           map[string]*probe
 	runs             map[string]*session
 	draining         map[*session]struct{} // all unfinished runs, including superseded ones
 }
@@ -78,9 +85,79 @@ func Run(ctx context.Context, client skidv1connect.WorkerServiceClient, host, ca
 		profiles: map[string]profileSlot{}, runs: map[string]*session{}, draining: map[*session]struct{}{}}
 	for _, p := range profiles {
 		w.profiles[p.Key] = profileSlot{p, make(chan struct{}, 1)}
-		w.info = append(w.info, profileInfo(p))
+		w.info = append(w.info, w.checkProfileInfo(ctx, p))
 	}
 	return w.run(ctx)
+}
+
+const (
+	preflightTimeout = 2 * time.Second
+	openBudget       = 45 * time.Second
+	cleanupTimeout   = 10 * time.Second
+)
+
+func logErr(err error) string {
+	if err == nil {
+		return "<nil>"
+	}
+	return driver.TruncateUTF8(err.Error(), 512)
+}
+
+func (w *worker) runProbe(ctx context.Context, key string, fn func() (string, error)) (string, error) {
+	w.mu.Lock()
+	if w.probes == nil {
+		w.probes = map[string]*probe{}
+	}
+	p := w.probes[key]
+	if p == nil {
+		p = &probe{done: make(chan struct{})}
+		w.probes[key] = p
+		go func() {
+			p.resolved, p.err = fn()
+			w.mu.Lock()
+			delete(w.probes, key)
+			w.mu.Unlock()
+			close(p.done)
+		}()
+	}
+	w.mu.Unlock()
+
+	select {
+	case <-p.done:
+		return p.resolved, p.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(preflightTimeout):
+		return "", &driver.RefusalError{
+			Code:    pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED,
+			Message: fmt.Sprintf("preflight timed out after %s (check OS folder permissions / macOS TCC): %s", preflightTimeout, key),
+		}
+	}
+}
+
+func (w *worker) checkDir(ctx context.Context, path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	return w.runProbe(ctx, "dir:"+path, func() (string, error) {
+		return driver.CheckReadableDir(path)
+	})
+}
+
+func (w *worker) checkProfileSettings(ctx context.Context, p driver.Profile) error {
+	key := fmt.Sprintf("profile-settings:%d:%s", p.Provider, p.Home)
+	_, err := w.runProbe(ctx, key, func() (string, error) {
+		return "", driver.CheckProfileSettings(p)
+	})
+	return err
+}
+
+func (w *worker) checkProfileInfo(ctx context.Context, p driver.Profile) *pb.ProfileInfo {
+	info := &pb.ProfileInfo{Key: p.Key, Label: p.Label, Provider: p.Provider}
+	if err := w.checkProfileSettings(ctx, p); err != nil {
+		info.UnavailableReason = err.Error()
+	}
+	return info
 }
 
 func detectMachineID() string {
@@ -241,16 +318,6 @@ func (w *worker) run(ctx context.Context) error {
 	return err
 }
 
-func profileInfo(p driver.Profile) *pb.ProfileInfo {
-	info := &pb.ProfileInfo{Key: p.Key, Label: p.Label, Provider: p.Provider}
-	if fi, err := os.Stat(p.Home); err != nil {
-		info.UnavailableReason = err.Error()
-	} else if !fi.IsDir() {
-		info.UnavailableReason = "profile directory unavailable"
-	}
-	return info
-}
-
 func signalCatalog(changed chan<- struct{}) {
 	select {
 	case changed <- struct{}{}:
@@ -280,31 +347,36 @@ func (w *worker) refreshProfile(ctx context.Context, i int, old *pb.ProfileInfo,
 	lastErr := ""
 	for ctx.Err() == nil {
 		delay := 5 * time.Minute
-		info := profileInfo(p.Profile)
-		reason := info.UnavailableReason
-		if reason != "" {
-			signedOut = false
-		} else {
+		info := &pb.ProfileInfo{Key: p.Key, Label: p.Label, Provider: p.Provider}
+		reason := ""
+		preflight := w.checkProfileSettings(ctx, p.Profile)
+		err := preflight
+		var models []*pb.ModelInfo
+		if err == nil {
 			attempt, cancel := context.WithTimeout(ctx, 10*time.Second)
-			models, err := w.probe(attempt, p.Profile)
+			models, err = w.probe(driver.WithSettingsChecked(attempt), p.Profile)
 			cancel()
-			switch {
-			case err == nil:
-				signedOut = false
-				info.Models = models
-				delay = time.Hour
-			case driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED:
-				signedOut = true
-				reason = cmp.Or(err.Error(), "signed out")
-				info.UnavailableReason = reason
-			default:
-				reason = err.Error()
-				info.Models = old.Models
-				if signedOut {
-					info.UnavailableReason = old.UnavailableReason
-				}
-				delay = 30 * time.Second
+		}
+		switch {
+		case err == nil:
+			signedOut = false
+			info.Models = models
+			delay = time.Hour
+		case driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED:
+			signedOut = true
+			reason = cmp.Or(err.Error(), "signed out")
+			info.UnavailableReason = reason
+		case preflight != nil && driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED:
+			signedOut = false
+			reason = err.Error()
+			info.UnavailableReason = reason
+		default:
+			reason = err.Error()
+			info.Models = old.Models
+			if signedOut || preflight != nil {
+				info.UnavailableReason = old.UnavailableReason
 			}
+			delay = 30 * time.Second
 		}
 		if ctx.Err() == nil && reason != "" && reason != lastErr {
 			log.Printf("profile=%s probe err=%s", p.Key, reason)
@@ -390,18 +462,20 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 			return
 		}
 		w.wg.Go(func() {
-			if info, err := os.Stat(p.Home); err != nil || !info.IsDir() {
-				w.postResult(ctx, res, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile directory unavailable"})
-				return
+			err := w.checkProfileSettings(ctx, p.Profile)
+			if err == nil {
+				probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				var reading *pb.UsageReading
+				reading, err = w.quota(driver.WithSettingsChecked(probeCtx), p.Profile)
+				cancel()
+				if reading != nil {
+					res.Result = &pb.ReportCommandResultRequest_Reading{Reading: reading}
+				}
+			} else if driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
+				err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile directory unavailable"}
 			}
-			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			reading, err := w.quota(probeCtx, p.Profile)
-			cancel()
 			if driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 				signalCatalog(p.wake)
-			}
-			if reading != nil {
-				res.Result = &pb.ReportCommandResultRequest_Reading{Reading: reading}
 			}
 			w.postResult(ctx, res, err)
 		})
@@ -409,7 +483,7 @@ func (w *worker) command(ctx context.Context, c *pb.WorkerCommand) {
 	}
 	if d := c.GetReadDiff(); d != nil {
 		w.wg.Go(func() {
-			diff, err := readDiff(ctx, d.Cwd, d.Path, d.FilesOnly)
+			diff, err := w.readDiff(ctx, d.Cwd, d.Path, d.FilesOnly)
 			if diff != nil {
 				res.Result = &pb.ReportCommandResultRequest_Diff{Diff: diff}
 			}
@@ -511,6 +585,7 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 	w.draining[r] = struct{}{}
 	w.wg.Go(func() {
 		worktreeDir, failCmdID, err := w.runSession(ctx, r, cmd, wait)
+		log.Printf("session exit id=%s inc=%d err=%s", id, inc, logErr(err))
 		r.cancel()
 		cleanup := context.WithoutCancel(ctx)
 		var closeErr error
@@ -519,10 +594,24 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 		}
 		closeErr = errors.Join(closeErr, os.RemoveAll(r.journal), os.RemoveAll(r.dir))
 		close(r.writerDone)
+		if r.loopDone == nil && err != nil {
+			w.report(ctx, &pb.ReportCommandResultRequest{CommandId: failCmdID}, errors.Join(err, closeErr))
+			err = nil
+		}
 		if r.loopDone != nil {
 			<-r.loopDone
 		} else if worktreeDir != "" {
-			closeErr = errors.Join(closeErr, removeWorktree(cleanup, c.Cwd, worktreeDir))
+			cleanupCtx, cancelCleanup := context.WithTimeout(cleanup, cleanupTimeout)
+			cleanupDone := make(chan error, 1)
+			go func() { cleanupDone <- removeWorktree(cleanupCtx, c.Cwd, worktreeDir) }()
+			select {
+			case rmErr := <-cleanupDone:
+				closeErr = errors.Join(closeErr, rmErr)
+			case <-cleanupCtx.Done():
+				closeErr = errors.Join(closeErr, fmt.Errorf("worktree cleanup timed out: %s", worktreeDir))
+			case <-ctx.Done():
+			}
+			cancelCleanup()
 		}
 		r.closeErr = closeErr
 		w.mu.Lock()
@@ -581,52 +670,101 @@ func (r *session) execute(c *pb.WorkerCommand) error {
 	return r.h.SendTurn(r.ctx, input.ExpectedTurnId, inputID, msg)
 }
 
-func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerCommand, wait []<-chan struct{}) (string, string, error) {
+func mapDirErr(cwd string, err error) error {
+	if errors.Is(err, os.ErrPermission) {
+		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, Message: err.Error()}
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: fmt.Sprintf("working directory unavailable: %s", cwd)}
+	}
+	return err
+}
+
+func (w *worker) openSession(r *session, c *pb.StartRunCommand, wait []<-chan struct{}) (string, error) {
+	openCtx, cancel := context.WithTimeout(r.ctx, openBudget)
+	defer cancel()
 	for _, ch := range wait {
-		if !waitFor(r.ctx, ch) {
-			break
+		if !waitFor(openCtx, ch) {
+			return "", fmt.Errorf("waiting for prior writer: %w", openCtx.Err())
 		}
 	}
-	if r.ctx.Err() != nil {
-		return "", cmd.CommandId, sessionEnded()
+	if err := openCtx.Err(); err != nil {
+		return "", err
 	}
-	c := cmd.GetStartRun()
 	p := w.profiles[c.ProfileKey].Profile
 	if p.Home == "" {
-		return "", cmd.CommandId, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
+		return "", &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "profile unavailable"}
 	}
-	cfg := driver.StartConfig{SessionID: c.SessionId, Control: w.control, CWD: c.Cwd, HomeDir: w.homeDir, Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
+	if err := w.checkProfileSettings(openCtx, p); err != nil {
+		return "", err
+	}
+	cfg := driver.StartConfig{SessionID: c.SessionId, Control: w.control, CWD: c.Cwd, HomeDir: w.homeDir,
+		Profile: p, Worktree: c.CreateWorktree, Model: c.Model, Effort: c.Effort,
 		NativeID: c.ResumeNativeId, Incarnation: c.Incarnation, BaseWorkerSeq: c.BaseWorkerSeq,
 		OnStart: func(pid int) error { return os.WriteFile(r.journal, []byte(strconv.Itoa(pid)), 0600) }}
-	if c.Cwd != "" {
-		if fi, err := os.Stat(c.Cwd); err != nil || !fi.IsDir() {
-			return "", cmd.CommandId, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: fmt.Sprintf("working directory unavailable: %s", c.Cwd)}
-		}
+	var err error
+	cfg.ResolvedCWD, err = w.checkDir(openCtx, c.Cwd)
+	if err != nil {
+		return "", mapDirErr(c.Cwd, err)
 	}
-	var worktreeDir string
-	err := os.MkdirAll(r.dir, 0700)
-	if err == nil && c.CreateWorktree {
-		worktreeDir, err = CreateWorktree(r.ctx, c.Cwd, c.SessionId)
-		cfg.CWD = worktreeDir
+	cfg.ResolvedHomeDir, err = w.checkDir(openCtx, w.homeDir)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		err = openCtx.Err()
 	}
 	if err != nil {
-		err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, Message: err.Error()}
-	} else {
-		r.h, err = w.open(r.ctx, cfg)
-		if e, ok := errors.AsType[*driver.RefusalError](err); ok && e.Code == pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
-			err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, Message: e.Message}
+		return "", mapDirErr(w.homeDir, err)
+	}
+	if err := os.MkdirAll(r.dir, 0700); err != nil {
+		return "", err
+	}
+	var worktreeDir string
+	if c.CreateWorktree {
+		worktreeDir, err = CreateWorktree(openCtx, c.Cwd, c.SessionId)
+		if err != nil {
+			return worktreeDir, err
+		}
+		cfg.CWD = worktreeDir
+		cfg.ResolvedCWD, err = w.checkDir(openCtx, worktreeDir)
+		if err != nil {
+			return worktreeDir, mapDirErr(worktreeDir, err)
 		}
 	}
+	if p.Provider == pb.Provider_PROVIDER_CLAUDE && cfg.ResolvedCWD != "" {
+		_, err = w.runProbe(openCtx, "project-settings:claude:"+cfg.ResolvedCWD, func() (string, error) {
+			return "", driver.CheckProjectSettings(cfg.ResolvedCWD)
+		})
+		if err != nil {
+			return worktreeDir, err
+		}
+	}
+	r.h, err = w.open(driver.WithSettingsChecked(openCtx), cfg)
+	return worktreeDir, err
+}
+
+func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerCommand, wait []<-chan struct{}) (string, string, error) {
+	c := cmd.GetStartRun()
+	log.Printf("session start id=%s inc=%d profile=%s cwd=%s worktree=%v resume=%v", c.SessionId, c.Incarnation, c.ProfileKey, c.Cwd, c.CreateWorktree, c.ResumeNativeId != "")
+	worktreeDir, err := w.openSession(r, c, wait)
 	w.mu.Lock()
 	if r.ctx.Err() != nil {
-		err = sessionEnded()
-	} else if err == nil {
+		if err == nil {
+			err = sessionEnded()
+		} else if errors.Is(err, context.Canceled) {
+			err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, Message: err.Error()}
+		}
+	}
+	if err == nil {
 		r.loopDone = make(chan struct{})
 	}
 	w.mu.Unlock()
 	if err != nil {
+		if driver.ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
+			err = &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, Message: err.Error()}
+		}
+		log.Printf("session open err id=%s inc=%d err=%s", c.SessionId, c.Incarnation, logErr(err))
 		return worktreeDir, cmd.CommandId, err
 	}
+	log.Printf("session open ok id=%s inc=%d", c.SessionId, c.Incarnation)
 	w.wg.Go(func() { <-r.h.Done(); r.cancel() })
 	w.wg.Go(func() {
 		defer close(r.loopDone)
@@ -652,11 +790,19 @@ func validID(s string) bool {
 	return filepath.IsLocal(s) && s != "." && !strings.Contains(s, ":") && s == filepath.Base(s)
 }
 
+func gitCmd(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 250 * time.Millisecond
+	return cmd
+}
+
 func CreateWorktree(ctx context.Context, cwd, id string) (string, error) {
 	if !validID(id) {
 		return "", errors.New("invalid worktree id")
 	}
-	root, err := exec.CommandContext(ctx, "git", "-C", cwd, "rev-parse", "--show-toplevel").Output()
+	root, err := gitCmd(ctx, "-C", cwd, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
 			return "", fmt.Errorf("git rev-parse: %w: %s", err, bytes.TrimSpace(exit.Stderr))
@@ -664,11 +810,7 @@ func CreateWorktree(ctx context.Context, cwd, id string) (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(strings.TrimSuffix(string(root), "\n"), ".skid-worktrees", id)
-	add := exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "add", "--detach", dir, "HEAD")
-	add.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	add.Cancel = func() error { return syscall.Kill(-add.Process.Pid, syscall.SIGKILL) }
-	add.WaitDelay = 250 * time.Millisecond
-	if b, err := add.CombinedOutput(); err != nil {
+	if b, err := gitCmd(ctx, "-C", cwd, "worktree", "add", "--detach", dir, "HEAD").CombinedOutput(); err != nil {
 		return dir, fmt.Errorf("git worktree: %w: %s", err, b)
 	}
 	return dir, nil
@@ -678,14 +820,20 @@ func removeWorktree(ctx context.Context, cwd, dir string) error {
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if _, err := os.Stat(filepath.Join(dir, ".git")); errors.Is(err, os.ErrNotExist) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			return err
 		}
-		_, err = exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "prune").CombinedOutput()
+		_, err = gitCmd(ctx, "-C", cwd, "worktree", "prune").CombinedOutput()
 		return err
 	}
-	if b, err := exec.CommandContext(ctx, "git", "-C", cwd, "worktree", "remove", "--force", "--force", dir).CombinedOutput(); err != nil {
+	if b, err := gitCmd(ctx, "-C", cwd, "worktree", "remove", "--force", "--force", dir).CombinedOutput(); err != nil {
 		return fmt.Errorf("git worktree remove: %w: %s", err, b)
 	}
 	return nil
@@ -704,11 +852,9 @@ func (b *diffPrefix) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func readDiff(ctx context.Context, cwd, filterPath string, filesOnly bool) (*pb.DiffPayload, error) {
-	if fi, err := os.Stat(cwd); err != nil {
+func (w *worker) readDiff(ctx context.Context, cwd, filterPath string, filesOnly bool) (*pb.DiffPayload, error) {
+	if _, err := w.checkDir(ctx, cwd); err != nil {
 		return nil, err
-	} else if !fi.IsDir() {
-		return nil, fmt.Errorf("%s is not a directory", cwd)
 	}
 	if filterPath != "" && (strings.ContainsRune(filterPath, 0) || !filepath.IsLocal(filterPath)) {
 		return nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: "invalid diff path"}

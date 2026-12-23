@@ -40,12 +40,61 @@ type ControlEndpoint struct{ Binary, HubURL string }
 
 type StartConfig struct {
 	SessionID, CWD, Model, Effort, NativeID string
-	HomeDir                                 string
+	HomeDir, ResolvedCWD, ResolvedHomeDir   string
 	Incarnation, BaseWorkerSeq              int64
 	Profile                                 Profile
 	Control                                 ControlEndpoint
 	Worktree                                bool
 	OnStart                                 func(int) error
+}
+
+type settingsCheckedKey struct{}
+
+// WithSettingsChecked marks ctx as having already passed bounded settings preflight.
+func WithSettingsChecked(ctx context.Context) context.Context {
+	return context.WithValue(ctx, settingsCheckedKey{}, true)
+}
+
+func settingsChecked(ctx context.Context) bool {
+	ok, _ := ctx.Value(settingsCheckedKey{}).(bool)
+	return ok
+}
+
+// CheckReadableDir verifies directory listing access and resolves the physical path.
+func CheckReadableDir(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	fi, err := f.Stat()
+	if err == nil && !fi.IsDir() {
+		err = fmt.Errorf("%s: %w", path, syscall.ENOTDIR)
+	}
+	if err == nil {
+		_, err = f.Readdirnames(1)
+		if errors.Is(err, io.EOF) {
+			err = nil
+		}
+	}
+	_ = f.Close()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(path)
+}
+
+// CheckProfileSettings checks profile home readability and provider-level subscription settings.
+func CheckProfileSettings(p Profile) error {
+	if _, err := CheckReadableDir(p.Home); err != nil {
+		return err
+	}
+	switch p.Provider {
+	case pb.Provider_PROVIDER_CLAUDE:
+		return claudeProfileSettings(p)
+	case pb.Provider_PROVIDER_AGY:
+		return agySettings(p)
+	}
+	return nil
 }
 
 func (c StartConfig) mcpArgs() []string {
@@ -259,6 +308,50 @@ type pendingReq struct {
 	turnID   string
 }
 
+const (
+	promptAckTimeout = 30 * time.Second
+	diagHeadBytes    = 2 << 10
+	diagTailBytes    = 4 << 10
+)
+
+type diagBuf struct {
+	mu        sync.Mutex
+	head      []byte
+	tail      []byte
+	truncated bool
+}
+
+func (b *diagBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	take := min(len(p), diagHeadBytes-len(b.head))
+	b.head = append(b.head, p[:take]...)
+	rest := p[take:]
+	if len(b.tail)+len(rest) > diagTailBytes {
+		b.truncated = true
+		keep := max(0, diagTailBytes-len(rest))
+		b.tail = append(b.tail[:0], b.tail[len(b.tail)-keep:]...)
+		rest = rest[max(0, len(rest)-diagTailBytes):]
+	}
+	b.tail = append(b.tail, rest...)
+	return len(p), nil
+}
+
+func (b *diagBuf) WriteLine(line []byte) {
+	_, _ = b.Write(append(line, '\n'))
+}
+
+func (b *diagBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// A rune can straddle the buffers until bytes actually fall out.
+	gap := ""
+	if b.truncated {
+		gap = "\n...\n"
+	}
+	return strings.TrimSpace(strings.ToValidUTF8(string(b.head)+gap+string(b.tail), ""))
+}
+
 type stdioProc struct {
 	sessionID, nativeID      string
 	cwd, resolvedCWD         string
@@ -274,8 +367,12 @@ type stdioProc struct {
 	promptMu sync.Mutex
 	counter  atomic.Uint64
 	calls    sync.Map // request id to reply handler
+	diag     diagBuf
 	// mu orders notifications, asynchronous replies, answers and their events.
 	mu               sync.Mutex
+	opening          bool
+	openErr          error
+	exitReason       string
 	active           string
 	promotableTurnID string // Active without an outstanding error, then last natural completion.
 	cancelling       bool
@@ -294,14 +391,24 @@ func (r *stdioProc) spawn(ctx context.Context, c StartConfig, binary, homeKey st
 	cmd := command(life, c, binary, homeKey, argv, env, unset)
 	*r = stdioProc{sessionID: c.SessionID, nativeID: c.NativeID, incarnation: c.Incarnation, seq: c.BaseWorkerSeq,
 		life: life, halt: halt, done: make(chan struct{}), read: make(chan struct{}), writes: make(chan struct{}, 1),
-		events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]pendingReq), wrapCall: wrapCall}
+		opening: c.SessionID != "", events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]pendingReq), wrapCall: wrapCall}
 	r.cwd, r.homeDir = c.CWD, c.HomeDir
-	r.resolvedCWD, _ = filepath.EvalSymlinks(r.cwd)
-	r.resolvedHomeDir, _ = filepath.EvalSymlinks(r.homeDir)
+	r.resolvedCWD, r.resolvedHomeDir = c.ResolvedCWD, c.ResolvedHomeDir
+	if c.SessionID != "" && !settingsChecked(ctx) {
+		if r.resolvedCWD == "" && r.cwd != "" {
+			r.resolvedCWD, _ = filepath.EvalSymlinks(r.cwd)
+		}
+		if r.resolvedHomeDir == "" && r.homeDir != "" {
+			r.resolvedHomeDir, _ = filepath.EvalSymlinks(r.homeDir)
+		}
+	}
 	out, feed := io.Pipe()
-	cmd.Stdout, cmd.Stderr = feed, stderrTap
+	cmd.Stdout, cmd.Stderr = feed, &r.diag
 	if stdoutTap != nil {
 		cmd.Stdout = io.MultiWriter(stdoutTap, feed)
+	}
+	if stderrTap != nil {
+		cmd.Stderr = io.MultiWriter(&r.diag, stderrTap)
 	}
 	in, err := cmd.StdinPipe()
 	if err == nil {
@@ -329,6 +436,14 @@ func (r *stdioProc) spawn(ctx context.Context, c StartConfig, binary, homeKey st
 	go func() { r.scan(out, onFrame); _ = out.Close(); close(r.read) }()
 	go func() {
 		_ = cmd.Wait()
+		state := cmd.ProcessState
+		reason := fmt.Sprintf("exit %d", state.ExitCode())
+		if status := state.Sys().(syscall.WaitStatus); status.Signaled() {
+			reason = fmt.Sprintf("signal %s", status.Signal())
+		}
+		if r.life.Err() == nil {
+			r.exitReason = reason
+		}
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		_ = feed.Close()
 		halt()
@@ -339,17 +454,47 @@ func (r *stdioProc) spawn(ctx context.Context, c StartConfig, binary, homeKey st
 		r.work.Wait()
 		r.mu.Lock()
 		clear(r.pending)
-		state := cmd.ProcessState
-		reason := fmt.Sprintf("exit %d", state.ExitCode())
-		if status := state.Sys().(syscall.WaitStatus); status.Signaled() {
-			reason = fmt.Sprintf("signal %s", status.Signal())
-		}
 		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: state.Success(), Reason: reason}}})
 		close(r.events)
 		close(r.done)
 		r.mu.Unlock()
 	}()
 	return nil
+}
+
+func (r *stdioProc) rejectBeforeBind(detail string) bool {
+	if !r.opening {
+		return false
+	}
+	r.openErr = errors.New(detail)
+	r.halt()
+	return true
+}
+
+func transportEnded(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EPIPE)
+}
+
+// Called after stop has joined the scanner and process.
+func (r *stdioProc) diagnose(err error) error {
+	if r.openErr != nil && (transportEnded(err) || ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING) {
+		err = r.openErr
+	}
+	return diagAnnotate(err, r.exitReason, r.diag.String())
+}
+
+func diagAnnotate(err error, exitReason, diag string) error {
+	if err == nil {
+		return nil
+	}
+	if exitReason != "" {
+		err = fmt.Errorf("%w (process %s)", err, exitReason)
+	}
+	if diag != "" {
+		err = fmt.Errorf("%w (output: %s)", err, diag)
+	}
+	return err
 }
 
 func (r *stdioProc) stop()                          { r.halt(); <-r.done }
@@ -376,6 +521,7 @@ func (r *stdioProc) bind(id string) error {
 		return fmt.Errorf("invalid native session id %q", id)
 	}
 	r.nativeID = id
+	r.opening = false
 	r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: id}}})
 	return nil
 }
@@ -484,12 +630,32 @@ func (r *stdioProc) cancelTurn(expectedTurnID string, send func(arm func() error
 	return err
 }
 
-func prePromptErr(err error) error {
-	if errors.Is(err, context.Canceled) {
-		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, "session ended"}
+func wrapStep(method string, err error) error {
+	if err == nil || errors.Is(err, errPromote) || errors.Is(err, errAlreadyCancelling) {
+		return err
 	}
-	if e, ok := errors.AsType[*RefusalError](err); ok && e.Code == pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
-		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, e.Message}
+	return fmt.Errorf("%s: %w", method, err)
+}
+
+func (r *stdioProc) prePromptErr(err error) error {
+	code := ErrorCode(err)
+	if code == pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED || code == pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING {
+		return err
+	}
+	if transportEnded(err) || r.life.Err() != nil {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, err.Error()}
+	}
+	if code == pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, err.Error()}
+	}
+	return err
+}
+
+// Only the deadline while waiting for stdin proves no prompt bytes were sent.
+func (r *stdioProc) writePrompt(ctx context.Context, prepare func() (object, error)) error {
+	err := r.writeFrame(ctx, nil, prepare)
+	if err == context.DeadlineExceeded {
+		return r.prePromptErr(err)
 	}
 	return err
 }
@@ -498,14 +664,19 @@ func prePromptErr(err error) error {
 func (r *stdioProc) writeFrame(ctx context.Context, frame object, prepare ...func() (object, error)) error {
 	select {
 	case <-ctx.Done():
-		return prePromptErr(ctx.Err())
 	case <-r.life.Done():
 		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "session is closing"}
 	case r.writes <- struct{}{}:
+		defer func() { <-r.writes }()
 	}
-	defer func() { <-r.writes }()
 	if err := ctx.Err(); err != nil {
-		return prePromptErr(err)
+		if err == context.Canceled {
+			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, err.Error()}
+		}
+		return err
+	}
+	if r.life.Err() != nil {
+		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "session is closing"}
 	}
 	var err error
 	if len(prepare) > 0 {
@@ -552,10 +723,10 @@ func (r *stdioProc) callPrepared(ctx context.Context, before func() error, metho
 		}
 		return r.wrapCall(id, method, params), nil
 	}); err != nil {
-		return nil, err
+		return nil, wrapStep(method, err)
 	}
 	if err := r.awaitAck(ctx, done); err != nil {
-		return nil, err
+		return nil, wrapStep(method, err)
 	}
 	return result, nil
 }
@@ -615,16 +786,25 @@ func (r *stdioProc) scan(out io.Reader, onFrame func(object)) {
 	var err error
 	for s.Scan() {
 		line := bytes.TrimSpace(s.Bytes())
-		if !bytes.HasPrefix(line, []byte("{")) {
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] != '{' {
+			r.diag.WriteLine(line)
 			continue
 		}
 		var m object
 		if m, err = decodeSingleObject(s.Bytes()); err != nil {
+			r.diag.WriteLine(line)
 			break
 		}
 		r.mu.Lock()
 		onFrame(m)
+		rejected := r.openErr != nil
 		r.mu.Unlock()
+		if rejected {
+			break
+		}
 	}
 	if err := errors.Join(err, s.Err()); err != nil {
 		r.mu.Lock()
