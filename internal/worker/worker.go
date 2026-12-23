@@ -422,23 +422,12 @@ func (w *worker) report(ctx context.Context, res *pb.ReportCommandResultRequest,
 	w.wg.Go(func() { w.postResult(ctx, res, err) })
 }
 
-func isProvenRefusalCode(code pb.RefusalCode) bool {
-	switch code {
-	case pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING,
-		pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, pb.RefusalCode_REFUSAL_CODE_NOT_FOUND,
-		pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED,
-		pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED, pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED:
-		return true
-	}
-	return false
-}
-
 func (w *worker) postResult(ctx context.Context, res *pb.ReportCommandResultRequest, err error) {
 	res.HostId, res.WorkerBootId = w.host, w.boot
 	if err != nil {
 		res.ErrorCode, res.ErrorMessage = driver.ErrorCode(err), driver.TruncateUTF8(err.Error(), 64<<10)
 	}
-	durable := strings.HasPrefix(res.CommandId, "stop:") || (strings.HasPrefix(res.CommandId, "input:") && isProvenRefusalCode(res.ErrorCode))
+	durable := strings.HasPrefix(res.CommandId, "start:") || strings.HasPrefix(res.CommandId, "stop:") || strings.HasPrefix(res.CommandId, "input:")
 	post(ctx, durable, func(attempt context.Context) error {
 		_, err := w.client.ReportCommandResult(attempt, connect.NewRequest(res))
 		return err
@@ -566,15 +555,13 @@ func (w *worker) start(ctx context.Context, cmd *pb.WorkerCommand) {
 		prior.cancel()
 	}
 	var wait []<-chan struct{}
-	if c.ResumeNativeId != "" {
+	if inc != 0 || c.ResumeNativeId != "" {
 		// A cancelled successor can finish before its predecessor.
 		for other := range w.draining {
 			if other.profileKey == c.ProfileKey && other.ctx.Err() != nil {
 				wait = append(wait, other.writerDone)
 			}
 		}
-	} else if prior != nil {
-		wait = append(wait, prior.writerDone)
 	}
 	name := fmt.Sprintf("%s-%d", id, inc)
 	r := &session{sessionID: id, profileKey: c.ProfileKey, incarnation: inc,
@@ -647,14 +634,8 @@ func (r *session) execute(c *pb.WorkerCommand) error {
 	if r.ctx.Err() != nil {
 		return sessionEnded()
 	}
-	inputID, ok := strings.CutPrefix(c.CommandId, "input:")
-	if !ok {
-		return nil // promptless start
-	}
+	inputID := strings.TrimPrefix(c.CommandId, "input:")
 	input := c.GetSendInput()
-	if start := c.GetStartRun(); start != nil {
-		input = &pb.SendInputCommand{Text: start.InitialPrompt, Attachments: start.Attachments}
-	}
 	msg := driver.TurnInput{Text: input.Text, Model: input.Model, Effort: input.Effort}
 	for i, upload := range input.Attachments {
 		name := unsafeFilename.ReplaceAllString(filepath.Base(upload.GetFilename()), "")
@@ -772,14 +753,15 @@ func (w *worker) runSession(ctx context.Context, r *session, cmd *pb.WorkerComma
 			w.deliver(ctx, r, batch)
 		}
 	})
-	for job := cmd; ; {
-		err := r.execute(job)
-		if err != nil && (job == cmd || isTerminalSessionRefusal(err)) {
-			return worktreeDir, job.CommandId, err
-		}
-		w.report(ctx, &pb.ReportCommandResultRequest{CommandId: job.CommandId}, err)
+	for {
 		select {
-		case job = <-r.jobs:
+		case job := <-r.jobs:
+			if err := r.execute(job); err != nil {
+				if isTerminalSessionRefusal(err) {
+					return worktreeDir, job.CommandId, err
+				}
+				w.report(ctx, &pb.ReportCommandResultRequest{CommandId: job.CommandId}, err)
+			}
 		case <-r.ctx.Done():
 			return worktreeDir, "", nil
 		}

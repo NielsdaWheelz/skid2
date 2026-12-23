@@ -401,7 +401,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     #expect(store.selectedSession?.incarnation == exit && store.selectedSession?.contextUsed == first.contextUsed)
     let input = UUID().uuidString.lowercased()
     _ = try await client.sendMessage(.with {
-        $0.sessionID = id; $0.text = "reply with one word ok"; $0.model = "haiku"; $0.inputID = input; $0.steerTurnID = ""
+        $0.sessionID = id; $0.text = "reply with one word ok"; $0.model = first.model; $0.inputID = input; $0.steerTurnID = ""
     })
     try await waitUntil { store.selectedSession?.phase == .idle && store.selectedEvents.contains {
         $0.incarnation == exit && $0.message.role == .assistant && $0.message.text == "ok"
@@ -495,7 +495,12 @@ private let partialReply = Skid_V1_SessionEvent.with {
 
 @Test(arguments: [false, true]) @MainActor func inputCustodyOutranksTimeoutInEitherOrder(timeoutFirst: Bool) {
     var changes = 0
-    let store = offlineStore { if case .inputsChanged = $0 { changes += 1 } }
+    let store = offlineStore {
+        switch $0 {
+        case .inputsChanged, .sessionsChanged: changes += 1
+        default: break
+        }
+    }
     let id = store.beginInput(sessionID: "a", text: "one\n two")
     #expect(store.inputs[id]?.state == .optimistic && store.inputs[id]?.preview == "one two")
     if timeoutFirst {
@@ -510,14 +515,17 @@ private let partialReply = Skid_V1_SessionEvent.with {
     store.recordInput(id, sessionID: "a", state: .dispatched)
     store.receive(.snapshot(.with { $0.sessions = [s] }))
     #expect(store.inputs[id]?.state == .dispatched)
-    store.receive(.inputUpdated(.with { $0.inputID = id; $0.sessionID = "a"; $0.state = .unknown }))
+    changes = 0
+    s.pendingInputs[0].state = .unknown
+    store.receive(.sessionUpsert(s))
     store.recordInput(id, sessionID: "a", state: .dispatched)
     #expect(store.inputs[id]?.state == .unknown && store.inputs[id]?.preview == "hub" && changes == 1)
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 1; $0.message.role = .user }))
     #expect(changes == 1)
     store.receive(.event(.with { $0.sessionID = "a"; $0.seq = 2; $0.message.role = .user; $0.message.inputID = id }))
     #expect(store.inputs[id] == nil && changes == 2)
-    store.receive(.inputUpdated(.with { $0.inputID = id; $0.sessionID = "a"; $0.state = .unknown }))
+    s.updatedAtUnixMs += 1
+    store.receive(.sessionUpsert(s))
     #expect(store.inputs[id] == nil)
 }
 
@@ -525,7 +533,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
     let store = offlineStore()
     for state: Skid_V1_InputState in [.unknown, .refused] {
         let id = "abcdefgh-\(state.rawValue)"
-        store.receive(.inputUpdated(.with { $0.inputID = id; $0.sessionID = "a"; $0.state = state }))
+        store.recordInput(id, sessionID: "a", state: state)
         #expect(store.inputs[id]?.preview == "abcdefgh")
         #expect(store.inputs[id]?.state == (state == .unknown ? .unknown : .refused))
     }
@@ -539,7 +547,7 @@ private let partialReply = Skid_V1_SessionEvent.with {
         #expect(store.sendFailed(id, error: URLError(.timedOut)) == nil)
         store.recordInput(id, sessionID: "a", state: .queued)
         store.recordInput(id, sessionID: "a", state: .dispatched)
-        store.receive(.inputUpdated(.with { $0.inputID = id; $0.sessionID = "a"; $0.state = .unknown }))
+        store.recordInput(id, sessionID: "a", state: .unknown)
         if state == .refused {
             #expect(store.inputs[id]?.state == .refused && store.inputs[id]?.preview == "payload")
             #expect(store.inputs[id]?.dismissed == false)

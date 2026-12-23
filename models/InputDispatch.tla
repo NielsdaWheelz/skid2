@@ -2,58 +2,14 @@
 EXTENDS Integers, Sequences, FiniteSets
 CONSTANT Weak
 
-\* Split hub SQLite / per-run FIFO wire / worker+provider model of closed axioms I1–I7.
-\* Three symmetry-quotiented inputs {1, 2, 3} (ID = admit_seq; no qOrder/admitSeq/takes),
-\* single hPromotable \in 0..5 (matching §3.2 promotableTurn query after driver folds r.promotableTurnID
-\* into TurnLifecycle.Failed, deleting hLastTurn/hLastBad),
-\* monotonic dispatchSeq (flat latest taken/unknown query vs independent SpecUnresolvedUnknown),
-\* FIFO cmdQ, independent per-incarnation FIFO ReportEvents channels evtQ[0..MaxWakeInc]
-\* (DeliverBatch(inc, n) allowing successor inc=1 events to arrive before predecessor inc=0
-\* finishes delivering, matching worker.go:488-490,587-593, with exact stale-inc bisimulation
-\* quotient collapsing undelivered inc < hInc events to a single stale sentinel), unordered durable
-\* ReportCommandResult proven-refusal receipts (rcptQ SUBSET [i: Inputs, ended: BOOLEAN]
-\* with dead/dying/unauthenticated run refusals deferred behind eventsDone so ReportCommandResult
-\* needs zero ErrorCode branch on tryDrain), separate start vs delayed Codex turn/start take
-\* (wSlot = -1 on input 1 -> end before take), atomic tryDrain at EVERY eligible live boundary
-\* (SubmitQueue, HubActivate, DeliverBatch, same-inc DeliverReceipt -> unconditional state invariant
-\* NoStrandedQueue), positive StartRun acceptance witness (HubActivate requires
-\* TakeCount(i)=1 \/ wSlot=i for an i in hInc, covering eager/Codex takes and buffered Claude
-\* "queued" starts; HubLoseReceipt excludes hPhase="starting" so startup loss routes solely
-\* through HubTimeoutOrFence), HubTimeoutOrFence + HubCloseSession with asynchronous worker-observed
-\* stop (pendingWakeInc + WorkerDropWake / WorkerExit emitting proven SESSION_ENDED for owned cmds), schema.sql:154 exit
-\* incarnation advancement, repeatable coalesced CancelTurn with concurrent successor cancel
-\* (cancelTurns SUBSET 1..5) and an explicit in-flight cancelling interval (WorkerCancelFail vs
-\* ProviderEndTurn("done"|"bad")), bounded unsolicited Claude continuation turn (turn 5 after
-\* turn 2 ends done or bad, including while wSlot > 0, claude.go:301-306 / driver_test.go:411-419,
-\* with independent signed specLastEnd & wLog-derived specParked witnesses and hParked explicit-turn parking),
-\* single-slot worker staging wSlot \in -1..3 (-1 = delayed Codex turn/start on input 1, 0 = empty,
-\* 1..3 = buffered Claude input; ProviderEndTurn("bad") models
-\* both cancelled-buffer orderings and preserved-buffer delayed cleanup directly without ghost wCleanup!),
-\* pre-open refusal branch inside WorkerExit (SPAWN_FAILED without SessionExited racing HubTimeoutOrFence),
-\* non-circular Next-level hub & worker active-steer and promotion/target/queue-fold/absorbing-turn
-\* oracles (NaturalPromotionHonored without missedPromote & NoSteerAfterBadEnd), manual-drain &
-\* ordinary-wake parked-bypass eligibility witnesses, same-batch-exit refusal persistence,
-\* connected-worker dead-inc command refusal across exit/wake, causal wLog transcript oracle,
-\* Next-level I5 CancelUnblocked liveness-of-control invariant + independent HubTurnSynced projection
-\* (separating provider r.resolved expiry/cancel events from merged user r.Answer live + stale
-\* INTERACTION_NOT_PENDING WorkerAnswerBlock arming worker-exit-surviving ansPending cleared on close,
-\* with 3-valued hBlock \in {-1, 0, 1} matching schema.sql:126-133,151-158 and positive stale-answer,
-\* exit-preservation, standalone WorkerCancelBuffered (enabling <<refused, exit>> and split-batch refused;end,
-\* preserving wCancelling & cancelTurns), ProviderEndTurn("bad") block(FALSE)-before-end + preserved-buffer +
-\* end-first buffered cancellation witnesses, merged singleton+batch wantBlock witness covering 0->0, 1->1,
-\* 1->0 on natural done, and 1->-1 + ~ansPending' on bad end (including with ansPending=TRUE), and HubSettleAnswer
-\* witnesses; post-bad-end delayed ACCEPTED disposition, exit invalidation, and post-clear loss are verified in
-\* SessionDispatch.tla), positive ManualDrainHonored, exact IFF HubActivate witness (positive post-exit & negative
-\* pre-execution), exact collateral-free WithdrawHonored (plus exit/fence/close/all-prefix-crash queued-row
-\* preservation, plus CancelUnblocked ist'=ist), full eligible+prohibited queue-admission, unconditional Next
-\* existential projection over tagged NextStep, delayed/buffered slot-consumption, answer-vs-cancel
-\* non-interference, independent idle verification, idle-boundary hParked = specParked verification, inc-local
-\* dispatchSeq quotient reset on exit/fence/close, closing-phase canonicalization (hPromotable/hParked/specParked/
-\* seenEnded/ansPending/dispatchSeq + 2-valued specLastEnd), zero badStaleEvent, badFifo, or badBlock ghost vars
-\* (pre-state hubVars-preserving IncarnationFenced, FifoQueueOrder, and NoDispatchWhileBlocked -> 33 variables),
-\* implication guards eliminating duplicate TLC successor generations, and 103 single-site non-circular mutants.
+\* FIFO commands, independent per-incarnation event FIFOs, unordered error receipts.
+\* Admission order names the three inputs. dispatchSeq orders attempts after overtaking.
+\* wLog records the provider's absorbing turn independently of the hub transcript.
+\* pendingWakeInc denotes an unpublished start. Publication owes NativeIdBound
+\* even if the worker exits before the hub receives it. No start owns an input.
 
-Inputs == {1, 2, 3}
+MaxInput == 3
+Inputs == 1..MaxInput
 MaxWakeInc == 1 \* birth run = inc 0, one wake run = inc 1; hInc advances to 2 on inc-1 exit
 Outcomes == {"done", "bad"}
 
@@ -69,7 +25,8 @@ VARIABLES
     iInc,           \* [Inputs -> -1..MaxWakeInc] (-1 when none/queued/withdrawn)
     dispatchSeq,    \* [Inputs -> 0..4] (monotonic dispatch order; 0 = never dispatched)
     transcript,     \* Seq([i: Inputs, t: 1..5]): durable MESSAGE_ROLE_USER log with absorbing turn_id
-    cleanExit,      \* BOOLEAN: hInc - 1 cleanly exited via DeliverBatch("exit") (cleared on wake)
+    nativeBound,    \* TRUE after the first durable NativeIdBound, including a bind/exit batch
+    cleanExit,      \* hInc - 1 cleanly exited via DeliverBatch("exit") (cleared on wake)
     \* --- Wire (hub <-> worker) ---
     cmdQ,           \* Seq([i: Inputs, target: 0..5, orig: 0..5]): FIFO; orig is spec-only declared target
     cancelTurns,    \* SUBSET 1..5 (unblocked control lane; coalesced per turn, concurrent across turns)
@@ -77,8 +34,8 @@ VARIABLES
     rcptQ,          \* SUBSET [i: Inputs, ended: BOOLEAN]: unordered durable proven-refusal receipts
     ansPending,     \* BOOLEAN: worker accepted r.Answer (wBlock=FALSE) awaiting hub settleAnswer receipt/retry cleanup
     \* --- Worker / Provider (wInc = -1 represents dead worker, deleting wAlive!) ---
-    wInc,           \* -1..MaxWakeInc (-1 = dead; >= 0 = worker's own incarnation, may lag hInc after HubTimeoutOrFence!)
-    pendingWakeInc, \* -1..MaxWakeInc (admitted successor waiting on prior writerDone; survives async hub timeout until stop!)
+    wInc,           \* -1..MaxWakeInc (-1 = dead; >= 0 = worker's own incarnation, published run)
+    pendingWakeInc, \* -1 or hInc until publication, cancellation or start failure
     wTurn,          \* 0..5
     wPromotable,    \* 0..5 (implementation promotableTurnID: set ONLY on natural done)
     wBlock,         \* BOOLEAN
@@ -97,7 +54,7 @@ VARIABLES
     badSteer,       \* BOOLEAN (steer accepted after bad/stale end, wrong target, queue-fold, or behind cancelling)
     badDrain        \* BOOLEAN
 
-hubVars == <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, ist, iInc, dispatchSeq, transcript, cleanExit>>
+hubVars == <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, ist, iInc, dispatchSeq, transcript, nativeBound, cleanExit>>
 wireVars == <<cmdQ, cancelTurns, evtQ, rcptQ, ansPending>>
 workerVars == <<wInc, pendingWakeInc, wTurn, wPromotable, wBlock, wCancelling, wSlot>>
 witnessVars == <<wLog, wLastDone, rcptRefused, evtRefused, seenEnded, specLastEnd, specParked, badSteer, badDrain>>
@@ -118,10 +75,12 @@ InCmdQ(x) == \E k \in 1..Len(cmdQ) : cmdQ[k].i = x
 InRcptQ(x) == \E r \in rcptQ : r.i = x
 InEvtRefused(x) ==
     \E k \in 1..Len(evtQ[iInc[x]]) : evtQ[iInc[x]][k].k = "refused" /\ evtQ[iInc[x]][k].i = x
+\* Admissions fill a prefix and never return to "none".
+CanAdmit == ist[MaxInput] = "none"
 NextAdmit == 1 + Cardinality({i \in Inputs : ist[i] # "none"})
 MaxVal(f) == CHOOSE m \in {f[i] : i \in Inputs} : \A i \in Inputs : f[i] <= m
 NextDispatch == 1 + MaxVal(dispatchSeq)
-TakeCount(i) == Cardinality({k \in 1..Len(wLog) : wLog[k].i = i})
+Taken == {wLog[k].i : k \in 1..Len(wLog)}
 
 \* Per-run FIFO append & exact stale-incarnation bisimulation quotient (inc < hInc is strictly
 \* monotonic and dropped by ApplyOneEvent on strong; only Len(evtQ[inc]) > 0 is observable!).
@@ -193,6 +152,7 @@ ApplyOneEvent(s, e, dropRefusal) ==
                  !.parked = FALSE, !.specParked = FALSE, !.block = -1,
                  !.ist = [i \in Inputs |-> IF s.ist[i] = "dispatched" THEN "unknown"
                                            ELSE IF s.ist[i] = "queued" /\ Weak = "exit-withdraws-queue" THEN "withdrawn"
+                                           ELSE IF s.ist[i] = "queued" /\ ~s.bound THEN "refused"
                                            ELSE s.ist[i]]]
     ELSE IF e.k = "start" THEN
        \* turn_lifecycle(started) admitted during CLOSING too (schema.sql:74-76, phase stays closing!).
@@ -261,18 +221,15 @@ IsSubseq(a, b) ==
 InTranscript(i) == \E k \in 1..Len(transcript) : transcript[k].i = i
 
 Init ==
-    /\ \/ /\ hPhase = "active" /\ hTurn \in {0, 4} /\ wTurn = hTurn
-          /\ ist = [i \in Inputs |-> "none"] /\ iInc = [i \in Inputs |-> -1]
-          /\ dispatchSeq = [i \in Inputs |-> 0] /\ cmdQ = <<>>
-       \/ /\ hPhase = "starting" /\ hTurn = 0 /\ wTurn = 0
-          /\ ist = [i \in Inputs |-> IF i = 1 THEN "dispatched" ELSE "none"]
-          /\ iInc = [i \in Inputs |-> IF i = 1 THEN 0 ELSE -1]
-          /\ dispatchSeq = [i \in Inputs |-> IF i = 1 THEN 1 ELSE 0]
-          /\ cmdQ = <<[i |-> 1, target |-> 0, orig |-> 0]>>
+    /\ hPhase \in {"active", "starting"} /\ nativeBound = (hPhase = "active")
+    /\ hTurn \in (IF nativeBound THEN {0, 4} ELSE {0}) /\ wTurn = hTurn
+    /\ \E birth \in BOOLEAN :
+          ist = [i \in Inputs |-> IF ~nativeBound /\ birth /\ i = 1 THEN "queued" ELSE "none"]
+    /\ iInc = [i \in Inputs |-> -1] /\ dispatchSeq = [i \in Inputs |-> 0] /\ cmdQ = <<>>
     /\ hInc = 0 /\ hPromotable = 0 /\ hParked = FALSE /\ hBlock = -1 /\ cleanExit = FALSE
     /\ transcript = <<>>
     /\ cancelTurns = {} /\ evtQ = [inc \in 0..MaxWakeInc |-> <<>>] /\ rcptQ = {} /\ ansPending = FALSE
-    /\ wInc = 0 /\ pendingWakeInc = -1 /\ wPromotable = 0 /\ wBlock = FALSE
+    /\ wInc = (IF nativeBound THEN 0 ELSE -1) /\ pendingWakeInc = (IF nativeBound THEN -1 ELSE 0) /\ wPromotable = 0 /\ wBlock = FALSE
     /\ wCancelling = FALSE /\ wSlot = 0
     /\ blockUsed = FALSE
     /\ wLog = <<>> /\ wLastDone = 0 /\ rcptRefused = {} /\ evtRefused = {} /\ seenEnded = FALSE /\ specLastEnd = 0 /\ specParked = FALSE
@@ -281,8 +238,8 @@ Init ==
 \* ---- Hub Actions ----
 
 SubmitQueue ==
-    /\ NextAdmit \in Inputs /\ hPhase = "active"
-    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, cleanExit, cancelTurns, evtQ, rcptQ, ansPending,
+    /\ CanAdmit /\ hPhase = "active"
+    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, nativeBound, cleanExit, cancelTurns, evtQ, rcptQ, ansPending,
                    workerVars, blockUsed, wLog, wLastDone, rcptRefused, evtRefused, seenEnded, specLastEnd, specParked,
                    badSteer>>
     /\ LET i == NextAdmit
@@ -296,18 +253,13 @@ Withdraw(i) ==
     /\ (Weak = "no-active-withdraw" => hPhase # "active")
     /\ ist' = IF Weak = "withdraw-all-queued" THEN [j \in Inputs |-> IF ist[j] = "queued" THEN "withdrawn" ELSE ist[j]]
               ELSE [ist EXCEPT ![i] = "withdrawn"]
-    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, dispatchSeq, transcript, cleanExit,
+    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, dispatchSeq, transcript, nativeBound, cleanExit,
                    wireVars, workerVars, blockUsed, witnessVars>>
 
-\* Shared wake activation for ManualDrain and SubmitSteer on EXITED (hub admits wake even while
-\* stale predecessor wInc < hInc is still shutting down; pendingWakeInc waits on writerDone).
 WakeSession ==
-    /\ hPhase = "exited" /\ hInc <= MaxWakeInc
+    /\ hPhase = "exited" /\ nativeBound /\ hInc <= MaxWakeInc
     /\ hPhase' = "starting" /\ cleanExit' = FALSE
-    /\ IF wInc = -1 THEN
-          /\ wInc' = hInc /\ pendingWakeInc' = -1
-       ELSE
-          /\ pendingWakeInc' = hInc /\ UNCHANGED wInc
+    /\ pendingWakeInc' = hInc /\ UNCHANGED <<wInc, nativeBound, iInc, dispatchSeq>>
     /\ UNCHANGED <<hInc, hTurn, hPromotable, hParked, hBlock, transcript, cancelTurns, evtQ, rcptQ, ansPending,
                    wTurn, wPromotable, wBlock, wCancelling, wSlot, blockUsed,
                    wLog, wLastDone, rcptRefused, evtRefused, seenEnded, specLastEnd, specParked,
@@ -318,30 +270,25 @@ ManualDrain(i) ==
     /\ ist[i] = "queued" /\ ~AnyDispatched
     /\ (hBlock = -1 \/ Weak = "manual-drain-while-blocked")
     /\ (IsMinQueuedS(ist, i) \/ Weak = "manual-skip-fifo")
-    /\ ist' = [ist EXCEPT ![i] = "dispatched"]
-    /\ iInc' = [iInc EXCEPT ![i] = hInc]
-    /\ dispatchSeq' = [dispatchSeq EXCEPT ![i] = NextDispatch]
-    /\ cmdQ' = Append(cmdQ, [i |-> i, target |-> IF hPhase = "exited" /\ Weak = "manual-wake-wrong-target" THEN 4 ELSE 0, orig |-> 0])
     /\ \/ /\ ((HIdle /\ Weak # "no-idle-manual-drain") \/ (Weak = "manual-drain-while-working" /\ hPhase = "active"))
+          /\ ist' = [ist EXCEPT ![i] = "dispatched"]
+          /\ iInc' = [iInc EXCEPT ![i] = hInc]
+          /\ dispatchSeq' = [dispatchSeq EXCEPT ![i] = NextDispatch]
+          /\ cmdQ' = Append(cmdQ, [i |-> i, target |-> 0, orig |-> 0])
           /\ badDrain' = (badDrain \/ hPhase # "active" \/ hTurn # 0)
-          /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, transcript, cleanExit,
+          /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, transcript, nativeBound, cleanExit,
                          cancelTurns, evtQ, rcptQ, ansPending, workerVars, blockUsed,
                          wLog, wLastDone, rcptRefused, evtRefused, seenEnded, specLastEnd, specParked,
                          badSteer>>
        \/ /\ WakeSession
-          /\ UNCHANGED badDrain
+          /\ UNCHANGED <<ist, badDrain>>
+          /\ cmdQ' = IF Weak = "manual-wake-wrong-target" THEN Append(cmdQ, [i |-> i, target |-> 4, orig |-> 0]) ELSE cmdQ
 
-\* StartRun receipt activates STARTING -> active ONLY after worker positively accepted
-\* StartRun (TakeCount(i) = 1 for eager/Codex take — even after WorkerExit before exit delivery! —
-\* OR wSlot = i for buffered Claude "queued" start; for a buffered-never-started Claude run,
-\* ist[i] = "dispatched" is invariant across the buffered window and evtQ[hInc] = <<exit>>, so
-\* AtomicTryDrain is a no-op and WorkerExit;HubActivate strictly commutes with HubActivate;WorkerExit!
-\* Never fires after HubCrashRecover, SPAWN_FAILED, or pre-reply Codex!), then atomically runs tryDrain!
+\* A published worker owes binding before any prompt, even after process exit.
 HubActivate ==
-    /\ hPhase = "starting" /\ (Weak = "no-post-exit-activate" => wInc = hInc)
-    /\ \E i \in Inputs : iInc[i] = hInc
-          /\ (TakeCount(i) = 1 \/ wSlot = i \/ (Weak = "activate-before-execution" /\ InCmdQ(i)))
-    /\ hPhase' = "active"
+    /\ hPhase = "starting"
+    /\ (wInc = hInc \/ (evtQ[hInc] # <<>> /\ Weak # "no-post-exit-activate") \/ Weak = "activate-before-execution")
+    /\ hPhase' = "active" /\ nativeBound' = TRUE
     /\ UNCHANGED <<hInc, hTurn, hPromotable, hParked, hBlock, transcript, cleanExit,
                    cancelTurns, evtQ, rcptQ, ansPending, workerVars, blockUsed,
                    wLog, wLastDone, rcptRefused, evtRefused, seenEnded, specLastEnd, specParked,
@@ -355,40 +302,45 @@ HubSettleAnswer ==
     /\ ansPending
     /\ hBlock' = -1 /\ ansPending' = FALSE
     /\ cancelTurns' = IF Weak = "settlement-drops-cancel" THEN {} ELSE cancelTurns
-    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, transcript, cleanExit,
+    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, transcript, nativeBound, cleanExit,
                    evtQ, rcptQ, workerVars, blockUsed,
                    wLog, wLastDone, rcptRefused, evtRefused, seenEnded, specLastEnd, specParked,
                    badSteer>>
     /\ AtomicTryDrain(ist, Weak = "skip-answer-drain")
 
-\* StartRun waiter timeout kills ANY STARTING session, or hub fences a dead worker on reconnect
-\* (merged transition): advances hInc, demotes dispatched -> unknown, collapses stale evtQ, and
-\* preserves cmdQ whenever a live worker (wInc >= 0) or waiting successor (pendingWakeInc >= 0)
-\* still owns an unexecuted command (ensuring execution or explicit SESSION_ENDED refusal!).
-HubTimeoutOrFence ==
-    /\ hPhase = "starting" \/ (wInc = -1 /\ pendingWakeInc = -1 /\ hPhase \in {"active", "closing"})
+FinishMissing ==
     /\ hPhase' = "exited" /\ hInc' = hInc + 1 /\ hTurn' = 0 /\ hPromotable' = 0 /\ specLastEnd' = 0 /\ hParked' = FALSE /\ specParked' = FALSE /\ hBlock' = -1 /\ ansPending' = FALSE
     /\ seenEnded' = FALSE
     /\ ist' = [i \in Inputs |-> IF ist[i] = "dispatched" THEN "unknown"
                                 ELSE IF ist[i] = "queued" /\ Weak = "fence-withdraws-queue" THEN "withdrawn"
+                                ELSE IF ist[i] = "queued" /\ ~nativeBound THEN "refused"
                                 ELSE ist[i]]
     /\ dispatchSeq' = [i \in Inputs |-> 0]
     /\ cancelTurns' = {}
-    /\ cmdQ' = IF wInc >= 0 \/ pendingWakeInc >= 0 THEN cmdQ ELSE <<>>
+    /\ cmdQ' = <<>>
     /\ evtQ' = CollapseStale
-    /\ UNCHANGED <<iInc, transcript, cleanExit,
-                   rcptQ, workerVars, blockUsed,
+    /\ UNCHANGED <<iInc, transcript, nativeBound, cleanExit,
+                   rcptQ, wInc, wTurn, wPromotable, wBlock, wCancelling, wSlot, blockUsed,
                    wLog, wLastDone, rcptRefused, evtRefused,
                    badSteer, badDrain>>
 
-SubmitSteer(target) ==
-    /\ NextAdmit \in Inputs /\ (~AnyDispatched \/ Weak = "steer-overlap")
+HubReconnectFence ==
+    /\ wInc = -1 /\ pendingWakeInc = -1 /\ hPhase # "exited"
+    /\ UNCHANGED pendingWakeInc /\ FinishMissing
+
+WorkerStartFail ==
+    /\ hPhase = "starting" /\ pendingWakeInc = hInc
+    /\ pendingWakeInc' = -1 /\ FinishMissing
+
+SubmitSteer ==
+    /\ CanAdmit /\ (~AnyDispatched \/ Weak = "steer-overlap")
     /\ (hBlock = -1 \/ Weak = "hub-steer-while-blocked")
     /\ LET i == NextAdmit IN
-       /\ ist' = [ist EXCEPT ![i] = "dispatched"]
-       /\ iInc' = [iInc EXCEPT ![i] = hInc]
-       /\ dispatchSeq' = [dispatchSeq EXCEPT ![i] = NextDispatch]
-       /\ \/ /\ hPhase = "active"
+       \E target \in 0..5 :
+          \/ /\ hPhase = "active"
+             /\ ist' = [ist EXCEPT ![i] = "dispatched"]
+             /\ iInc' = [iInc EXCEPT ![i] = hInc]
+             /\ dispatchSeq' = [dispatchSeq EXCEPT ![i] = NextDispatch]
              /\ LET directMatch == (target = hTurn /\ ((hTurn = 0 /\ Weak # "hub-no-idle-start") \/ (hTurn > 0 /\ Weak # "hub-no-active-steer")))
                     hubPromote  == target > 0 /\ (target = hPromotable \/ (Weak = "hub-stale-positive-promote" /\ hPromotable > 0))
                                    /\ Weak # "hub-no-promote"
@@ -399,22 +351,22 @@ SubmitSteer(target) ==
                 IN /\ hubAdmit
                    /\ cmdQ' = Append(cmdQ, [i |-> i, target |-> wireTarget, orig |-> target])
                    /\ badSteer' = (badSteer \/ badHubSteer)
-                   /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, transcript, cleanExit,
+                   /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, transcript, nativeBound, cleanExit,
                                   cancelTurns, evtQ, rcptQ, ansPending, workerVars, blockUsed,
                                   wLog, wLastDone, rcptRefused, evtRefused, seenEnded, specLastEnd, specParked,
                                   badDrain>>
           \/ /\ target = 0 /\ (~AnyQueued \/ Weak = "wake-bypass-parked")
-             /\ cmdQ' = Append(cmdQ, [i |-> i, target |-> 0, orig |-> 0])
+             /\ ist' = [ist EXCEPT ![i] = "queued"] /\ UNCHANGED cmdQ
              /\ badDrain' = (badDrain \/ AnyQueued)
              /\ WakeSession
 
 HubCancelTurn ==
-    /\ (hPhase = "active" \/ (hPhase = "starting" /\ Weak # "no-starting-cancel"))
+    /\ hPhase = "active"
     /\ hTurn > 0 /\ hTurn \notin cancelTurns
     /\ (Weak = "hub-cancel-blocked-by-delay" => wSlot >= 0)
     /\ cancelTurns' = IF Weak = "hub-cancel-drop" THEN cancelTurns ELSE cancelTurns \cup {hTurn}
     /\ ist' = IF Weak = "cancel-withdraws-queue" THEN [i \in Inputs |-> IF ist[i] = "queued" THEN "withdrawn" ELSE ist[i]] ELSE ist
-    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, dispatchSeq, transcript, cleanExit,
+    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, dispatchSeq, transcript, nativeBound, cleanExit,
                    cmdQ, evtQ, rcptQ, ansPending, workerVars, blockUsed, witnessVars>>
 
 HubCloseSession ==
@@ -423,21 +375,19 @@ HubCloseSession ==
     /\ seenEnded' = FALSE /\ ansPending' = FALSE /\ dispatchSeq' = [i \in Inputs |-> 0]
     /\ specLastEnd' = IF specLastEnd \in {2, -2} THEN 2 ELSE 0
     /\ ist' = IF Weak = "close-withdraws-queue" THEN [i \in Inputs |-> IF ist[i] = "queued" THEN "withdrawn" ELSE ist[i]] ELSE ist
-    /\ UNCHANGED <<hInc, hTurn, hBlock, iInc, transcript, cleanExit,
+    /\ UNCHANGED <<hInc, hTurn, hBlock, iInc, transcript, nativeBound, cleanExit,
                    cmdQ, cancelTurns, evtQ, rcptQ, workerVars, blockUsed,
                    wLog, wLastDone, rcptRefused, evtRefused,
                    badSteer, badDrain>>
 
-\* Lost SendInput receipt on non-starting session (StartRun timeout/loss routes through HubTimeoutOrFence!).
+\* Inconclusive prompt acknowledgement.
 HubLoseReceipt(i) ==
-    /\ hPhase # "starting" /\ ist[i] = "dispatched"
+    /\ ist[i] = "dispatched"
     /\ ist' = [ist EXCEPT ![i] = "unknown"]
-    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, dispatchSeq, transcript, cleanExit,
+    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, dispatchSeq, transcript, nativeBound, cleanExit,
                    wireVars, workerVars, blockUsed, witnessVars>>
 
-\* Hub restart/recovery on active sessions (STARTING fencing is identical to HubTimeoutOrFence):
-\* retains any nondeterministic worker-owned FIFO prefix of cmdQ (e.g. already in r.jobs) and
-\* drops the hub-side suffix (including after waiter timeout), demoting dispatched -> unknown.
+\* Only a worker-owned prefix of commands survives a hub crash.
 HubCrashRecover ==
     /\ hPhase = "active"
     /\ \E k \in 0..(Len(cmdQ) - 1) : cmdQ' = SubSeq(cmdQ, 1, k)
@@ -445,7 +395,7 @@ HubCrashRecover ==
               ELSE [i \in Inputs |-> IF ist[i] = "dispatched" THEN "unknown"
                                      ELSE IF ist[i] = "queued" /\ (Weak = "crash-withdraws-queue" \/ (Weak = "prefix-crash-withdraws-queue" /\ Len(cmdQ') > 0)) THEN "withdrawn"
                                      ELSE ist[i]]
-    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, dispatchSeq, transcript, cleanExit,
+    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, dispatchSeq, transcript, nativeBound, cleanExit,
                    cancelTurns, evtQ, rcptQ, ansPending, workerVars, blockUsed, witnessVars>>
 
 ReplayUnknown(i) ==
@@ -454,7 +404,7 @@ ReplayUnknown(i) ==
     /\ ist' = [ist EXCEPT ![i] = "dispatched"]
     /\ dispatchSeq' = [dispatchSeq EXCEPT ![i] = NextDispatch]
     /\ cmdQ' = Append(cmdQ, [i |-> i, target |-> 0, orig |-> 0])
-    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, transcript, cleanExit,
+    /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, iInc, transcript, nativeBound, cleanExit,
                    cancelTurns, evtQ, rcptQ, ansPending, workerVars, blockUsed, witnessVars>>
 
 \* Unordered durable ReportCommandResult proven refusal:
@@ -470,7 +420,7 @@ DeliverReceipt(r) ==
                       \/ (ist[i] = "unknown" /\ Weak # "drop-unknown-refusal")
            skipDrain == iInc[i] # hInc \/ Weak = "skip-receipt-drain"
        IN /\ seenEnded' = (hPhase # "closing" /\ (seenEnded \/ (r.ended /\ iInc[i] = hInc)))
-          /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, transcript, cleanExit,
+          /\ UNCHANGED <<hPhase, hInc, hTurn, hPromotable, hParked, hBlock, transcript, nativeBound, cleanExit,
                          cancelTurns, evtQ, ansPending, workerVars, blockUsed,
                          wLog, wLastDone, rcptRefused, evtRefused, specLastEnd, specParked, badSteer>>
           /\ IF incOk /\ stateOk THEN
@@ -481,8 +431,6 @@ DeliverReceipt(r) ==
 
 \* ---- Worker / Provider Actions (stamp worker's own wInc, never hub's hInc!) ----
 
-\* Waiting successor spawns once predecessor finished writerDone — EVEN IF hub already timed out
-\* pendingWakeInc and enqueued an async stop that has not yet reached the worker!
 WorkerSpawnWake ==
     /\ wInc = -1 /\ pendingWakeInc >= 0
     /\ wInc' = pendingWakeInc /\ pendingWakeInc' = -1
@@ -490,20 +438,11 @@ WorkerSpawnWake ==
                    wTurn, wPromotable, wBlock, wCancelling, wSlot, blockUsed,
                    witnessVars>>
 
-\* Async stop arrives at worker BEFORE predecessor exits (after HubTimeoutOrFence or HubCloseSession:
-\* hub.go:323,1076 + worker.go:430-439,548-552), cancelling waiting successor and posting durable
-\* proven SESSION_ENDED for its unexecuted worker-owned StartRun input!
 WorkerDropWake ==
-    /\ pendingWakeInc >= 0 /\ (pendingWakeInc < hInc \/ hPhase = "closing")
-    /\ LET last == cmdQ[Len(cmdQ)].i IN
-       /\ pendingWakeInc' = -1
-       /\ cmdQ' = SubSeq(cmdQ, 1, Len(cmdQ) - 1)
-       /\ rcptQ' = rcptQ \cup {[i |-> last, ended |-> TRUE]}
-       /\ rcptRefused' = rcptRefused \cup {last}
-    /\ UNCHANGED <<hubVars, cancelTurns, evtQ, ansPending,
-                   wInc, wTurn, wPromotable, wBlock, wCancelling, wSlot,
-                   blockUsed, wLog, wLastDone, evtRefused, seenEnded, specLastEnd, specParked,
-                   badSteer, badDrain>>
+    /\ pendingWakeInc >= 0 /\ (hPhase = "closing" \/ hPhase = "starting")
+    /\ pendingWakeInc' = -1
+    /\ UNCHANGED <<hubVars, wireVars, wInc, wTurn, wPromotable, wBlock, wCancelling, wSlot,
+                   blockUsed, witnessVars>>
 
 \* Dead/dying/unauthenticated run rejects SendInput for any dead incarnation (even if hub woke a
 \* successor incarnation behind it in FIFO cmdQ!) with SESSION_ENDED/SESSION_CLOSING/UNAUTHENTICATED
@@ -519,7 +458,7 @@ WorkerRefuseDead ==
 
 WorkerOpenBlock ==
     /\ wInc = hInc /\ ~blockUsed /\ hBlock = -1
-    /\ (wTurn > 0 \/ (hPhase = "active" /\ hTurn = 0 /\ NextAdmit = 1))
+    /\ (wTurn > 0 \/ (hPhase = "active" /\ hTurn = 0 /\ ist[1] = "none"))
     /\ wBlock' = TRUE /\ blockUsed' = TRUE
     /\ evtQ' = AppendEvts(<<[k |-> "block", on |-> TRUE]>>)
     /\ UNCHANGED <<hubVars, cmdQ, cancelTurns, rcptQ, ansPending, wInc, pendingWakeInc, wTurn, wPromotable,
@@ -698,12 +637,9 @@ ProviderEndTurn(out) ==
     /\ UNCHANGED <<hubVars, cmdQ, cancelTurns, rcptQ, ansPending, wInc, pendingWakeInc,
                    wLog, rcptRefused, seenEnded, specLastEnd, specParked, badSteer, badDrain>>
 
-\* Worker exit (normal post-open SessionExited, OR pre-open SPAWN_FAILED without SessionExited
-\* racing HubTimeoutOrFence when startup StartRun command is still unconsumed in owned).
 WorkerExit ==
     /\ wInc >= 0
     /\ LET owned == {cmdQ[k].i : k \in {j \in 1..Len(cmdQ) : iInc[cmdQ[j].i] = wInc}}
-           preOpen == (hPhase = "starting" \/ wInc < hInc) /\ owned # {}
        IN /\ wInc' = -1 /\ wTurn' = 0 /\ wPromotable' = 0 /\ wLastDone' = 0 /\ wBlock' = FALSE
           /\ wCancelling' = FALSE /\ wSlot' = 0 /\ blockUsed' = FALSE
           /\ cmdQ' = SelectSeq(cmdQ, LAMBDA c : iInc[c.i] # wInc)
@@ -711,8 +647,7 @@ WorkerExit ==
           /\ rcptRefused' = rcptRefused \cup owned
           /\ cancelTurns' = {}
           /\ ansPending' = IF Weak = "exit-drops-answer" THEN FALSE ELSE ansPending
-          /\ \/ evtQ' = AppendEvts(<<[k |-> "exit"]>>)
-             \/ (preOpen /\ UNCHANGED evtQ)
+          /\ evtQ' = AppendEvts(<<[k |-> "exit"]>>)
     /\ UNCHANGED <<hubVars, pendingWakeInc, wLog, evtRefused, seenEnded, specLastEnd, specParked,
                    badSteer, badDrain>>
 
@@ -722,7 +657,10 @@ DeliverBatch(inc, n) ==
     /\ evtQ' = [evtQ EXCEPT ![inc] = SubSeq(evtQ[inc], n + 1, Len(evtQ[inc]))]
     /\ LET dropRef   == Weak = "drop-evt-refusal" \/ (Weak = "drop-exit-batch-refusal" /\ evtQ[inc][n].k = "exit")
            staleDrop == inc # hInc /\ Weak # "stale-inc-event"
-           s0        == [phase |-> hPhase, turn |-> hTurn,
+           \* While starting, the published run owes a binding at the head of
+           \* this batch. A separate delivery of that prefix is HubActivate.
+           binds     == inc = hInc /\ hPhase = "starting" /\ Weak # "drop-batch-bind"
+           s0        == [phase |-> IF binds THEN "active" ELSE hPhase, bound |-> nativeBound \/ binds, turn |-> hTurn,
                          promotable |-> hPromotable, specLastEnd |-> specLastEnd,
                          parked |-> hParked, specParked |-> specParked, block |-> hBlock,
                          ist |-> ist, transcript |-> transcript, drainCand |-> FALSE]
@@ -742,7 +680,7 @@ DeliverBatch(inc, n) ==
        /\ hParked' = (sF.phase # "closing" /\ sF.parked) /\ specParked' = (sF.phase # "closing" /\ sF.specParked)
        /\ hBlock' = sF.block
        /\ ansPending' = (ansPending /\ (sF.block >= 0 \/ Weak = "bad-end-keeps-ans-pending"))
-       /\ transcript' = sF.transcript /\ cleanExit' = (cleanExit \/ exited)
+       /\ transcript' = sF.transcript /\ nativeBound' = sF.bound /\ cleanExit' = (cleanExit \/ exited)
        /\ seenEnded' = (~exited /\ seenEnded)
        /\ cancelTurns' = IF exited THEN {} ELSE cancelTurns
        /\ IF midDrainOk THEN
@@ -762,32 +700,36 @@ DeliverBatch(inc, n) ==
 DoneStutter ==
     /\ hPhase = "exited" /\ wInc = -1 /\ pendingWakeInc = -1 /\ cmdQ = <<>>
     /\ (\A inc \in 0..MaxWakeInc : evtQ[inc] = <<>>) /\ rcptQ = {}
-    /\ (hInc > MaxWakeInc \/ (\A i \in Inputs : ist[i] \notin {"none", "queued"}))
+    /\ (~nativeBound \/ hInc > MaxWakeInc \/ (\A i \in Inputs : ist[i] \notin {"none", "queued"}))
     /\ UNCHANGED vars
 
-NextStep(tag) ==
-    CASE tag = "steer" -> \E t \in 0..5 : SubmitSteer(t)
-      [] tag = "queue" -> (Weak # "drop-submit-queue" /\ SubmitQueue)
-      [] OTHER ->
-          (\/ HubCancelTurn
-           \/ \E t \in cancelTurns : (Weak = "next-cancel-blocked-by-delay" => wSlot >= 0) /\ WorkerRecvCancel(t)
-           \/ (~(Len(cmdQ) > 0 /\ Head(cmdQ).target > 0 /\ Head(cmdQ).target = wPromotable /\ Weak = "next-worker-no-promote") /\ WorkerRecvCmd)
-           \/ \E i \in Inputs : ManualDrain(i)
-           \/ \E i \in Inputs : Withdraw(i)
-           \/ (Weak # "drop-delayed-take" /\ WorkerEmitDelayedTake)
-           \/ (Weak # "drop-buffered-take" /\ WorkerTakeBuffered)
-           \/ WorkerCancelBuffered
-           \/ WorkerResolveBlock \/ WorkerAnswerBlock \/ (Weak # "drop-answer-settlement" /\ HubSettleAnswer)
-           \/ HubActivate \/ HubTimeoutOrFence \/ HubCloseSession
-           \/ HubCrashRecover \/ DoneStutter
-           \/ WorkerSpawnWake \/ WorkerDropWake \/ WorkerRefuseDead \/ WorkerOpenBlock
-           \/ WorkerCancelFail \/ WorkerUnsolicitedStart \/ WorkerExit
-           \/ \E inc \in {j \in 0..MaxWakeInc : Len(evtQ[j]) > 0} : \E n \in {1, Len(evtQ[inc])} : DeliverBatch(inc, n)
-           \/ \E r \in rcptQ : DeliverReceipt(r)
-           \/ \E out \in Outcomes : ProviderEndTurn(out)
-           \/ \E i \in Inputs : HubLoseReceipt(i) \/ ReplayUnknown(i))
+\* Positive witnesses must come from the relevant branch of Next.
+\* Exclusion checks still search every successor.
+QueueStep == Weak # "drop-submit-queue" /\ SubmitQueue
+CancelStep ==
+    \/ HubCancelTurn
+    \/ \E t \in cancelTurns : (Weak = "next-cancel-blocked-by-delay" => wSlot >= 0) /\ WorkerRecvCancel(t)
+    \/ WorkerCancelBuffered \/ WorkerCancelFail
+AnswerStep ==
+    \/ WorkerResolveBlock \/ WorkerAnswerBlock
+    \/ Weak # "drop-answer-settlement" /\ HubSettleAnswer
+ConsumeStep ==
+    \/ ~(Weak = "next-worker-no-promote" /\ Len(cmdQ) > 0 /\ Head(cmdQ).target > 0 /\ Head(cmdQ).target = wPromotable) /\ WorkerRecvCmd
+    \/ Weak # "drop-delayed-take" /\ WorkerEmitDelayedTake
+    \/ Weak # "drop-buffered-take" /\ WorkerTakeBuffered
+BatchStep ==
+    \E inc \in 0..MaxWakeInc : Len(evtQ[inc]) > 0 /\ \E n \in {1, Len(evtQ[inc])} : DeliverBatch(inc, n)
+EndStep == \E out \in Outcomes : ProviderEndTurn(out)
 
-Next == \E tag \in {"other", "steer", "queue"} : NextStep(tag)
+Next ==
+    \/ SubmitSteer \/ QueueStep \/ CancelStep \/ AnswerStep \/ ConsumeStep
+    \/ \E i \in Inputs : ManualDrain(i) \/ Withdraw(i) \/ HubLoseReceipt(i) \/ ReplayUnknown(i)
+    \/ HubActivate \/ HubReconnectFence \/ WorkerStartFail \/ HubCloseSession
+    \/ HubCrashRecover \/ DoneStutter
+    \/ WorkerSpawnWake \/ WorkerDropWake \/ WorkerRefuseDead \/ WorkerOpenBlock
+    \/ WorkerUnsolicitedStart \/ WorkerExit
+    \/ BatchStep \/ EndStep
+    \/ \E r \in rcptQ : DeliverReceipt(r)
 
 Spec == Init /\ [][Next]_vars
 
@@ -795,22 +737,23 @@ Spec == Init /\ [][Next]_vars
 TranscriptIsTaken ==
     /\ \A i \in Inputs : InTranscript(i) <=> (ist[i] = "taken")
     /\ IsSubseq(transcript, wLog)
-AtMostOnceTake == \A i \in Inputs : TakeCount(i) <= 1
+AtMostOnceTake == Cardinality(Taken) = Len(wLog)
 WithdrawDisjoint ==
     \A i \in Inputs : ist[i] = "withdrawn" =>
-        (/\ ~InCmdQ(i) /\ wSlot # i /\ wSlot # -i /\ TakeCount(i) = 0)
+        (/\ ~InCmdQ(i) /\ wSlot # i /\ wSlot # -i /\ i \notin Taken)
 WithdrawHonored ==
     /\ \A i \in Inputs : ist[i] = "queued" =>
            ENABLED (Next /\ ist' = [ist EXCEPT ![i] = "withdrawn"] /\ cmdQ' = cmdQ)
     /\ AnyQueued =>
            /\ (hPhase # "exited" /\ Len(evtQ[hInc]) > 0 /\ evtQ[hInc][Len(evtQ[hInc])].k = "exit") =>
-                  ENABLED (Next /\ hInc' = hInc + 1 /\ hPhase' = "exited"
-                           /\ evtQ' = [evtQ EXCEPT ![hInc] = <<>>]
-                           /\ \A i \in Inputs : ist[i] = "queued" => ist'[i] = "queued")
-           /\ (hPhase = "starting" \/ (wInc = -1 /\ pendingWakeInc = -1 /\ hPhase # "exited")) =>
+                  ENABLED (BatchStep /\ hInc' = hInc + 1 /\ hPhase' = "exited"
+                           /\ evtQ' = [evtQ EXCEPT ![hInc] = <<>>] /\ cmdQ' = cmdQ
+                           /\ nativeBound' = (nativeBound \/ hPhase = "starting")
+                           /\ \A i \in Inputs : ist[i] = "queued" => ist'[i] = (IF nativeBound' THEN "queued" ELSE "refused"))
+           /\ (wInc = -1 /\ pendingWakeInc = -1 /\ hPhase # "exited") =>
                   ENABLED (Next /\ hInc' = hInc + 1 /\ hPhase' = "exited"
                            /\ evtQ' = CollapseStale
-                           /\ \A i \in Inputs : ist[i] = "queued" => ist'[i] = "queued")
+                           /\ \A i \in Inputs : ist[i] = "queued" => ist'[i] = (IF nativeBound THEN "queued" ELSE "refused"))
            /\ hPhase \in {"starting", "active"} =>
                   ENABLED (Next /\ hPhase' = "closing" /\ hInc' = hInc
                            /\ \A i \in Inputs : ist[i] = "queued" => ist'[i] = "queued")
@@ -822,42 +765,43 @@ WithdrawHonored ==
 AtMostOneDispatched == Cardinality({i \in Inputs : ist[i] = "dispatched"}) <= 1
 NoSteerAfterBadEnd == ~badSteer
 NaturalPromotionHonored ==
-    /\ (NextAdmit \in Inputs /\ ~AnyDispatched /\ hBlock = -1 /\ hPhase = "active") =>
+    /\ (hPhase = "active" /\ hBlock = -1 /\ ~AnyDispatched /\ NextAdmit \in Inputs) =>
            \A wanted \in (IF hTurn > 0 THEN {hTurn}
                           ELSE IF specLastEnd > 0 THEN {0, specLastEnd} ELSE {0}) :
-               ENABLED (NextStep("steer") /\ ist'[NextAdmit] = "dispatched" /\ Len(cmdQ') = Len(cmdQ) + 1
+               ENABLED (SubmitSteer /\ ist'[NextAdmit] = "dispatched" /\ Len(cmdQ') = Len(cmdQ) + 1
                         /\ cmdQ'[Len(cmdQ')].orig = wanted /\ cmdQ'[Len(cmdQ')].target = wanted)
-    /\ (NextAdmit \in Inputs /\ hPhase = "active") =>
+    /\ (hPhase = "active" /\ NextAdmit \in Inputs) =>
            IF hTurn = 0 /\ hBlock = -1 /\ ~specParked /\ ~AnyDispatched /\ ~SpecUnresolvedUnknown THEN
-              ENABLED (NextStep("queue") /\ ist' = [ist EXCEPT ![NextAdmit] = "dispatched"]
+              ENABLED (QueueStep /\ ist' = [ist EXCEPT ![NextAdmit] = "dispatched"]
                        /\ Len(cmdQ') = Len(cmdQ) + 1 /\ cmdQ'[Len(cmdQ')] = [i |-> NextAdmit, target |-> 0, orig |-> 0])
            ELSE
-              ENABLED (NextStep("queue") /\ ist' = [ist EXCEPT ![NextAdmit] = "queued"] /\ cmdQ' = cmdQ)
+              ENABLED (QueueStep /\ ist' = [ist EXCEPT ![NextAdmit] = "queued"] /\ cmdQ' = cmdQ)
     /\ (Len(cmdQ) > 0 /\ iInc[Head(cmdQ).i] = wInc /\ wSlot = 0 /\ ~wBlock
         /\ (\/ (wTurn > 0 /\ ~wCancelling /\ Head(cmdQ).orig = wTurn)
             \/ (wTurn = 0 /\ Head(cmdQ).orig \in {0, wLastDone}))) =>
-           ENABLED (Next /\ Len(cmdQ') = Len(cmdQ) - 1
+           ENABLED (ConsumeStep /\ Len(cmdQ') = Len(cmdQ) - 1
                     /\ (\/ wSlot' = Head(cmdQ).i
                         \/ (wTurn > 0 /\ Len(wLog') = Len(wLog) + 1 /\ wLog'[Len(wLog')].t = wTurn /\ wTurn' = wTurn)
                         \/ (wTurn = 0 /\ wTurn' = Head(cmdQ).i)))
     /\ (wSlot = -1 \/ (wSlot > 0 /\ ~wBlock)) =>
            LET si == IF wSlot = -1 THEN 1 ELSE wSlot
                st == IF wTurn > 0 THEN wTurn ELSE si
-           IN ENABLED (Next /\ wSlot' = 0 /\ wLog' = Append(wLog, [i |-> si, t |-> st]))
+           IN ENABLED (ConsumeStep /\ wSlot' = 0 /\ wLog' = Append(wLog, [i |-> si, t |-> st]))
     /\ hPhase = "starting" =>
-           ((\E i \in Inputs : iInc[i] = hInc /\ (TakeCount(i) = 1 \/ wSlot = i))
-            <=> ENABLED (Next /\ hPhase' = "active" /\ hInc' = hInc))
+           ((wInc = hInc \/ Len(evtQ[hInc]) > 0)
+            <=> ENABLED (Next /\ hPhase' = "active" /\ nativeBound' /\ hInc' = hInc))
 NoStrandedQueue ==
     (hPhase = "active" /\ hTurn = 0 /\ hBlock = -1 /\ ~specParked
      /\ ~AnyDispatched /\ ~SpecUnresolvedUnknown)
         => ~AnyQueued
 ManualDrainHonored ==
-    (((hPhase = "active" /\ hTurn = 0 /\ hBlock = -1) \/ (hPhase = "exited" /\ hInc <= MaxWakeInc))
-     /\ ~AnyDispatched /\ AnyQueued) =>
+    (AnyQueued /\ ~AnyDispatched) =>
         LET head == CHOOSE i \in Inputs : IsMinQueuedS(ist, i) IN
-        ENABLED (Next /\ ist'[head] = "dispatched" /\ Len(cmdQ') = Len(cmdQ) + 1
-                 /\ cmdQ'[Len(cmdQ')] = [i |-> head, target |-> 0, orig |-> 0]
-                 /\ (hPhase = "exited" => hPhase' = "starting"))
+        /\ (hPhase = "active" /\ hTurn = 0 /\ hBlock = -1) =>
+            ENABLED (Next /\ ist'[head] = "dispatched" /\ Len(cmdQ') = Len(cmdQ) + 1
+                     /\ cmdQ'[Len(cmdQ')] = [i |-> head, target |-> 0, orig |-> 0])
+        /\ (hPhase = "exited" /\ nativeBound /\ hInc <= MaxWakeInc) =>
+            ENABLED (Next /\ hPhase' = "starting" /\ ist' = ist /\ cmdQ' = cmdQ /\ pendingWakeInc' = hInc)
 NoDispatchWhileBlocked ==
     /\ (hBlock >= 0 \/ (hInc <= MaxWakeInc /\ \E k \in 1..Len(evtQ[hInc]) : evtQ[hInc][k].k = "block" /\ evtQ[hInc][k].on)) =>
            ~ENABLED (Next /\ hBlock' >= 0 /\ Len(cmdQ') > Len(cmdQ))
@@ -870,10 +814,10 @@ FifoQueueOrder ==
     /\ \A i \in Inputs :
            (ist[i] = "queued" /\ \E j \in Inputs : ist[j] = "queued" /\ j < i) =>
                ~ENABLED (Next /\ ist'[i] = "dispatched")
-    /\ (NextAdmit \in Inputs /\ AnyQueued) =>
-           ~ENABLED (NextStep("queue") /\ ist'[NextAdmit] = "dispatched")
+    /\ (AnyQueued /\ NextAdmit \in Inputs) =>
+           ~ENABLED (QueueStep /\ ist'[NextAdmit] = "dispatched")
 ClosePreservesTaken ==
-    cleanExit => \A i \in Inputs : (TakeCount(i) > 0 /\ iInc[i] = hInc - 1) => InTranscript(i)
+    cleanExit => \A i \in Taken : iInc[i] = hInc - 1 => InTranscript(i)
 IncarnationFenced ==
     /\ \A j \in 0..MaxWakeInc :
            (j < hInc /\ evtQ[j] # <<>>) =>
@@ -892,44 +836,45 @@ HubTurnSynced ==
     (wInc = hInc /\ evtQ[hInc] = <<>>) =>
         /\ hTurn = wTurn
         /\ (hPhase \in {"starting", "active"} /\ ~ansPending) => ((hBlock >= 0) = wBlock)
+StartingIsEmpty == hPhase = "starting" => hTurn = 0 /\ hBlock = -1 /\ ~AnyDispatched
 CancelUnblocked ==
     /\ (hPhase \in {"starting", "active"} /\ hTurn > 0 /\ hTurn \notin cancelTurns) =>
-           ENABLED (Next /\ cancelTurns' = cancelTurns \cup {hTurn} /\ ist' = ist)
+           ENABLED (CancelStep /\ cancelTurns' = cancelTurns \cup {hTurn} /\ ist' = ist)
     /\ \A t \in cancelTurns : wInc = hInc =>
-           ENABLED (Next /\ cancelTurns' = cancelTurns \ {t}
+           ENABLED (CancelStep /\ cancelTurns' = cancelTurns \ {t}
                     /\ wCancelling' = (wCancelling \/ wTurn = t)
                     /\ hInc' = hInc /\ wInc' = wInc /\ ist' = ist)
     /\ wBlock =>
-           ENABLED (Next /\ ~wBlock' /\ wInc' = wInc /\ wTurn' = wTurn /\ wSlot' = wSlot
+           ENABLED (AnswerStep /\ ~wBlock' /\ wInc' = wInc /\ wTurn' = wTurn /\ wSlot' = wSlot
                     /\ cancelTurns' = cancelTurns /\ wCancelling' = wCancelling
                     /\ (wInc = hInc => evtQ' = [evtQ EXCEPT ![wInc] = Append(evtQ[wInc], [k |-> "block", on |-> FALSE])]))
     /\ (wBlock /\ hBlock >= 0 /\ wInc = hInc /\ hPhase \in {"starting", "active"}
         /\ ~(\E k \in 1..Len(evtQ[wInc]) : evtQ[wInc][k].k = "block")) =>
-           ENABLED (Next /\ ~wBlock' /\ ansPending' /\ wInc' = wInc /\ wTurn' = wTurn /\ wSlot' = wSlot
+           ENABLED (AnswerStep /\ ~wBlock' /\ ansPending' /\ wInc' = wInc /\ wTurn' = wTurn /\ wSlot' = wSlot
                     /\ evtQ' = evtQ /\ cancelTurns' = cancelTurns /\ wCancelling' = wCancelling)
     /\ ansPending =>
-           ENABLED (Next /\ ~ansPending' /\ hBlock' = -1 /\ evtQ' = evtQ
+           ENABLED (AnswerStep /\ ~ansPending' /\ hBlock' = -1 /\ evtQ' = evtQ
                     /\ cancelTurns' = cancelTurns /\ wCancelling' = wCancelling
                     /\ hPhase' = hPhase /\ hInc' = hInc /\ wInc' = wInc
                     /\ \A i \in Inputs : ist[i] = "queued" => ist'[i] \in {"queued", "dispatched"})
     /\ (~wBlock /\ hBlock >= 0 /\ wInc = hInc /\ hPhase \in {"starting", "active"} /\ ~ansPending) =>
-           ENABLED (Next /\ ansPending' /\ ~wBlock' /\ hBlock' = hBlock /\ evtQ' = evtQ
+           ENABLED (AnswerStep /\ ansPending' /\ ~wBlock' /\ hBlock' = hBlock /\ evtQ' = evtQ
                     /\ cancelTurns' = cancelTurns /\ wCancelling' = wCancelling
                     /\ hPhase' = hPhase /\ hInc' = hInc /\ wInc' = wInc)
     /\ (ansPending /\ wInc >= 0) =>
-           ENABLED (Next /\ wInc' = -1 /\ ansPending' /\ hInc' = hInc)
+           ENABLED (WorkerExit /\ wInc' = -1 /\ ansPending' /\ hInc' = hInc)
     /\ (wTurn > 0 /\ wInc = hInc) =>
            LET clearEvt == IF wBlock THEN <<[k |-> "block", on |-> FALSE]>> ELSE <<>>
                endEvts  == clearEvt \o <<[k |-> "end", t |-> wTurn, out |-> "bad"]>>
            IN
            /\ (wBlock \/ wSlot > 0) =>
-                  ENABLED (Next /\ ~wBlock' /\ wTurn' = 0 /\ wSlot' = wSlot /\ hInc' = hInc
+                  ENABLED (EndStep /\ ~wBlock' /\ wTurn' = 0 /\ wSlot' = wSlot /\ hInc' = hInc
                            /\ evtQ' = [evtQ EXCEPT ![wInc] = evtQ[wInc] \o endEvts])
            /\ (wSlot > 0) =>
-                  ENABLED (Next /\ ~wBlock' /\ wTurn' = 0 /\ wSlot' = 0 /\ hInc' = hInc
+                  ENABLED (EndStep /\ ~wBlock' /\ wTurn' = 0 /\ wSlot' = 0 /\ hInc' = hInc
                            /\ evtQ' = [evtQ EXCEPT ![wInc] = evtQ[wInc] \o endEvts \o <<[k |-> "refused", i |-> wSlot]>>])
     /\ (wSlot > 0 /\ wCancelling /\ wInc = hInc) =>
-           ENABLED (Next /\ wSlot' = 0 /\ hInc' = hInc /\ wTurn' = wTurn
+           ENABLED (CancelStep /\ wSlot' = 0 /\ hInc' = hInc /\ wTurn' = wTurn
                     /\ wCancelling' /\ cancelTurns' = cancelTurns
                     /\ evtQ' = [evtQ EXCEPT ![wInc] = Append(evtQ[wInc], [k |-> "refused", i |-> wSlot])])
     /\ (hBlock >= 0 /\ Len(evtQ[hInc]) > 0) =>
@@ -942,7 +887,7 @@ CancelUnblocked ==
                                     ELSE CASE firstEndOut = "bad" -> -1
                                            [] firstEndOut = "done" -> 0
                                            [] OTHER -> 1
-                   IN ENABLED (Next /\ evtQ' = [evtQ EXCEPT ![hInc] = SubSeq(evtQ[hInc], n + 1, Len(evtQ[hInc]))]
+                   IN ENABLED (BatchStep /\ evtQ' = [evtQ EXCEPT ![hInc] = SubSeq(evtQ[hInc], n + 1, Len(evtQ[hInc]))]
                                /\ hBlock' = wantBlock
                                /\ ansPending' = (ansPending /\ wantBlock >= 0)
                                /\ hInc' = hInc)

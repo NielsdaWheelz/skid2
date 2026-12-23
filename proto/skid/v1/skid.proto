@@ -19,6 +19,7 @@ service SkidService {
   rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
   rpc WithdrawInput(WithdrawInputRequest) returns (WithdrawInputResponse);
+  rpc DismissInput(DismissInputRequest) returns (DismissInputResponse);
   rpc DrainQueue(DrainQueueRequest) returns (DrainQueueResponse);
   rpc GetInput(GetInputRequest) returns (GetInputResponse);
   rpc AnswerInteraction(AnswerInteractionRequest) returns (AnswerInteractionResponse);
@@ -168,14 +169,8 @@ enum InputState {
 
 message PendingInput {
   string input_id = 1;
-  InputState state = 2; // QUEUED or DISPATCHED only
+  InputState state = 2;
   string preview = 3;   // <= 80 chars (<= 320 UTF-8 bytes), single-line trimmed excerpt or "[attachment]"
-}
-
-message InputUpdate {
-  string session_id = 1;
-  string input_id = 2;
-  InputState state = 3; // WITHDRAWN, REFUSED, or UNKNOWN
 }
 
 message Session {
@@ -209,6 +204,7 @@ message Session {
   int64 attention_seq = 32;
   int64 ack_seq = 33;
   repeated PendingInput pending_inputs = 34;
+  bool create_worktree = 35;
 }
 
 message ActiveScope {
@@ -459,6 +455,8 @@ message ResyncRequired {
 }
 
 message SubscribeEventsResponse {
+  reserved 10;
+  reserved "input_updated";
   reserved 4, 6;
   reserved "quota_updated", "read_updated";
   oneof update {
@@ -468,7 +466,6 @@ message SubscribeEventsResponse {
     ResyncRequired resync_required = 7;
     GetSnapshotResponse snapshot = 8;
     GetQuotaResponse usage_replaced = 9;
-    InputUpdate input_updated = 10;
   }
 }
 
@@ -531,6 +528,17 @@ message WithdrawInputRequest {
 }
 
 message WithdrawInputResponse {
+  reserved 1, 2, 3, 4;
+  InputPayload payload = 5;
+}
+
+message DismissInputRequest {
+  string input_id = 1;
+}
+
+message DismissInputResponse {}
+
+message InputPayload {
   string text = 1;
   repeated AttachmentUpload attachments = 2;
   string model = 3;
@@ -549,6 +557,7 @@ message DrainQueueResponse {
 message GetInputRequest {
   string session_id = 1;
   string input_id = 2;
+  bool include_payload = 3;
 }
 
 message GetInputResponse {
@@ -557,6 +566,8 @@ message GetInputResponse {
   InputState state = 3;
   int64 incarnation = 4;
   string turn_id = 5;
+  string refusal_reason = 6;
+  InputPayload payload = 7;
 }
 
 message AnswerInteractionRequest {
@@ -581,6 +592,7 @@ message RenameSessionResponse {
 message CancelTurnRequest {
   string session_id = 1;
   string turn_id = 2; // required when targeting an active Codex turn
+  optional int64 starting_incarnation = 3;
 }
 
 message CancelTurnResponse {}
@@ -589,6 +601,7 @@ message CloseSessionRequest {
   string session_id = 1;
   bool include_children = 2;
   int64 ack_through_seq = 3; // 0 = close only
+  bool clear_descendant_inputs = 4;
 }
 
 message CloseSessionResponse {
@@ -702,8 +715,8 @@ message StartRunCommand {
   string model = 6;
   string effort = 7;
   string resume_native_id = 8; // hub-supplied on wake only
-  string initial_prompt = 9;
-  repeated AttachmentUpload attachments = 10;
+  reserved 9, 10;
+  reserved "initial_prompt", "attachments";
   int64 incarnation = 11;
   int64 base_worker_seq = 12; // largest durable worker_seq for this conversation
 }

@@ -1951,7 +1951,9 @@ private final class DockRPC: URLProtocol {
     @Test func steeringAndStagedRefusalRecovery() async throws {
         let (idle, first) = try await submit("first")
         #expect(first.dispatch == .steerTurnID("") && !first.hasEffort)
-        idle.reply(try Skid_V1_SendMessageResponse.with { $0.state = .taken }.serializedData())
+        idle.reply(try Skid_V1_SendMessageResponse.with { $0.state = .dispatched }.serializedData())
+        try await wait { store.inputs[first.inputID]?.state == .dispatched }
+        store.receive(.event(.with { $0.sessionID = "s"; $0.seq = 1; $0.message.role = .user; $0.message.inputID = first.inputID }))
         try await wait { store.inputs.isEmpty }
         s.phase = .working
         s.activeTurnID = "t"
@@ -1966,7 +1968,7 @@ private final class DockRPC: URLProtocol {
         steer.reply(try Skid_V1_SendMessageResponse.with { $0.state = .dispatched }.serializedData())
         try await wait { store.inputs[interjection.inputID]?.state == .dispatched }
         store.receive(.event(.with {
-            $0.seq = 1; $0.sessionID = "s"; $0.turnID = "t"; $0.message.role = .user; $0.message.inputID = interjection.inputID
+            $0.seq = 2; $0.sessionID = "s"; $0.turnID = "t"; $0.message.role = .user; $0.message.inputID = interjection.inputID
         }))
         let model = host.profiles[0].models[0]
         app.pickEffort("low")
@@ -1992,12 +1994,20 @@ private final class DockRPC: URLProtocol {
         #expect(app.activeBuffer.text == "staged" && app.staged?.overrides.effort == "" && app.staged?.overrides.model == "m")
         let (retry, restored) = try await submit("retry")
         #expect(restored.dispatch == .queue(.init()) && restored.model == "m" && restored.hasEffort && restored.effort == "")
-        store.receive(.inputUpdated(.with { $0.sessionID = "s"; $0.inputID = restored.inputID; $0.state = .refused }))
-        store.dismissInput(restored.inputID)
-        #expect(store.inputs[restored.inputID] == nil)
         try retry.refuse(.invalidArgument)
         try await wait { app.activeBuffer.text == "retry" }
-        #expect(app.staged?.overrides.effort == "" && app.restores.isEmpty)
+        #expect(store.inputs[restored.inputID] == nil && app.staged?.overrides.effort == "" && app.restores.isEmpty)
+    }
+
+    @Test func providerRefusalAfterAdmissionCanBeDismissed() async throws {
+        let (send, input) = try await submit("sent", option: true)
+        send.reply(try Skid_V1_SendMessageResponse.with { $0.state = .queued }.serializedData())
+        try await wait { store.inputs[input.inputID]?.state == .queued }
+        s.pendingInputs = [.with { $0.inputID = input.inputID; $0.state = .refused; $0.preview = "sent" }]
+        store.receive(.sessionUpsert(s))
+        #expect(store.inputs[input.inputID]?.state == .refused)
+        store.dismissInput(input.inputID)
+        #expect(store.inputs[input.inputID] == nil && app.activeBuffer.text.isEmpty && app.restores.isEmpty)
     }
 
     @Test func optionReturnQueuesWhileCommandReturnAnswers() async throws {
@@ -2048,23 +2058,28 @@ private final class DockRPC: URLProtocol {
         #expect(try Skid_V1_WithdrawInputRequest(serializedBytes: a.body).inputID == "a")
         #expect(try Skid_V1_WithdrawInputRequest(serializedBytes: b.body).inputID == "b")
         let file = Skid_V1_AttachmentUpload.with { $0.filename = "note"; $0.data = Data([1, 2]) }
-        b.reply(try Skid_V1_WithdrawInputResponse.with { $0.text = "B"; $0.model = "old" }.serializedData())
+        b.reply(try Skid_V1_WithdrawInputResponse.with { $0.payload.text = "B"; $0.payload.model = "old" }.serializedData())
         try await wait { app.activeBuffer.text == "B" }
-        a.reply(try Skid_V1_WithdrawInputResponse.with { $0.text = "A"; $0.effort = "high"; $0.attachments = [file] }.serializedData())
+        a.reply(try Skid_V1_WithdrawInputResponse.with { $0.payload.text = "A"; $0.payload.effort = "high"; $0.payload.attachments = [file] }.serializedData())
         try await wait { app.restores["a"] != nil }
         #expect(app.activeBuffer.text == "B" && app.staged?.overrides.model == "old" && app.staged?.overrides.effort == nil)
         app.sessionDrafts["s"] = nil
         app.restore("a")
         #expect(app.activeBuffer.text == "A" && app.staged?.overrides.model == "" && app.staged?.overrides.effort == "high")
         guard case .ready(_, file) = app.activeBuffer.attachments.first else { Issue.record(); return }
-        s.pendingInputs.removeFirst(2)
+        s.pendingInputs[0].state = .withdrawn
+        s.pendingInputs[1].state = .withdrawn
         store.receive(.sessionUpsert(s))
         let drain = try #require(buttons().first { $0.attributedTitle.string == "paused · ▶ send next" })
         drain.run(drain)
         let sendNext = try await next("DrainQueue")
         #expect(try Skid_V1_DrainQueueRequest(serializedBytes: sendNext.body).sessionID == "s")
-        sendNext.reply(try Skid_V1_DrainQueueResponse.with { $0.inputID = "c"; $0.state = .taken }.serializedData())
+        sendNext.reply(try Skid_V1_DrainQueueResponse.with { $0.inputID = "c"; $0.state = .queued }.serializedData())
+        store.receive(.event(.with { $0.sessionID = "s"; $0.seq = 1; $0.message.role = .user; $0.message.inputID = "c" }))
         try await wait { store.inputs.isEmpty }
+        s.pendingInputs.removeLast()
+        store.receive(.sessionUpsert(s))
+        #expect(app.canSendNow)
     }
 
     @Test func discardAndAnotherClientsWithdrawal() async throws {
@@ -2077,11 +2092,13 @@ private final class DockRPC: URLProtocol {
         store.receive(.hostUpdated(host))
         let discard = try #require(buttons().first { $0.toolTip == "discard" && $0.glyph == .cross })
         discard.run(discard)
-        let rpc = try await next("WithdrawInput")
-        #expect(try Skid_V1_WithdrawInputRequest(serializedBytes: rpc.body).inputID == "discard")
-        rpc.reply(try Skid_V1_WithdrawInputResponse.with { $0.text = "discarded" }.serializedData())
+        let rpc = try await next("DismissInput")
+        #expect(try Skid_V1_DismissInputRequest(serializedBytes: rpc.body).inputID == "discard")
+        rpc.reply(Data())
         try await wait { store.inputs["discard"] == nil }
-        store.receive(.inputUpdated(.with { $0.sessionID = "s"; $0.inputID = "remote"; $0.state = .withdrawn }))
+        s.pendingInputs.removeFirst()
+        s.pendingInputs[0].state = .withdrawn
+        store.receive(.sessionUpsert(s))
         #expect(store.inputs.isEmpty)
         s.pendingInputs = []
         store.receive(.sessionUpsert(s))
@@ -2103,9 +2120,11 @@ private final class DockRPC: URLProtocol {
         rpc.client!.urlProtocol(rpc, didFailWithError: URLError(.timedOut))
         await store.waitForInitialSync(forVisit: store.visitID)
         #expect(store.inputs[id] == nil && store.inputs["other"]?.state == .queued)
-        store.receive(.inputUpdated(.with { $0.sessionID = "s"; $0.inputID = "12345678-lost"; $0.state = .unknown }))
+        s.pendingInputs.append(.with { $0.inputID = "12345678-lost"; $0.state = .unknown; $0.preview = "12345678" })
+        store.receive(.sessionUpsert(s))
         #expect(dock.view.labels.contains("12345678") && dock.view.labels.contains("uncertain · may have arrived"))
-        store.receive(.inputUpdated(.with { $0.sessionID = "s"; $0.inputID = "12345678-lost"; $0.state = .refused }))
+        s.pendingInputs[1].state = .refused
+        store.receive(.sessionUpsert(s))
         #expect(dock.view.labels.contains("not sent") && !dock.view.labels.contains("uncertain · may have arrived"))
     }
 
@@ -2120,9 +2139,9 @@ private final class DockRPC: URLProtocol {
         let id = try Skid_V1_StartSessionRequest(serializedBytes: request.body).inputID
         app.activeBuffer.edit(text: "second draft")
         request.reply(try Skid_V1_StartSessionResponse.with {
-            $0.session.sessionID = "new"; $0.inputState = .dispatched
+            $0.session.sessionID = "new"; $0.inputState = .queued
         }.serializedData())
-        try await wait { store.inputs[id]?.state == .dispatched }
+        try await wait { store.inputs[id]?.state == .queued }
         store.receive(.sessionUpsert(.with { $0.sessionID = "new"; $0.phase = .starting }))
         #expect(store.selectedSessionID == nil && app.newDraft.buffer.text == "second draft")
         #expect(store.inputs[id]?.sessionID == "new")
@@ -2139,7 +2158,7 @@ private final class DockRPC: URLProtocol {
         let id = try Skid_V1_StartSessionRequest(serializedBytes: rpc.body).inputID
         s.sessionID = "new"
         s.phase = .starting
-        s.pendingInputs = [.with { $0.inputID = id; $0.state = .dispatched; $0.preview = "birth" }]
+        s.pendingInputs = [.with { $0.inputID = id; $0.state = .queued; $0.preview = "birth" }]
         store.receive(.sessionUpsert(s))
         if typed { app.activeBuffer.edit(text: "second draft") }
         rpc.client!.urlProtocol(rpc, didFailWithError: URLError(.timedOut))
@@ -2148,8 +2167,10 @@ private final class DockRPC: URLProtocol {
             #expect(store.selectedSessionID == nil && app.activeBuffer.text == "second draft")
         } else {
             try await wait { store.selectedSessionID == "new" }
-            #expect(store.inputs[id]?.state == .dispatched)
-            store.receive(.inputUpdated(.with { $0.sessionID = "new"; $0.inputID = id; $0.state = .unknown }))
+            #expect(store.inputs[id]?.state == .queued)
+            s.phase = .ended
+            s.pendingInputs[0].state = .unknown
+            store.receive(.sessionUpsert(s))
             #expect(dock.view.labels.contains("uncertain · may have arrived"))
         }
     }

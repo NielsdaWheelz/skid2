@@ -104,14 +104,32 @@ type Hub struct {
 }
 
 func New(st *store.Store) (*Hub, error) {
-	if err := st.WriteTx(context.Background(), func(tx *store.Tx) (func(), error) {
-		return nil, tx.RecoverDispatched()
-	}); err != nil {
-		return nil, fmt.Errorf("recover dispatched inputs: %w", err)
-	}
-	return &Hub{st: st, hosts: map[string]*host{}, waiters: map[string]*receipt{}, owners: map[string]owner{},
+	h := &Hub{st: st, hosts: map[string]*host{}, waiters: map[string]*receipt{}, owners: map[string]owner{},
 		subs: map[chan *update]*pb.SubscribeEventsRequest{}, pollWake: make(chan struct{}, 1),
-		dirtyQuota: map[accountID]bool{}, usage: &pb.GetQuotaResponse{}}, nil
+		dirtyQuota: map[accountID]bool{}, usage: &pb.GetQuotaResponse{}}
+	err := h.write(context.Background(), func(c *change) error {
+		if err := c.RecoverDispatched(); err != nil {
+			return err
+		}
+		return c.finishUnboundClosing("")
+	})
+	if err != nil {
+		return nil, fmt.Errorf("recover sessions: %w", err)
+	}
+	return h, nil
+}
+
+func (c *change) finishUnboundClosing(hostID string) error {
+	sessions, err := c.UnboundClosing(hostID)
+	if err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		if err := c.finish(s, exitEvent(s.SessionId, true, "stopped")); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // The store serializes writers. Publish RAM changes only after their transaction commits.
@@ -165,12 +183,12 @@ func checkOwner(s *pb.Session, jarvis bool) error {
 	return nil
 }
 
-func (h *Hub) writeOwned(ctx context.Context, id string, jarvis bool, fn func(*change) error) error {
+func (h *Hub) writeOwned(ctx context.Context, id string, jarvis bool, fn func(*change, *pb.Session) error) error {
 	return h.writeSession(ctx, id, func(c *change, s *pb.Session) error {
 		if err := checkOwner(s, jarvis); err != nil {
 			return err
 		}
-		return fn(c)
+		return fn(c, s)
 	})
 }
 
@@ -206,7 +224,7 @@ func (h *Hub) setOwner(id, host string, inc, minSeq int64) {
 }
 
 func (h *Hub) broadcast(u *update) {
-	id := cmp.Or(u.GetEvent().GetSessionId(), u.GetSessionUpsert().GetSessionId(), u.GetInputUpdated().GetSessionId())
+	id := cmp.Or(u.GetEvent().GetSessionId(), u.GetSessionUpsert().GetSessionId())
 	seq := u.GetEvent().GetSeq()
 	if s := u.GetSessionUpsert(); s != nil {
 		if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
@@ -249,7 +267,8 @@ func (n *host) push(cmd *pb.WorkerCommand) {
 	}
 	n.commands <- append(batch, cmd)
 }
-func stopID(id string, inc int64) string { return fmt.Sprintf("stop:%s:%d", id, inc) }
+func startID(id string, inc int64) string { return fmt.Sprintf("start:%s:%d", id, inc) }
+func stopID(id string, inc int64) string  { return fmt.Sprintf("stop:%s:%d", id, inc) }
 
 func (n *host) stop(id string, inc int64) {
 	if n.online() {
@@ -333,8 +352,12 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 		for _, s := range sessions {
 			sid := s.SessionId
 			inc, found := live[sid]
-			if !found || inc != s.Incarnation || s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING {
-				err = c.finish(s, exitEvent(sid, false, "worker disconnected"))
+			if !found || inc != s.Incarnation {
+				if s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING && s.NativeId == "" {
+					err = c.finish(s, exitEvent(sid, true, "stopped"))
+				} else {
+					err = c.finish(s, exitEvent(sid, false, "worker disconnected"))
+				}
 			} else if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
 				delete(live, sid)
 				maxSeq, err := c.MaxWorkerSeq(sid)
@@ -366,7 +389,10 @@ func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequ
 			if c.node(id).online() {
 				return nil
 			}
-			return c.demoteHostDispatched(id)
+			if err := c.demoteHostDispatched(id); err != nil {
+				return err
+			}
+			return c.finishUnboundClosing(id)
 		}); cleanup != nil {
 			err = errors.Join(err, cleanup)
 		}
@@ -518,17 +544,10 @@ func (h *Hub) GetEvents(ctx context.Context, req *connect.Request[pb.GetEventsRe
 	return connect.NewResponse(&pb.GetEventsResponse{Events: events, HasMore: more}), mapped(err)
 }
 
-func (c *change) inputUpdate(id, inputID string, state pb.InputState) {
-	c.dirty[id] = struct{}{}
-	c.emit(&update{Update: &pb.SubscribeEventsResponse_InputUpdated{InputUpdated: &pb.InputUpdate{
-		SessionId: id, InputId: inputID, State: state,
-	}}})
-}
-
 func (c *change) demoteHostDispatched(hostID string) error {
-	refs, err := c.DemoteHostDispatched(hostID)
-	for _, ref := range refs {
-		c.inputUpdate(ref.SessionID, ref.InputID, pb.InputState_INPUT_STATE_UNKNOWN)
+	ids, err := c.DemoteHostDispatched(hostID)
+	for _, id := range ids {
+		c.dirty[id] = struct{}{}
 	}
 	return err
 }
@@ -547,12 +566,13 @@ func (c *change) finish(s *pb.Session, e *pb.SessionEvent) error {
 	if fresh, err := c.appendEvent(s, e); err != nil || !fresh {
 		return err
 	}
-	inputID, err := c.DemoteSessionDispatched(s.SessionId)
-	if err != nil {
+	if err := c.DemoteSessionDispatched(s.SessionId); err != nil {
 		return err
 	}
-	if inputID != "" {
-		c.inputUpdate(s.SessionId, inputID, pb.InputState_INPUT_STATE_UNKNOWN)
+	if s.NativeId == "" {
+		if err := c.RefuseUnboundQueued(s.SessionId, exit.Reason); err != nil {
+			return err
+		}
 	}
 	return c.FinishSession(s.SessionId, phase, exit.Reason)
 }
@@ -587,7 +607,7 @@ func (c *change) apply(hostID string, e *pb.SessionEvent, drainCandidates map[st
 		}
 		matched, err := c.RefuseInputByEvent(s.SessionId, u.String(), s.Incarnation)
 		if matched {
-			c.inputUpdate(s.SessionId, u.String(), pb.InputState_INPUT_STATE_REFUSED)
+			c.dirty[s.SessionId] = struct{}{}
 			drainCandidates[s.SessionId] = struct{}{}
 		}
 		return err
@@ -612,7 +632,8 @@ func (c *change) apply(hostID string, e *pb.SessionEvent, drainCandidates map[st
 		c.dirty[s.SessionId] = struct{}{}
 		drainCandidates[s.SessionId] = struct{}{}
 	}
-	if e.GetInteractionResolved() != nil && s.Phase == pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION {
+	if e.GetNativeIdBound() != nil && s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING ||
+		e.GetInteractionResolved() != nil && s.Phase == pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION {
 		drainCandidates[s.SessionId] = struct{}{}
 	}
 	return nil
@@ -654,6 +675,7 @@ func (c *change) durable(q *pb.ReportEventsRequest, events []*pb.SessionEvent, o
 	if err := n.authenticate(q.WorkerBootId); err != nil {
 		return err
 	}
+	base := len(out.FencedSessionIds)
 	drainCandidates := map[string]struct{}{}
 	for _, e := range events {
 		id, after := e.GetSessionId(), len(c.after)
@@ -669,6 +691,9 @@ func (c *change) durable(q *pb.ReportEventsRequest, events []*pb.SessionEvent, o
 			}
 			out.FencedSessionIds = append(out.FencedSessionIds, id)
 		}
+	}
+	for _, id := range out.FencedSessionIds[base:] {
+		delete(drainCandidates, id)
 	}
 	for id := range drainCandidates {
 		if err := c.tryDrain(id, n); err != nil {
@@ -740,55 +765,78 @@ func IsProvenRefusal(err error) bool {
 
 func (h *Hub) ReportCommandResult(ctx context.Context, req *connect.Request[pb.ReportCommandResultRequest]) (*connect.Response[pb.ReportCommandResultResponse], error) {
 	q := req.Msg
-	if err := h.node(q.HostId).authenticate(q.WorkerBootId); err != nil {
-		return nil, err
-	}
-	// Persist proof independently of a waiter, even after exit or reconnect.
-	if inputID, ok := strings.CutPrefix(q.CommandId, "input:"); ok && isProvenRefusalCode(q.ErrorCode) {
-		err := h.write(ctx, func(c *change) error {
-			id, hostID, sameInc, err := c.RefuseInputByWorker(inputID)
-			if err != nil || id == "" {
+	kind, key, _ := strings.Cut(q.CommandId, ":")
+	msg := cmp.Or(q.ErrorMessage, q.ErrorCode.String())
+	var err error
+	switch kind {
+	case "start", "stop":
+		id, _, _ := strings.Cut(key, ":")
+		err = h.write(ctx, func(c *change) error {
+			if err := c.node(q.HostId).authenticate(q.WorkerBootId); err != nil {
 				return err
 			}
+			s, err := c.GetSession(id)
+			if err == store.ErrNotFound {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if s.HostId != q.HostId {
+				return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
+			}
+			if kind == "start" && q.ErrorCode != 0 && s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING && q.CommandId == startID(id, s.Incarnation) {
+				return c.finish(s, exitEvent(id, false, msg))
+			}
+			if kind == "stop" && s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING && q.CommandId == stopID(id, s.Incarnation) {
+				if q.ErrorCode == 0 {
+					msg = "stopped"
+				}
+				return c.finish(s, exitEvent(id, q.ErrorCode == 0, msg))
+			}
+			return nil
+		})
+	case "input":
+		err = h.write(ctx, func(c *change) error {
 			n := c.node(q.HostId)
 			if err := n.authenticate(q.WorkerBootId); err != nil {
+				return err
+			}
+			if q.ErrorCode == 0 {
+				return nil
+			}
+			var id, hostID string
+			var sameInc bool
+			var err error
+			if isProvenRefusalCode(q.ErrorCode) {
+				id, hostID, sameInc, err = c.RefuseInputByWorker(key, msg)
+			} else {
+				id, hostID, err = c.DemoteInputDispatched(key, msg)
+			}
+			if err != nil || id == "" {
 				return err
 			}
 			if hostID != q.HostId {
 				return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
 			}
-			c.inputUpdate(id, inputID, pb.InputState_INPUT_STATE_REFUSED)
+			c.dirty[id] = struct{}{}
 			if sameInc {
 				return c.tryDrain(id, n)
 			}
 			return nil
 		})
-		if err != nil {
-			return nil, mapped(err)
+	default:
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if err := h.hosts[q.HostId].authenticate(q.WorkerBootId); err != nil {
+			return nil, err
 		}
-	}
-	h.mu.Lock()
-	if w := h.waiters[q.CommandId]; w != nil {
-		if w.node.id != q.HostId || w.node.boot != q.WorkerBootId {
-			h.mu.Unlock()
-			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "command host mismatch")
-		}
-		delete(h.waiters, q.CommandId)
-		w.result <- q
-	}
-	h.mu.Unlock()
-	var err error
-	if key, stop := strings.CutPrefix(q.CommandId, "stop:"); stop && resultError(q) == nil {
-		id, _, _ := strings.Cut(key, ":")
-		err = h.writeSession(ctx, id, func(c *change, s *pb.Session) error {
-			if s.HostId == q.HostId && s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING &&
-				q.CommandId == stopID(id, s.Incarnation) && h.node(q.HostId).boot == q.WorkerBootId {
-				return c.finish(s, exitEvent(id, true, "stopped"))
+		if w := h.waiters[q.CommandId]; w != nil {
+			if w.node.id != q.HostId || w.node.boot != q.WorkerBootId {
+				return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "command host mismatch")
 			}
-			return nil
-		})
-		if errors.Is(err, store.ErrNotFound) {
-			err = nil
+			delete(h.waiters, q.CommandId)
+			w.result <- q
 		}
 	}
 	return connect.NewResponse(&pb.ReportCommandResultResponse{}), mapped(err)
@@ -806,6 +854,9 @@ func (h *Hub) sendAndWait(ctx context.Context, id string, cmd *pb.WorkerCommand,
 		return nil, mapped(err)
 	}
 	if cancel := cmd.GetCancelTurn(); cancel != nil {
+		if s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING {
+			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "session is starting")
+		}
 		cancel.TurnId = cmp.Or(cancel.TurnId, s.ActiveTurnId)
 		if cancel.TurnId == "" {
 			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "no active turn")
@@ -836,6 +887,9 @@ func (h *Hub) sendAndWait(ctx context.Context, id string, cmd *pb.WorkerCommand,
 	w := h.enqueue(n, cmd)
 	h.mu.Unlock()
 	res, err := h.wait(ctx, w, 12*time.Second)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, "worker command timed out")
+	}
 	if answer != nil && (err == nil || res.GetErrorCode() == pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING) {
 		if cleanup := h.writeSession(ctx, id, func(c *change, current *pb.Session) error {
 			if current.Incarnation != s.Incarnation {
@@ -930,7 +984,10 @@ func (h *Hub) startSession(ctx context.Context, q *pb.StartSessionRequest) (*con
 	if q.ManualTitle != sanitizeTitle(q.ManualTitle) {
 		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
 	}
-	input := &pb.SendMessageRequest{SessionId: uuid.Must(uuid.NewV7()).String(), InputId: q.InputId, Text: q.InitialPrompt, Attachments: q.Attachments, Model: q.Model, Effort: &q.Effort}
+	input := &pb.SendMessageRequest{SessionId: uuid.Must(uuid.NewV7()).String(), InputId: q.InputId, Text: q.InitialPrompt, Attachments: q.Attachments, Model: q.Model}
+	if q.Effort != "" {
+		input.Effort = &q.Effort
+	}
 	out, err := h.submit(ctx, input, q, q.ClientLaunchKey != "")
 	return connect.NewResponse(out), err
 }
@@ -947,7 +1004,7 @@ func (h *Hub) sendMessage(ctx context.Context, q *pb.SendMessageRequest, jarvis 
 	return connect.NewResponse(&pb.SendMessageResponse{State: out.GetInputState()}), err
 }
 
-func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.StartRunCommand, error) {
+func (c *change) startRun(n *host, s *pb.Session, create *pb.StartSessionRequest) error {
 	c.mu.Lock()
 	profiles := n.info.Profiles
 	c.mu.Unlock()
@@ -959,23 +1016,31 @@ func (c *change) startRun(n *host, s *pb.Session, input *pb.SendInputCommand, cr
 		}
 	}
 	if provider == 0 || (create == nil && provider != s.Provider) {
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "profile unavailable")
+		return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "profile unavailable")
 	}
 	run := &pb.StartRunCommand{SessionId: s.SessionId, Incarnation: s.Incarnation, ProfileKey: s.ProfileKey, Cwd: cmp.Or(s.WorktreePath, s.Cwd),
-		CreateWorktree: create.GetCreateWorktree(), ResumeNativeId: s.NativeId, InitialPrompt: input.Text, Attachments: input.Attachments,
+		CreateWorktree: create.GetCreateWorktree(), Model: s.Model, Effort: s.Effort,
 	}
-	run.Model, run.Effort = cmp.Or(input.Model, s.Model), input.GetEffort()
-	if input.Effort == nil && run.Model == s.Model {
-		run.Effort = s.Effort
-	}
-	if create != nil {
-		title := sanitizeTitle(cmp.Or(strings.Join(strings.Fields(input.Text), " "), filepath.Base(s.Cwd)))
-		return run, c.CreateSession(s.SessionId, s.Cwd, create, provider, title)
-	}
-	c.expandAncestors = true
 	var err error
-	run.BaseWorkerSeq, err = c.ReopenSession(s)
-	return run, err
+	if create != nil {
+		title := sanitizeTitle(cmp.Or(strings.Join(strings.Fields(create.InitialPrompt), " "), filepath.Base(s.Cwd)))
+		err = c.CreateSession(s.SessionId, s.Cwd, create, provider, title)
+	} else {
+		c.expandAncestors = true
+		var hasHistory bool
+		run.BaseWorkerSeq, hasHistory, err = c.ReopenSession(s)
+		if hasHistory {
+			run.ResumeNativeId = s.NativeId
+		}
+	}
+	if err != nil {
+		return err
+	}
+	c.dirty[s.SessionId] = struct{}{}
+	c.onCommit(func() {
+		n.push(&pb.WorkerCommand{CommandId: startID(s.SessionId, s.Incarnation), Kind: &pb.WorkerCommand_StartRun{StartRun: run}})
+	})
+	return nil
 }
 
 func resolveHostCWD(raw, home string) (string, error) {
@@ -1001,27 +1066,11 @@ func hasInput(s *pb.Session, state pb.InputState) bool {
 	return slices.ContainsFunc(s.PendingInputs, func(p *pb.PendingInput) bool { return p.State == state })
 }
 
-// Both a new queue submission and an automatic claim need a clean idle boundary.
-func (c *change) autoDispatch(s *pb.Session) (bool, error) {
-	if s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || hasInput(s, pb.InputState_INPUT_STATE_DISPATCHED) {
-		return false, nil
-	}
-	unknown, err := c.HasUnresolvedUnknown(s.SessionId, s.Incarnation)
-	if err != nil || unknown {
-		return false, err
-	}
-	parked, err := c.QueueParked(s.SessionId, s.Incarnation)
-	return !parked, err
-}
-
-// Decide under the writer lock. Only explicit queue requests can wait in sqlite.
 func (c *change) dispatchNow(s *pb.Session, q *pb.SendMessageRequest) (bool, error) {
 	const invalid = pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT
 	_, queue := q.Dispatch.(*pb.SendMessageRequest_Queue)
 	target := q.GetSteerTurnId()
 	switch s.Phase {
-	case pb.SessionPhase_SESSION_PHASE_STARTING:
-		return false, RefusalError(invalid, "session is starting")
 	case pb.SessionPhase_SESSION_PHASE_CLOSING:
 		return false, store.ErrSessionClosed
 	case pb.SessionPhase_SESSION_PHASE_ENDED, pb.SessionPhase_SESSION_PHASE_FAILED:
@@ -1034,13 +1083,10 @@ func (c *change) dispatchNow(s *pb.Session, q *pb.SendMessageRequest) (bool, err
 		if queue || target != "" {
 			return false, store.ErrSessionEnded
 		}
-		return true, nil
+		return false, nil
 	}
 	if queue {
-		if hasInput(s, pb.InputState_INPUT_STATE_QUEUED) {
-			return false, nil
-		}
-		return c.autoDispatch(s)
+		return false, nil
 	}
 	if s.Phase == pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION {
 		return false, RefusalError(invalid, "answer pending interaction or queue")
@@ -1064,8 +1110,6 @@ func (c *change) dispatchNow(s *pb.Session, q *pb.SendMessageRequest) (bool, err
 	return true, nil
 }
 
-// Admission and waiter registration share the commit lock. Only a prompted
-// birth or a fresh send inserts a row. A drain transfers an existing row.
 func (h *Hub) submit(ctx context.Context, q *pb.SendMessageRequest, create *pb.StartSessionRequest, jarvis bool) (*pb.StartSessionResponse, error) {
 	var m *pb.MessageEvent
 	if create != nil && q.Text == "" && len(q.Attachments) == 0 {
@@ -1080,9 +1124,6 @@ func (h *Hub) submit(ctx context.Context, q *pb.SendMessageRequest, create *pb.S
 		}
 	}
 	id := q.SessionId
-	var w *receipt
-	var inc, preSendAttention int64
-	timeout := 12 * time.Second
 	out := new(pb.StartSessionResponse)
 	err := h.write(ctx, func(c *change) error {
 		if key := create.GetClientLaunchKey(); key != "" {
@@ -1095,7 +1136,7 @@ func (h *Hub) submit(ctx context.Context, q *pb.SendMessageRequest, create *pb.S
 				return err
 			}
 		}
-		s := &pb.Session{SessionId: id, HostId: create.GetHostId(), ProfileKey: create.GetProfileKey()}
+		s := &pb.Session{SessionId: id, HostId: create.GetHostId(), ProfileKey: create.GetProfileKey(), Model: create.GetModel(), Effort: create.GetEffort()}
 		if create == nil {
 			var err error
 			s, err = c.GetSession(id)
@@ -1105,168 +1146,92 @@ func (h *Hub) submit(ctx context.Context, q *pb.SendMessageRequest, create *pb.S
 			if err := checkOwner(s, jarvis); err != nil {
 				return err
 			}
-			inc, preSendAttention = s.Incarnation, s.AttentionSeq
+			if s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING {
+				return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "session is starting")
+			}
 		}
 		n := h.node(s.HostId)
 		if !n.online() {
 			return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
 		}
+		now := false
+		var err error
 		if create != nil {
-			cwd, err := resolveHostCWD(create.Cwd, n.homeDir)
-			if err != nil {
-				return err
-			}
-			s.Cwd = cwd
+			s.Cwd, err = resolveHostCWD(create.Cwd, n.homeDir)
 		} else {
-			now, err := c.dispatchNow(s, q)
-			if err != nil {
-				return err
-			}
-			if !now {
-				if err := c.AdmitQueued(id, m.InputId, m.Text, m.Attachments, q.Attachments, q.Model, q.Effort); err != nil {
-					return err
-				}
-				c.dirty[id] = struct{}{}
-				out.InputState = pb.InputState_INPUT_STATE_QUEUED
-				_, err = c.AckSession(id, false, preSendAttention)
-				return err
-			}
+			now, err = c.dispatchNow(s, q)
 		}
-		input := &pb.SendInputCommand{SessionId: id, Text: q.Text, Attachments: q.Attachments, Model: q.Model, Effort: q.Effort, ExpectedTurnId: q.GetSteerTurnId()}
-		cmd, err := c.command(n, s, m.GetInputId(), input, create)
 		if err != nil {
 			return err
 		}
-		if m != nil {
-			if err := c.AdmitDispatched(id, m.InputId, m.Text, m.Attachments, q.Model, q.Effort, inc); err != nil {
+		if create != nil || s.Phase >= pb.SessionPhase_SESSION_PHASE_ENDED {
+			if err := c.startRun(n, s, create); err != nil {
 				return err
 			}
 		}
-		if cmd.GetStartRun() != nil {
-			timeout = 30 * time.Second
+		if m != nil {
+			c.dirty[id] = struct{}{}
+			if now {
+				if err := c.AdmitDispatched(id, m.InputId, m.Text, m.Attachments, q.Attachments, q.Model, q.Effort, s.Incarnation); err != nil {
+					return err
+				}
+				c.sendInput(n, m.InputId, &pb.SendInputCommand{SessionId: id, Text: q.Text, Attachments: q.Attachments, Model: q.Model, Effort: q.Effort, ExpectedTurnId: q.GetSteerTurnId()})
+				out.InputState = pb.InputState_INPUT_STATE_DISPATCHED
+			} else {
+				if err := c.AdmitQueued(id, m.InputId, m.Text, m.Attachments, q.Attachments, q.Model, q.Effort); err != nil {
+					return err
+				}
+				out.InputState = pb.InputState_INPUT_STATE_QUEUED
+				if _, queue := q.Dispatch.(*pb.SendMessageRequest_Queue); queue {
+					if err := c.tryDrain(id, n); err != nil {
+						return err
+					}
+					out.InputState, err = c.InputState(id, m.InputId)
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
-		c.onCommit(func() { w = h.enqueue(n, cmd) })
-		return nil
+		if create != nil {
+			out.Session, err = c.GetSession(id)
+		} else {
+			_, err = c.AckSession(id, false, s.AttentionSeq)
+		}
+		return err
 	})
-	if err != nil || w == nil {
-		return out, mapped(err)
-	}
-	return h.settleDispatch(context.WithoutCancel(ctx), w, id, inc, preSendAttention, timeout)
+	return out, mapped(err)
 }
 
-func (c *change) command(n *host, s *pb.Session, inputID string, input *pb.SendInputCommand, create *pb.StartSessionRequest) (*pb.WorkerCommand, error) {
-	c.dirty[s.SessionId] = struct{}{}
-	cmd := &pb.WorkerCommand{}
-	if inputID != "" {
-		cmd.CommandId = "input:" + inputID
-	}
-	if create != nil || s.Phase >= pb.SessionPhase_SESSION_PHASE_ENDED {
-		run, err := c.startRun(n, s, input, create)
-		if err != nil {
-			return nil, err
-		}
-		cmd.Kind = &pb.WorkerCommand_StartRun{StartRun: run}
-	} else {
-		cmd.Kind = &pb.WorkerCommand_SendInput{SendInput: input}
-	}
-	return cmd, nil
+func (c *change) sendInput(n *host, inputID string, input *pb.SendInputCommand) {
+	c.onCommit(func() {
+		n.push(&pb.WorkerCommand{CommandId: "input:" + inputID, Kind: &pb.WorkerCommand_SendInput{SendInput: input}})
+	})
 }
 
-func (c *change) claim(n *host, s *pb.Session) (*pb.WorkerCommand, error) {
+func (c *change) claim(n *host, s *pb.Session) error {
 	id, p, err := c.ClaimNextQueued(s.SessionId, s.Incarnation)
 	if err != nil || p == nil {
-		return nil, err
+		return err
 	}
-	return c.command(n, s, id, &pb.SendInputCommand{SessionId: s.SessionId, Text: p.Text, Attachments: p.Attachments, Model: p.Model, Effort: p.Effort}, nil)
+	c.dirty[s.SessionId] = struct{}{}
+	c.sendInput(n, id, &pb.SendInputCommand{SessionId: s.SessionId, Text: p.Text, Attachments: p.Attachments, Model: p.Model, Effort: p.Effort})
+	return nil
 }
 
 func (c *change) tryDrain(id string, n *host) error {
 	s, err := c.GetSession(id)
-	if err != nil || !n.online() || !hasInput(s, pb.InputState_INPUT_STATE_QUEUED) {
+	if err != nil || !n.online() || s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE ||
+		!hasInput(s, pb.InputState_INPUT_STATE_QUEUED) || hasInput(s, pb.InputState_INPUT_STATE_DISPATCHED) {
 		return err
 	}
-	if ok, err := c.autoDispatch(s); err != nil || !ok {
+	if unknown, err := c.HasUnresolvedUnknown(id, s.Incarnation); err != nil || unknown {
 		return err
 	}
-	cmd, err := c.claim(n, s)
-	if err != nil {
+	if parked, err := c.QueueParked(id, s.Incarnation); err != nil || parked {
 		return err
 	}
-	h, inc := c.Hub, s.Incarnation
-	c.onCommit(func() {
-		w := h.enqueue(n, cmd)
-		go func() {
-			// No RPC is waiting. Subscribers receive the committed outcome.
-			_, _ = h.settleDispatch(context.Background(), w, id, inc, 0, 12*time.Second)
-		}()
-	})
-	return nil
-}
-
-func (h *Hub) settleDispatch(ctx context.Context, w *receipt, id string, inc, preSendAttention int64, timeout time.Duration) (*pb.StartSessionResponse, error) {
-	res, finalErr := h.wait(ctx, w, timeout)
-	inputID, prompted := strings.CutPrefix(w.key, "input:")
-	out := new(pb.StartSessionResponse)
-	err := h.writeSession(ctx, id, func(c *change, s *pb.Session) error {
-		out.Session = s
-		ownsStart := s.Incarnation == inc && s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING
-		switch {
-		case finalErr == nil && ownsStart:
-			var err error
-			out.Session, err = c.Activate(id)
-			if err != nil {
-				return err
-			}
-			c.dirty[id] = struct{}{}
-			if err := c.tryDrain(id, c.node(s.HostId)); err != nil {
-				return err
-			}
-		case finalErr != nil && ownsStart:
-			c.onCommit(func() { c.hosts[s.HostId].stop(id, inc) })
-			if err := c.finish(s, exitEvent(id, false, cmp.Or(res.GetErrorMessage(), finalErr.Error()))); err != nil {
-				return err
-			}
-		case finalErr != nil && prompted:
-			changed, err := c.DemoteInputDispatched(inputID)
-			if err != nil {
-				return err
-			}
-			if changed {
-				c.inputUpdate(id, inputID, pb.InputState_INPUT_STATE_UNKNOWN)
-			}
-		}
-		if prompted {
-			state, err := c.InputState(id, inputID)
-			if err != nil {
-				return err
-			}
-			out.InputState = state
-			switch state {
-			case pb.InputState_INPUT_STATE_REFUSED:
-				if !IsProvenRefusal(finalErr) {
-					finalErr = RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "input refused")
-				}
-			case pb.InputState_INPUT_STATE_TAKEN:
-				if !ownsStart {
-					finalErr = nil
-				}
-			}
-		}
-		if finalErr == nil && s.Incarnation == inc && s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
-			acked, err := c.AckSession(id, false, preSendAttention)
-			if err != nil {
-				return err
-			}
-			if len(acked) != 0 {
-				c.dirty[id] = struct{}{}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, mapped(err)
-	}
-	return out, finalErr
+	return c.claim(n, s)
 }
 
 func (h *Hub) WithdrawInput(ctx context.Context, req *connect.Request[pb.WithdrawInputRequest]) (*connect.Response[pb.WithdrawInputResponse], error) {
@@ -1278,17 +1243,32 @@ func (h *Hub) withdrawInput(ctx context.Context, q *pb.WithdrawInputRequest, jar
 	if err != nil {
 		return nil, err
 	}
-	var out *pb.WithdrawInputResponse
+	out := new(pb.WithdrawInputResponse)
 	err = h.write(ctx, func(c *change) error {
 		sid, p, err := c.Tx.WithdrawInput(inputID, jarvis)
 		if err != nil {
 			return err
 		}
-		c.inputUpdate(sid, inputID, pb.InputState_INPUT_STATE_WITHDRAWN)
-		out = p
+		c.dirty[sid] = struct{}{}
+		out.Payload = p
 		return nil
 	})
 	return connect.NewResponse(out), mapped(err)
+}
+
+func (h *Hub) DismissInput(ctx context.Context, req *connect.Request[pb.DismissInputRequest]) (*connect.Response[pb.DismissInputResponse], error) {
+	id, err := canonicalInputID(req.Msg.InputId)
+	if err != nil {
+		return nil, err
+	}
+	err = h.write(ctx, func(c *change) error {
+		sid, err := c.Tx.DismissInput(id)
+		if err == nil {
+			c.dirty[sid] = struct{}{}
+		}
+		return err
+	})
+	return connect.NewResponse(&pb.DismissInputResponse{}), mapped(err)
 }
 
 func (h *Hub) DrainQueue(ctx context.Context, req *connect.Request[pb.DrainQueueRequest]) (*connect.Response[pb.DrainQueueResponse], error) {
@@ -1296,48 +1276,48 @@ func (h *Hub) DrainQueue(ctx context.Context, req *connect.Request[pb.DrainQueue
 }
 
 func (h *Hub) drainQueue(ctx context.Context, q *pb.DrainQueueRequest, jarvis bool) (*connect.Response[pb.DrainQueueResponse], error) {
-	var w *receipt
-	var inc, attention int64
-	timeout := 12 * time.Second
-	err := h.writeSession(ctx, q.SessionId, func(c *change, s *pb.Session) error {
-		if err := checkOwner(s, jarvis); err != nil {
-			return err
-		}
+	out := new(pb.DrainQueueResponse)
+	err := h.writeOwned(ctx, q.SessionId, jarvis, func(c *change, s *pb.Session) error {
 		n := c.node(s.HostId)
 		if !n.online() {
 			return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
+		}
+		if s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING {
+			return store.ErrSessionClosed
+		}
+		for _, p := range s.PendingInputs {
+			if p.State == pb.InputState_INPUT_STATE_QUEUED {
+				out.InputId = p.InputId
+				break
+			}
+		}
+		if out.InputId == "" {
+			return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "queue is empty")
 		}
 		switch s.Phase {
 		case pb.SessionPhase_SESSION_PHASE_ENDED, pb.SessionPhase_SESSION_PHASE_FAILED:
 			if s.NativeId == "" {
 				return store.ErrSessionEnded
 			}
-			timeout = 30 * time.Second
+			if err := c.startRun(n, s, nil); err != nil {
+				return err
+			}
+			out.State = pb.InputState_INPUT_STATE_QUEUED
 		case pb.SessionPhase_SESSION_PHASE_IDLE:
 			if hasInput(s, pb.InputState_INPUT_STATE_DISPATCHED) {
 				return store.ErrInvalidState
 			}
-		case pb.SessionPhase_SESSION_PHASE_CLOSING:
-			return store.ErrSessionClosed
+			if err := c.claim(n, s); err != nil {
+				return err
+			}
+			out.State = pb.InputState_INPUT_STATE_DISPATCHED
 		default:
 			return store.ErrInvalidState
 		}
-		cmd, err := c.claim(n, s)
-		if err != nil {
-			return err
-		}
-		if cmd == nil {
-			return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "queue is empty")
-		}
-		inc, attention = s.Incarnation, s.AttentionSeq
-		c.onCommit(func() { w = h.enqueue(n, cmd) })
-		return nil
+		_, err := c.AckSession(s.SessionId, false, s.AttentionSeq)
+		return err
 	})
-	if err != nil {
-		return nil, mapped(err)
-	}
-	out, err := h.settleDispatch(context.WithoutCancel(ctx), w, q.SessionId, inc, attention, timeout)
-	return connect.NewResponse(&pb.DrainQueueResponse{InputId: strings.TrimPrefix(w.key, "input:"), State: out.GetInputState()}), err
+	return connect.NewResponse(out), mapped(err)
 }
 
 func (h *Hub) GetInput(ctx context.Context, req *connect.Request[pb.GetInputRequest]) (*connect.Response[pb.GetInputResponse], error) {
@@ -1353,7 +1333,7 @@ func (h *Hub) getInput(ctx context.Context, q *pb.GetInputRequest, jarvis bool) 
 			return nil, err
 		}
 	}
-	out, err := h.st.Read(ctx).GetInput(q.SessionId, inputID, jarvis)
+	out, err := h.st.Read(ctx).GetInput(q.SessionId, inputID, q.IncludePayload, jarvis)
 	return connect.NewResponse(out), mapped(err)
 }
 
@@ -1428,7 +1408,7 @@ func (h *Hub) RenameSession(ctx context.Context, req *connect.Request[pb.RenameS
 		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
 	}
 	out := new(pb.RenameSessionResponse)
-	err := h.writeOwned(ctx, q.SessionId, false, func(c *change) error {
+	err := h.writeOwned(ctx, q.SessionId, false, func(c *change, _ *pb.Session) error {
 		s, err := c.SetManualTitle(q.SessionId, q.ManualTitle)
 		if err != nil {
 			return err
@@ -1439,25 +1419,58 @@ func (h *Hub) RenameSession(ctx context.Context, req *connect.Request[pb.RenameS
 	})
 	return connect.NewResponse(out), mapped(err)
 }
+
 func (h *Hub) CancelTurn(ctx context.Context, req *connect.Request[pb.CancelTurnRequest]) (*connect.Response[pb.CancelTurnResponse], error) {
 	return h.cancelTurn(ctx, req.Msg, false)
 }
 
 func (h *Hub) cancelTurn(ctx context.Context, q *pb.CancelTurnRequest, jarvis bool) (*connect.Response[pb.CancelTurnResponse], error) {
+	if q.StartingIncarnation != nil {
+		err := h.writeOwned(ctx, q.SessionId, jarvis, func(c *change, s *pb.Session) error {
+			if q.TurnId != "" || s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || s.Incarnation != *q.StartingIncarnation {
+				return store.ErrInvalidState
+			}
+			n := c.node(s.HostId)
+			if !n.online() && s.NativeId != "" {
+				return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
+			}
+			if err := c.CloseStarting(s.SessionId); err != nil {
+				return err
+			}
+			return c.stop(s, n)
+		})
+		return connect.NewResponse(&pb.CancelTurnResponse{}), mapped(err)
+	}
 	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_CancelTurn{CancelTurn: &pb.CancelTurnCommand{SessionId: q.SessionId, TurnId: q.TurnId}}}
 	_, err := h.sendAndWait(ctx, q.SessionId, cmd, jarvis)
 	return connect.NewResponse(&pb.CancelTurnResponse{}), err
 }
+
+func (c *change) stop(s *pb.Session, n *host) error {
+	if !n.online() && s.NativeId == "" {
+		return c.finish(s, exitEvent(s.SessionId, true, "stopped"))
+	}
+	c.dirty[s.SessionId] = struct{}{}
+	c.onCommit(func() { n.stop(s.SessionId, s.Incarnation) })
+	return nil
+}
+
 func (h *Hub) CloseSession(ctx context.Context, req *connect.Request[pb.CloseSessionRequest]) (*connect.Response[pb.CloseSessionResponse], error) {
 	return h.closeSession(ctx, req.Msg, false)
 }
 
 func (h *Hub) closeSession(ctx context.Context, q *pb.CloseSessionRequest, jarvis bool) (*connect.Response[pb.CloseSessionResponse], error) {
+	if q.ClearDescendantInputs && !q.IncludeChildren {
+		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "clearing inputs requires children")
+	}
 	out := new(pb.CloseSessionResponse)
-	err := h.writeOwned(ctx, q.SessionId, jarvis, func(c *change) error {
-		ids, err := c.FenceSubtreeClosing(q.SessionId, q.IncludeChildren)
-		if err != nil {
-			return err
+	err := h.writeOwned(ctx, q.SessionId, jarvis, func(c *change, s *pb.Session) error {
+		var err error
+		if q.IncludeChildren || s.Phase < pb.SessionPhase_SESSION_PHASE_ENDED {
+			out.ClosingSessionIds, err = c.FenceSubtreeClosing(q.SessionId, q.IncludeChildren)
+			if err != nil {
+				return err
+			}
 		}
 		acked, err := c.AckSession(q.SessionId, q.IncludeChildren, q.AckThroughSeq)
 		if err != nil {
@@ -1466,20 +1479,30 @@ func (h *Hub) closeSession(ctx context.Context, q *pb.CloseSessionRequest, jarvi
 		for _, aid := range acked {
 			c.dirty[aid] = struct{}{}
 		}
-		out.ClosingSessionIds = ids
-		for _, id := range ids {
+		if q.ClearDescendantInputs {
+			ids, err := c.ClearDescendantInputs(q.SessionId)
+			if err != nil {
+				return err
+			}
+			for _, id := range ids {
+				c.dirty[id] = struct{}{}
+			}
+		}
+		for _, id := range out.ClosingSessionIds {
 			s, err := c.GetSession(id)
 			if err != nil {
 				return err
 			}
-			c.dirty[id] = struct{}{}
-			c.onCommit(func() { c.hosts[s.HostId].stop(id, s.Incarnation) })
+			if err := c.stop(s, c.node(s.HostId)); err != nil {
+				return err
+			}
 		}
 		slices.Sort(out.ClosingSessionIds)
 		return nil
 	})
 	return connect.NewResponse(out), mapped(err)
 }
+
 func (h *Hub) GetDiff(ctx context.Context, req *connect.Request[pb.GetDiffRequest]) (*connect.Response[pb.GetDiffResponse], error) {
 	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadDiff{ReadDiff: &pb.ReadDiffCommand{Path: req.Msg.Path, FilesOnly: req.Msg.FilesOnly}}}
 	res, err := h.sendAndWait(ctx, req.Msg.SessionId, cmd, false)

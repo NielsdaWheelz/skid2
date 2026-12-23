@@ -475,7 +475,14 @@ private extension Panel {
             case .localUnknown, .unknown, .refused:
                 let refused = input.state == .refused
                 chip(refused ? "not sent" : "uncertain · may have arrived", preview, refused ? t.bad : .systemOrange,
-                     remove: { [model] in store.dismissInput(id); model.render() })
+                     remove: { [model] in
+                         if input.state == .localUnknown {
+                             store.dismissInput(id)
+                             model.render()
+                         } else {
+                             model.withdraw(id, discard: true)
+                         }
+                     })
             }
         }
         for (id, restore) in restores.sorted(by: { $0.key < $1.key }) {
@@ -534,7 +541,7 @@ private extension Panel {
             return model.staged?.hasUserChanges == true ? "queues with staged settings · ↩" : "interject · ⌥↩ queues"
         }
         if session.isTerminal && isWakeCandidate(session, hosts: store.hosts) {
-            return session.pendingInputs.isEmpty ? "wake it with a message" : "send next or withdraw to wake"
+            return session.pendingInputs.contains(where: { $0.state == .queued }) ? "send next or withdraw to wake" : "wake it with a message"
         }
         return "what next?"
     }

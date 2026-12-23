@@ -495,7 +495,7 @@ func (a *Agent) WaitChildren(ctx context.Context, ids []string, inputIDs map[str
 			}
 			switch state := input.GetState(); state {
 			case pb.InputState_INPUT_STATE_WITHDRAWN, pb.InputState_INPUT_STATE_REFUSED, pb.InputState_INPUT_STATE_UNKNOWN:
-				out.Done = append(out.Done, completion{SessionID: id, Answer: state.String()})
+				out.Done = append(out.Done, completion{SessionID: id, Answer: strings.TrimSpace(state.String() + " " + input.RefusalReason)})
 			case pb.InputState_INPUT_STATE_QUEUED, pb.InputState_INPUT_STATE_DISPATCHED:
 				inSnap := slices.ContainsFunc(child.PendingInputs, func(p *pb.PendingInput) bool { return p.InputId == input.InputId && p.State == state })
 				if !inSnap {
@@ -503,7 +503,7 @@ func (a *Agent) WaitChildren(ctx context.Context, ids []string, inputIDs map[str
 				}
 				if state == pb.InputState_INPUT_STATE_QUEUED && (child.Phase >= pb.SessionPhase_SESSION_PHASE_ENDED ||
 					child.Phase == pb.SessionPhase_SESSION_PHASE_IDLE && !slices.ContainsFunc(child.PendingInputs, func(p *pb.PendingInput) bool { return p.State == pb.InputState_INPUT_STATE_DISPATCHED })) {
-					out.Done = append(out.Done, completion{SessionID: id, Answer: "queued input parked"})
+					out.Done = append(out.Done, completion{SessionID: id, Answer: strings.TrimSpace("queued input parked " + child.EndReason)})
 				} else if child.Phase == pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION {
 					out.NeedsInput = append(out.NeedsInput, id)
 				} else {

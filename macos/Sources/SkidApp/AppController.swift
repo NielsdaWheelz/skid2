@@ -569,7 +569,7 @@ extension AppController {
         switch s.phase {
         case .idle: return s.activeTurnID.isEmpty
         case .working: return !s.activeTurnID.isEmpty
-        case .ended, .failed: return s.pendingInputs.isEmpty && isWakeCandidate(s, hosts: store.hosts)
+        case .ended, .failed: return !s.pendingInputs.contains { $0.state == .queued } && isWakeCandidate(s, hosts: store.hosts)
         default: return false
         }
     }
@@ -678,10 +678,20 @@ extension AppController {
         }
         Task {
             do {
-                let reply = try await store.client.withdrawInput(.with { $0.inputID = inputID })
+                let reply: Skid_V1_InputPayload?
+                if discard {
+                    _ = try await store.client.dismissInput(.with { $0.inputID = inputID })
+                    reply = nil
+                } else {
+                    reply = try await store.client.withdrawInput(.with { $0.inputID = inputID }).payload
+                }
                 guard self.store === store else { return }
-                store.recordInput(inputID, sessionID: id, state: .withdrawn)
-                if !discard {
+                if store.inputs[inputID]?.state == .queued {
+                    store.recordInput(inputID, sessionID: id, state: .withdrawn)
+                } else {
+                    store.dismissInput(inputID)
+                }
+                if let reply {
                     let draft = SessionComposer(buffer: ComposerBuffer(text: reply.text, attachments: reply.attachments),
                                                 stagedModel: reply.model, stagedEffort: reply.hasEffort ? reply.effort : nil)
                     restoreOrKeepChip(inputID, payload: .message(id, draft), label: "withdrawn · restore")

@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -266,7 +267,7 @@ func run(ctx context.Context, args []string) error {
 		"hub": "db listen tls-domain", "worker": "host", "mcp": "parent", "answer": "option", "events": "before",
 		"start": "host profile cwd model effort title parent input-id", "send": "model effort turn input-id", "input": "input-id",
 	}
-	boolFlags := map[string]string{"ls": "all", "start": "worktree", "send": "queue", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children"}
+	boolFlags := map[string]string{"ls": "all", "start": "worktree", "send": "queue", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children ack clear-inputs"}
 	s, b := map[string]string{}, map[string]*bool{}
 	for _, name := range strings.Fields(textFlags[command]) {
 		f.Func(name, name, func(v string) error { s[name] = v; return nil })
@@ -295,7 +296,7 @@ func run(ctx context.Context, args []string) error {
 	case "answer":
 		f.Func("answers", "question answers json", func(v string) error { return json.Unmarshal([]byte(v), &answer.QuestionAnswers) })
 	}
-	idCount := map[string]int{"send": 1, "withdraw": 1, "drain": 1, "input": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
+	idCount := map[string]int{"send": 1, "withdraw": 1, "dismiss": 1, "drain": 1, "input": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
 	var ids [2]string
 	for i := 0; ; {
 		if err := f.Parse(args); err != nil {
@@ -416,6 +417,8 @@ func run(ctx context.Context, args []string) error {
 			q.Effort = &effort
 		}
 		r, err = c.SendMessage(ctx, connect.NewRequest(q))
+	case "dismiss":
+		r, err = c.DismissInput(ctx, connect.NewRequest(&pb.DismissInputRequest{InputId: id}))
 	case "withdraw":
 		r, err = c.WithdrawInput(ctx, connect.NewRequest(&pb.WithdrawInputRequest{InputId: id}))
 	case "drain":
@@ -464,7 +467,11 @@ func run(ctx context.Context, args []string) error {
 	case "cancel":
 		r, err = c.CancelTurn(ctx, connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: tail}))
 	case "close":
-		r, err = c.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: id, IncludeChildren: *b["children"]}))
+		q := &pb.CloseSessionRequest{SessionId: id, IncludeChildren: *b["children"], ClearDescendantInputs: *b["clear-inputs"]}
+		if *b["ack"] {
+			q.AckThroughSeq = math.MaxInt64
+		}
+		r, err = c.CloseSession(ctx, connect.NewRequest(q))
 	case "diff":
 		r, err = c.GetDiff(ctx, connect.NewRequest(&pb.GetDiffRequest{SessionId: id}))
 	case "quota":
@@ -478,7 +485,7 @@ func run(ctx context.Context, args []string) error {
 		}
 		return err
 	}
-	if inputID != "" {
+	if inputID != "" || command == "start" && *asJSON {
 		if *asJSON {
 			out := map[string]any{"input_id": inputID}
 			switch msg := r.Any().(type) {
