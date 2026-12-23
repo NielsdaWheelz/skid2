@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"github.com/NielsdaWheelz/skid2/internal/server"
@@ -92,8 +93,9 @@ func attachment(name, mime, data string) *pb.AttachmentMeta {
 const user = pb.MessageRole_MESSAGE_ROLE_USER
 const assistant = pb.MessageRole_MESSAGE_ROLE_ASSISTANT
 
+// Keep the wire allowlist independent of batch so projection_version fails decoding.
 type packet struct {
-	Version      int          `json:"projection_version"`
+	size         int64
 	Stream       string       `json:"stream"`
 	Conversation conversation `json:"conversation"`
 	Events       []event      `json:"events"`
@@ -107,7 +109,7 @@ func listen(t *testing.T, handle func(http.ResponseWriter, packet) bool) func() 
 	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		if r.Method != "POST" || r.URL.Path != "/v1/ingest" || r.ContentLength > 14<<20 || r.Header.Get("Content-Type") != "application/json" {
+		if r.Method != "POST" || r.URL.Path != "/v1/ingest" || r.ContentLength > 16<<20 || r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("invalid request %s %s %d", r.Method, r.URL.Path, r.ContentLength)
 		}
 		var p packet
@@ -117,15 +119,13 @@ func listen(t *testing.T, handle func(http.ResponseWriter, packet) bool) func() 
 			t.Errorf("invalid packet: %v (%d events)", err, len(p.Events))
 			return
 		}
-		if p.Version != 2 {
-			t.Errorf("projection version %d", p.Version)
-		}
+		p.size = r.ContentLength
 		if !handle(w, p) {
 			return
 		}
 		var receipts []map[string]any
 		for _, e := range p.Events {
-			receipts = append(receipts, map[string]any{"event_id": e.ID, "parts": 1})
+			receipts = append(receipts, map[string]any{"event_id": e.ID, "id": "stored-" + e.ID})
 		}
 		slices.Reverse(receipts)
 		_ = json.NewEncoder(w).Encode(map[string]any{"events": receipts})
@@ -146,7 +146,9 @@ func cursor(t *testing.T, x *exporter, want int64) {
 
 func TestExportDialogue(t *testing.T) {
 	file := attachment("a\x00"+strings.Repeat("界", 100), " \t\u2003", "123456789")
-	m := msg("a", "hi\x00", user, file, &pb.AttachmentMeta{Filename: "b", MimeType: "a\x00b" + strings.Repeat("x", 300)})
+	const text = "hi\x00 sk-0123456789abcdef"
+	mime := "a\x00b" + strings.Repeat("x", 300)
+	m := msg("a", text, user, file, &pb.AttachmentMeta{Filename: "b", MimeType: mime})
 	m.TurnId = " \n\t"
 	reply := msg("a", "ok", assistant, file)
 	reply.TurnId = "t\x00" + strings.Repeat("界", 100)
@@ -170,13 +172,13 @@ func TestExportDialogue(t *testing.T) {
 	if c.Provider != "antigravity" || c.NativeID != "" || c.Host != "h�"+strings.Repeat("界", 84) || c.Profile != "p�"+strings.Repeat("x", 252) {
 		t.Fatal(c)
 	}
-	if ev[0].ID != "3/text/0" || ev[0].Kind != "text" || ev[0].Text != "hi�" || ev[0].Role != "user" || ev[0].TurnID != "" || ev[0].OccurredAt != "1970-01-01T00:00:01.234Z" || ev[3].Role != "assistant" || ev[3].TurnID != "t�"+strings.Repeat("界", 84) {
+	if ev[0].ID != "3/text/0" || ev[0].Kind != "text" || ev[0].Text != text || len(ev[0].Attributes) != 0 || ev[0].Role != "user" || ev[0].TurnID != "" || ev[0].OccurredAt != "1970-01-01T00:00:01.234Z" || ev[3].Role != "assistant" || ev[3].TurnID != "t�"+strings.Repeat("界", 84) {
 		t.Fatal(ev)
 	}
 	a := ev[1]
-	if a.ID != "3/att/0" || a.Kind != "attachment" || a.Text != "a�"+strings.Repeat("界", 84)+" (application/octet-stream, 9B)" ||
+	if a.ID != "3/att/0" || a.Kind != "attachment" || a.Text != file.Filename+" (application/octet-stream, 9B)" ||
 		a.Attributes["reference"] != "skid:a:3/att/0" || a.Attributes["media_type"] != "application/octet-stream" || a.Attributes["byte_size"] != float64(9) ||
-		a.Attributes["text_availability"] != "none" || a.Attributes["sha256"] != file.Sha256 || ev[2].Attributes["media_type"] != "a�b"+strings.Repeat("x", 251) {
+		a.Attributes["text_availability"] != "none" || a.Attributes["sha256"] != file.Sha256 || ev[2].Attributes["media_type"] != mime || ev[2].Text != "b ("+mime+", 0B)" {
 		t.Fatal(ev)
 	}
 	if _, ok := ev[2].Attributes["sha256"]; ok {
@@ -201,64 +203,85 @@ func TestExportMetadata(t *testing.T) {
 	if got := source(s).NativeID; got != strings.Repeat("x", 254) {
 		t.Fatal(len(got))
 	}
-	// Unbounded, the escaped id alone would exceed the entire batch budget.
-	s.NativeId = "\x00" + strings.Repeat("<", 2_500_000)
-	x := ledger(t)
-	stop := listen(t, func(_ http.ResponseWriter, p packet) bool {
-		if got := p.Conversation.NativeID; got != "�"+strings.Repeat("<", 253) {
-			t.Errorf("native_id length %d", len(got))
-		}
-		return true
-	})
-	e := msg("a", "ok", assistant)
-	e.Seq = 1
-	check(t, x.sendRun(t.Context(), s, []*pb.SessionEvent{e}))
-	stop()
-	cursor(t, x, 1)
-}
-
-func TestLargeRowReplay(t *testing.T) {
-	for _, text := range []string{strings.Repeat("\"\n", (7<<18)/2-1) + "界" + strings.Repeat("\"\n", (21<<18)/2), strings.Repeat("\x01", 3<<20)} {
-		x := ledger(t, msg("a", text, assistant), msg("a", "next", user))
-		var attempts [][]event
-		stop := listen(t, func(w http.ResponseWriter, p packet) bool {
-			attempts = append(attempts, p.Events)
-			if len(attempts) == 2 {
-				w.WriteHeader(503)
-				return false
-			}
-			return true
-		})
-		if _, err := x.page(t.Context()); err == nil {
-			t.Fatal("accepted incomplete row")
-		}
-		cursor(t, x, 0)
-		_, err := x.page(t.Context())
-		check(t, err)
-		stop()
-		cursor(t, x, 2)
-		if len(attempts) < 5 || attempts[0][0].ID != attempts[2][0].ID || attempts[len(attempts)-1][0].ID != "2/text/0" {
-			t.Fatal("invalid replay", len(attempts))
-		}
-		var got strings.Builder
-		i := 0
-		for _, batch := range attempts[2 : len(attempts)-1] {
-			for _, v := range batch {
-				raw, err := json.Marshal(v)
-				if err != nil || len(raw) > 7<<20 || v.ID != fmt.Sprintf("1/text/%d", i) {
-					t.Fatal(v.ID, len(raw), err)
-				}
-				got.WriteString(v.Text)
-				i++
-			}
-		}
-		if got.String() != text {
-			t.Fatal("split changed text")
-		}
+	sha := "a\x00" + strings.Repeat("b", 300)
+	e := msg("a", "", user, &pb.AttachmentMeta{Filename: "f", MimeType: " text/plain ", SizeBytes: -2, Sha256: sha})
+	e.TsUnixMs = 253402300800000
+	ev := project(e)
+	if len(ev) != 1 || ev[0].OccurredAt != "" || ev[0].Text != "f ( text/plain , 0B)" || ev[0].Attributes["media_type"] != " text/plain " || ev[0].Attributes["sha256"] != sha {
+		t.Fatal(ev)
 	}
 }
 
-func TestWholeRowBatchLimit(t *testing.T) {
+func TestRequestEnvelope(t *testing.T) {
+	x := ledger(t)
+	s := &pb.Session{SessionId: "a", HostId: strings.Repeat("<", 256), Provider: pb.Provider_PROVIDER_CODEX}
+	const limit = 16 << 20
+	const begin, end = "-----BEGIN PRIVATE KEY-----\n", "\n-----END PRIVATE KEY-----"
+	// Include JSON expansion in both the envelope and the text.
+	head := begin + strings.Repeat("\x01", 1<<20)
+	tail := strings.Repeat("&", 1<<20) + end
+	full := msg("a", head+tail, assistant)
+	full.Seq, full.TurnId = 3, strings.Repeat("\\", 256)
+	raw, err := json.Marshal(packet{Stream: "session/a", Conversation: source(s), Events: project(full)})
+	check(t, err)
+	room := limit - len(raw)
+	head += strings.Repeat("x", room%3)
+	middle := strings.Repeat("界", room/3)
+	full.GetMessage().Text = head + middle + tail
+	over := msg("a", head+middle+"界"+tail, assistant)
+	over.Seq, over.TurnId = 4, full.TurnId
+	large := msg("a", strings.Repeat("x", 15<<20), assistant)
+	small := msg("a", "next", assistant)
+	large.Seq, small.Seq = 1, 2
+	var calls int
+	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
+		calls++
+		e := p.Events[0]
+		switch calls {
+		case 1:
+			if len(p.Events) != 2 || e.ID != "1/text/0" || e.Text != large.GetMessage().Text || p.Events[1].ID != "2/text/0" {
+				t.Errorf("15 MiB batch: %d events, first %s (%d bytes)", len(p.Events), e.ID, len(e.Text))
+			}
+		case 2:
+			if len(p.Events) != 1 || e.ID != "3/text/0" || e.Text != full.GetMessage().Text || p.size != limit {
+				t.Errorf("changed exact-fit request: %s, %d bytes", e.ID, p.size)
+			}
+		case 3:
+			if len(p.Events) != 1 || e.ID != "4/text/0" || p.size > limit || !strings.HasPrefix(e.Text, head) || !strings.HasSuffix(e.Text, tail) || strings.ContainsRune(e.Text, utf8.RuneError) {
+				t.Errorf("invalid middle clip: %s, %d bytes", e.ID, p.size)
+			}
+		}
+		w.WriteHeader(http.StatusCreated)
+		return true
+	})
+	check(t, x.sendRun(t.Context(), s, []*pb.SessionEvent{large, small, full, over}))
+	stop()
+	if calls != 3 {
+		t.Fatal(calls)
+	}
+}
+
+func TestClipMiddleEscapes(t *testing.T) {
+	att := &pb.AttachmentMeta{Filename: "file", MimeType: "startend"}
+	e := msg("a", "", user, att)
+	b := batch{Stream: "session/a", Events: project(e)}
+	b.Events[0].Text = ""
+	fixed, err := json.Marshal(b)
+	check(t, err)
+	// Leave just 11 bytes for text. Each NUL and 界 pair costs nine JSON bytes.
+	n := (16 << 20) - len(fixed) - 11
+	att.MimeType = "start" + strings.Repeat("\x00界", n/9) + strings.Repeat("x", n%9) + "end"
+	b.Events = project(e)
+	b.fit()
+	raw, err := json.Marshal(b)
+	check(t, err)
+	got := b.Events[0].Attributes["media_type"].(string)
+	if len(raw) > 16<<20 || b.Events[0].Text == "" || !utf8.ValidString(got) || !strings.HasPrefix(got, "start") || !strings.HasSuffix(got, "end") {
+		t.Fatalf("invalid clipped attachment: %d bytes", len(raw))
+	}
+}
+
+func TestBatchEventLimit(t *testing.T) {
 	var events []*pb.SessionEvent
 	for range 63 {
 		events = append(events, msg("a", "x", user))
@@ -268,8 +291,10 @@ func TestWholeRowBatchLimit(t *testing.T) {
 	var sizes []int
 	stop := listen(t, func(_ http.ResponseWriter, p packet) bool {
 		sizes = append(sizes, len(p.Events))
-		if len(sizes) == 2 && (p.Events[0].ID != "64/att/0" || p.Events[1].ID != "64/att/1") {
-			t.Error(p.Events)
+		if len(sizes) == 2 {
+			if n, err := x.st.MemoryThrough(t.Context()); err != nil || n != 63 || p.Events[0].ID != "64/att/1" {
+				t.Error(n, err, p.Events)
+			}
 		}
 		return true
 	})
@@ -285,7 +310,7 @@ func TestWholeRowBatchLimit(t *testing.T) {
 	}
 	stop()
 	cursor(t, x, 65)
-	if !slices.Equal(sizes, []int{63, 2, 1}) {
+	if !slices.Equal(sizes, []int{64, 1, 1}) {
 		t.Fatal(sizes)
 	}
 }
@@ -308,17 +333,22 @@ func TestOutageAndLostReceipt(t *testing.T) {
 	retry(syscall.ECONNREFUSED)
 	check(t, os.Remove("ingest.sock"))
 	invalid := []string{
-		`{"events":[{"event_id":"2/text/0","parts":0}]}`,
-		`{"events":[{"event_id":"wrong","parts":1}]}`,
 		`{"events":[]}`,
-		`{"events":[{"event_id":"2/text/0","parts":1},{"event_id":"2/text/0","parts":1}]}`,
-		`{"EVENTS":[{"event_id":"2/text/0","parts":1}]}`,
-		`{"events":[{"event_id":"wrong","EVENT_ID":"2/text/0","parts":1}]}`,
-		`{"events":[{"event_id":"2/text/0","parts":0,"PARTS":1}]}`,
-		`{"events":[],"events":[{"event_id":"2/text/0","parts":1}]}`,
-		`{"events":[{"event_id":"wrong","event_id":"2/text/0","parts":1}]}`,
-		`{"events":[{"event_id":"2/text/0","parts":0,"par\u0074s":1}]}`,
-		`{"events":[{"event_id":"2/text/0","parts":1}]} {}`,
+		`{"events":[{"event_id":"2/text/0","parts":1}]}`,
+		`{"events":[{"event_id":"2/text/0","id":"ok","parts":1}]}`,
+		`{"events":[{"event_id":"2/text/0"}]}`,
+		`{"events":[{"event_id":"2/text/0","id":""}]}`,
+		`{"events":[{"event_id":"2/text/0","id":null}]}`,
+		`{"events":[{"event_id":"2/text/0","id":1}]}`,
+		`{"events":[{"event_id":"wrong","id":"ok"}]}`,
+		`{"events":[{"event_id":"2/text/0","id":"ok"},{"event_id":"2/text/0","id":"ok"}]}`,
+		`{"EVENTS":[{"event_id":"2/text/0","id":"ok"}]}`,
+		`{"events":[{"EVENT_ID":"2/text/0","id":"ok"}]}`,
+		`{"events":[{"event_id":"2/text/0","ID":"ok"}]}`,
+		`{"events":[],"events":[{"event_id":"2/text/0","id":"ok"}]}`,
+		`{"events":[{"event_id":"wrong","event_id":"2/text/0","id":"ok"}]}`,
+		`{"events":[{"event_id":"2/text/0","id":"","i\u0064":"ok"}]}`,
+		`{"events":[{"event_id":"2/text/0","id":"ok"}]} {}`,
 	}
 	var calls []string
 	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
@@ -356,100 +386,6 @@ func TestOutageAndLostReceipt(t *testing.T) {
 	}
 }
 
-func TestSecretBeforeChunking(t *testing.T) {
-	prefix := strings.Repeat("a", (7<<20)-10) + " "
-	suffix := " " + strings.Repeat("b", 512)
-	for secret, want := range map[string]string{
-		"sk-0123456789abcdef":        "[secret omitted]",
-		`"sk-ABCDEFGHIJKLMNO\u0050"`: `"[secret omitted]"`,
-	} {
-		e := msg("a", prefix+secret+suffix, assistant)
-		e.Seq = 1
-		items := project(e)
-		if len(items) < 2 {
-			t.Fatal("expected split")
-		}
-		var got strings.Builder
-		var total float64
-		for i, it := range items {
-			var v event
-			check(t, json.Unmarshal(it.RawMessage, &v))
-			n, ok := v.Attributes["secret_omissions"].(float64)
-			total += n
-			if v.ID != fmt.Sprintf("1/text/%d", i) || ok != (i == 0) {
-				t.Errorf("chunk %s: %v", v.ID, v.Attributes)
-			}
-			got.WriteString(v.Text)
-		}
-		if got.String() != prefix+want+suffix || total != 1 {
-			t.Errorf("incorrect redaction for %q, omissions %v", secret, total)
-		}
-	}
-}
-
-func TestEscapedSecrets(t *testing.T) {
-	for raw, want := range map[string]string{
-		"-----BEGıN PRIVATE KEY-----opaque-----END PRIVATE KEY-----":            "[secret omitted]",
-		"-----BEGİN PRİVATE KEY-----opaque-----END PRİVATE KEY-----":            "[secret omitted]",
-		`"-----\u0042EGIN PRIVATE KEY-----","body","-----END PRIVATE KEY-----"`: `"[secret omitted]"`,
-		`"1\/\/0ABCDEFGHIJKLMNOP" "\u0061"`:                                     `"[secret omitted]" "\u0061"`,
-	} {
-		if got, n := redact(raw); got != want || n != 1 {
-			t.Errorf("%q => %q (%d)", raw, got, n)
-		}
-	}
-}
-
-func TestPEMRequiresMatchingEnd(t *testing.T) {
-	const text = "-----BEGIN PRIVATE KEY-----\nfirst\n-----END PRİVATE KEY-----\nstill secret\n-----END PRIVATE KEY-----\npublic"
-	if got, n := redact(text); got != "[secret omitted]\npublic" || n != 1 {
-		t.Fatalf("premature PEM termination: %q (%d)", got, n)
-	}
-}
-
-func TestTruncatedTurnSecret(t *testing.T) {
-	e := msg("a", "hello", user)
-	e.TurnId = strings.Repeat("a", 235) + " AKIA0123456789ABCDEFXYZ"
-	var v event
-	check(t, json.Unmarshal(project(e)[0].RawMessage, &v))
-	if v.TurnID != "" {
-		t.Fatal("truncation manufactured an aws key")
-	}
-}
-
-func TestSecretPolicyAndFields(t *testing.T) {
-	const key = "0123456789abcdef"
-	secrets := []string{
-		"sk-" + key, "sk_live_" + key, "rk_live_" + key,
-		"ghp_" + key, "gho_" + key, "ghu_" + key, "ghs_" + key, "ghr_" + key,
-		"github_pat_" + key, "glpat-" + key,
-		"xoxb-" + key, "xoxa-" + key, "xoxp-" + key, "xoxr-" + key, "xoxs-" + key,
-		"AIza____" + key, "ya29." + key, "1//0" + key, "eyJ01234.01234567." + key,
-		"AKIA0123456789ABCDEF", "ASIA0123456789ABCDEF", "jmem_" + key,
-		"-----BEGIN RSA PRIVATE KEY-----\nopaque\n-----end rsa private key-----",
-		"-----BEGIN PRIVATE KEY-----\r\nProc-Type: secret\r\nDEK-Info: secret\r\n\r\n" + key + "\r\nAA==",
-	}
-	const plain = "sk-short ask-0123456789abcdef -eyJ01234.01234567.0123456789abcdef"
-	e := msg("a", strings.Join(secrets, "\n")+"\n"+plain, user,
-		&pb.AttachmentMeta{Filename: "f", Sha256: "\t", SizeBytes: -2},
-		&pb.AttachmentMeta{Sha256: "a\x00" + strings.Repeat("b", 300)})
-	e.TurnId = strings.Repeat("x", 245) + " " + secrets[0]
-	items := project(e)
-	var ev [3]event
-	for i, it := range items {
-		check(t, json.Unmarshal(it.RawMessage, &ev[i]))
-		if ev[i].TurnID != "" {
-			t.Error("secret turn id retained")
-		}
-	}
-	if ev[0].Text != strings.Repeat("[secret omitted]\n", len(secrets))+plain || ev[0].Attributes["secret_omissions"] != float64(len(secrets)) {
-		t.Error(ev[0])
-	}
-	if _, ok := ev[1].Attributes["sha256"]; ok || ev[1].Attributes["byte_size"] != float64(0) || ev[1].Text != "f (application/octet-stream, 0B)" || ev[2].Attributes["sha256"] != "a�"+strings.Repeat("b", 252) {
-		t.Fatal(ev[1:])
-	}
-}
-
 func manyFiles() *pb.SessionEvent {
 	files := make([]*pb.AttachmentMeta, 70)
 	for i := range files {
@@ -484,93 +420,33 @@ func TestManyAttachments(t *testing.T) {
 	}
 }
 
-func TestIsolateRejectedRow(t *testing.T) {
-	for _, status := range []int{422, 409, 413} {
-		x := ledger(t, msg("a", "ok", user), msg("a", "skip", pb.MessageRole_MESSAGE_ROLE_THOUGHT),
-			msg("a", "bad", user, attachment("file", "", "")), msg("a", "later", assistant), msg("b", "last", user))
-		var calls []string
-		stop := listen(t, func(w http.ResponseWriter, p packet) bool {
-			v := p.Events[0]
-			calls = append(calls, v.ID)
-			if v.Kind == "gap" {
-				if len(p.Events) != 1 || p.Stream != "session/a" || v.Role != "host" || v.Text != "" || len(v.Attributes) != 1 || v.Attributes["reason"] != "unreadable" {
-					t.Error(p)
-				}
-				if n, err := x.st.MemoryThrough(t.Context()); err != nil || n != 2 {
-					t.Error(n, err)
-				}
-			}
-			for _, e := range p.Events {
-				if e.ID == "3/att/0" {
-					http.Error(w, strings.Repeat("x", 1200), status)
-					return false
-				}
-			}
-			return true
-		})
-		_, err := x.page(t.Context())
-		stop()
-		check(t, err)
-		cursor(t, x, 5)
-		if !slices.Equal(calls, []string{"1/text/0", "1/text/0", "3/text/0", "3/gap", "4/text/0", "5/text/0"}) {
-			t.Fatal(status, calls)
+func TestRejectedRowRetriesWithoutGap(t *testing.T) {
+	x := ledger(t, msg("a", "ok", assistant), manyFiles(), msg("b", "later", user))
+	statuses := []int{413, 409, 422}
+	var calls []string
+	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
+		id := p.Events[0].ID
+		calls = append(calls, id)
+		if p.Events[len(p.Events)-1].ID == "2/att/69" && len(statuses) > 0 {
+			w.WriteHeader(statuses[0])
+			statuses = statuses[1:]
+			return false
 		}
-		db, err := sql.Open("sqlite", "hub.sqlite")
-		check(t, err)
-		var body string
-		var code int
-		check(t, db.QueryRow("SELECT status,body FROM memory_export_quarantine WHERE seq=3").Scan(&code, &body))
-		check(t, db.Close())
-		row, err := x.st.Read(t.Context()).QuarantinedMemory(3)
-		check(t, err)
-		if row.SessionId != "a" || code != status || body != strings.Repeat("x", 1024) {
-			t.Fatal(row.SessionId, code, len(body))
+		return true
+	})
+	for range 3 {
+		if _, err := x.page(t.Context()); err == nil {
+			t.Fatal("accepted rejected row")
 		}
+		cursor(t, x, 1)
 	}
-}
-
-func TestSplitRejectionAndGapReceipt(t *testing.T) {
-	for _, reject := range []string{"1/att/0", "1/att/64"} {
-		x := ledger(t, manyFiles(), msg("b", "later", user))
-		var calls []string
-		gaps := 0
-		stop := listen(t, func(w http.ResponseWriter, p packet) bool {
-			id := p.Events[0].ID
-			calls = append(calls, id)
-			switch id {
-			case reject:
-				w.WriteHeader(413)
-				return false
-			case "1/gap":
-				gaps++
-				if gaps == 1 {
-					w.WriteHeader(422)
-					return false
-				}
-				if gaps == 2 {
-					_, _ = fmt.Fprint(w, `{"events":[]}`)
-					return false
-				}
-			}
-			return true
-		})
-		for range 2 {
-			if _, err := x.page(t.Context()); err == nil {
-				t.Fatal("accepted failed gap")
-			}
-			cursor(t, x, 0)
-		}
-		_, err := x.page(t.Context())
-		stop()
-		check(t, err)
-		cursor(t, x, 2)
-		attempt := []string{"1/att/0", "1/gap"}
-		if reject == "1/att/64" {
-			attempt = []string{"1/att/0", "1/att/64", "1/gap"}
-		}
-		if !slices.Equal(calls, append(slices.Repeat(attempt, 3), "2/text/0")) {
-			t.Fatal(calls)
-		}
+	_, err := x.page(t.Context())
+	check(t, err)
+	stop()
+	cursor(t, x, 3)
+	want := append([]string{"1/text/0", "2/att/63"}, slices.Repeat([]string{"2/att/0", "2/att/64"}, 3)...)
+	if !slices.Equal(calls, append(want, "3/text/0")) {
+		t.Fatal(calls)
 	}
 }
 
@@ -611,71 +487,6 @@ func TestRunBackoff(t *testing.T) {
 		if times[i+1].Sub(times[i]) < d {
 			t.Fatal(times)
 		}
-	}
-}
-
-func TestReplay(t *testing.T) {
-	x := ledger(t, manyFiles(), msg("b", "later", user))
-	ctx := t.Context()
-	check(t, x.st.QuarantineMemory(ctx, 1, 422, "bad"))
-	check(t, x.st.AdvanceMemory(ctx, 2))
-	var calls []string
-	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
-		calls = append(calls, p.Events[0].ID)
-		if len(calls) == 2 {
-			w.WriteHeader(409)
-			return false
-		}
-		return true
-	})
-	replay := func(seq int64) error { return Replay(ctx, x.st, x.transport, seq) }
-	if replay(2) == nil || replay(1) == nil {
-		t.Fatal("accepted nonquarantined or rejected replay")
-	}
-	check(t, replay(1))
-	if replay(1) == nil {
-		t.Fatal("replayed cleared quarantine")
-	}
-	stop()
-	cursor(t, x, 2)
-	if !slices.Equal(calls, []string{"1/att/0", "1/att/64", "1/att/0", "1/att/64"}) {
-		t.Fatal(calls)
-	}
-}
-
-func TestSecretBoundaries(t *testing.T) {
-	const key = "0123456789abcdef"
-	const jwt = "eyJ01234.sk-" + key + "." + key
-	const plain = "界sk-" + key + " AKIA0123456789ABCDEF界 x1//0" + key + " "
-	text, n := redact(plain + "-" + jwt + " 界1//0" + key + " 界" + jwt)
-	if text != plain+"-eyJ01234.[secret omitted]."+key+" 界[secret omitted] 界[secret omitted]" || n != 3 {
-		t.Fatal(text, n)
-	}
-}
-
-func TestQuarantineGapDropsUnsafeFields(t *testing.T) {
-	if got := occurredAt(&pb.SessionEvent{TsUnixMs: 253402300800000}); got != "" {
-		t.Fatalf("expected year-10000 timestamp omitted, got %q", got)
-	}
-	e := msg("a", "conflict", user)
-	e.TsUnixMs = 253402300800000
-	x := ledger(t, e)
-	var gap packet
-	stop := listen(t, func(w http.ResponseWriter, p packet) bool {
-		if p.Events[0].Kind == "gap" {
-			gap = p
-			return true
-		}
-		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"error":{"code":"source_conflict"}}`))
-		return false
-	})
-	defer stop()
-	_, err := x.page(t.Context())
-	check(t, err)
-	cursor(t, x, 1)
-	if gap.Conversation.NativeID != "" || gap.Events[0].OccurredAt != "" {
-		t.Fatalf("gap leaked rejected fields: %+v", gap)
 	}
 }
 

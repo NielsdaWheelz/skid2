@@ -277,7 +277,6 @@ func run(ctx context.Context, args []string) error {
 	var files []*pb.AttachmentUpload
 	var answer server.AnswerInput
 	var cfg settings
-	var config string
 	var after int64
 	var limit uint
 	var timeout time.Duration
@@ -290,15 +289,13 @@ func run(ctx context.Context, args []string) error {
 		f.Func("attach", "upload file", func(path string) error { return attachFile(path, &files, &total) })
 	case "hub", "worker":
 		f.Func("config", "JSON configuration", cfg.load)
-	case "memexport":
-		f.StringVar(&config, "config", "/etc/skid/hub.json", "hub JSON configuration")
 	case "events":
 		f.Int64Var(&after, "after", 0, "after sequence")
 		f.UintVar(&limit, "limit", 0, "page size")
 	case "answer":
 		f.Func("answers", "question answers json", func(v string) error { return json.Unmarshal([]byte(v), &answer.QuestionAnswers) })
 	}
-	idCount := map[string]int{"memexport": 2, "send": 1, "withdraw": 1, "drain": 1, "input": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
+	idCount := map[string]int{"send": 1, "withdraw": 1, "drain": 1, "input": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
 	var ids [2]string
 	for i := 0; ; {
 		if err := f.Parse(args); err != nil {
@@ -323,31 +320,16 @@ func run(ctx context.Context, args []string) error {
 	if f.NArg() > 0 && command != "start" && command != "send" && command != "rename" && !(command == "cancel" && f.NArg() == 1) {
 		return fmt.Errorf("unexpected arguments: %v", f.Args())
 	}
-	var replaySeq int64
-	if command == "memexport" {
-		var err error
-		replaySeq, err = strconv.ParseInt(ids[1], 10, 64)
-		if id != "replay" || err != nil {
-			return errors.New("usage: skid memexport replay <seq> [--config path]")
-		}
-		if err := cfg.load(config); err != nil {
-			return err
-		}
-		if cfg.MemoryIngestSocket == "" {
-			return errors.New("replay requires memory_ingest_socket")
-		}
-	}
-	localDB := command == "hub" || command == "memexport"
 	target := cmp.Or(*url, cfg.Hub)
 	cfg.Unix, cfg.DB, cfg.Listen, cfg.TLSDomain = cmp.Or(*socket, cfg.Unix), cmp.Or(s["db"], cfg.DB), cmp.Or(s["listen"], cfg.Listen), cmp.Or(s["tls-domain"], cfg.TLSDomain)
-	if !localDB && cfg.Unix == "" && target == "" {
+	if command != "hub" && cfg.Unix == "" && target == "" {
 		target = strings.TrimSpace(os.Getenv("SKID_HUB_URL"))
 	}
-	if localDB && cfg.Listen != "" && cfg.DB == "" {
+	if command == "hub" && cfg.Listen != "" && cfg.DB == "" {
 		return errors.New("hub with listen requires db")
 	}
-	localHub := localDB && cfg.Listen == "" && (cfg.Unix == "" || cfg.DB == "")
-	localClient := !localDB && cfg.Unix == "" && target == ""
+	localHub := command == "hub" && cfg.Listen == "" && (cfg.Unix == "" || cfg.DB == "")
+	localClient := command != "hub" && cfg.Unix == "" && target == ""
 	if localHub || localClient || (command == "worker" && cfg.CacheDir == "") {
 		cache, err := os.UserCacheDir()
 		if err != nil {
@@ -355,16 +337,6 @@ func run(ctx context.Context, args []string) error {
 		}
 		cfg.CacheDir = cmp.Or(cfg.CacheDir, cache)
 		cfg.Unix, cfg.DB = cmp.Or(cfg.Unix, filepath.Join(cache, "skid", "hub.sock")), cmp.Or(cfg.DB, filepath.Join(cache, "skid", "hub.sqlite"))
-	}
-	if command == "memexport" {
-		st, err := store.Open(cfg.DB)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = st.Close() }()
-		transport := server.UnixTransport(cfg.MemoryIngestSocket)
-		defer transport.CloseIdleConnections()
-		return memexport.Replay(ctx, st, transport, replaySeq)
 	}
 	if command == "hub" {
 		return serve(ctx, cfg)

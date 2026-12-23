@@ -631,31 +631,6 @@ func (s *Store) AdvanceMemory(ctx context.Context, seq int64) error {
 	return err
 }
 
-func (s *Store) QuarantineMemory(ctx context.Context, seq int64, status int, body string) error {
-	return s.WriteTx(ctx, func(tx *Tx) (func(), error) {
-		if err := tx.exec(`CREATE TABLE IF NOT EXISTS memory_export_quarantine (
-			seq INTEGER PRIMARY KEY, status INTEGER NOT NULL, body TEXT NOT NULL
-		) STRICT`); err != nil {
-			return nil, err
-		}
-		if err := tx.exec(`INSERT OR REPLACE INTO memory_export_quarantine(seq,status,body)
-			VALUES(?,?,?)`, seq, status, body); err != nil {
-			return nil, err
-		}
-		return nil, tx.change("UPDATE memory_export SET through_seq=? WHERE id=1", seq)
-	})
-}
-
-func (r Reader) QuarantinedMemory(seq int64) (*pb.SessionEvent, error) {
-	return decodeEvent(r.q.QueryRowContext(r.ctx, eventSelect+
-		`JOIN memory_export_quarantine USING(seq) WHERE seq=?`, seq))
-}
-
-func (s *Store) ClearMemoryQuarantine(ctx context.Context, seq int64) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM memory_export_quarantine WHERE seq=?", seq)
-	return err
-}
-
 type InputRef struct {
 	SessionID, InputID string
 }
