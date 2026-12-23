@@ -152,6 +152,7 @@ private enum DetachedAnchor {
     private(set) var displayedPartials: [Skid_V1_MessageRole: String] = [:]
     private(set) var displayedPartialGen = 0
     private(set) var displayedChrome = SurfaceChrome(pendingIDs: [], isWakeable: false)
+    private(set) var hasLiveClock = false
     private(set) var displayedBlockX: CGFloat = 0
     private(set) var origin: NSPoint = .zero
     private(set) var fragments: [EmittedFragment] = []
@@ -231,11 +232,6 @@ private enum DetachedAnchor {
     var activeRange: NSRange? {
         guard let hit = activeHit, let f = item(hit.fragment) else { return nil }
         return hit.range.at(f.range.location)
-    }
-    var hasLiveClock: Bool {
-        let ids = displayedChrome.pendingIDs
-        return displayedFeed.liveTurn != nil || displayedPartials.values.contains { !$0.isEmpty } ||
-            beats.contains { $0.deeds.contains { $0.active(pendingIDs: ids) } }
     }
 
     // External surface commands read displayedFeed and reject hidden/mismatched visits.
@@ -537,8 +533,10 @@ private enum DetachedAnchor {
     }
 
     func reconcileIncremental(layout: PageShellLayout, wasHidden: Bool = false, nav: SurfaceNav? = nil,
-                              clockTick: Bool = false, disclosureChanged: Bool = false, now: Int64? = nil) {
-        guard !scroll.isNativeMotionActive, let store = controller.store else { return }
+                              tickAt: Int64? = nil, disclosureChanged: Bool = false) {
+        guard !scroll.isNativeMotionActive else { host.syncTimer(); return }
+        guard let store = controller.store else { host.stopTimer(); return }
+        defer { host.syncTimer() }
         let holdDocument = store.connection != .connected || store.isSyncing
         let bounds = host.view.bounds, blockW = max(1, layout.blockW), blockX = layout.blockX - layout.L
         let targetChrome = holdDocument ? displayedChrome : currentChrome()
@@ -577,8 +575,9 @@ private enum DetachedAnchor {
         let structuralChange = feedChanged || partialsChanged || sizeChanged || blockXChanged ||
             chromeChanged || appearanceChanged || findChanged || disclosureChanged || nav != nil
 
-        let timestamp = now ?? nowMs
-        if !structuralChange && !clockTick {
+        let timestamp = tickAt ?? nowMs
+        let resuming = host.timer == nil && host.isTimerEligible
+        if !structuralChange && tickAt == nil && !resuming {
             if !wasHidden {
                 if isRoot && !host.pill.isHidden {
                     host.applyPillTint(needsMe: controller.selectedSession?.needsMe == true)
@@ -594,7 +593,6 @@ private enum DetachedAnchor {
                 }
                 scroll.isHidden = false
                 if isRoot { host.refreshPill(timestamp) }
-                host.syncTimer()
                 return
             }
         }
@@ -650,7 +648,7 @@ private enum DetachedAnchor {
             } else {
                 let pen = penRect(at: newOrigin), segments = brackets(at: newOrigin)
                 if let oldPen, oldPen != pen { textView.setNeedsDisplay(oldPen) }
-                if let pen, pen != oldPen || !structuralChange { textView.setNeedsDisplay(pen) }
+                if let pen { textView.setNeedsDisplay(pen) }
                 for (a, b) in [(oldBrackets, segments), (segments, oldBrackets)] {
                     for (i, s) in a.enumerated() where !b.indices.contains(i) || b[i] != s {
                         textView.setNeedsDisplay(NSRect(x: newOrigin.x, y: s.top, width: 6, height: s.bottom - s.top))
@@ -679,12 +677,15 @@ private enum DetachedAnchor {
         }
         scroll.isHidden = false
         if isRoot { host.refreshPill(timestamp) }
-        host.syncTimer()
     }
 
     func tick(now: Int64) {
-        guard isExposedForCurrentVisit else { return }
-        reconcileIncremental(layout: controller.layout, clockTick: true, now: now)
+        guard !scroll.isNativeMotionActive,
+              self === host.activeSurface,
+              host.isTimerEligible,
+              isExposedForCurrentVisit else { return }
+        host.penBlinkOn.toggle()
+        reconcileIncremental(layout: controller.layout, tickAt: now)
     }
 
     private typealias Change = (old: ProjectedFragment, new: EmittedFragment)
@@ -736,6 +737,9 @@ private enum DetachedAnchor {
 
     private func sync(_ now: Int64, _ w: CGFloat, reveal: Bool,
                       partialOutcomes: [Skid_V1_MessageRole: PartialOutcome]) -> [Change] {
+        // Cache liveness here so no-op renders can check timer eligibility in O(1).
+        hasLiveClock = displayedFeed.liveTurn != nil || displayedPartials.values.contains { !$0.isEmpty } ||
+            beats.contains { $0.deeds.contains { $0.active(pendingIDs: displayedChrome.pendingIDs) } }
         let (findOpen, query, index) = currentFindState()
         let projected = projectTranscript(feed: displayedFeed, partials: displayedPartials,
             pendingIDs: displayedChrome.pendingIDs, openLedgers: openLedgers,
@@ -945,7 +949,8 @@ private enum DetachedAnchor {
     var root: TranscriptSurface { _root }
     private(set) var aux: TranscriptSurface?
     private(set) var partialTask: Task<Void, Never>?
-    private var timer: Timer?
+    private(set) var timer: Timer?
+    fileprivate(set) var penBlinkOn = true
     isolated deinit { timer?.invalidate() }
 
     init(_ controller: AppController) {
@@ -973,8 +978,7 @@ private enum DetachedAnchor {
 
     func reset() {
         cancelPartialTask()
-        timer?.invalidate()
-        timer = nil
+        stopTimer()
         aux?.scroll.removeFromSuperview()
         aux = nil
         pill.isHidden = true
@@ -998,7 +1002,7 @@ private enum DetachedAnchor {
         reconcileAux(layout, nav: controller.inspectedScope != nil ? nav : nil)
     }
 
-    func reconcileRoot(_ layout: PageShellLayout? = nil, nav: SurfaceNav? = nil) {
+    func reconcileRoot(_ layout: PageShellLayout? = nil, nav: SurfaceNav? = nil, tickAt: Int64? = nil) {
         let l = layout ?? controller.layout
         guard let store = controller.store,
               !controller.showDiff, controller.inspectedScope == nil,
@@ -1014,11 +1018,11 @@ private enum DetachedAnchor {
             root.scroll.isHidden = true
             root.reconcileInitial(layout: l, placement: doc.initialPlacement, nav: nav)
         } else {
-            root.reconcileIncremental(layout: l, wasHidden: root.scroll.isHidden, nav: nav)
+            root.reconcileIncremental(layout: l, wasHidden: root.scroll.isHidden, nav: nav, tickAt: tickAt)
         }
     }
 
-    func reconcileAux(_ layout: PageShellLayout? = nil, nav: SurfaceNav? = nil) {
+    func reconcileAux(_ layout: PageShellLayout? = nil, nav: SurfaceNav? = nil, tickAt: Int64? = nil) {
         let l = layout ?? controller.layout
         let scope = controller.inspectedScope
         let store = controller.store
@@ -1037,7 +1041,7 @@ private enum DetachedAnchor {
             return
         }
         if let aux {
-            aux.reconcileIncremental(layout: l, wasHidden: aux.scroll.isHidden, nav: nav)
+            aux.reconcileIncremental(layout: l, wasHidden: aux.scroll.isHidden, nav: nav, tickAt: tickAt)
         } else {
             let fresh = TranscriptSurface(controller: controller, host: self, scopeID: scope)
             view.addSubview(fresh.scroll, positioned: .below, relativeTo: pill)
@@ -1051,8 +1055,9 @@ private enum DetachedAnchor {
     }
 
     func motionSettled(for surface: TranscriptSurface) {
-        if surface === root { reconcileRoot() }
-        else if surface === aux { reconcileAux() }
+        let tickAt = surface.hasLiveClock ? surface.nowMs : nil
+        if surface === root { reconcileRoot(tickAt: tickAt) }
+        else if surface === aux { reconcileAux(tickAt: tickAt) }
         if controller.isFindOpen { controller.mainWindow.strip.render(controller, controller.layout) }
     }
 
@@ -1086,22 +1091,29 @@ private enum DetachedAnchor {
         pill.isHidden = false
     }
 
+    func stopTimer() {
+        timer?.invalidate()
+        timer = nil
+        penBlinkOn = true
+    }
+
+    var isTimerEligible: Bool {
+        controller.mainWindow.windowRenderable && !activeSurface.scroll.isHidden && activeSurface.hasLiveClock
+    }
+
     func syncTimer() {
-        let active = !activeSurface.scroll.isHidden && activeSurface.hasLiveClock
-        if active {
-            if timer == nil {
-                timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        guard let self else { return }
-                        self.activeSurface.tick(now: self.activeSurface.nowMs)
-                    }
-                }
-                timer?.tolerance = 0.05
+        guard isTimerEligible else { stopTimer(); return }
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard self.isTimerEligible else { self.stopTimer(); return }
+                self.activeSurface.tick(now: self.activeSurface.nowMs)
             }
-        } else {
-            timer?.invalidate()
-            timer = nil
         }
+        timer.tolerance = 0.05
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 }
 
@@ -1169,7 +1181,7 @@ extension TranscriptSurface {
             let r = rect(range, at: origin)
             if r.intersects(dirtyRect) { host.view.t.ink.set(); r.frame(withWidth: 1) }
         }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || Int(floor(CACurrentMediaTime() * 2)) & 1 == 0,
+        if controller.reduceMotion() || host.penBlinkOn,
            let pen = penRect(at: origin), pen.intersects(dirtyRect) {
             host.view.t.good.setFill(); pen.fill()
         }

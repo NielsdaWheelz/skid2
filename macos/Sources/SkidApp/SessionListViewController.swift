@@ -125,7 +125,7 @@ private final class SessionTable: NSTableView, NSTableViewDataSource, NSTableVie
             fill(NSRect(x: CGFloat(17 + 12 * i), y: y + a, width: 1, height: rect.height - a - b), t.faint)
         }
         let mark = NSRect(x: x, y: y + 11, width: 6, height: 6)
-        let working = NSRect(x: x, y: y + 19, width: 8, height: 2)
+        let working = NSRect(x: x, y: y + 13, width: 8, height: 2)
         switch rows[row] {
         case .session(let id, let depth, let matches):
             guard let s = store.sessions[id] else { return }

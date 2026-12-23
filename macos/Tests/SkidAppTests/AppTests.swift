@@ -1207,6 +1207,167 @@ private struct Stack: Decodable {
     guard case .marks(_, .running("sibling", "25s"), _, _, false, _) = page.marks.last?.fragment.band else { Issue.record(); return }
 }
 
+@Test(arguments: [false, true]) @MainActor func transcriptClock(reduceMotion: Bool) throws {
+    _ = NSApplication.shared
+    let app = AppController(windowActive: { _ in true }, reduceMotion: { reduceMotion })
+    let window = app.mainWindow, page = window.transcript
+    let store = app.attachTestStore(SkidClient(baseURL: URL(fileURLWithPath: "/")))
+    defer { app.disconnect(); window.close() }
+    store.receive(.snapshot(.with { $0.sessions = [.with { $0.sessionID = "s"; $0.phase = .working }] }))
+    selectEmpty(app, store, "s")
+    let start = page.root.nowMs - 120_000
+    store.receive(.event(.with {
+        $0.sessionID = "s"; $0.turnID = "t"; $0.seq = 1; $0.tsUnixMs = start; $0.turnLifecycle.started = true
+    }))
+    try #require(!window.windowRenderable && page.root.hasLiveClock && page.timer == nil && page.penBlinkOn)
+
+    let note = Notification(name: NSWindow.didBecomeKeyNotification, object: window)
+    page.textView.needsDisplay = false
+    app.windowDidBecomeKey(note)
+    let timer = try #require(page.timer)
+    #expect(timer.isValid && timer.timeInterval == 0.5 && page.textView.needsDisplay)
+    #expect(CFRunLoopContainsTimer(CFRunLoopGetMain(), timer as CFRunLoopTimer, .commonModes))
+    let pen = try #require(page.penRect)
+    let sample = NSRect(x: floor(pen.midX), y: floor(pen.midY), width: 1, height: 1)
+    for on in [true, false, true] {
+        #expect(page.penBlinkOn == on)
+        let painted = page.pixels(sample).prefix(4).contains { $0 != 0 }
+        #expect(painted == (reduceMotion || on))
+        page.textView.needsDisplay = false
+        timer.fire()
+        #expect(page.textView.needsDisplay)
+    }
+    // Find changes the projection on this tick without moving the pen.
+    app.setOverlay(.find(query: "", activeIndex: nil))
+    page.textView.needsDisplay = false
+    timer.fire()
+    #expect(page.penBlinkOn && page.penRect == pen && page.textView.needsDisplay)
+    app.dismissOverlay()
+    app.windowDidResignKey(note)
+    #expect(!window.windowRenderable && !timer.isValid && page.timer == nil)
+
+    store.receive(.event(.with {
+        $0.sessionID = "s"; $0.turnID = "t"; $0.seq = 2; $0.tsUnixMs = start
+        $0.message.role = .assistant; $0.message.text = String(repeating: "paragraph\n\n", count: 40)
+    }))
+    store.receive(.event(.with {
+        $0.sessionID = "s"; $0.turnID = "t"; $0.seq = 3; $0.tsUnixMs = start; $0.itemID = "run"
+        $0.toolCall.toolName = "bash"; $0.toolCall.summary = "slow"; $0.toolCall.status = .inProgress
+    }))
+    #expect(page.timer == nil && page.penBlinkOn)
+    app.applicationDidBecomeActive(note)
+    try #require(page.timer?.isValid == true)
+    try page.click(try #require(page.marks.last))
+    store.receive(.event(.with {
+        $0.sessionID = "s"; $0.message.role = .assistant; $0.message.partial = true; $0.message.text = "streaming"
+    }))
+    page.cancelPartialTask()
+    app.render()
+    page.navigateEdge(end: false)
+    try #require(!page.pill.isHidden)
+
+    // Keep isVisible true through the callbacks, as it is during windowWillClose.
+    window.alphaValue = 0
+    window.animationBehavior = .none
+    window.orderBack(nil)
+    try #require(window.isVisible)
+    let transitions: [(@MainActor () -> Void, @MainActor () -> Void)] = [
+        ({ app.windowDidMiniaturize(note) }, { app.windowDidDeminiaturize(note) }),
+        ({ app.windowWillClose(note) }, { app.windowDidBecomeKey(note) }),
+        ({ app.applicationDidHide(note) }, { app.applicationDidUnhide(note) })
+    ]
+    for (hide, show) in transitions {
+        let current = try #require(page.timer)
+        page.tick(now: start + 4_000)
+        app.render()
+        #expect(page.timer === current && !page.penBlinkOn)
+        #expect(page.text(.ledgerRow(3))?.hasSuffix("\n4s\n\n") == true)
+        hide()
+        #expect(!current.isValid && page.timer == nil && page.penBlinkOn)
+        show()
+        #expect(page.timer?.isValid == true && page.penBlinkOn)
+        #expect(page.text(.ledgerRow(3))?.hasSuffix("\n4s\n\n") == false)
+    }
+
+    // Lose visibility without a render. A stale delivery must stop even during native motion.
+    for moving in [false, true] {
+        window.orderBack(nil)
+        app.windowDidResignKey(note)
+        let current = try #require(page.timer)
+        page.tick(now: start + 4_000)
+        window.orderOut(nil)
+        try #require(!window.windowRenderable && current.isValid && !page.penBlinkOn)
+        if moving {
+            NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: page.scroll)
+            page.scroll.onScrollWrite = { _ in Issue.record("clock scrolled during native motion") }
+        }
+        try #require(page.scroll.isNativeMotionActive == moving)
+        let before = page.storage.string, frame = page.textView.frame, band = page.marks.last?.fragment.band
+        let title = page.pill.attributedTitle.string
+        guard case .marks(let frozen, .running("slow", "4s"), _, _, true, _) = band else { Issue.record(); return }
+        #expect(frozen.width == 4 && title.hasPrefix("slow · 4s"))
+        page.textView.needsDisplay = false
+        page.tick(now: start + 9_000)
+        #expect(page.timer === current && current.isValid && !page.penBlinkOn && !page.textView.needsDisplay)
+        current.fire()
+        #expect(!current.isValid && page.timer == nil && page.penBlinkOn && !page.textView.needsDisplay)
+        #expect(page.storage.string == before && page.pill.attributedTitle.string == title)
+        app.windowDidBecomeKey(note)
+        let restored = try #require(page.timer)
+        if moving {
+            try #require(page.scroll.isNativeMotionActive && restored.isValid)
+            restored.fire()
+            #expect(page.timer === restored && page.penBlinkOn && !page.textView.needsDisplay)
+            #expect(page.textView.frame == frame && page.storage.string == before && page.marks.last?.fragment.band == band)
+            #expect(page.pill.attributedTitle.string == title)
+            page.scroll.onScrollWrite = nil
+            NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: page.scroll)
+        }
+        guard case .marks(let strip, .running("slow", let duration), _, _, true, _) = page.marks.last?.fragment.band else {
+            Issue.record(); return
+        }
+        #expect(page.penBlinkOn && strip.width > 4 && duration != "4s")
+        #expect(page.text(.ledgerRow(3))?.hasSuffix("\n\(duration)\n\n") == true)
+        #expect(page.pill.attributedTitle.string.hasPrefix("slow · \(duration)"))
+    }
+    let rootTimer = try #require(page.timer)
+    page.tick(now: start + 9_000)
+    try #require(!page.penBlinkOn)
+    let tail = try #require(page.penRect)
+    let pixel = NSRect(x: floor(tail.midX), y: floor(tail.midY), width: 1, height: 1)
+    let painted = page.pixels(pixel).prefix(4).contains { $0 != 0 }
+    #expect(painted == reduceMotion)
+    guard case .marks(let advanced, .running("slow", "9s"), _, _, true, _) = page.marks.last?.fragment.band else {
+        Issue.record(); return
+    }
+    #expect(advanced.width == 6 && page.text(.ledgerRow(3))?.hasSuffix("\n9s\n\n") == true)
+    #expect(page.pill.attributedTitle.string.hasPrefix("slow · 9s"))
+
+    store.receive(.event(.with {
+        $0.sessionID = "s"; $0.scopeID = "child"; $0.seq = 4; $0.message.role = .assistant; $0.message.text = "done"
+    }))
+    app.inspectScope("child")
+    #expect(page.activeSurface !== page.root && !page.activeSurface.hasLiveClock && !rootTimer.isValid && page.timer == nil)
+    app.exitScope()
+    let resumed = try #require(page.timer)
+    try #require(page.activeSurface === page.root && resumed.isValid)
+    resumed.fire()
+    try #require(!page.penBlinkOn)
+    store.receive(.event(.with {
+        $0.sessionID = "s"; $0.turnID = "t"; $0.seq = 5; $0.tsUnixMs = start + 120_000; $0.turnLifecycle = .init()
+    }))
+    #expect(!page.root.hasLiveClock && !resumed.isValid && page.timer == nil && page.penBlinkOn)
+    store.receive(.event(.with {
+        $0.sessionID = "s"; $0.scopeID = "child"; $0.seq = 6; $0.turnID = "u"; $0.turnLifecycle.started = true
+    }))
+    #expect(page.timer == nil)
+    app.inspectScope("child")
+    let scoped = try #require(page.timer)
+    #expect(page.activeSurface !== page.root && page.activeSurface.hasLiveClock && scoped.isValid)
+    app.exitScope()
+    #expect(page.activeSurface === page.root && !scoped.isValid && page.timer == nil)
+}
+
 @Test @MainActor func sidebarScopeInspection() throws {
     _ = NSApplication.shared
     let app = AppController()
@@ -1245,7 +1406,7 @@ private struct Stack: Decodable {
             isARepeat: false, keyCode: code))
         try #require(app.key(event))
     }
-    func checkPaint(_ row: Int, _ body: NSColor, _ rule: NSColor, scope: Bool = false) throws {
+    func checkPaint(_ row: Int, _ body: NSColor, _ rule: NSColor, dashX: Int? = nil) throws {
         let rect = table.rect(ofRow: row)
         // Draw reference swatches in bitmap coordinates before applying the row transform.
         let image = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 275, pixelsHigh: 28,
@@ -1270,22 +1431,30 @@ private struct Stack: Decodable {
         let ink = try #require(image.colorAt(x: 273, y: 14))
         #expect(image.colorAt(x: 6, y: 14) == fill, "row \(row) fill")
         #expect(image.colorAt(x: 0, y: 0) == ink && image.colorAt(x: 271, y: 27) == ink, "row \(row) rules")
-        if scope {
-            #expect(image.colorAt(x: 29, y: 20) == image.colorAt(x: 274, y: 14), "row \(row) working bar")
-            #expect((42..<64).contains { x in (4..<24).contains { y in image.colorAt(x: x, y: y) != fill } }, "row \(row) title")
+        if let dashX {
+            let good = try #require(image.colorAt(x: 274, y: 14))
+            for x in (dashX - 1)...(dashX + 8) {
+                let expected = (dashX..<(dashX + 8)).contains(x) ? good : fill
+                #expect(image.colorAt(x: x, y: 12) == fill && image.colorAt(x: x, y: 15) == fill)
+                #expect(image.colorAt(x: x, y: 13) == expected && image.colorAt(x: x, y: 14) == expected)
+                #expect(image.colorAt(x: x, y: 20) == fill)
+            }
+            let title = (dashX + 16)..<(dashX + 38)
+            #expect(title.contains { x in (4..<24).contains { y in image.colorAt(x: x, y: y) != fill } }, "row \(row) title")
         }
     }
 
+    try checkPaint(0, .clear, .clear, dashX: 14)
     table.scrollRowToVisible(p + 2)
     try click(p + 2)
     try #require(store.selectedSessionID == "p" && app.inspectedScope == RawUTF8(nfd))
     try checkPaint(p, .clear, .clear)
-    try checkPaint(p + 1, .clear, .clear, scope: true)
-    try checkPaint(p + 2, t.paper, t.ink, scope: true)
+    try checkPaint(p + 1, .clear, .clear, dashX: 26)
+    try checkPaint(p + 2, t.paper, t.ink, dashX: 26)
     try click(p)
     #expect(app.inspectedScope == nil)
     try checkPaint(p, t.paper, t.ink)
-    try checkPaint(p + 2, .clear, .clear, scope: true)
+    try checkPaint(p + 2, .clear, .clear, dashX: 26)
 
     app.selectSession("q")
     app.run(.jump)
@@ -1297,7 +1466,7 @@ private struct Stack: Decodable {
     store.receive(.sessionUpsert(parent))
     #expect(app.inspectedScope == RawUTF8(nfd))
     try checkPaint(p, t.paper, t.ink)
-    try checkPaint(p + 1, .clear, .clear, scope: true)
+    try checkPaint(p + 1, .clear, .clear, dashX: 26)
     try click(p)
     #expect(app.inspectedScope == nil)
 
@@ -1331,7 +1500,12 @@ private struct Stack: Decodable {
     parent.activeScopes.append(.with { $0.scopeID = nfd })
     measure("sidebar scope upsert", window) { store.receive(.sessionUpsert(parent)) }
     #expect(table.visibleRect.contains(table.rect(ofRow: p + 2)))
-    try checkPaint(p + 2, t.paper, t.ink, scope: true)
+    try checkPaint(p + 2, t.paper, t.ink, dashX: 26)
+
+    parent.parentID = q.sessionID
+    store.receive(.sessionUpsert(parent))
+    let dash = try #require(window.manifest.view.visibleViews.first { $0.frame == NSRect(x: 168, y: 12, width: 8, height: 2) })
+    #expect(dash.superview?.frame.height == 26 && dash.layer?.backgroundColor == t.good.cgColor)
 }
 
 @Test @MainActor func usageFooterInspection() throws {
@@ -1567,6 +1741,10 @@ private struct Stack: Decodable {
     app.windowDidMiniaturize(notification)
     #expect(!beforeMini.isValid && sessions.tickTimer == nil)
     app.windowDidDeminiaturize(notification)
+    let beforeHide = try #require(sessions.tickTimer)
+    app.applicationDidHide(notification)
+    #expect(!beforeHide.isValid && sessions.tickTimer == nil)
+    app.applicationDidUnhide(notification)
     let beforeClose = try #require(sessions.tickTimer)
     try #require(window.isVisible && beforeClose.isValid)
     app.windowWillClose(notification)
