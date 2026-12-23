@@ -4,6 +4,11 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
+sh -n scripts/deploy
+sh -n scripts/macos-app.sh
+python3 -c 'import plistlib; plistlib.load(open("deploy/dev.niels.skid2.worker.plist","rb"))'
+python3 scripts/test-ops
+
 CGO_ENABLED=0 go build ./...
 for d in cmd internal e2e; do
     if [ -d "$d" ]; then

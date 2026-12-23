@@ -1,0 +1,331 @@
+#!/bin/sh
+# Upgrade an existing fleet. Staging must finish everywhere before the first stop.
+set -eu
+unset SKID_SESSION_ID
+cd "$(dirname "$0")/.."
+
+usage() {
+    cat <<'HELP'
+usage: scripts/deploy --hub URL --hub-host SSH --worker ID:SSH:OS:/smoke/cwd [--worker ...]
+  Defaults: SKID_HUB_URL and SKID_HUB_HOST. SSH is an alias, user@host or local.
+  Include every online worker with a unique ID and target, linux (amd64) or
+  darwin (arm64), and an existing directory. Example:
+    scripts/deploy --hub https://dev-server.tail6340bd.ts.net:8444 --hub-host dev-server \
+      --worker desktop:local:linux:/home/me/src \
+      --worker pro:pro:darwin:/Users/me/src --worker air:air:darwin:/Users/me/src
+
+  Requires a clean checkout, local go and python3, and hub sqlite3 and noninteractive sudo.
+  Upgrade together. Quit Skid.app and keep clients offline until rebuilt from this revision.
+HELP
+}
+
+die() { echo "$*" >&2; exit 1; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+hub_url=${SKID_HUB_URL-}
+hub_host=${SKID_HUB_HOST-}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --hub) hub_url=${2:?missing hub URL} ;;
+        --hub-host) hub_host=${2:?missing hub SSH target} ;;
+        --worker) printf '%s\n' "${2:?missing worker}" >> "$tmp/workers" ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift 2
+done
+[ -n "$hub_url" ] || die 'set --hub or SKID_HUB_URL'
+[ -s "$tmp/workers" ] || die 'supply at least one --worker'
+check_target() {
+    case $1 in ''|-*|*[!a-zA-Z0-9_.@-]*) die "invalid SSH target '$1' ($2)" ;; esac
+}
+check_target "$hub_host" --hub-host
+while IFS=: read -r host target os cwd; do
+    check_target "$target" --worker
+    case "$host" in ''|*[!a-zA-Z0-9_.-]*) die "invalid worker id '$host'" ;; esac
+    case "$os:$cwd" in linux:/*|darwin:/*) ;; *) die "expected ID:SSH:linux|darwin:/absolute/cwd for $host" ;; esac
+done < "$tmp/workers"
+awk -F: 'id[$1]++ || target[$2]++ { exit 1 }' "$tmp/workers" ||
+    die 'duplicate worker id or SSH target'
+status=$(git status --porcelain --untracked-files=all)
+[ -z "$status" ] || die 'deploy requires a clean git working tree'
+sha=$(git rev-parse --short HEAD)
+run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+db=/var/lib/skid/hub.sqlite
+backup="$db.pre-$sha-$run_id"
+
+# Reuse the native build for the control CLI. Bound each poll's RPC too.
+command -v python3 >/dev/null || die 'install python3'
+native="$(uname -s):$(uname -m)"
+case "$native" in
+    Linux:x86_64|Linux:amd64) local_skid=$tmp/linux ;;
+    Darwin:arm64) local_skid=$tmp/darwin ;;
+    *) die "unsupported deploy host: $native" ;;
+esac
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$tmp/linux" ./cmd/skid
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o "$tmp/darwin" ./cmd/skid
+digest='if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi'
+for file in "$tmp/linux" "$tmp/darwin" deploy/skid-hub.service deploy/skid2-worker.service; do
+    sh -c "$digest" < "$file" > "$tmp/${file##*/}.sha"
+done
+
+# Only fixed commands and generated names go through the remote shell.
+on() {
+    case $1 in
+        local) sh -eu -c "cd \"\$HOME\"; $2" ;;
+        *) ssh -n "$1" "set -eu; cd \"\$HOME\"; $2" ;;
+    esac
+}
+
+stage() {
+    staged=$3.new-$run_id
+    echo "staging $1:$staged"
+    case $1 in
+        local) cp "$2" "$HOME/$staged" ;;
+        *) scp "$2" "$1:$staged" ;;
+    esac
+    actual=$(on "$1" "$digest < $staged")
+    expected=$(cat "$tmp/${2##*/}.sha")
+    [ "${actual%% *}" = "${expected%% *}" ] || die "SHA-256 mismatch on $1:$staged"
+}
+
+workers() {
+    while IFS=: read -r host target os cwd; do
+        if [ "$os" = linux ]; then
+            unit=skid2-worker.service
+            installed=.config/systemd/user/$unit
+            stop='systemctl --user stop skid2-worker.service'
+            start='systemctl --user daemon-reload && systemctl --user start skid2-worker.service'
+        else
+            unit=dev.niels.skid2.worker.plist
+            installed=Library/LaunchAgents/$unit
+            stop='launchctl bootout "gui/$(id -u)/dev.niels.skid2.worker" || true
+                left=20
+                while launchctl print "gui/$(id -u)/dev.niels.skid2.worker" >/dev/null 2>&1; do
+                    [ "$left" -gt 0 ] || { echo "worker still loaded after 20s" >&2; exit 1; }
+                    sleep 1
+                    left=$((left - 1))
+                done'
+            start='launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/dev.niels.skid2.worker.plist"'
+        fi
+        "$@" </dev/null
+    done < "$tmp/workers"
+}
+
+stage_worker() {
+    if [ "$os" = linux ]; then
+        on "$target" 'test "$(uname -s)" = Linux && command -v systemctl >/dev/null && mkdir -p .local/bin'
+        source_unit=deploy/$unit
+    else
+        remote_home=$(on "$target" 'test "$(uname -s)" = Darwin && command -v launchctl >/dev/null && mkdir -p .local/bin && printf %s "$HOME"')
+        source_unit=$tmp/$host-$unit
+        python3 -c '
+import plistlib, sys, xml.sax.saxutils
+data = sys.stdin.buffer.read().replace(b"__HOME__", xml.sax.saxutils.escape(sys.argv[1]).encode())
+plistlib.loads(data)
+sys.stdout.buffer.write(data)
+' "$remote_home" < "deploy/$unit" > "$source_unit"
+        sh -c "$digest" < "$source_unit" > "$source_unit.sha"
+    fi
+    stage "$target" "$tmp/$os" .local/bin/skid2
+    stage "$target" "$source_unit" "$unit"
+}
+stop_worker() { "$1" "$target" "$stop"; }
+start_worker() { "$1" "$target" "$start"; }
+restart_worker() { manual "$target" "if [ -e .local/bin/skid2 ]; then $start; fi"; }
+restore_worker() {
+    for file in .local/bin/skid2 "$installed"; do
+        manual "$target" "if [ -e $file.prev ]; then mv -f $file.prev $file; else rm -f $file; fi"
+    done
+}
+
+promote_worker() {
+    dirs=${installed%/*}
+    [ "$os" != darwin ] || dirs="$dirs Library/Logs"
+    on "$target" "mkdir -p $dirs
+        chmod 0755 .local/bin/skid2.new-$run_id
+        [ ! -e .local/bin/skid2 ] || cp -p .local/bin/skid2 .local/bin/skid2.prev
+        [ ! -e $installed ] || cp -p $installed $installed.prev
+        mv -f .local/bin/skid2.new-$run_id .local/bin/skid2
+        mv -f $unit.new-$run_id $installed"
+}
+
+manual() {
+    case $1 in
+        local) printf '(cd "$HOME" && %s)\n' "$2" ;;
+        *) printf "ssh %s '%s'\n" "$1" "$2" ;;
+    esac
+}
+
+hub_stop='sudo systemctl stop skid-hub.service'
+hub_start='sudo systemctl start skid-hub.service'
+rollback() {
+    echo "# deploy $sha-$run_id failed. manual rollback of hub and workers together:"
+    workers stop_worker manual
+    manual "$hub_host" "$hub_stop"
+    echo '# Before promotion, skip restores and restart the old services below.'
+    echo '# Restore files promoted by this run ONLY if no non-smoke sessions started since cutover.'
+    echo '# Otherwise keep services stopped and preserve the database, WAL and SHM.'
+    manual "$hub_host" "sudo -u skid cp -p $backup $db && sudo -u skid rm -f $db-wal $db-shm"
+    manual "$hub_host" 'sudo mv -f /usr/local/bin/skid2.prev /usr/local/bin/skid2'
+    manual "$hub_host" 'sudo mv -f /etc/systemd/system/skid-hub.service.prev /etc/systemd/system/skid-hub.service'
+    workers restore_worker
+    manual "$hub_host" "sudo systemctl daemon-reload && $hub_start"
+    workers restart_worker
+}
+
+control() {
+    python3 - "$local_skid" "$hub_url" "$@" <<'PY'
+import json
+import subprocess
+import sys
+import time
+
+skid, hub, *args = sys.argv[1:]
+
+def rpc(command, *params, timeout=5):
+    close = command == "close"
+    flags = [] if close else ["--json"]
+    try:
+        result = subprocess.run([skid, *flags, "--hub", hub, command, *params],
+                                stdout=None if close else subprocess.PIPE,
+                                timeout=timeout, check=True)
+        if close:
+            return
+        reply = json.loads(result.stdout)
+        if isinstance(reply, dict):
+            return reply
+    except subprocess.TimeoutExpired:
+        print(f"{command} timed out", file=sys.stderr)
+    except (subprocess.CalledProcessError, ValueError):
+        pass
+    if close:
+        sys.exit(f"close --ack failed for {params[-1]}")
+
+def snapshots(seconds, *flags):
+    deadline = time.monotonic() + seconds
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        state = rpc("ls", *flags, timeout=left)
+        if state is not None:
+            yield state
+        time.sleep(1)
+
+def preflight(workers):
+    # ProtoJSON omits empty lists and false booleans.
+    state = rpc("ls")
+    if state is None or state.get("sessions", []) != []:
+        sys.exit("expected zero live sessions")
+    with open(workers) as f:
+        configured = {line.split(":", 1)[0] for line in f}
+    hosts = state.get("hosts", [])
+    if not isinstance(hosts, list):
+        sys.exit("invalid ls hosts")
+    for h in hosts:
+        if not (isinstance(h, dict) and isinstance(h.get("hostId"), str)
+                and h["hostId"] and isinstance(h.get("online", False), bool)):
+            sys.exit("invalid ls host")
+    omitted = {h["hostId"] for h in hosts if h.get("online")} - configured
+    if omitted:
+        sys.exit("missing --worker for online hosts: " + ", ".join(sorted(omitted)))
+
+def online_profile(host):
+    for state in snapshots(15):
+        for h in state.get("hosts", []):
+            if h.get("hostId") == host and h.get("online") is True:
+                for p in h.get("profiles", []):
+                    if p.get("key") and not p.get("unavailableReason"):
+                        return p["key"]
+    sys.exit(f"{host}: no online worker with an available profile after 15s")
+
+def smoke(host, cwd, title):
+    profile = online_profile(host)
+    print(f"starting {title} ({profile})", flush=True)
+    # A dropped start reply must never cause a second start. Resolve the
+    # exact title once, then follow the session id through close.
+    reply = rpc("start", "--host", host, "--profile", profile,
+                "--cwd", cwd, "--title", title, timeout=50)
+    row = (reply or {}).get("session") or {}
+    idle, ended, failed = "SESSION_PHASE_IDLE", "SESSION_PHASE_ENDED", "SESSION_PHASE_FAILED"
+
+    def wait(want):
+        nonlocal row
+        for state in snapshots(50, "--all"):
+            sid = row.get("sessionId")
+            for session in state.get("sessions", []):
+                if (session.get("sessionId") == sid if sid else session.get("title") == title):
+                    row = session
+                    if row.get("phase") in (want, ended, failed):
+                        return True
+                    break
+        return False
+
+    def status():
+        return f"{row.get('phase', 'unknown')} {row.get('endReason', '')}"
+
+    try:
+        ready = wait(idle) and row.get("phase") == idle
+        if not ready:
+            print(f"{title} did not reach idle: {status()}", file=sys.stderr)
+    finally:
+        sid = row.get("sessionId")
+        if sid:
+            rpc("close", "--ack", sid)
+    if not sid:
+        sys.exit(f"could not reconcile {title}")
+    if not wait(ended):
+        sys.exit(f"{title} did not settle: {status()}")
+    if int(row.get("attentionSeq") or 0) > int(row.get("ackSeq") or 0):
+        rpc("close", "--ack", sid)
+    if not ready or row.get("phase") != ended:
+        sys.exit(f"{title}: {status()}")
+
+if len(args) == 1:
+    preflight(*args)
+else:
+    smoke(*args)
+PY
+}
+
+smoke() { control "$host" "$cwd" "deploy-smoke-$sha-$run_id-$host"; }
+
+on "$hub_host" 'command -v sqlite3 >/dev/null' || die 'install sqlite3 on the hub'
+stage "$hub_host" "$tmp/linux" skid-hub
+stage "$hub_host" deploy/skid-hub.service skid-hub.service
+workers stage_worker
+
+control "$tmp/workers"
+if [ "$native" = Darwin:arm64 ]; then
+    if pgrep -x SkidApp >/dev/null; then
+        die 'quit Skid.app and rebuild it from this revision on the flag day'
+    else
+        [ "$?" -eq 1 ] || die 'cannot check whether Skid.app is running'
+    fi
+fi
+
+echo "cutover $sha-$run_id"
+trap 'rollback >&2; rm -rf "$tmp"' 0
+workers stop_worker on
+on "$hub_host" "$hub_stop"
+live=$(on "$hub_host" "sudo -u skid sqlite3 $db \"SELECT count(*) FROM sessions WHERE lifecycle NOT IN ('ended','failed')\"")
+[ "$live" = 0 ] || die "cold database has $live live sessions"
+on "$hub_host" "sudo -u skid sqlite3 $db \".backup $backup\" && sudo -u skid chmod 0600 $backup"
+
+on "$hub_host" "sudo install -m 0755 skid-hub.new-$run_id /usr/local/bin/skid2.new-$run_id
+    [ ! -e /usr/local/bin/skid2 ] || sudo cp -p /usr/local/bin/skid2 /usr/local/bin/skid2.prev
+    [ ! -e /etc/systemd/system/skid-hub.service ] || sudo cp -p /etc/systemd/system/skid-hub.service /etc/systemd/system/skid-hub.service.prev
+    sudo mv -f /usr/local/bin/skid2.new-$run_id /usr/local/bin/skid2
+    sudo install -m 0644 skid-hub.service.new-$run_id /etc/systemd/system/skid-hub.service
+    sudo systemctl daemon-reload
+    rm skid-hub.new-$run_id skid-hub.service.new-$run_id"
+workers promote_worker
+on "$hub_host" "$hub_start"
+workers start_worker on
+
+workers smoke
+trap 'rm -rf "$tmp"' 0
+echo "deployed $sha. rebuild Skid.app from this revision before connecting."

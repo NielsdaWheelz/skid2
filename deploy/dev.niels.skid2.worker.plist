@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>dev.niels.skid2.worker</string>
+    <key>KeepAlive</key><true/>
+    <!-- scripts/deploy substitutes the worker user's home before bootstrap. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__HOME__/.local/bin/skid2</string>
+        <string>worker</string>
+        <string>--config</string>
+        <string>__HOME__/.config/skid2/worker.json</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key><string>/opt/homebrew/bin:__HOME__/.local/bin:__HOME__/bin:__HOME__/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StandardOutPath</key><string>__HOME__/Library/Logs/skid2-worker.log</string>
+    <key>StandardErrorPath</key><string>__HOME__/Library/Logs/skid2-worker.log</string>
+</dict>
+</plist>
