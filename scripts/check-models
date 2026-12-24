@@ -18,6 +18,11 @@ cd "$tmp"
 check() {
     model=$1 weak=${2:-strong} target=${3:-}
     sed "s/Weak = \"strong\"/Weak = \"$weak\"/" "$model.cfg" > run.cfg
+    # Isolate the expected temporal counterexample from other properties.
+    if [ "$target" = LateSettles ]; then
+        sed 's/^PROPERTIES .*/PROPERTY LateSettles/' run.cfg > temporal.cfg
+        mv temporal.cfg run.cfg
+    fi
     status=0
     # Mutants exit before the JVM's optimizing compiler pays for itself.
     set -- -XX:+UseParallelGC
@@ -29,6 +34,10 @@ check() {
         expect='Model checking completed\. No error has been found\.'
         code=0
         result='0 errors'
+    elif [ "$target" = LateSettles ] || [ "$target" = ClosingDrains ]; then
+        expect='Error: Temporal properties were violated\.'
+        code=13
+        result="violated $target"
     else
         expect="Error: Invariant $target is violated([.]| by the initial state:)"
         code=12
@@ -44,149 +53,48 @@ check() {
 }
 
 check SessionDispatch
-check SessionDispatch ignore-stale RetryClearsStaleRow
-check SessionDispatch double-answer AtMostOnceAnswer
-check SessionDispatch keep-interaction ResolutionDeletes
-check SessionDispatch misclassify-always AllowAlwaysRecordedAccepted
-check SessionDispatch loss-forgets-acceptance AtMostOnceAnswer
-check SessionDispatch drop-reject-answer AllowAlwaysRecordedAccepted
-check SessionDispatch drop-stale-retry RetryClearsStaleRow
-check SessionDispatch drop-lose-receipt AcceptedPreserved
-check SessionDispatch lose-clears-pending AcceptedPreserved
-check SessionDispatch no-post-clear-loss AcceptedPreserved
-check SessionDispatch misclassify-reject AllowAlwaysRecordedAccepted
-check SessionDispatch cancel-always AllowAlwaysRecordedAccepted
-check SessionDispatch settle-requires-pending AcceptedPreserved
-check SessionDispatch bad-end-drops-answer AcceptedPreserved
-check SessionDispatch bad-end-swaps-answer AcceptedPreserved
-check SessionDispatch bad-end-loses-answer AcceptedPreserved
-check SessionDispatch no-post-clear-exit AcceptedPreserved
-check SessionDispatch no-lost-receipt-exit AcceptedPreserved
-check SessionDispatch exit-keeps-receipt AcceptedPreserved
-
-check WorkerReconnect
-check WorkerReconnect active-only-close StartingCanClose
-check WorkerReconnect revive-start ReconciledStarts
-check WorkerReconnect kill-start ReconciledStarts
-check WorkerReconnect fail-unbound-stop ReconciledStarts
-check WorkerReconnect stale-cancel CurrentRunOnly
-check WorkerReconnect cancel-subtree TargetedCancel
-check WorkerReconnect stale-boot CurrentWorkerOnly
-check WorkerReconnect skip-reap NoDualNativeWriter
-check WorkerReconnect forget-opening NoDualNativeWriter
-check WorkerReconnect skip-stop-wait NoDualNativeWriter
-check WorkerReconnect skip-profile-wait NoDualNativeWriter
-check WorkerReconnect early-stop-ack NoEarlyStopAck
-check WorkerReconnect split-start NoZombieAfterStop
-check WorkerReconnect split-close NoChildSpawnUnderClosingParent
-check WorkerReconnect wake-under-close NoChildSpawnUnderClosingParent
-check WorkerReconnect stale-receipt CurrentRunOnly
-check WorkerReconnect stale-exit CurrentRunOnly
-check WorkerReconnect stale-ack CurrentRunOnly
-check WorkerReconnect last-only NoDualNativeWriter
+check SessionDispatch parallel OneWaiter
+check SessionDispatch answer-twice AtMostOnceAnswer
+check SessionDispatch lose-clears LossPreserves
+check SessionDispatch reuse-command ReceiptFence
+check SessionDispatch ignore-run ReceiptFence
+check SessionDispatch require-pending ReceiptFence
+check SessionDispatch active-turn RecordedAnswer
+check SessionDispatch always-decline RecordedAnswer
+check SessionDispatch keep-answered ResolutionDeletes
+check SessionDispatch keep-stale StaleClears
 
 check InputDispatch
-# Binding must follow publication, precede exit in a batch, and leave the head queued on wake.
-check InputDispatch activate-before-execution NaturalPromotionHonored
-check InputDispatch drop-batch-bind WithdrawHonored
-check InputDispatch manual-wake-wrong-target ManualDrainHonored
-check InputDispatch log-on-submit TranscriptIsTaken
-check InputDispatch wrong-turn-stamp TranscriptIsTaken
-check InputDispatch withdraw-dispatched WithdrawDisjoint
-check InputDispatch no-active-withdraw WithdrawHonored
-check InputDispatch withdraw-all-queued WithdrawHonored
-check InputDispatch exit-withdraws-queue WithdrawHonored
-check InputDispatch fence-withdraws-queue WithdrawHonored
-check InputDispatch close-withdraws-queue WithdrawHonored
-check InputDispatch crash-withdraws-queue WithdrawHonored
-check InputDispatch prefix-crash-withdraws-queue WithdrawHonored
-check InputDispatch drain-on-stopped NaturalPromotionHonored
-check InputDispatch drain-while-working NaturalPromotionHonored
-check InputDispatch manual-drain-while-working NoDrainAfterBadEnd
-check InputDispatch manual-drain-while-blocked NoDispatchWhileBlocked
-check InputDispatch no-idle-manual-drain ManualDrainHonored
-check InputDispatch wake-bypass-parked NoDrainAfterBadEnd
-check InputDispatch unsolicited-unparks NoDrainAfterBadEnd
-check InputDispatch bad-delayed-take-unparks NaturalPromotionHonored
-check InputDispatch drop-last-bad NoSteerAfterBadEnd
-check InputDispatch forget-last-done-id NaturalPromotionHonored
-check InputDispatch start-claims-prior-blocker CancelUnblocked
-check InputDispatch bad-clears-prior-blocker CancelUnblocked
-check InputDispatch done-keeps-owned-blocker CancelUnblocked
-check InputDispatch bad-keeps-answered-blocker CancelUnblocked
-check InputDispatch batch-clears-prior-blocker CancelUnblocked
-check InputDispatch batch-keeps-owned-blocker CancelUnblocked
-check InputDispatch batch-keeps-answered-blocker CancelUnblocked
-check InputDispatch bad-end-keeps-ans-pending CancelUnblocked
-check InputDispatch bad-end-skips-block-cancel CancelUnblocked
-check InputDispatch drop-preserved-bad-end CancelUnblocked
-check InputDispatch drop-refused-first-cancel CancelUnblocked
-check InputDispatch cancel-buf-clears-latch CancelUnblocked
-check InputDispatch drop-end-first-cancel CancelUnblocked
-check InputDispatch early-ended-refusal NoDrainAfterBadEnd
-check InputDispatch drain-while-blocked NaturalPromotionHonored
-check InputDispatch hub-steer-while-blocked NoDispatchWhileBlocked
-check InputDispatch worker-steer-while-blocked NoDispatchWhileBlocked
-check InputDispatch auto-drain-overlap NaturalPromotionHonored
-check InputDispatch steer-overlap AtMostOneDispatched
-check InputDispatch auto-skip-fifo FifoQueueOrder
-check InputDispatch manual-skip-fifo FifoQueueOrder
-check InputDispatch hub-steer-after-stop NoSteerAfterBadEnd
-check InputDispatch hub-stale-positive-promote NoSteerAfterBadEnd
-check InputDispatch worker-steer-after-stop NoSteerAfterBadEnd
-check InputDispatch strip-promote-target NaturalPromotionHonored
-check InputDispatch wrong-steer-target NoSteerAfterBadEnd
-check InputDispatch steer-starts-new-turn NoSteerAfterBadEnd
-check InputDispatch buffered-starts-new-turn NaturalPromotionHonored
-check InputDispatch buffered-wturn-overwrite NoSteerAfterBadEnd
-check InputDispatch queue-fold NoSteerAfterBadEnd
-check InputDispatch hub-no-idle-start NaturalPromotionHonored
-check InputDispatch no-idle-queue NaturalPromotionHonored
-check InputDispatch drop-submit-queue NaturalPromotionHonored
-check InputDispatch hub-no-active-steer NaturalPromotionHonored
-check InputDispatch worker-no-active-steer NaturalPromotionHonored
-check InputDispatch no-idle-start NaturalPromotionHonored
-check InputDispatch drop-delayed-take NaturalPromotionHonored
-check InputDispatch drop-buffered-take NaturalPromotionHonored
-check InputDispatch no-promote NaturalPromotionHonored
-check InputDispatch next-worker-no-promote NaturalPromotionHonored
-check InputDispatch hub-no-promote NaturalPromotionHonored
-check InputDispatch hub-drop-init-promote NaturalPromotionHonored
-check InputDispatch forget-promotable NaturalPromotionHonored
-check InputDispatch obsolete-idle-phase NaturalPromotionHonored
-check InputDispatch no-post-exit-activate NaturalPromotionHonored
-check InputDispatch skip-activate-drain NoStrandedQueue
-check InputDispatch skip-post-exit-activate-drain NoStrandedQueue
-check InputDispatch skip-answer-drain NoStrandedQueue
-check InputDispatch skip-event-drain NoStrandedQueue
-check InputDispatch skip-taken-drain NoStrandedQueue
-check InputDispatch skip-receipt-drain NoStrandedQueue
-check InputDispatch mid-batch-drain WithdrawHonored
-check InputDispatch replay-unknown AtMostOnceTake
-check InputDispatch stale-unknown-drain NaturalPromotionHonored
-check InputDispatch drop-lost-unknown NaturalPromotionHonored
-check InputDispatch admit-seq-heal NaturalPromotionHonored
-check InputDispatch cancel-race-steer NoSteerAfterBadEnd
-check InputDispatch drop-start-turn HubTurnSynced
-check InputDispatch hub-cancel-blocked-by-delay CancelUnblocked
-check InputDispatch hub-cancel-drop CancelUnblocked
-check InputDispatch cancel-withdraws-queue CancelUnblocked
-check InputDispatch cancel-blocked-by-delay CancelUnblocked
-check InputDispatch next-cancel-blocked-by-delay CancelUnblocked
-check InputDispatch wrong-turn-cancel CancelUnblocked
-check InputDispatch drop-sibling-cancel CancelUnblocked
-check InputDispatch answer-blocked-by-delay CancelUnblocked
-check InputDispatch answer-drops-cancel CancelUnblocked
-check InputDispatch drop-stale-answer CancelUnblocked
-check InputDispatch exit-drops-answer CancelUnblocked
-check InputDispatch drop-block-resolution CancelUnblocked
-check InputDispatch drop-answer-settlement CancelUnblocked
-check InputDispatch settlement-drops-cancel CancelUnblocked
-check InputDispatch close-drops-taken NoWedgedDispatch
-check InputDispatch hub-crash-wedge NoWedgedDispatch
-check InputDispatch late-refusal-unknown-only ProvenRefusalPersists
-check InputDispatch drop-unknown-refusal ProvenRefusalPersists
-check InputDispatch drop-evt-refusal ProvenRefusalPersists
-check InputDispatch drop-exit-batch-refusal ProvenRefusalPersists
-check InputDispatch post-exit-inc-check ProvenRefusalPersists
-check InputDispatch stale-inc-event IncarnationFenced
+check InputDispatch unbound OrderedAdmission
+check InputDispatch busy OrderedAdmission
+check InputDispatch overlap OrderedAdmission
+check InputDispatch log-submit TranscriptIsTaken
+check InputDispatch auto-replay OneDispatch
+check InputDispatch prebind-write OrderedAdmission
+check InputDispatch metadata EvidenceOnly
+check InputDispatch partial EvidenceOnly
+check InputDispatch wait-for-take CancelUnblocked
+check InputDispatch ignore-error CompletionProof
+check InputDispatch drop-refusal OrderedAdmission
+check InputDispatch exit-success CompletionProof
+check InputDispatch silent-refusal LateSettles
+check InputDispatch ignore-late OrderedAdmission
+check InputDispatch wrong-run OrderedAdmission
+check InputDispatch raw-close ExitTruth
+check InputDispatch raw-refusal ExitTruth
+check InputDispatch disconnect-ok ExitTruth
+
+check WorkerReconnect
+check WorkerReconnect wake-under-close AncestorFence
+check WorkerReconnect split-tree SubtreeFence
+check WorkerReconnect no-index OneClaim
+check WorkerReconnect skip-barrier BirthBarrier
+check WorkerReconnect early-barrier BirthBarrier
+check WorkerReconnect drop-stop ClosingDrains
+check WorkerReconnect no-local LocalExclusion
+check WorkerReconnect forget-refusal DurableRefusal
+check WorkerReconnect write-before-bind WriterFence
+check WorkerReconnect drop-draining InventoryComplete
+check WorkerReconnect skip-reap WriterFence
+check WorkerReconnect stale-boot CurrentWorker
+check WorkerReconnect stale-run CurrentRun

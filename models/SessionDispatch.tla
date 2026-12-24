@@ -1,71 +1,91 @@
--------------------------- MODULE SessionDispatch --------------------------
+--------------------------- MODULE SessionDispatch ---------------------------
+EXTENDS Naturals, FiniteSets
 CONSTANT Weak
-VARIABLES pending, accepted, disposition, receipt
+\* One opening event, two concurrent callers, one retry after receipt loss.
+\* Command numbers stand for fresh UUIDs. The opening event survives abort.
+VARIABLES life, run, pending, provider, sent, waiting, accepted, lost, replies,
+          receipt, resolved, wrong, stale, aborted
+vars == <<life,run,pending,provider,sent,waiting,accepted,lost,replies,
+          receipt,resolved,wrong,stale,aborted>>
+Ids == 1..2
+Origin == "turn A"
+Active == IF aborted THEN "turn B" ELSE Origin
+Choice(i) == IF i = 1 THEN "allow always" ELSE "reject"
+Disposition(i) == IF Choice(i) = "allow always" THEN "accepted" ELSE "declined"
 
-Options == {"allow_always", "reject"}
-Init == pending = TRUE /\ accepted = "none" /\ disposition = "pending" /\ receipt = "none"
+Init == /\ life = "active" /\ run = 0 /\ pending = TRUE /\ provider = TRUE
+        /\ sent = 0 /\ waiting = {} /\ accepted = {} /\ lost = {}
+        /\ replies = {} /\ receipt = 0 /\ resolved = {}
+        /\ wrong = FALSE /\ stale = FALSE /\ aborted = FALSE
 
-ProviderAccept(opt) ==
-    /\ pending /\ (accepted = "none" \/ Weak = "double-answer")
-    /\ (Weak = "drop-reject-answer" => opt = "allow_always")
-    /\ accepted' = (IF accepted = "none" THEN opt ELSE "double")
-    /\ receipt' = opt /\ UNCHANGED <<pending, disposition>>
+Answer == /\ life = "active" /\ pending /\ sent < 2
+          /\ waiting = {} \/ Weak = "parallel"
+          /\ sent' = sent + 1 /\ waiting' = waiting \cup {sent'}
+          /\ UNCHANGED <<life,run,pending,provider,accepted,lost,replies,
+                         receipt,resolved,wrong,stale,aborted>>
 
-Settle ==
-    /\ (Weak = "settle-requires-pending" => pending) /\ receipt \in Options
-    /\ pending' = (pending /\ Weak = "keep-interaction") /\ receipt' = "none"
-    /\ disposition' = (CASE receipt = "allow_always" -> (IF Weak = "misclassify-always" THEN "declined" ELSE "accepted")
-                         [] OTHER -> (IF Weak = "misclassify-reject" THEN "accepted" ELSE "declined"))
-    /\ UNCHANGED accepted
+\* Acceptance is a provider fact even if the transport dies before Reply.
+Execute(i) ==
+    /\ i \in waiting \ replies /\ run = 0 /\ receipt # i
+    /\ replies' = replies \cup {i}
+    /\ accepted' = IF provider \/ Weak = "answer-twice"
+                    THEN accepted \cup {i} ELSE accepted
+    /\ provider' = FALSE
+    /\ UNCHANGED <<life,run,pending,sent,waiting,lost,receipt,resolved,wrong,stale,aborted>>
 
-LoseReceipt ==
-    /\ (Weak = "no-post-clear-loss" => pending) /\ receipt \in Options
-    /\ Weak # "drop-lose-receipt"
-    /\ pending' = (pending /\ Weak # "lose-clears-pending") /\ receipt' = "lost"
-    /\ disposition' = (IF pending THEN "pending" ELSE "unknown")
-    /\ accepted' = (IF pending /\ Weak # "loss-forgets-acceptance" THEN "allow_always" ELSE "none")
+Lose(i) ==
+    /\ i \in waiting /\ receipt = 0
+    /\ waiting' = waiting \ {i} /\ lost' = lost \cup {i}
+    /\ pending' = IF Weak = "lose-clears" THEN FALSE ELSE pending
+    /\ UNCHANGED <<life,run,provider,sent,accepted,replies,receipt,resolved,wrong,stale,aborted>>
 
-RetryStale ==
-    /\ pending /\ receipt = "lost" /\ Weak # "drop-stale-retry"
-    /\ pending' = (Weak = "ignore-stale") /\ disposition' = "unknown"
-    /\ accepted' = "none" /\ UNCHANGED receipt
+\* Late receipts may land while a different command owns the same opening.
+Reply(i) ==
+    /\ i \in replies /\ waiting # {} /\ receipt = 0
+    /\ i \in waiting \/ Weak = "reuse-command"
+    /\ receipt' = i
+    /\ replies' = replies \ {i}
+    /\ UNCHANGED <<life,run,pending,provider,sent,waiting,accepted,lost,resolved,wrong,stale,aborted>>
 
 BadEndClear ==
-    /\ pending /\ receipt \in Options /\ pending' = FALSE
-    /\ receipt' = (CASE Weak = "bad-end-drops-answer" -> "none"
-                     [] Weak = "bad-end-swaps-answer" -> "reject"
-                     [] Weak = "bad-end-loses-answer" -> "lost"
-                     [] OTHER -> receipt)
-    /\ UNCHANGED <<accepted, disposition>>
+    /\ ~aborted /\ run = 0 /\ pending
+    /\ aborted' = TRUE /\ pending' = FALSE /\ provider' = FALSE
+    /\ UNCHANGED <<life,run,sent,waiting,accepted,lost,replies,receipt,resolved,wrong,stale>>
 
-Exit ==
-    /\ disposition = "pending" /\ (Weak = "no-post-clear-exit" => pending)
-    /\ (Weak = "no-lost-receipt-exit" => receipt # "lost")
-    /\ pending' = FALSE /\ disposition' = "aborted"
-    /\ receipt' = (IF Weak = "exit-keeps-receipt" THEN receipt ELSE "none")
-    /\ accepted' = (IF Weak = "cancel-always" THEN accepted ELSE "none")
+Settle(i) ==
+    LET ok == receipt \in accepted
+        write == ok /\ (run = 0 \/ Weak = "ignore-run")
+                    /\ (pending \/ Weak # "require-pending")
+        turn == IF Weak = "active-turn" THEN Active ELSE Origin
+        result == IF Weak = "always-decline" THEN "declined" ELSE Disposition(i)
+    IN /\ i \in waiting /\ receipt # 0
+       /\ waiting' = waiting \ {i} /\ receipt' = 0
+       /\ stale' = ~ok
+       /\ pending' = (pending /\ IF ok THEN Weak = "keep-answered" ELSE Weak = "keep-stale")
+       /\ resolved' = IF write THEN resolved \cup {<<i,turn,result>>} ELSE resolved
+       /\ wrong' = (wrong \/ (receipt # i) \/ (ok /\ run = 0 /\ ~write) \/ (write /\ run # 0))
+       /\ UNCHANGED <<life,run,provider,sent,accepted,lost,replies,aborted>>
 
-Done == disposition # "pending" /\ UNCHANGED <<pending, accepted, disposition, receipt>>
-Next == (\E opt \in Options : ProviderAccept(opt)) \/ Settle \/ LoseReceipt \/ RetryStale
-        \/ BadEndClear \/ Exit \/ Done
+Close == /\ life = "active" /\ life' = "closing"
+         /\ UNCHANGED <<run,pending,provider,sent,waiting,accepted,lost,replies,
+                        receipt,resolved,wrong,stale,aborted>>
+Exit == /\ run = 0 /\ life' = "ended" /\ run' = 1
+        /\ pending' = FALSE /\ provider' = FALSE
+        /\ UNCHANGED <<sent,waiting,accepted,lost,replies,receipt,resolved,wrong,stale,aborted>>
+Wake == /\ life = "ended" /\ life' = "active"
+        /\ UNCHANGED <<run,pending,provider,sent,waiting,accepted,lost,replies,
+                       receipt,resolved,wrong,stale,aborted>>
 
-RetryClearsStaleRow ==
-    (pending /\ receipt = "lost") => ENABLED (Next /\ ~pending' /\ disposition' = "unknown")
-AtMostOnceAnswer ==
-    accepted # "double" /\ ((pending /\ receipt = "lost") => accepted \in Options)
-ResolutionDeletes == (disposition # "pending") => ~pending
-AllowAlwaysRecordedAccepted ==
-    /\ ((pending /\ accepted = "none") => \A opt \in Options :
-          ENABLED (Next /\ pending' /\ accepted' = opt /\ receipt' = opt /\ disposition' = "pending"))
-    /\ ((accepted \in Options /\ disposition # "pending") =>
-          ((accepted = "allow_always" /\ disposition = "accepted")
-           \/ (accepted = "reject" /\ disposition = "declined")))
-AcceptedPreserved ==
-    /\ ((disposition = "pending") =>
-          ENABLED (Next /\ ~pending' /\ disposition' = "aborted" /\ receipt' = "none"))
-    /\ ((accepted \in Options /\ disposition = "pending" /\ receipt # "lost") =>
-          (receipt = accepted /\ ENABLED (Next /\ disposition' \in {"accepted", "declined"})
-           /\ ENABLED (Next /\ pending' = pending /\ receipt' = "lost"
-                       /\ disposition' = (IF pending THEN "pending" ELSE "unknown"))
-           /\ (pending => ENABLED (Next /\ ~pending' /\ receipt' = accepted /\ disposition' = "pending"))))
+Step == Answer \/ BadEndClear \/ Close \/ Exit \/ Wake
+        \/ \E i \in Ids : Execute(i) \/ Lose(i) \/ Reply(i) \/ Settle(i)
+Finish == \E i \in Ids : Lose(i) \/ Settle(i)
+Spec == Init /\ [][Step \/ UNCHANGED vars]_vars /\ WF_vars(Finish)
+OneWaiter == Cardinality(waiting) <= 1
+AtMostOnceAnswer == Cardinality(accepted) <= 1
+ReceiptFence == ~wrong
+RecordedAnswer == \A r \in resolved : r[1] \in accepted /\ r[2] = Origin /\ r[3] = Disposition(r[1])
+StaleClears == stale => ~pending
+ResolutionDeletes == resolved # {} => ~pending
+LossPreserves == (lost # {} /\ ~aborted /\ run = 0 /\ resolved = {} /\ ~stale) => pending
+WaitersDrain == waiting # {} ~> waiting = {}
 =============================================================================

@@ -75,8 +75,18 @@ func (x *exporter) advance(ctx context.Context, seq int64) error {
 }
 
 func (x *exporter) page(ctx context.Context) (bool, error) {
-	r := x.st.Read(ctx)
-	events, more, err := r.ListEvents("", x.through, 0, 64)
+	var events []*pb.SessionEvent
+	var more bool
+	roots := map[string]*pb.Session{}
+	err := x.st.ReadTx(ctx, func(t *store.Tx) error {
+		events, more = t.ListEvents("", x.through, 0, 64)
+		for _, e := range events {
+			if _, ok := roots[e.SessionId]; !ok {
+				roots[e.SessionId] = t.Session(e.SessionId)
+			}
+		}
+		return nil
+	})
 	if err != nil || len(events) == 0 {
 		return false, err
 	}
@@ -87,13 +97,11 @@ func (x *exporter) page(ctx context.Context) (bool, error) {
 		for n < len(events) && events[n].SessionId == id {
 			n++
 		}
-		s, err := r.HumanRoot(id)
-		if err == nil {
+		s := roots[id]
+		if s.ParentId == "" && s.LaunchKey == "" {
 			if err := x.sendRun(ctx, s, events[:n]); err != nil {
 				return false, err
 			}
-		} else if err != store.ErrNotFound {
-			return false, err
 		}
 		events = events[n:]
 	}

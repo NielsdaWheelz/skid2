@@ -57,9 +57,6 @@ type event struct {
 }
 
 func project(e *pb.SessionEvent) []event {
-	if e.ScopeId != "" {
-		return nil
-	}
 	m := e.GetMessage()
 	var role string
 	switch m.GetRole() {

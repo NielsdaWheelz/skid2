@@ -35,77 +35,46 @@ const (
 // reflection-formatted method names, remove the leading slash and convert the remaining slash to a
 // period.
 const (
-	// SkidServiceGetSnapshotProcedure is the fully-qualified name of the SkidService's GetSnapshot RPC.
-	SkidServiceGetSnapshotProcedure = "/skid.v1.SkidService/GetSnapshot"
-	// SkidServiceSubscribeEventsProcedure is the fully-qualified name of the SkidService's
-	// SubscribeEvents RPC.
-	SkidServiceSubscribeEventsProcedure = "/skid.v1.SkidService/SubscribeEvents"
-	// SkidServiceStartSessionProcedure is the fully-qualified name of the SkidService's StartSession
-	// RPC.
-	SkidServiceStartSessionProcedure = "/skid.v1.SkidService/StartSession"
-	// SkidServiceGetSessionProcedure is the fully-qualified name of the SkidService's GetSession RPC.
-	SkidServiceGetSessionProcedure = "/skid.v1.SkidService/GetSession"
-	// SkidServiceSendMessageProcedure is the fully-qualified name of the SkidService's SendMessage RPC.
-	SkidServiceSendMessageProcedure = "/skid.v1.SkidService/SendMessage"
-	// SkidServiceWithdrawInputProcedure is the fully-qualified name of the SkidService's WithdrawInput
-	// RPC.
-	SkidServiceWithdrawInputProcedure = "/skid.v1.SkidService/WithdrawInput"
-	// SkidServiceDismissInputProcedure is the fully-qualified name of the SkidService's DismissInput
-	// RPC.
-	SkidServiceDismissInputProcedure = "/skid.v1.SkidService/DismissInput"
-	// SkidServiceDrainQueueProcedure is the fully-qualified name of the SkidService's DrainQueue RPC.
-	SkidServiceDrainQueueProcedure = "/skid.v1.SkidService/DrainQueue"
-	// SkidServiceGetInputProcedure is the fully-qualified name of the SkidService's GetInput RPC.
-	SkidServiceGetInputProcedure = "/skid.v1.SkidService/GetInput"
-	// SkidServiceAnswerInteractionProcedure is the fully-qualified name of the SkidService's
-	// AnswerInteraction RPC.
-	SkidServiceAnswerInteractionProcedure = "/skid.v1.SkidService/AnswerInteraction"
-	// SkidServiceRenameSessionProcedure is the fully-qualified name of the SkidService's RenameSession
-	// RPC.
-	SkidServiceRenameSessionProcedure = "/skid.v1.SkidService/RenameSession"
-	// SkidServiceCancelTurnProcedure is the fully-qualified name of the SkidService's CancelTurn RPC.
-	SkidServiceCancelTurnProcedure = "/skid.v1.SkidService/CancelTurn"
-	// SkidServiceCloseSessionProcedure is the fully-qualified name of the SkidService's CloseSession
-	// RPC.
-	SkidServiceCloseSessionProcedure = "/skid.v1.SkidService/CloseSession"
-	// SkidServiceGetEventsProcedure is the fully-qualified name of the SkidService's GetEvents RPC.
-	SkidServiceGetEventsProcedure = "/skid.v1.SkidService/GetEvents"
-	// SkidServiceGetDiffProcedure is the fully-qualified name of the SkidService's GetDiff RPC.
-	SkidServiceGetDiffProcedure = "/skid.v1.SkidService/GetDiff"
-	// SkidServiceGetQuotaProcedure is the fully-qualified name of the SkidService's GetQuota RPC.
-	SkidServiceGetQuotaProcedure = "/skid.v1.SkidService/GetQuota"
-	// WorkerServiceOpenCommandStreamProcedure is the fully-qualified name of the WorkerService's
-	// OpenCommandStream RPC.
-	WorkerServiceOpenCommandStreamProcedure = "/skid.v1.WorkerService/OpenCommandStream"
-	// WorkerServiceUpdateProfilesProcedure is the fully-qualified name of the WorkerService's
-	// UpdateProfiles RPC.
-	WorkerServiceUpdateProfilesProcedure = "/skid.v1.WorkerService/UpdateProfiles"
-	// WorkerServiceReportEventsProcedure is the fully-qualified name of the WorkerService's
-	// ReportEvents RPC.
-	WorkerServiceReportEventsProcedure = "/skid.v1.WorkerService/ReportEvents"
-	// WorkerServiceReportCommandResultProcedure is the fully-qualified name of the WorkerService's
-	// ReportCommandResult RPC.
-	WorkerServiceReportCommandResultProcedure = "/skid.v1.WorkerService/ReportCommandResult"
+	// SkidServiceWatchProcedure is the fully-qualified name of the SkidService's Watch RPC.
+	SkidServiceWatchProcedure = "/skid.v1.SkidService/Watch"
+	// SkidServiceLookupProcedure is the fully-qualified name of the SkidService's Lookup RPC.
+	SkidServiceLookupProcedure = "/skid.v1.SkidService/Lookup"
+	// SkidServiceHistoryProcedure is the fully-qualified name of the SkidService's History RPC.
+	SkidServiceHistoryProcedure = "/skid.v1.SkidService/History"
+	// SkidServiceSubmitProcedure is the fully-qualified name of the SkidService's Submit RPC.
+	SkidServiceSubmitProcedure = "/skid.v1.SkidService/Submit"
+	// SkidServiceWaitProcedure is the fully-qualified name of the SkidService's Wait RPC.
+	SkidServiceWaitProcedure = "/skid.v1.SkidService/Wait"
+	// SkidServiceAnswerProcedure is the fully-qualified name of the SkidService's Answer RPC.
+	SkidServiceAnswerProcedure = "/skid.v1.SkidService/Answer"
+	// SkidServiceCancelProcedure is the fully-qualified name of the SkidService's Cancel RPC.
+	SkidServiceCancelProcedure = "/skid.v1.SkidService/Cancel"
+	// SkidServiceCloseProcedure is the fully-qualified name of the SkidService's Close RPC.
+	SkidServiceCloseProcedure = "/skid.v1.SkidService/Close"
+	// SkidServiceRenameProcedure is the fully-qualified name of the SkidService's Rename RPC.
+	SkidServiceRenameProcedure = "/skid.v1.SkidService/Rename"
+	// SkidServiceDiffProcedure is the fully-qualified name of the SkidService's Diff RPC.
+	SkidServiceDiffProcedure = "/skid.v1.SkidService/Diff"
+	// WorkerServiceOpenProcedure is the fully-qualified name of the WorkerService's Open RPC.
+	WorkerServiceOpenProcedure = "/skid.v1.WorkerService/Open"
+	// WorkerServiceReportProcedure is the fully-qualified name of the WorkerService's Report RPC.
+	WorkerServiceReportProcedure = "/skid.v1.WorkerService/Report"
+	// WorkerServiceReplyProcedure is the fully-qualified name of the WorkerService's Reply RPC.
+	WorkerServiceReplyProcedure = "/skid.v1.WorkerService/Reply"
 )
 
 // SkidServiceClient is a client for the skid.v1.SkidService service.
 type SkidServiceClient interface {
-	GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error)
-	SubscribeEvents(context.Context, *connect.Request[v1.SubscribeEventsRequest]) (*connect.ServerStreamForClient[v1.SubscribeEventsResponse], error)
-	StartSession(context.Context, *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error)
-	GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error)
-	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
-	WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error)
-	DismissInput(context.Context, *connect.Request[v1.DismissInputRequest]) (*connect.Response[v1.DismissInputResponse], error)
-	DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error)
-	GetInput(context.Context, *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error)
-	AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error)
-	RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error)
-	CancelTurn(context.Context, *connect.Request[v1.CancelTurnRequest]) (*connect.Response[v1.CancelTurnResponse], error)
-	CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error)
-	GetEvents(context.Context, *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error)
-	GetDiff(context.Context, *connect.Request[v1.GetDiffRequest]) (*connect.Response[v1.GetDiffResponse], error)
-	GetQuota(context.Context, *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error)
+	Watch(context.Context, *connect.Request[v1.WatchRequest]) (*connect.ServerStreamForClient[v1.WatchResponse], error)
+	Lookup(context.Context, *connect.Request[v1.LookupRequest]) (*connect.Response[v1.LookupResponse], error)
+	History(context.Context, *connect.Request[v1.HistoryRequest]) (*connect.Response[v1.HistoryResponse], error)
+	Submit(context.Context, *connect.Request[v1.SubmitRequest]) (*connect.Response[v1.SubmitResponse], error)
+	Wait(context.Context, *connect.Request[v1.WaitRequest]) (*connect.Response[v1.WaitResponse], error)
+	Answer(context.Context, *connect.Request[v1.AnswerRequest]) (*connect.Response[v1.AnswerResponse], error)
+	Cancel(context.Context, *connect.Request[v1.CancelRequest]) (*connect.Response[v1.CancelResponse], error)
+	Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error)
+	Rename(context.Context, *connect.Request[v1.RenameRequest]) (*connect.Response[v1.RenameResponse], error)
+	Diff(context.Context, *connect.Request[v1.DiffRequest]) (*connect.Response[v1.DiffResponse], error)
 }
 
 // NewSkidServiceClient constructs a client for the skid.v1.SkidService service. By default, it uses
@@ -119,100 +88,64 @@ func NewSkidServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 	baseURL = strings.TrimRight(baseURL, "/")
 	skidServiceMethods := v1.File_skid_v1_skid_proto.Services().ByName("SkidService").Methods()
 	return &skidServiceClient{
-		getSnapshot: connect.NewClient[v1.GetSnapshotRequest, v1.GetSnapshotResponse](
+		watch: connect.NewClient[v1.WatchRequest, v1.WatchResponse](
 			httpClient,
-			baseURL+SkidServiceGetSnapshotProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("GetSnapshot")),
+			baseURL+SkidServiceWatchProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Watch")),
 			connect.WithClientOptions(opts...),
 		),
-		subscribeEvents: connect.NewClient[v1.SubscribeEventsRequest, v1.SubscribeEventsResponse](
+		lookup: connect.NewClient[v1.LookupRequest, v1.LookupResponse](
 			httpClient,
-			baseURL+SkidServiceSubscribeEventsProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("SubscribeEvents")),
+			baseURL+SkidServiceLookupProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Lookup")),
 			connect.WithClientOptions(opts...),
 		),
-		startSession: connect.NewClient[v1.StartSessionRequest, v1.StartSessionResponse](
+		history: connect.NewClient[v1.HistoryRequest, v1.HistoryResponse](
 			httpClient,
-			baseURL+SkidServiceStartSessionProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("StartSession")),
+			baseURL+SkidServiceHistoryProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("History")),
 			connect.WithClientOptions(opts...),
 		),
-		getSession: connect.NewClient[v1.GetSessionRequest, v1.GetSessionResponse](
+		submit: connect.NewClient[v1.SubmitRequest, v1.SubmitResponse](
 			httpClient,
-			baseURL+SkidServiceGetSessionProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("GetSession")),
+			baseURL+SkidServiceSubmitProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Submit")),
 			connect.WithClientOptions(opts...),
 		),
-		sendMessage: connect.NewClient[v1.SendMessageRequest, v1.SendMessageResponse](
+		wait: connect.NewClient[v1.WaitRequest, v1.WaitResponse](
 			httpClient,
-			baseURL+SkidServiceSendMessageProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("SendMessage")),
+			baseURL+SkidServiceWaitProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Wait")),
 			connect.WithClientOptions(opts...),
 		),
-		withdrawInput: connect.NewClient[v1.WithdrawInputRequest, v1.WithdrawInputResponse](
+		answer: connect.NewClient[v1.AnswerRequest, v1.AnswerResponse](
 			httpClient,
-			baseURL+SkidServiceWithdrawInputProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("WithdrawInput")),
+			baseURL+SkidServiceAnswerProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Answer")),
 			connect.WithClientOptions(opts...),
 		),
-		dismissInput: connect.NewClient[v1.DismissInputRequest, v1.DismissInputResponse](
+		cancel: connect.NewClient[v1.CancelRequest, v1.CancelResponse](
 			httpClient,
-			baseURL+SkidServiceDismissInputProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("DismissInput")),
+			baseURL+SkidServiceCancelProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Cancel")),
 			connect.WithClientOptions(opts...),
 		),
-		drainQueue: connect.NewClient[v1.DrainQueueRequest, v1.DrainQueueResponse](
+		close: connect.NewClient[v1.CloseRequest, v1.CloseResponse](
 			httpClient,
-			baseURL+SkidServiceDrainQueueProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("DrainQueue")),
+			baseURL+SkidServiceCloseProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Close")),
 			connect.WithClientOptions(opts...),
 		),
-		getInput: connect.NewClient[v1.GetInputRequest, v1.GetInputResponse](
+		rename: connect.NewClient[v1.RenameRequest, v1.RenameResponse](
 			httpClient,
-			baseURL+SkidServiceGetInputProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("GetInput")),
+			baseURL+SkidServiceRenameProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Rename")),
 			connect.WithClientOptions(opts...),
 		),
-		answerInteraction: connect.NewClient[v1.AnswerInteractionRequest, v1.AnswerInteractionResponse](
+		diff: connect.NewClient[v1.DiffRequest, v1.DiffResponse](
 			httpClient,
-			baseURL+SkidServiceAnswerInteractionProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("AnswerInteraction")),
-			connect.WithClientOptions(opts...),
-		),
-		renameSession: connect.NewClient[v1.RenameSessionRequest, v1.RenameSessionResponse](
-			httpClient,
-			baseURL+SkidServiceRenameSessionProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("RenameSession")),
-			connect.WithClientOptions(opts...),
-		),
-		cancelTurn: connect.NewClient[v1.CancelTurnRequest, v1.CancelTurnResponse](
-			httpClient,
-			baseURL+SkidServiceCancelTurnProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("CancelTurn")),
-			connect.WithClientOptions(opts...),
-		),
-		closeSession: connect.NewClient[v1.CloseSessionRequest, v1.CloseSessionResponse](
-			httpClient,
-			baseURL+SkidServiceCloseSessionProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("CloseSession")),
-			connect.WithClientOptions(opts...),
-		),
-		getEvents: connect.NewClient[v1.GetEventsRequest, v1.GetEventsResponse](
-			httpClient,
-			baseURL+SkidServiceGetEventsProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("GetEvents")),
-			connect.WithClientOptions(opts...),
-		),
-		getDiff: connect.NewClient[v1.GetDiffRequest, v1.GetDiffResponse](
-			httpClient,
-			baseURL+SkidServiceGetDiffProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("GetDiff")),
-			connect.WithClientOptions(opts...),
-		),
-		getQuota: connect.NewClient[v1.GetQuotaRequest, v1.GetQuotaResponse](
-			httpClient,
-			baseURL+SkidServiceGetQuotaProcedure,
-			connect.WithSchema(skidServiceMethods.ByName("GetQuota")),
+			baseURL+SkidServiceDiffProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("Diff")),
 			connect.WithClientOptions(opts...),
 		),
 	}
@@ -220,122 +153,80 @@ func NewSkidServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 
 // skidServiceClient implements SkidServiceClient.
 type skidServiceClient struct {
-	getSnapshot       *connect.Client[v1.GetSnapshotRequest, v1.GetSnapshotResponse]
-	subscribeEvents   *connect.Client[v1.SubscribeEventsRequest, v1.SubscribeEventsResponse]
-	startSession      *connect.Client[v1.StartSessionRequest, v1.StartSessionResponse]
-	getSession        *connect.Client[v1.GetSessionRequest, v1.GetSessionResponse]
-	sendMessage       *connect.Client[v1.SendMessageRequest, v1.SendMessageResponse]
-	withdrawInput     *connect.Client[v1.WithdrawInputRequest, v1.WithdrawInputResponse]
-	dismissInput      *connect.Client[v1.DismissInputRequest, v1.DismissInputResponse]
-	drainQueue        *connect.Client[v1.DrainQueueRequest, v1.DrainQueueResponse]
-	getInput          *connect.Client[v1.GetInputRequest, v1.GetInputResponse]
-	answerInteraction *connect.Client[v1.AnswerInteractionRequest, v1.AnswerInteractionResponse]
-	renameSession     *connect.Client[v1.RenameSessionRequest, v1.RenameSessionResponse]
-	cancelTurn        *connect.Client[v1.CancelTurnRequest, v1.CancelTurnResponse]
-	closeSession      *connect.Client[v1.CloseSessionRequest, v1.CloseSessionResponse]
-	getEvents         *connect.Client[v1.GetEventsRequest, v1.GetEventsResponse]
-	getDiff           *connect.Client[v1.GetDiffRequest, v1.GetDiffResponse]
-	getQuota          *connect.Client[v1.GetQuotaRequest, v1.GetQuotaResponse]
+	watch   *connect.Client[v1.WatchRequest, v1.WatchResponse]
+	lookup  *connect.Client[v1.LookupRequest, v1.LookupResponse]
+	history *connect.Client[v1.HistoryRequest, v1.HistoryResponse]
+	submit  *connect.Client[v1.SubmitRequest, v1.SubmitResponse]
+	wait    *connect.Client[v1.WaitRequest, v1.WaitResponse]
+	answer  *connect.Client[v1.AnswerRequest, v1.AnswerResponse]
+	cancel  *connect.Client[v1.CancelRequest, v1.CancelResponse]
+	close   *connect.Client[v1.CloseRequest, v1.CloseResponse]
+	rename  *connect.Client[v1.RenameRequest, v1.RenameResponse]
+	diff    *connect.Client[v1.DiffRequest, v1.DiffResponse]
 }
 
-// GetSnapshot calls skid.v1.SkidService.GetSnapshot.
-func (c *skidServiceClient) GetSnapshot(ctx context.Context, req *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error) {
-	return c.getSnapshot.CallUnary(ctx, req)
+// Watch calls skid.v1.SkidService.Watch.
+func (c *skidServiceClient) Watch(ctx context.Context, req *connect.Request[v1.WatchRequest]) (*connect.ServerStreamForClient[v1.WatchResponse], error) {
+	return c.watch.CallServerStream(ctx, req)
 }
 
-// SubscribeEvents calls skid.v1.SkidService.SubscribeEvents.
-func (c *skidServiceClient) SubscribeEvents(ctx context.Context, req *connect.Request[v1.SubscribeEventsRequest]) (*connect.ServerStreamForClient[v1.SubscribeEventsResponse], error) {
-	return c.subscribeEvents.CallServerStream(ctx, req)
+// Lookup calls skid.v1.SkidService.Lookup.
+func (c *skidServiceClient) Lookup(ctx context.Context, req *connect.Request[v1.LookupRequest]) (*connect.Response[v1.LookupResponse], error) {
+	return c.lookup.CallUnary(ctx, req)
 }
 
-// StartSession calls skid.v1.SkidService.StartSession.
-func (c *skidServiceClient) StartSession(ctx context.Context, req *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error) {
-	return c.startSession.CallUnary(ctx, req)
+// History calls skid.v1.SkidService.History.
+func (c *skidServiceClient) History(ctx context.Context, req *connect.Request[v1.HistoryRequest]) (*connect.Response[v1.HistoryResponse], error) {
+	return c.history.CallUnary(ctx, req)
 }
 
-// GetSession calls skid.v1.SkidService.GetSession.
-func (c *skidServiceClient) GetSession(ctx context.Context, req *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error) {
-	return c.getSession.CallUnary(ctx, req)
+// Submit calls skid.v1.SkidService.Submit.
+func (c *skidServiceClient) Submit(ctx context.Context, req *connect.Request[v1.SubmitRequest]) (*connect.Response[v1.SubmitResponse], error) {
+	return c.submit.CallUnary(ctx, req)
 }
 
-// SendMessage calls skid.v1.SkidService.SendMessage.
-func (c *skidServiceClient) SendMessage(ctx context.Context, req *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
-	return c.sendMessage.CallUnary(ctx, req)
+// Wait calls skid.v1.SkidService.Wait.
+func (c *skidServiceClient) Wait(ctx context.Context, req *connect.Request[v1.WaitRequest]) (*connect.Response[v1.WaitResponse], error) {
+	return c.wait.CallUnary(ctx, req)
 }
 
-// WithdrawInput calls skid.v1.SkidService.WithdrawInput.
-func (c *skidServiceClient) WithdrawInput(ctx context.Context, req *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error) {
-	return c.withdrawInput.CallUnary(ctx, req)
+// Answer calls skid.v1.SkidService.Answer.
+func (c *skidServiceClient) Answer(ctx context.Context, req *connect.Request[v1.AnswerRequest]) (*connect.Response[v1.AnswerResponse], error) {
+	return c.answer.CallUnary(ctx, req)
 }
 
-// DismissInput calls skid.v1.SkidService.DismissInput.
-func (c *skidServiceClient) DismissInput(ctx context.Context, req *connect.Request[v1.DismissInputRequest]) (*connect.Response[v1.DismissInputResponse], error) {
-	return c.dismissInput.CallUnary(ctx, req)
+// Cancel calls skid.v1.SkidService.Cancel.
+func (c *skidServiceClient) Cancel(ctx context.Context, req *connect.Request[v1.CancelRequest]) (*connect.Response[v1.CancelResponse], error) {
+	return c.cancel.CallUnary(ctx, req)
 }
 
-// DrainQueue calls skid.v1.SkidService.DrainQueue.
-func (c *skidServiceClient) DrainQueue(ctx context.Context, req *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error) {
-	return c.drainQueue.CallUnary(ctx, req)
+// Close calls skid.v1.SkidService.Close.
+func (c *skidServiceClient) Close(ctx context.Context, req *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error) {
+	return c.close.CallUnary(ctx, req)
 }
 
-// GetInput calls skid.v1.SkidService.GetInput.
-func (c *skidServiceClient) GetInput(ctx context.Context, req *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error) {
-	return c.getInput.CallUnary(ctx, req)
+// Rename calls skid.v1.SkidService.Rename.
+func (c *skidServiceClient) Rename(ctx context.Context, req *connect.Request[v1.RenameRequest]) (*connect.Response[v1.RenameResponse], error) {
+	return c.rename.CallUnary(ctx, req)
 }
 
-// AnswerInteraction calls skid.v1.SkidService.AnswerInteraction.
-func (c *skidServiceClient) AnswerInteraction(ctx context.Context, req *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error) {
-	return c.answerInteraction.CallUnary(ctx, req)
-}
-
-// RenameSession calls skid.v1.SkidService.RenameSession.
-func (c *skidServiceClient) RenameSession(ctx context.Context, req *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error) {
-	return c.renameSession.CallUnary(ctx, req)
-}
-
-// CancelTurn calls skid.v1.SkidService.CancelTurn.
-func (c *skidServiceClient) CancelTurn(ctx context.Context, req *connect.Request[v1.CancelTurnRequest]) (*connect.Response[v1.CancelTurnResponse], error) {
-	return c.cancelTurn.CallUnary(ctx, req)
-}
-
-// CloseSession calls skid.v1.SkidService.CloseSession.
-func (c *skidServiceClient) CloseSession(ctx context.Context, req *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error) {
-	return c.closeSession.CallUnary(ctx, req)
-}
-
-// GetEvents calls skid.v1.SkidService.GetEvents.
-func (c *skidServiceClient) GetEvents(ctx context.Context, req *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error) {
-	return c.getEvents.CallUnary(ctx, req)
-}
-
-// GetDiff calls skid.v1.SkidService.GetDiff.
-func (c *skidServiceClient) GetDiff(ctx context.Context, req *connect.Request[v1.GetDiffRequest]) (*connect.Response[v1.GetDiffResponse], error) {
-	return c.getDiff.CallUnary(ctx, req)
-}
-
-// GetQuota calls skid.v1.SkidService.GetQuota.
-func (c *skidServiceClient) GetQuota(ctx context.Context, req *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error) {
-	return c.getQuota.CallUnary(ctx, req)
+// Diff calls skid.v1.SkidService.Diff.
+func (c *skidServiceClient) Diff(ctx context.Context, req *connect.Request[v1.DiffRequest]) (*connect.Response[v1.DiffResponse], error) {
+	return c.diff.CallUnary(ctx, req)
 }
 
 // SkidServiceHandler is an implementation of the skid.v1.SkidService service.
 type SkidServiceHandler interface {
-	GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error)
-	SubscribeEvents(context.Context, *connect.Request[v1.SubscribeEventsRequest], *connect.ServerStream[v1.SubscribeEventsResponse]) error
-	StartSession(context.Context, *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error)
-	GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error)
-	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
-	WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error)
-	DismissInput(context.Context, *connect.Request[v1.DismissInputRequest]) (*connect.Response[v1.DismissInputResponse], error)
-	DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error)
-	GetInput(context.Context, *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error)
-	AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error)
-	RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error)
-	CancelTurn(context.Context, *connect.Request[v1.CancelTurnRequest]) (*connect.Response[v1.CancelTurnResponse], error)
-	CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error)
-	GetEvents(context.Context, *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error)
-	GetDiff(context.Context, *connect.Request[v1.GetDiffRequest]) (*connect.Response[v1.GetDiffResponse], error)
-	GetQuota(context.Context, *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error)
+	Watch(context.Context, *connect.Request[v1.WatchRequest], *connect.ServerStream[v1.WatchResponse]) error
+	Lookup(context.Context, *connect.Request[v1.LookupRequest]) (*connect.Response[v1.LookupResponse], error)
+	History(context.Context, *connect.Request[v1.HistoryRequest]) (*connect.Response[v1.HistoryResponse], error)
+	Submit(context.Context, *connect.Request[v1.SubmitRequest]) (*connect.Response[v1.SubmitResponse], error)
+	Wait(context.Context, *connect.Request[v1.WaitRequest]) (*connect.Response[v1.WaitResponse], error)
+	Answer(context.Context, *connect.Request[v1.AnswerRequest]) (*connect.Response[v1.AnswerResponse], error)
+	Cancel(context.Context, *connect.Request[v1.CancelRequest]) (*connect.Response[v1.CancelResponse], error)
+	Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error)
+	Rename(context.Context, *connect.Request[v1.RenameRequest]) (*connect.Response[v1.RenameResponse], error)
+	Diff(context.Context, *connect.Request[v1.DiffRequest]) (*connect.Response[v1.DiffResponse], error)
 }
 
 // NewSkidServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -345,136 +236,88 @@ type SkidServiceHandler interface {
 // and JSON codecs. They also support gzip compression.
 func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
 	skidServiceMethods := v1.File_skid_v1_skid_proto.Services().ByName("SkidService").Methods()
-	skidServiceGetSnapshotHandler := connect.NewUnaryHandler(
-		SkidServiceGetSnapshotProcedure,
-		svc.GetSnapshot,
-		connect.WithSchema(skidServiceMethods.ByName("GetSnapshot")),
+	skidServiceWatchHandler := connect.NewServerStreamHandler(
+		SkidServiceWatchProcedure,
+		svc.Watch,
+		connect.WithSchema(skidServiceMethods.ByName("Watch")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceSubscribeEventsHandler := connect.NewServerStreamHandler(
-		SkidServiceSubscribeEventsProcedure,
-		svc.SubscribeEvents,
-		connect.WithSchema(skidServiceMethods.ByName("SubscribeEvents")),
+	skidServiceLookupHandler := connect.NewUnaryHandler(
+		SkidServiceLookupProcedure,
+		svc.Lookup,
+		connect.WithSchema(skidServiceMethods.ByName("Lookup")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceStartSessionHandler := connect.NewUnaryHandler(
-		SkidServiceStartSessionProcedure,
-		svc.StartSession,
-		connect.WithSchema(skidServiceMethods.ByName("StartSession")),
+	skidServiceHistoryHandler := connect.NewUnaryHandler(
+		SkidServiceHistoryProcedure,
+		svc.History,
+		connect.WithSchema(skidServiceMethods.ByName("History")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceGetSessionHandler := connect.NewUnaryHandler(
-		SkidServiceGetSessionProcedure,
-		svc.GetSession,
-		connect.WithSchema(skidServiceMethods.ByName("GetSession")),
+	skidServiceSubmitHandler := connect.NewUnaryHandler(
+		SkidServiceSubmitProcedure,
+		svc.Submit,
+		connect.WithSchema(skidServiceMethods.ByName("Submit")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceSendMessageHandler := connect.NewUnaryHandler(
-		SkidServiceSendMessageProcedure,
-		svc.SendMessage,
-		connect.WithSchema(skidServiceMethods.ByName("SendMessage")),
+	skidServiceWaitHandler := connect.NewUnaryHandler(
+		SkidServiceWaitProcedure,
+		svc.Wait,
+		connect.WithSchema(skidServiceMethods.ByName("Wait")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceWithdrawInputHandler := connect.NewUnaryHandler(
-		SkidServiceWithdrawInputProcedure,
-		svc.WithdrawInput,
-		connect.WithSchema(skidServiceMethods.ByName("WithdrawInput")),
+	skidServiceAnswerHandler := connect.NewUnaryHandler(
+		SkidServiceAnswerProcedure,
+		svc.Answer,
+		connect.WithSchema(skidServiceMethods.ByName("Answer")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceDismissInputHandler := connect.NewUnaryHandler(
-		SkidServiceDismissInputProcedure,
-		svc.DismissInput,
-		connect.WithSchema(skidServiceMethods.ByName("DismissInput")),
+	skidServiceCancelHandler := connect.NewUnaryHandler(
+		SkidServiceCancelProcedure,
+		svc.Cancel,
+		connect.WithSchema(skidServiceMethods.ByName("Cancel")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceDrainQueueHandler := connect.NewUnaryHandler(
-		SkidServiceDrainQueueProcedure,
-		svc.DrainQueue,
-		connect.WithSchema(skidServiceMethods.ByName("DrainQueue")),
+	skidServiceCloseHandler := connect.NewUnaryHandler(
+		SkidServiceCloseProcedure,
+		svc.Close,
+		connect.WithSchema(skidServiceMethods.ByName("Close")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceGetInputHandler := connect.NewUnaryHandler(
-		SkidServiceGetInputProcedure,
-		svc.GetInput,
-		connect.WithSchema(skidServiceMethods.ByName("GetInput")),
+	skidServiceRenameHandler := connect.NewUnaryHandler(
+		SkidServiceRenameProcedure,
+		svc.Rename,
+		connect.WithSchema(skidServiceMethods.ByName("Rename")),
 		connect.WithHandlerOptions(opts...),
 	)
-	skidServiceAnswerInteractionHandler := connect.NewUnaryHandler(
-		SkidServiceAnswerInteractionProcedure,
-		svc.AnswerInteraction,
-		connect.WithSchema(skidServiceMethods.ByName("AnswerInteraction")),
-		connect.WithHandlerOptions(opts...),
-	)
-	skidServiceRenameSessionHandler := connect.NewUnaryHandler(
-		SkidServiceRenameSessionProcedure,
-		svc.RenameSession,
-		connect.WithSchema(skidServiceMethods.ByName("RenameSession")),
-		connect.WithHandlerOptions(opts...),
-	)
-	skidServiceCancelTurnHandler := connect.NewUnaryHandler(
-		SkidServiceCancelTurnProcedure,
-		svc.CancelTurn,
-		connect.WithSchema(skidServiceMethods.ByName("CancelTurn")),
-		connect.WithHandlerOptions(opts...),
-	)
-	skidServiceCloseSessionHandler := connect.NewUnaryHandler(
-		SkidServiceCloseSessionProcedure,
-		svc.CloseSession,
-		connect.WithSchema(skidServiceMethods.ByName("CloseSession")),
-		connect.WithHandlerOptions(opts...),
-	)
-	skidServiceGetEventsHandler := connect.NewUnaryHandler(
-		SkidServiceGetEventsProcedure,
-		svc.GetEvents,
-		connect.WithSchema(skidServiceMethods.ByName("GetEvents")),
-		connect.WithHandlerOptions(opts...),
-	)
-	skidServiceGetDiffHandler := connect.NewUnaryHandler(
-		SkidServiceGetDiffProcedure,
-		svc.GetDiff,
-		connect.WithSchema(skidServiceMethods.ByName("GetDiff")),
-		connect.WithHandlerOptions(opts...),
-	)
-	skidServiceGetQuotaHandler := connect.NewUnaryHandler(
-		SkidServiceGetQuotaProcedure,
-		svc.GetQuota,
-		connect.WithSchema(skidServiceMethods.ByName("GetQuota")),
+	skidServiceDiffHandler := connect.NewUnaryHandler(
+		SkidServiceDiffProcedure,
+		svc.Diff,
+		connect.WithSchema(skidServiceMethods.ByName("Diff")),
 		connect.WithHandlerOptions(opts...),
 	)
 	return "/skid.v1.SkidService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case SkidServiceGetSnapshotProcedure:
-			skidServiceGetSnapshotHandler.ServeHTTP(w, r)
-		case SkidServiceSubscribeEventsProcedure:
-			skidServiceSubscribeEventsHandler.ServeHTTP(w, r)
-		case SkidServiceStartSessionProcedure:
-			skidServiceStartSessionHandler.ServeHTTP(w, r)
-		case SkidServiceGetSessionProcedure:
-			skidServiceGetSessionHandler.ServeHTTP(w, r)
-		case SkidServiceSendMessageProcedure:
-			skidServiceSendMessageHandler.ServeHTTP(w, r)
-		case SkidServiceWithdrawInputProcedure:
-			skidServiceWithdrawInputHandler.ServeHTTP(w, r)
-		case SkidServiceDismissInputProcedure:
-			skidServiceDismissInputHandler.ServeHTTP(w, r)
-		case SkidServiceDrainQueueProcedure:
-			skidServiceDrainQueueHandler.ServeHTTP(w, r)
-		case SkidServiceGetInputProcedure:
-			skidServiceGetInputHandler.ServeHTTP(w, r)
-		case SkidServiceAnswerInteractionProcedure:
-			skidServiceAnswerInteractionHandler.ServeHTTP(w, r)
-		case SkidServiceRenameSessionProcedure:
-			skidServiceRenameSessionHandler.ServeHTTP(w, r)
-		case SkidServiceCancelTurnProcedure:
-			skidServiceCancelTurnHandler.ServeHTTP(w, r)
-		case SkidServiceCloseSessionProcedure:
-			skidServiceCloseSessionHandler.ServeHTTP(w, r)
-		case SkidServiceGetEventsProcedure:
-			skidServiceGetEventsHandler.ServeHTTP(w, r)
-		case SkidServiceGetDiffProcedure:
-			skidServiceGetDiffHandler.ServeHTTP(w, r)
-		case SkidServiceGetQuotaProcedure:
-			skidServiceGetQuotaHandler.ServeHTTP(w, r)
+		case SkidServiceWatchProcedure:
+			skidServiceWatchHandler.ServeHTTP(w, r)
+		case SkidServiceLookupProcedure:
+			skidServiceLookupHandler.ServeHTTP(w, r)
+		case SkidServiceHistoryProcedure:
+			skidServiceHistoryHandler.ServeHTTP(w, r)
+		case SkidServiceSubmitProcedure:
+			skidServiceSubmitHandler.ServeHTTP(w, r)
+		case SkidServiceWaitProcedure:
+			skidServiceWaitHandler.ServeHTTP(w, r)
+		case SkidServiceAnswerProcedure:
+			skidServiceAnswerHandler.ServeHTTP(w, r)
+		case SkidServiceCancelProcedure:
+			skidServiceCancelHandler.ServeHTTP(w, r)
+		case SkidServiceCloseProcedure:
+			skidServiceCloseHandler.ServeHTTP(w, r)
+		case SkidServiceRenameProcedure:
+			skidServiceRenameHandler.ServeHTTP(w, r)
+		case SkidServiceDiffProcedure:
+			skidServiceDiffHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -484,76 +327,51 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 // UnimplementedSkidServiceHandler returns CodeUnimplemented from all methods.
 type UnimplementedSkidServiceHandler struct{}
 
-func (UnimplementedSkidServiceHandler) GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetSnapshot is not implemented"))
+func (UnimplementedSkidServiceHandler) Watch(context.Context, *connect.Request[v1.WatchRequest], *connect.ServerStream[v1.WatchResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Watch is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) SubscribeEvents(context.Context, *connect.Request[v1.SubscribeEventsRequest], *connect.ServerStream[v1.SubscribeEventsResponse]) error {
-	return connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.SubscribeEvents is not implemented"))
+func (UnimplementedSkidServiceHandler) Lookup(context.Context, *connect.Request[v1.LookupRequest]) (*connect.Response[v1.LookupResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Lookup is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) StartSession(context.Context, *connect.Request[v1.StartSessionRequest]) (*connect.Response[v1.StartSessionResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.StartSession is not implemented"))
+func (UnimplementedSkidServiceHandler) History(context.Context, *connect.Request[v1.HistoryRequest]) (*connect.Response[v1.HistoryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.History is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetSession is not implemented"))
+func (UnimplementedSkidServiceHandler) Submit(context.Context, *connect.Request[v1.SubmitRequest]) (*connect.Response[v1.SubmitResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Submit is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.SendMessage is not implemented"))
+func (UnimplementedSkidServiceHandler) Wait(context.Context, *connect.Request[v1.WaitRequest]) (*connect.Response[v1.WaitResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Wait is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.WithdrawInput is not implemented"))
+func (UnimplementedSkidServiceHandler) Answer(context.Context, *connect.Request[v1.AnswerRequest]) (*connect.Response[v1.AnswerResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Answer is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) DismissInput(context.Context, *connect.Request[v1.DismissInputRequest]) (*connect.Response[v1.DismissInputResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.DismissInput is not implemented"))
+func (UnimplementedSkidServiceHandler) Cancel(context.Context, *connect.Request[v1.CancelRequest]) (*connect.Response[v1.CancelResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Cancel is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.DrainQueue is not implemented"))
+func (UnimplementedSkidServiceHandler) Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Close is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) GetInput(context.Context, *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetInput is not implemented"))
+func (UnimplementedSkidServiceHandler) Rename(context.Context, *connect.Request[v1.RenameRequest]) (*connect.Response[v1.RenameResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Rename is not implemented"))
 }
 
-func (UnimplementedSkidServiceHandler) AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.AnswerInteraction is not implemented"))
-}
-
-func (UnimplementedSkidServiceHandler) RenameSession(context.Context, *connect.Request[v1.RenameSessionRequest]) (*connect.Response[v1.RenameSessionResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.RenameSession is not implemented"))
-}
-
-func (UnimplementedSkidServiceHandler) CancelTurn(context.Context, *connect.Request[v1.CancelTurnRequest]) (*connect.Response[v1.CancelTurnResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.CancelTurn is not implemented"))
-}
-
-func (UnimplementedSkidServiceHandler) CloseSession(context.Context, *connect.Request[v1.CloseSessionRequest]) (*connect.Response[v1.CloseSessionResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.CloseSession is not implemented"))
-}
-
-func (UnimplementedSkidServiceHandler) GetEvents(context.Context, *connect.Request[v1.GetEventsRequest]) (*connect.Response[v1.GetEventsResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetEvents is not implemented"))
-}
-
-func (UnimplementedSkidServiceHandler) GetDiff(context.Context, *connect.Request[v1.GetDiffRequest]) (*connect.Response[v1.GetDiffResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetDiff is not implemented"))
-}
-
-func (UnimplementedSkidServiceHandler) GetQuota(context.Context, *connect.Request[v1.GetQuotaRequest]) (*connect.Response[v1.GetQuotaResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.GetQuota is not implemented"))
+func (UnimplementedSkidServiceHandler) Diff(context.Context, *connect.Request[v1.DiffRequest]) (*connect.Response[v1.DiffResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.Diff is not implemented"))
 }
 
 // WorkerServiceClient is a client for the skid.v1.WorkerService service.
 type WorkerServiceClient interface {
-	OpenCommandStream(context.Context, *connect.Request[v1.OpenCommandStreamRequest]) (*connect.ServerStreamForClient[v1.OpenCommandStreamResponse], error)
-	UpdateProfiles(context.Context, *connect.Request[v1.UpdateProfilesRequest]) (*connect.Response[v1.UpdateProfilesResponse], error)
-	ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error)
-	ReportCommandResult(context.Context, *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error)
+	Open(context.Context, *connect.Request[v1.OpenRequest]) (*connect.ServerStreamForClient[v1.OpenResponse], error)
+	Report(context.Context, *connect.Request[v1.ReportRequest]) (*connect.Response[v1.ReportResponse], error)
+	Reply(context.Context, *connect.Request[v1.ReplyRequest]) (*connect.Response[v1.ReplyResponse], error)
 }
 
 // NewWorkerServiceClient constructs a client for the skid.v1.WorkerService service. By default, it
@@ -567,28 +385,22 @@ func NewWorkerServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 	baseURL = strings.TrimRight(baseURL, "/")
 	workerServiceMethods := v1.File_skid_v1_skid_proto.Services().ByName("WorkerService").Methods()
 	return &workerServiceClient{
-		openCommandStream: connect.NewClient[v1.OpenCommandStreamRequest, v1.OpenCommandStreamResponse](
+		open: connect.NewClient[v1.OpenRequest, v1.OpenResponse](
 			httpClient,
-			baseURL+WorkerServiceOpenCommandStreamProcedure,
-			connect.WithSchema(workerServiceMethods.ByName("OpenCommandStream")),
+			baseURL+WorkerServiceOpenProcedure,
+			connect.WithSchema(workerServiceMethods.ByName("Open")),
 			connect.WithClientOptions(opts...),
 		),
-		updateProfiles: connect.NewClient[v1.UpdateProfilesRequest, v1.UpdateProfilesResponse](
+		report: connect.NewClient[v1.ReportRequest, v1.ReportResponse](
 			httpClient,
-			baseURL+WorkerServiceUpdateProfilesProcedure,
-			connect.WithSchema(workerServiceMethods.ByName("UpdateProfiles")),
+			baseURL+WorkerServiceReportProcedure,
+			connect.WithSchema(workerServiceMethods.ByName("Report")),
 			connect.WithClientOptions(opts...),
 		),
-		reportEvents: connect.NewClient[v1.ReportEventsRequest, v1.ReportEventsResponse](
+		reply: connect.NewClient[v1.ReplyRequest, v1.ReplyResponse](
 			httpClient,
-			baseURL+WorkerServiceReportEventsProcedure,
-			connect.WithSchema(workerServiceMethods.ByName("ReportEvents")),
-			connect.WithClientOptions(opts...),
-		),
-		reportCommandResult: connect.NewClient[v1.ReportCommandResultRequest, v1.ReportCommandResultResponse](
-			httpClient,
-			baseURL+WorkerServiceReportCommandResultProcedure,
-			connect.WithSchema(workerServiceMethods.ByName("ReportCommandResult")),
+			baseURL+WorkerServiceReplyProcedure,
+			connect.WithSchema(workerServiceMethods.ByName("Reply")),
 			connect.WithClientOptions(opts...),
 		),
 	}
@@ -596,38 +408,31 @@ func NewWorkerServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 
 // workerServiceClient implements WorkerServiceClient.
 type workerServiceClient struct {
-	openCommandStream   *connect.Client[v1.OpenCommandStreamRequest, v1.OpenCommandStreamResponse]
-	updateProfiles      *connect.Client[v1.UpdateProfilesRequest, v1.UpdateProfilesResponse]
-	reportEvents        *connect.Client[v1.ReportEventsRequest, v1.ReportEventsResponse]
-	reportCommandResult *connect.Client[v1.ReportCommandResultRequest, v1.ReportCommandResultResponse]
+	open   *connect.Client[v1.OpenRequest, v1.OpenResponse]
+	report *connect.Client[v1.ReportRequest, v1.ReportResponse]
+	reply  *connect.Client[v1.ReplyRequest, v1.ReplyResponse]
 }
 
-// OpenCommandStream calls skid.v1.WorkerService.OpenCommandStream.
-func (c *workerServiceClient) OpenCommandStream(ctx context.Context, req *connect.Request[v1.OpenCommandStreamRequest]) (*connect.ServerStreamForClient[v1.OpenCommandStreamResponse], error) {
-	return c.openCommandStream.CallServerStream(ctx, req)
+// Open calls skid.v1.WorkerService.Open.
+func (c *workerServiceClient) Open(ctx context.Context, req *connect.Request[v1.OpenRequest]) (*connect.ServerStreamForClient[v1.OpenResponse], error) {
+	return c.open.CallServerStream(ctx, req)
 }
 
-// UpdateProfiles calls skid.v1.WorkerService.UpdateProfiles.
-func (c *workerServiceClient) UpdateProfiles(ctx context.Context, req *connect.Request[v1.UpdateProfilesRequest]) (*connect.Response[v1.UpdateProfilesResponse], error) {
-	return c.updateProfiles.CallUnary(ctx, req)
+// Report calls skid.v1.WorkerService.Report.
+func (c *workerServiceClient) Report(ctx context.Context, req *connect.Request[v1.ReportRequest]) (*connect.Response[v1.ReportResponse], error) {
+	return c.report.CallUnary(ctx, req)
 }
 
-// ReportEvents calls skid.v1.WorkerService.ReportEvents.
-func (c *workerServiceClient) ReportEvents(ctx context.Context, req *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error) {
-	return c.reportEvents.CallUnary(ctx, req)
-}
-
-// ReportCommandResult calls skid.v1.WorkerService.ReportCommandResult.
-func (c *workerServiceClient) ReportCommandResult(ctx context.Context, req *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error) {
-	return c.reportCommandResult.CallUnary(ctx, req)
+// Reply calls skid.v1.WorkerService.Reply.
+func (c *workerServiceClient) Reply(ctx context.Context, req *connect.Request[v1.ReplyRequest]) (*connect.Response[v1.ReplyResponse], error) {
+	return c.reply.CallUnary(ctx, req)
 }
 
 // WorkerServiceHandler is an implementation of the skid.v1.WorkerService service.
 type WorkerServiceHandler interface {
-	OpenCommandStream(context.Context, *connect.Request[v1.OpenCommandStreamRequest], *connect.ServerStream[v1.OpenCommandStreamResponse]) error
-	UpdateProfiles(context.Context, *connect.Request[v1.UpdateProfilesRequest]) (*connect.Response[v1.UpdateProfilesResponse], error)
-	ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error)
-	ReportCommandResult(context.Context, *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error)
+	Open(context.Context, *connect.Request[v1.OpenRequest], *connect.ServerStream[v1.OpenResponse]) error
+	Report(context.Context, *connect.Request[v1.ReportRequest]) (*connect.Response[v1.ReportResponse], error)
+	Reply(context.Context, *connect.Request[v1.ReplyRequest]) (*connect.Response[v1.ReplyResponse], error)
 }
 
 // NewWorkerServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -637,40 +442,32 @@ type WorkerServiceHandler interface {
 // and JSON codecs. They also support gzip compression.
 func NewWorkerServiceHandler(svc WorkerServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
 	workerServiceMethods := v1.File_skid_v1_skid_proto.Services().ByName("WorkerService").Methods()
-	workerServiceOpenCommandStreamHandler := connect.NewServerStreamHandler(
-		WorkerServiceOpenCommandStreamProcedure,
-		svc.OpenCommandStream,
-		connect.WithSchema(workerServiceMethods.ByName("OpenCommandStream")),
+	workerServiceOpenHandler := connect.NewServerStreamHandler(
+		WorkerServiceOpenProcedure,
+		svc.Open,
+		connect.WithSchema(workerServiceMethods.ByName("Open")),
 		connect.WithHandlerOptions(opts...),
 	)
-	workerServiceUpdateProfilesHandler := connect.NewUnaryHandler(
-		WorkerServiceUpdateProfilesProcedure,
-		svc.UpdateProfiles,
-		connect.WithSchema(workerServiceMethods.ByName("UpdateProfiles")),
+	workerServiceReportHandler := connect.NewUnaryHandler(
+		WorkerServiceReportProcedure,
+		svc.Report,
+		connect.WithSchema(workerServiceMethods.ByName("Report")),
 		connect.WithHandlerOptions(opts...),
 	)
-	workerServiceReportEventsHandler := connect.NewUnaryHandler(
-		WorkerServiceReportEventsProcedure,
-		svc.ReportEvents,
-		connect.WithSchema(workerServiceMethods.ByName("ReportEvents")),
-		connect.WithHandlerOptions(opts...),
-	)
-	workerServiceReportCommandResultHandler := connect.NewUnaryHandler(
-		WorkerServiceReportCommandResultProcedure,
-		svc.ReportCommandResult,
-		connect.WithSchema(workerServiceMethods.ByName("ReportCommandResult")),
+	workerServiceReplyHandler := connect.NewUnaryHandler(
+		WorkerServiceReplyProcedure,
+		svc.Reply,
+		connect.WithSchema(workerServiceMethods.ByName("Reply")),
 		connect.WithHandlerOptions(opts...),
 	)
 	return "/skid.v1.WorkerService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case WorkerServiceOpenCommandStreamProcedure:
-			workerServiceOpenCommandStreamHandler.ServeHTTP(w, r)
-		case WorkerServiceUpdateProfilesProcedure:
-			workerServiceUpdateProfilesHandler.ServeHTTP(w, r)
-		case WorkerServiceReportEventsProcedure:
-			workerServiceReportEventsHandler.ServeHTTP(w, r)
-		case WorkerServiceReportCommandResultProcedure:
-			workerServiceReportCommandResultHandler.ServeHTTP(w, r)
+		case WorkerServiceOpenProcedure:
+			workerServiceOpenHandler.ServeHTTP(w, r)
+		case WorkerServiceReportProcedure:
+			workerServiceReportHandler.ServeHTTP(w, r)
+		case WorkerServiceReplyProcedure:
+			workerServiceReplyHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -680,18 +477,14 @@ func NewWorkerServiceHandler(svc WorkerServiceHandler, opts ...connect.HandlerOp
 // UnimplementedWorkerServiceHandler returns CodeUnimplemented from all methods.
 type UnimplementedWorkerServiceHandler struct{}
 
-func (UnimplementedWorkerServiceHandler) OpenCommandStream(context.Context, *connect.Request[v1.OpenCommandStreamRequest], *connect.ServerStream[v1.OpenCommandStreamResponse]) error {
-	return connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.OpenCommandStream is not implemented"))
+func (UnimplementedWorkerServiceHandler) Open(context.Context, *connect.Request[v1.OpenRequest], *connect.ServerStream[v1.OpenResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.Open is not implemented"))
 }
 
-func (UnimplementedWorkerServiceHandler) UpdateProfiles(context.Context, *connect.Request[v1.UpdateProfilesRequest]) (*connect.Response[v1.UpdateProfilesResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.UpdateProfiles is not implemented"))
+func (UnimplementedWorkerServiceHandler) Report(context.Context, *connect.Request[v1.ReportRequest]) (*connect.Response[v1.ReportResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.Report is not implemented"))
 }
 
-func (UnimplementedWorkerServiceHandler) ReportEvents(context.Context, *connect.Request[v1.ReportEventsRequest]) (*connect.Response[v1.ReportEventsResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.ReportEvents is not implemented"))
-}
-
-func (UnimplementedWorkerServiceHandler) ReportCommandResult(context.Context, *connect.Request[v1.ReportCommandResultRequest]) (*connect.Response[v1.ReportCommandResultResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.ReportCommandResult is not implemented"))
+func (UnimplementedWorkerServiceHandler) Reply(context.Context, *connect.Request[v1.ReplyRequest]) (*connect.Response[v1.ReplyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.WorkerService.Reply is not implemented"))
 }

@@ -1,250 +1,167 @@
 --------------------------- MODULE WorkerReconnect ---------------------------
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS Naturals, FiniteSets
 CONSTANT Weak
-Sessions == {"parent", "child"}
-OpenPhases == {"starting", "active"}
-Running == OpenPhases \cup {"closing"}
-Terminal == {"ended", "failed"}
-Parent == <<"parent", 0>>
-Orphan == <<"orphan", 0>>
-Child(n) == <<"child", n>>
-ParentWake == <<"parent", 1>>
-Runs == {Parent, ParentWake, Orphan} \cup {Child(n) : n \in 0..2}
+\* Sessions 1 (root) and 2 (child) share one profile and can receive
+\* the same vendor id. A cold child may already have resume history.
+\* An exit advances the run token. Two tokens per session suffice to
+\* deliver old stops and old reports after the successor has registered.
+S == {1,2}
+VARIABLES life, generation, phase, known, reserved, refused, waits, online,
+          boot, crashed, fault, orphaned, delivered
+vars == <<life,generation,phase,known,reserved,refused,waits,online,boot,crashed,fault,orphaned,delivered>>
+Peer(i) == 3-i
+Live(i) == life[i] # "ended"
+Physical(i) == phase[i] \in {"local","authorized","writing","fenced"}
+Tracked(i) == phase[i] \notin {"absent","queued"}
+Writers == {i \in S : phase[i] = "writing"}
+Unbound(i) == Live(i) /\ i \notin reserved /\ phase[i] \notin {"draining","absent"}
 
-\* One host, two boots. Explore the tree (one wake each) separately from
-\* the same-profile writer chain (orphan and two child wakes). The second
-\* child wake can overtake a cancelled run while its predecessor still writes.
-\* runs and draining partition unfinished runs by cancellation. A published
-\* handle can still owe events after the OS writer has gone.
-VARIABLES spawnChecked, phase, incarnation, lastBound, link, boot, streamBoot,
-          queue, delayed, runs, draining, writers, published, stops, latest, wait, stale, earlyStop, badChildSpawn, badStart
-tree == <<spawnChecked, badChildSpawn>>
-ledger == <<phase, incarnation, lastBound>>
-host == <<link, boot, streamBoot>>
-worker == <<runs, draining, writers, published, stops, latest, wait>>
-flags == <<stale, earlyStop, badStart>>
-vars == <<tree, ledger, host, queue, delayed, worker, flags>>
-
-childOfParent == phase["parent"] # "absent"
-Current(s) == <<s, incarnation[s]>>
-Finish(ids, result) ==
-    /\ phase' = [s \in Sessions |-> IF s \notin ids THEN phase[s]
-                    ELSE IF phase[s] = "closing" /\ lastBound[s] = 0 /\ Weak # "fail-unbound-stop"
-                         THEN "ended" ELSE result]
-    /\ incarnation' = [s \in Sessions |-> IF s \in ids THEN incarnation[s] + 1 ELSE incarnation[s]]
-
-\* Parent has its own profile. Orphan shares a native thread with child wakes only.
 Init ==
-    /\ spawnChecked = FALSE
-    /\ \E p \in OpenPhases \cup {"absent"} : phase = [s \in Sessions |-> IF s = "parent" THEN p ELSE "absent"]
-    /\ incarnation = [s \in Sessions |-> 0]
-    /\ lastBound = [s \in Sessions |-> IF phase[s] = "active" THEN 1 ELSE 0]
-    /\ badChildSpawn = FALSE /\ badStart = FALSE
-    /\ link = "down" /\ boot = 1 /\ streamBoot = 1
-    /\ queue = <<>> /\ delayed = <<>>
-    /\ runs = (IF childOfParent THEN {Parent} ELSE {Orphan}) /\ writers = runs /\ draining = {}
-    /\ published \in (IF phase["parent"] = "active" THEN {runs} ELSE SUBSET runs)
-    /\ stops = {} /\ latest = Child(0) /\ wait = {} /\ stale = FALSE /\ earlyStop = FALSE
+    /\ life = [i \in S |-> "ended"] /\ generation = [i \in S |-> 0]
+    /\ phase = [i \in S |-> "absent"] /\ known \in {{},{2}}
+    /\ reserved = {} /\ refused = {} /\ waits = {}
+    /\ orphaned = {} /\ delivered = <<1,1,0,0>>
+    /\ online = TRUE /\ boot = 1 /\ crashed = FALSE /\ fault = ""
 
-Connect(b) ==
-    /\ (link = "down" \/ b # streamBoot) /\ (b >= boot \/ Weak = "stale-boot")
-    /\ boot' = IF b > boot THEN b ELSE boot
-    /\ streamBoot' = b /\ link' = "inventory"
-    /\ queue' = <<>> /\ delayed' = <<>>
-    \* A fresh worker reaps journaled process groups before connecting.
-    /\ IF b > boot THEN
-          /\ runs' = {} /\ draining' = {} /\ published' = {} /\ stops' = {} /\ latest' = Child(0) /\ wait' = {}
-          /\ writers' = IF Weak = "skip-reap" THEN writers ELSE {}
-       ELSE UNCHANGED worker
-    /\ UNCHANGED <<tree, ledger, flags>>
+\* A wake reserves the native key in the admission transaction. Fresh
+\* births must bind before their first write. The command is never replayed.
+Start(i) ==
+    /\ online /\ ~Live(i) /\ generation[i] < 2
+    /\ i = 1 \/ IF generation[i] = 0 /\ i \notin known
+                 THEN life[1] = "active"
+                 ELSE life[1] # "closing" \/ Weak = "wake-under-close"
+    /\ i \notin known \/ reserved = {} \/ Weak = "no-index"
+    /\ life' = [life EXCEPT ![i] = "active"]
+    /\ phase' = [phase EXCEPT ![i] = "queued"]
+    /\ reserved' = IF i \in known THEN reserved \cup {i} ELSE reserved
+    /\ refused' = refused \ {i}
+    /\ fault' = IF i = 2 /\ life[1] = "closing" THEN "ancestor" ELSE fault
+    /\ UNCHANGED <<generation,known,waits,online,boot,crashed>>
 
-Drop ==
-    /\ link # "down" /\ link' = "down" /\ queue' = <<>> /\ delayed' = <<>>
-    /\ UNCHANGED <<tree, ledger, boot, streamBoot, worker, flags>>
+Register(i) ==
+    /\ online /\ phase[i] = "queued"
+    /\ phase' = [phase EXCEPT ![i] = "opening"]
+    /\ waits' = IF i \in known /\ Unbound(Peer(i)) /\ Tracked(Peer(i))
+                THEN waits \cup {i} ELSE waits
+    /\ UNCHANGED <<life,generation,known,reserved,refused,online,boot,crashed,fault>>
 
-StopBatch(tags) ==
-    LET cmd(s) == LET rs == {r \in tags : r[1] = s}
-                  IN IF rs = {} THEN <<>> ELSE <<<<"stop", CHOOSE r \in rs : \A t \in rs : t[2] <= r[2]>>>>
-    IN cmd("orphan") \o cmd("parent") \o cmd("child")
+OnBind(i) ==
+    LET peer == Peer(i)
+        collision == Physical(peer)
+        blocked == i \in waits
+    IN /\ phase[i] = "opening" /\ ~crashed
+       /\ ~blocked \/ Weak = "skip-barrier"
+       /\ phase' = [phase EXCEPT ![i] = IF collision /\ Weak # "no-local"
+                                         THEN "draining" ELSE "local"]
+       /\ fault' = IF blocked THEN "barrier" ELSE fault
+       /\ waits' = waits \ {i}
+       /\ UNCHANGED <<life,generation,known,reserved,refused,online,boot,crashed>>
 
-Reconcile ==
-    /\ link = "inventory" /\ link' = "ready"
-    /\ LET inv == {r \in published : r[1] # "child" \/ r = latest}
-           missing == {s \in Sessions : phase[s] \in Running /\ Current(s) \notin inv
-                     /\ (phase[s] # "starting" \/ Weak # "revive-start")}
-           keep == {Current(s) : s \in {t \in Sessions : phase[t] \in OpenPhases}}
-           cancel == IF Weak = "forget-opening" THEN {} ELSE runs \ inv
-       IN /\ Finish(missing, "failed")
-          /\ queue' = StopBatch(inv \ (IF Weak = "kill-start" THEN {r \in keep : phase[r[1]] = "active"} ELSE keep))
-          /\ badStart' = \E s \in Sessions :
-               \/ /\ phase[s] = "starting"
-                  /\ IF Current(s) \in inv THEN phase'[s] # "starting" \/ <<"stop", Current(s)>> \in {queue'[k] : k \in 1..Len(queue')}
-                     ELSE phase'[s] # "failed"
-               \/ phase[s] = "closing" /\ lastBound[s] = 0 /\ Current(s) \notin inv /\ phase'[s] # "ended"
-          /\ runs' = runs \ cancel /\ draining' = draining \cup cancel
-    /\ UNCHANGED <<tree, boot, streamBoot, delayed, writers, published, stops, latest, wait, lastBound, stale, earlyStop>>
+\* Report may commit a refusal or binding, then lose the response. Only
+\* a received positive ack can release a writer to mutate the provider.
+Bind(i,received) ==
+    LET conflict == Peer(i) \in reserved
+        reject == conflict \/ (i \in refused /\ Weak # "forget-refusal")
+    IN /\ online /\ phase[i] = "local"
+       /\ refused' = IF reject THEN refused \cup {i} ELSE refused
+       /\ reserved' = IF reject THEN reserved ELSE reserved \cup {i}
+       /\ phase' = [phase EXCEPT ![i] = IF ~received THEN "local"
+                     ELSE IF reject THEN "fenced" ELSE "authorized"]
+       /\ waits' = IF (received /\ ~reject) \/ Weak = "early-barrier"
+                    THEN waits \ {Peer(i)} ELSE waits
+       \* A rejected birth is still a physical peer until teardown.
+       /\ fault' = IF waits' # waits /\ phase'[i] # "authorized" THEN "barrier" ELSE fault
+       /\ UNCHANGED <<life,generation,known,online,boot,crashed>>
 
-CheckSpawn ==
-    /\ (~childOfParent \/ phase["parent"] = "active")
-    /\ phase["child"] = "absent" /\ ~spawnChecked /\ spawnChecked' = TRUE
-    /\ UNCHANGED <<badChildSpawn, ledger, host, queue, delayed, worker, flags>>
+Write(i) ==
+    /\ phase[i] = "authorized" \/ (Weak = "write-before-bind" /\ phase[i] = "local")
+    /\ ~crashed /\ phase' = [phase EXCEPT ![i] = "writing"]
+    /\ known' = known \cup {i}
+    /\ UNCHANGED <<life,generation,reserved,refused,waits,online,boot,crashed,fault>>
 
-\* Commit and enqueue on the same ordered stream, before any close can pass.
-StartRun(s) ==
-    /\ link = "ready"
-    /\ phase' = [phase EXCEPT ![s] = "starting"] /\ spawnChecked' = (s = "parent" /\ spawnChecked)
-    /\ badChildSpawn' = (s = "child" /\ phase["parent"] = "closing")
-    /\ LET cmd == <<"start", Current(s)>>
-       IN IF Weak = "split-start" THEN delayed' = cmd /\ queue' = queue
-          ELSE queue' = Append(queue, cmd) /\ delayed' = <<>>
-    /\ UNCHANGED <<incarnation, lastBound, host, worker, flags>>
+Close(i,tree) ==
+    LET targets == IF tree /\ i = 1 THEN S ELSE {i}
+    IN /\ tree \/ i = 2 \/ ~Live(1) \/ ~Live(2)
+       /\ life' = [s \in S |-> IF Live(s) /\ s \in targets /\
+                     (s = i \/ Weak # "split-tree") THEN "closing" ELSE life[s]]
+       /\ UNCHANGED <<generation,phase,known,reserved,refused,waits,online,boot,crashed,fault>>
 
-Spawn ==
-    /\ spawnChecked /\ phase["child"] = "absent"
-    /\ (~childOfParent \/ phase["parent"] = "active" \/ Weak = "split-close")
-    /\ StartRun("child")
+\* The process dies before writerDone, but remains in the Open inventory.
+Kill(i) ==
+    /\ Tracked(i) /\ ~crashed /\ phase[i] # "draining"
+    /\ phase' = [phase EXCEPT ![i] = "draining"]
+    /\ waits' = {}
+    /\ UNCHANGED <<life,generation,known,reserved,refused,online,boot,crashed,fault>>
 
-Reopen(s) ==
-    /\ phase[s] \in Terminal /\ lastBound[s] > 0
-    /\ incarnation[s] <= (IF childOfParent THEN 1 ELSE 2)
-    /\ (s = "parent" \/ phase["parent"] # "closing" \/ Weak = "wake-under-close")
-    /\ StartRun(s)
+Finish(gone) ==
+    /\ life' = [s \in S |-> IF s \in gone THEN "ended" ELSE life[s]]
+    /\ generation' = [s \in S |-> IF s \in gone THEN generation[s]+1 ELSE generation[s]]
+    /\ phase' = [s \in S |-> IF s \in gone THEN "absent" ELSE phase[s]]
+    /\ reserved' = reserved \ gone
+    /\ waits' = IF gone = {} THEN waits ELSE {}
 
-LateDispatch ==
-    /\ delayed # <<>> /\ queue' = Append(queue, delayed) /\ delayed' = <<>>
-    /\ UNCHANGED <<tree, ledger, host, worker, flags>>
+Exit(i) ==
+    /\ online /\ phase[i] = "draining" /\ Finish({i})
+    /\ UNCHANGED <<known,refused,online,boot,crashed,fault>>
 
-CloseRuns(s, subtree) ==
-    /\ phase[s] \in OpenPhases /\ (Weak # "active-only-close" \/ phase[s] = "active")
-    /\ LET ids == {t \in Sessions : phase[t] \in OpenPhases /\ (t = s \/ (subtree /\ s = "parent"))}
-       IN /\ phase' = [t \in Sessions |-> IF t \in ids THEN "closing" ELSE phase[t]]
-          /\ queue' = IF link = "ready" THEN queue \o StopBatch({Current(t) : t \in ids}) ELSE queue
-    /\ UNCHANGED <<tree, incarnation, lastBound, host, delayed, worker, earlyStop, badStart>>
+Disconnect(crash) ==
+    /\ online /\ (IF crash THEN boot = 1 ELSE TRUE)
+    /\ online' = FALSE /\ crashed' = crash
+    /\ UNCHANGED <<life,generation,phase,known,reserved,refused,waits,boot,fault>>
 
-Close(s) == CloseRuns(s, TRUE) /\ UNCHANGED stale
-CancelStarting(s, observed) ==
-    /\ phase[s] = "starting" /\ (observed = incarnation[s] \/ Weak = "stale-cancel")
-    /\ stale' = (observed # incarnation[s])
-    /\ IF link = "down" THEN
-          /\ lastBound[s] = 0 /\ Finish({s}, "ended")
-          /\ UNCHANGED <<tree, lastBound, host, queue, delayed, worker, earlyStop, badStart>>
-       ELSE CloseRuns(s, Weak = "cancel-subtree")
+Open ==
+    LET inventory == {i \in S : Tracked(i) /\ ~crashed /\
+                         (phase[i] # "draining" \/ Weak # "drop-draining")}
+        gone == {i \in S : Live(i) /\ i \notin inventory}
+    IN /\ ~online /\ Finish(gone)
+       /\ boot' = IF crashed THEN boot+1 ELSE boot
+       /\ orphaned' = IF crashed /\ Weak = "skip-reap" THEN Writers ELSE {}
+       /\ fault' = IF ~crashed /\ (\E i \in gone : Tracked(i)) THEN "inventory" ELSE fault
+       /\ online' = TRUE /\ crashed' = FALSE
+       /\ UNCHANGED <<known,refused,delivered>>
 
-Stop(tag) ==
-    LET cancel == {r \in runs : r[1] = tag[1] /\ r[2] <= tag[2]}
-    IN /\ runs' = runs \ cancel /\ draining' = draining \cup cancel
-       /\ stops' = stops \cup ({tag} \ {Orphan}) /\ UNCHANGED <<latest, wait>>
+\* A report and a stop may both outlive the stream. Record the origin and
+\* destination tokens of the last delivered command independently of its effect.
+Delayed(i,fromBoot,fromRun,stop) ==
+    /\ online /\ Live(i) /\ Tracked(i)
+    /\ (fromBoot = boot \/ Weak = "stale-boot")
+    /\ (fromRun = generation[i] \/ Weak = "stale-run")
+    /\ IF stop
+       THEN /\ Weak # "drop-stop" /\ phase[i] # "draining"
+            /\ life[i] = "closing" \/ fromRun # generation[i]
+            /\ phase' = [phase EXCEPT ![i] = "draining"]
+            /\ waits' = {}
+            /\ UNCHANGED <<life,generation,reserved>>
+       ELSE /\ phase[i] = "draining" \/ fromBoot # boot \/ fromRun # generation[i]
+            /\ Finish({i})
+    /\ delivered' = <<fromBoot,boot,fromRun,generation[i]>>
+    /\ UNCHANGED <<known,refused,online,boot,crashed,fault,orphaned>>
 
-Receive ==
-    /\ queue # <<>> /\ queue' = Tail(queue)
-    /\ LET cmd == Head(queue) tag == cmd[2]
-       IN IF cmd[1] = "stop" THEN Stop(tag)
-          ELSE IF tag = ParentWake THEN
-               /\ runs' = runs \cup {tag} /\ UNCHANGED <<latest, wait, draining, stops>>
-          ELSE /\ runs' = runs \cup {tag} /\ latest' = tag
-               /\ wait' = {r \in draining \cap writers :
-                           /\ IF tag = Child(0) \/ Weak = "skip-profile-wait"
-                              THEN r[1] = "child" ELSE r[1] # "parent"
-                           /\ Weak # "last-only" \/ r[1] # "child" \/ r = latest}
-               /\ UNCHANGED <<draining, stops>>
-    /\ UNCHANGED <<tree, ledger, host, delayed, writers, published, flags>>
-
-\* Receiving a start registers the run. Opening the provider separately lets
-\* B be cancelled and finish while A is still draining and C waits to open.
-Open(r) ==
-    /\ r \in runs \ writers
-    \* Isolate missing same-session exclusion from skip-profile-wait.
-    /\ IF r = ParentWake THEN Parent \notin writers
-       ELSE wait = {} \/ (Weak = "skip-stop-wait" /\ Orphan \notin wait)
-    /\ writers' = writers \cup {r}
-    /\ UNCHANGED <<tree, ledger, host, queue, delayed, runs, draining, published, stops, latest, wait, flags>>
-
-Publish(r) ==
-    /\ r \in (runs \cap writers) \ published
-    /\ published' = published \cup {r}
-    /\ UNCHANGED <<tree, ledger, host, queue, delayed, runs, draining, writers, stops, latest, wait, flags>>
-
-\* Only an unpublished open can fail by command receipt.
-StartFailure(r) ==
-    /\ link = "ready" /\ r \in runs \ published
-    /\ phase[r[1]] = "starting" /\ r = Current(r[1])
-    /\ Finish({r[1]}, "failed")
-    /\ runs' = runs \ {r} /\ draining' = draining \cup {r}
-    /\ UNCHANGED <<tree, lastBound, host, queue, delayed, writers, published, stops, latest, wait, flags>>
-
-WriterDone(r) ==
-    /\ r \in draining \cap writers
-    /\ writers' = writers \ {r} /\ wait' = wait \ {r}
-    /\ UNCHANGED <<tree, ledger, host, queue, delayed, runs, draining, published, stops, latest, flags>>
-
-EventsDone(r) ==
-    /\ r \in draining \ writers
-    /\ draining' = draining \ {r} /\ published' = published \ {r}
-    /\ UNCHANGED <<tree, ledger, host, queue, delayed, runs, writers, stops, latest, wait, flags>>
-
-\* A receipt, exit, or stop acknowledgement can lag behind a later wake.
-\* A published start owes binding first. lastBound stores incarnation + 1,
-\* so a previous binding can permit wake but cannot activate the new run.
-NativeIdBound(r) ==
-    /\ link = "ready" /\ r \in published /\ phase[r[1]] = "starting"
-    /\ (r = Current(r[1]) \/ Weak = "stale-receipt")
-    /\ stale' = (r # Current(r[1]))
-    /\ phase' = [phase EXCEPT ![r[1]] = "active"]
-    /\ lastBound' = [lastBound EXCEPT ![r[1]] = r[2] + 1]
-    /\ UNCHANGED <<tree, incarnation, host, queue, delayed, worker, earlyStop, badStart>>
-
-Exit(r) ==
-    /\ link = "ready" /\ r \in published /\ phase[r[1]] \in {"active", "closing"}
-    /\ (r = Current(r[1]) \/ Weak = "stale-exit")
-    /\ stale' = (r # Current(r[1])) /\ Finish({r[1]}, "ended")
-    /\ runs' = runs \ {r} /\ draining' = draining \cup {r}
-    /\ UNCHANGED <<tree, host, queue, delayed, writers, published, stops, latest, wait, lastBound, earlyStop, badStart>>
-
-ConfirmStop(r) ==
-    /\ link = "ready" /\ r \in stops /\ phase[r[1]] = "closing"
-    /\ LET done == \A d \in draining : d[1] = r[1] => d[2] > r[2]
-       IN /\ done \/ (Weak = "early-stop-ack" /\ r \notin draining)
-          /\ earlyStop' = ~done
-    /\ (r = Current(r[1]) \/ Weak = "stale-ack")
-    /\ stale' = (r # Current(r[1])) /\ Finish({r[1]}, "ended")
-    /\ UNCHANGED <<tree, host, queue, delayed, worker, badStart, lastBound>>
-
-Next ==
-    \/ Drop \/ Reconcile \/ CheckSpawn \/ Spawn \/ LateDispatch \/ Receive
-    \/ \E b \in {1, 2} : Connect(b)
-    \/ \E s \in Sessions : Close(s) \/ Reopen(s) \/ \E observed \in 0..incarnation[s] : CancelStarting(s, observed)
-    \/ \E r \in Runs : Open(r) \/ Publish(r) \/ WriterDone(r) \/ EventsDone(r)
-    \/ \E r \in Runs \ {Orphan} : NativeIdBound(r) \/ StartFailure(r) \/ Exit(r) \/ ConfirmStop(r)
-
-Spec == Init /\ [][Next]_vars /\ WF_vars(Reconcile) /\ WF_vars(Receive)
-        /\ (\A r \in Runs : WF_vars(Open(r)) /\ WF_vars(Publish(r)) /\ WF_vars(WriterDone(r)) /\ WF_vars(EventsDone(r)))
-        /\ (\A r \in Runs \ {Orphan} : WF_vars(NativeIdBound(r)) /\ WF_vars(ConfirmStop(r)))
-
-StartingCanClose == link # "down" => \A s \in Sessions : phase[s] = "starting" => ENABLED Close(s)
-TargetedCancel ==
-    \A s \in Sessions : phase[s] = "starting" =>
-        IF link = "down" /\ lastBound[s] > 0 THEN ~ENABLED CancelStarting(s, incarnation[s])
-        ELSE ENABLED (CancelStarting(s, incarnation[s])
-                      /\ phase' = [phase EXCEPT ![s] = IF link = "down" THEN "ended" ELSE "closing"])
-ReconciledStarts == ~badStart
-CurrentBinding == \A s \in Sessions : phase[s] = "active" => lastBound[s] = incarnation[s]+1
-StartsEventuallySettle == (<>[](link # "down")) => <>[](\A s \in Sessions : phase[s] # "starting")
-CurrentWorkerOnly == link # "down" => streamBoot = boot
-NoDualNativeWriter ==
-    /\ Cardinality(writers \cap {Orphan, Child(1), Child(2)}) <= 1
-    /\ \A s \in Sessions : Cardinality({r \in writers : r[1] = s}) <= 1
-NoUnrelatedProfileWait == \A r \in wait : r[1] # "parent"
-NoEarlyStopAck == ~earlyStop
-NoZombieAfterStop == stops \cap runs = {}
-NoChildSpawnUnderClosingParent == ~badChildSpawn
-CurrentRunOnly == ~stale
-ExitAdvancesFence == [][\A s \in Sessions :
-    /\ (phase[s] = "closing" => phase'[s] \in Terminal \cup {"closing"})
-    /\ incarnation'[s] = IF phase[s] \in Running /\ phase'[s] \in Terminal
-                          THEN incarnation[s] + 1 ELSE incarnation[s]]_vars
-\* A later wake may be live. Only the incarnation being closed must disappear.
-SubtreeEventuallyStopped == (<>[](link # "down")) =>
-    <>[](\A s \in Sessions :
-        /\ phase[s] # "closing"
-        /\ \A r \in writers \cup runs \cup draining : r[1] = s => r[2] = incarnation[s])
+LocalStep(i) == Start(i) \/ Register(i) \/ OnBind(i) \/ Write(i) \/ Kill(i) \/ Exit(i)
+                \/ (\E b \in BOOLEAN : Bind(i,b) \/ Close(i,b))
+Step(i) == (LocalStep(i) /\ UNCHANGED <<delivered,orphaned>>)
+           \/ (\E b \in 1..boot, g \in 0..generation[i], stop \in BOOLEAN : Delayed(i,b,g,stop))
+Next == Open \/ ((\E b \in BOOLEAN : Disconnect(b)) /\ UNCHANGED <<orphaned,delivered>>)
+             \/ (\E i \in S : Step(i))
+\* A spontaneous exit is possible but never required. Close queues the
+\* exact-run stop and each Open reissues it while closing. Delivery may
+\* be enabled only intermittently if the connection keeps dropping.
+DeliverStop(i) == Delayed(i,boot,generation[i],TRUE)
+FenceTeardown(i) == phase[i] = "fenced" /\ Kill(i) /\ UNCHANGED <<delivered,orphaned>>
+Spec == Init /\ [][Next]_vars /\ WF_vars(Open)
+        /\ \A i \in S : SF_vars(Register(i) /\ UNCHANGED <<delivered,orphaned>>)
+                   /\ SF_vars(DeliverStop(i))
+                   /\ WF_vars(FenceTeardown(i))
+                   /\ SF_vars(Exit(i) /\ UNCHANGED <<delivered,orphaned>>)
+OneClaim == Cardinality(reserved) <= 1
+LocalExclusion == Cardinality({i \in S : Physical(i)}) <= 1
+WriterFence == Writers \subseteq reserved /\ orphaned = {} /\ Cardinality(Writers) <= 1
+DurableRefusal == refused \cap reserved = {}
+SubtreeFence == life[1] = "closing" => life[2] # "active"
+AncestorFence == fault # "ancestor"
+BirthBarrier == fault # "barrier"
+InventoryComplete == fault # "inventory"
+CurrentWorker == delivered[1] = delivered[2]
+CurrentRun == delivered[3] = delivered[4]
+ClosingDrains == \A i \in S : life[i] = "closing" ~> life[i] = "ended"
 =============================================================================

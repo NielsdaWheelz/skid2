@@ -1,4 +1,6 @@
-// Package hub owns the session ledger and the connected worker streams.
+// Package hub serializes commits, worker routing and publication under one
+// mutex. Streams send immutable frames outside it. A disconnected command
+// stream never causes a prompt to be replayed.
 package hub
 
 import (
@@ -7,259 +9,100 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"log"
-	"maps"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"connectrpc.com/connect"
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"github.com/NielsdaWheelz/skid2/internal/store"
+	"github.com/NielsdaWheelz/skid2/internal/wire"
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 )
 
-func RefusalError(code pb.RefusalCode, msg string) *connect.Error {
-	return refusal(code, errors.New(msg))
-}
+const (
+	invalid  = pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT
+	denied   = pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED
+	offline  = pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE
+	staleAsk = pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING
+	unauth   = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED
+)
 
-func refusal(code pb.RefusalCode, cause error) *connect.Error {
+func RefusalError(code pb.RefusalCode, msg string) *connect.Error {
 	status := map[pb.RefusalCode]connect.Code{
-		pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED: connect.CodePermissionDenied, pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE: connect.CodeUnavailable, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT: connect.CodeInvalidArgument,
-		pb.RefusalCode_REFUSAL_CODE_NOT_FOUND: connect.CodeNotFound, pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED: connect.CodeResourceExhausted,
-		pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED: connect.CodeUnauthenticated, pb.RefusalCode_REFUSAL_CODE_INTERNAL: connect.CodeInternal,
+		invalid: connect.CodeInvalidArgument, denied: connect.CodePermissionDenied, offline: connect.CodeUnavailable, unauth: connect.CodeUnauthenticated,
+		pb.RefusalCode_REFUSAL_CODE_NOT_FOUND: connect.CodeNotFound, pb.RefusalCode_REFUSAL_CODE_INTERNAL: connect.CodeInternal,
+		pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED: connect.CodeResourceExhausted,
 	}
-	err := connect.NewError(cmp.Or(status[code], connect.CodeFailedPrecondition), cause)
-	if d, e := connect.NewErrorDetail(&pb.RefusalDetail{Code: code, Message: cause.Error()}); e == nil {
+	err := connect.NewError(cmp.Or(status[code], connect.CodeFailedPrecondition), errors.New(msg))
+	if d, e := connect.NewErrorDetail(&pb.RefusalDetail{Code: code, Message: msg}); e == nil {
 		err.AddDetail(d)
 	}
 	return err
 }
-
 func mapped(err error) error {
 	if err == nil {
 		return nil
 	}
-	for cause, code := range map[error]pb.RefusalCode{
-		store.ErrLimitExceeded:    pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED,
-		store.ErrPermissionDenied: pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED,
-		store.ErrNotFound:         pb.RefusalCode_REFUSAL_CODE_NOT_FOUND, store.ErrConflict: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT,
-		store.ErrSessionClosed: pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING,
-		store.ErrSessionEnded:  pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED,
-		store.ErrHasChildren:   pb.RefusalCode_REFUSAL_CODE_HAS_CHILDREN,
-		store.ErrInvalidState:  pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT,
-	} {
-		if errors.Is(err, cause) {
-			return refusal(code, err)
-		}
+	code := map[error]pb.RefusalCode{
+		store.ErrNotFound: pb.RefusalCode_REFUSAL_CODE_NOT_FOUND, store.ErrOwner: denied, store.ErrInvalid: invalid,
+		store.ErrBusy: invalid, store.ErrConflict: invalid, store.ErrPending: staleAsk,
+		store.ErrClosing: pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, store.ErrEnded: pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED,
+		store.ErrChildren: pb.RefusalCode_REFUSAL_CODE_HAS_CHILDREN,
+	}[err]
+	if code != 0 {
+		return RefusalError(code, err.Error())
 	}
 	return err
 }
 
-func sanitizeTitle(raw string) string {
-	rs := []rune(strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == '\u2028' || r == '\u2029' {
-			return -1
-		}
-		return r
-	}, raw))
-	return strings.TrimRight(string(rs[:min(120, len(rs))]), "\u200d")
-}
-
-type update = pb.SubscribeEventsResponse
 type host struct {
-	// Only the catalog changes during a stream. Both fields are guarded by h.mu.
-	info              *pb.HostInfo
-	catalogRevision   int64
-	id, boot, homeDir string
-	commands          chan []*pb.WorkerCommand
-	ctx               context.Context
-	cancel            context.CancelFunc
+	info     *pb.HostInfo
+	boot     int64
+	commands chan []*pb.WorkerCommand
+	done     chan struct{}
 }
 type owner struct {
-	host         string
-	incarnation  int64
-	maxWorkerSeq int64
+	host        string
+	run, maxSeq int64
+	jarvis      bool
 }
-type receipt struct {
-	key    string
-	node   *host
-	result chan *pb.ReportCommandResultRequest
+type waiter struct {
+	node       *host
+	openingSeq int64
+	result     chan *pb.ReplyRequest
+	profile    string // probe only
+}
+type account struct {
+	provider pb.Provider
+	key      string
 }
 type Hub struct {
-	st         *store.Store
-	mu         sync.Mutex
-	hosts      map[string]*host
-	waiters    map[string]*receipt
-	answers    sync.Map
-	owners     map[string]owner
-	subs       map[chan *update]*pb.SubscribeEventsRequest
-	usage      *pb.GetQuotaResponse
-	pollWake   chan struct{}
-	dirtyQuota map[accountID]bool
+	mu      sync.Mutex
+	st      *store.Store
+	hosts   map[string]*host
+	owners  map[string]owner
+	waiters map[string]*waiter
+	subs    map[chan *pb.WatchResponse]bool
+	changed chan struct{}
+	usage   map[account]*pb.UsageReading
 }
 
-func New(st *store.Store) (*Hub, error) {
-	h := &Hub{st: st, hosts: map[string]*host{}, waiters: map[string]*receipt{}, owners: map[string]owner{},
-		subs: map[chan *update]*pb.SubscribeEventsRequest{}, pollWake: make(chan struct{}, 1),
-		dirtyQuota: map[accountID]bool{}, usage: &pb.GetQuotaResponse{}}
-	err := h.write(context.Background(), func(c *change) error {
-		if err := c.RecoverDispatched(); err != nil {
-			return err
-		}
-		return c.finishUnboundClosing("")
-	})
-	if err != nil {
-		return nil, fmt.Errorf("recover sessions: %w", err)
-	}
-	return h, nil
-}
-
-func (c *change) finishUnboundClosing(hostID string) error {
-	sessions, err := c.UnboundClosing(hostID)
-	if err != nil {
-		return err
-	}
-	for _, s := range sessions {
-		if err := c.finish(s, exitEvent(s.SessionId, true, "stopped")); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// The store serializes writers. Publish RAM changes only after their transaction commits.
-type change struct {
-	*store.Tx
+// Client binds identity at listener construction, never from request data.
+type Client struct {
 	*Hub
-	after           []func()
-	dirty           map[string]struct{}
-	expandAncestors bool
+	Jarvis bool
 }
 
-func (c *change) onCommit(f func()) { c.after = append(c.after, f) }
-func (c *change) emit(u *update)    { c.onCommit(func() { c.broadcast(u) }) }
-func (h *Hub) write(ctx context.Context, fn func(*change) error) error {
-	return h.st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
-		c := &change{Tx: tx, Hub: h, dirty: map[string]struct{}{}}
-		if err := fn(c); err != nil {
-			return nil, err
-		}
-		sessions, err := c.ListDirty(slices.Collect(maps.Keys(c.dirty)), c.expandAncestors)
-		if err != nil {
-			return nil, err
-		}
-		for _, s := range sessions {
-			c.emit(&update{Update: &pb.SubscribeEventsResponse_SessionUpsert{SessionUpsert: s}})
-		}
-		return func() {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			for _, f := range c.after {
-				f()
-			}
-		}, nil
-	})
+func New(st *store.Store) *Hub {
+	return &Hub{st: st, hosts: map[string]*host{}, owners: map[string]owner{}, waiters: map[string]*waiter{},
+		subs: map[chan *pb.WatchResponse]bool{}, changed: make(chan struct{}), usage: map[account]*pb.UsageReading{}}
 }
 
-func (h *Hub) writeSession(ctx context.Context, id string, fn func(*change, *pb.Session) error) error {
-	return h.write(ctx, func(c *change) error {
-		s, err := c.GetSession(id)
-		if err != nil {
-			return err
-		}
-		return fn(c, s)
-	})
-}
-
-func checkOwner(s *pb.Session, jarvis bool) error {
-	if (s.ClientLaunchKey != "") != jarvis {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session owner mismatch")
-	}
-	return nil
-}
-
-func (h *Hub) writeOwned(ctx context.Context, id string, jarvis bool, fn func(*change, *pb.Session) error) error {
-	return h.writeSession(ctx, id, func(c *change, s *pb.Session) error {
-		if err := checkOwner(s, jarvis); err != nil {
-			return err
-		}
-		return fn(c, s)
-	})
-}
-
-func (h *Hub) node(id string) *host {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.hosts[id]
-}
-
-func (c *change) appendEvent(s *pb.Session, e *pb.SessionEvent) (bool, error) {
-	fresh, err := c.AppendEvent(e)
-	if !fresh {
-		return false, err
-	}
-	c.emit(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
-	u := e.GetUsageUpdated()
-	switch {
-	case e.GetMessage() != nil, e.GetToolCall() != nil, e.ScopeId != "" && e.GetError() != nil,
-		u != nil && max(0, u.ContextUsed) == s.ContextUsed && max(0, u.ContextSize) == s.ContextSize:
-		// History alone changed.
-	default:
-		c.dirty[e.SessionId] = struct{}{}
-	}
-	return true, nil
-}
-
-// Caller holds h.mu. A reconnect can see fewer durable events than live partials.
-func (h *Hub) setOwner(id, host string, inc, minSeq int64) {
-	if prev := h.owners[id]; prev.host == host && prev.incarnation == inc {
-		minSeq = max(minSeq, prev.maxWorkerSeq)
-	}
-	h.owners[id] = owner{host, inc, minSeq}
-}
-
-func (h *Hub) broadcast(u *update) {
-	id := cmp.Or(u.GetEvent().GetSessionId(), u.GetSessionUpsert().GetSessionId())
-	seq := u.GetEvent().GetSeq()
-	if s := u.GetSessionUpsert(); s != nil {
-		if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
-			h.setOwner(id, s.HostId, s.Incarnation, 0)
-		} else {
-			delete(h.owners, id)
-		}
-	}
-	for updates, q := range h.subs {
-		if (q.SessionId != "" && id != "" && id != q.SessionId) || (q.Snapshot == nil && seq > 0 && seq <= q.AfterSeq) {
-			continue
-		}
-		select {
-		case updates <- u:
-		default:
-			delete(h.subs, updates)
-			close(updates)
-		}
-	}
-}
-
-func (n *host) online() bool { return n != nil && n.commands != nil }
-
-func (n *host) authenticate(boot string) error {
-	if n != nil && n.boot != boot {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "stale worker boot")
-	}
-	if !n.online() {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, "worker disconnected")
-	}
-	return nil
-}
-
+func (n *host) online() bool { return n != nil && n.info.Online }
 func (n *host) push(cmd *pb.WorkerCommand) {
-	// Producers hold the hub mutex. One batch can grow while the stream sends another.
 	var batch []*pb.WorkerCommand
 	select {
 	case batch = <-n.commands:
@@ -267,238 +110,95 @@ func (n *host) push(cmd *pb.WorkerCommand) {
 	}
 	n.commands <- append(batch, cmd)
 }
-func startID(id string, inc int64) string { return fmt.Sprintf("start:%s:%d", id, inc) }
-func stopID(id string, inc int64) string  { return fmt.Sprintf("stop:%s:%d", id, inc) }
-
-func (n *host) stop(id string, inc int64) {
+func (n *host) stop(id string, run int64) {
 	if n.online() {
-		n.push(&pb.WorkerCommand{CommandId: stopID(id, inc), Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: id, Incarnation: inc}}})
+		n.push(&pb.WorkerCommand{Kind: &pb.WorkerCommand_StopSession{StopSession: &pb.StopSessionCommand{SessionId: id, Run: run}}})
 	}
+}
+func (n *host) profile(key string) *pb.ProfileInfo {
+	for _, p := range n.info.Profiles {
+		if p.Key == key {
+			return p
+		}
+	}
+	return nil
 }
 
-// Called under h.mu. Keep the stream identity for outstanding receipts and
-// replace only the immutable snapshot seen by subscribers.
-func (h *Hub) publishHost(n *host, machineID string, revision int64, profiles []*pb.ProfileInfo) {
-	if prev := h.hosts[n.id]; prev != nil && prev != n {
-		if prev.online() {
-			prev.cancel()
+func (h *Hub) broadcast(u *pb.WatchResponse, jarvis bool) {
+	for ch, j := range h.subs {
+		if (u.GetSessionUpsert() != nil || u.GetEvent() != nil) && j != jarvis {
+			continue
 		}
-		if prev.boot == n.boot && prev.catalogRevision > revision {
-			revision, profiles = prev.catalogRevision, prev.info.Profiles
-		}
-	}
-	n.catalogRevision = revision
-	n.info = &pb.HostInfo{HostId: n.id, MachineId: machineID, Online: n.online(), Profiles: profiles}
-	h.hosts[n.id] = n
-	accounts := h.publishUsage(nil, 0)
-	if n.online() {
-		now := time.Now().UnixMilli()
-		for _, p := range profiles {
-			id := accountID{p.Provider, p.Key}
-			if r := accounts[id].Reading; p.UnavailableReason == "" && (r == nil || hasExpiredWindow(r, now)) {
-				h.wakeQuota(id)
-			}
+		select {
+		case ch <- u:
+		default:
+			delete(h.subs, ch)
+			close(ch)
 		}
 	}
-	h.broadcast(&update{Update: &pb.SubscribeEventsResponse_HostUpdated{HostUpdated: n.info}})
+}
+func upsert(s *pb.Session) *pb.WatchResponse {
+	return &pb.WatchResponse{Update: &pb.WatchResponse_SessionUpsert{SessionUpsert: s}}
+}
+func hostFrame(n *host) *pb.WatchResponse {
+	return &pb.WatchResponse{Update: &pb.WatchResponse_HostUpdated{HostUpdated: n.info}}
+}
+func (h *Hub) publish(c store.Change) {
+	s := c.Session
+	if s == nil {
+		return
+	}
+	for _, e := range c.Events {
+		h.broadcast(&pb.WatchResponse{Update: &pb.WatchResponse_Event{Event: e}}, s.LaunchKey != "")
+	}
+	h.broadcast(upsert(s), s.LaunchKey != "")
+	if s.Lifecycle >= store.Ended {
+		delete(h.owners, s.SessionId)
+	}
+	close(h.changed)
+	h.changed = make(chan struct{})
 }
 
-func (h *Hub) UpdateProfiles(_ context.Context, req *connect.Request[pb.UpdateProfilesRequest]) (*connect.Response[pb.UpdateProfilesResponse], error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	q := req.Msg
-	n := h.hosts[q.HostId]
-	if err := n.authenticate(q.WorkerBootId); err != nil {
-		return nil, err
-	}
-	if q.CatalogRevision > n.catalogRevision {
-		h.publishHost(n, n.info.MachineId, q.CatalogRevision, q.Profiles)
-	}
-	return connect.NewResponse(&pb.UpdateProfilesResponse{}), nil
+func (c Client) Watch(ctx context.Context, req *connect.Request[pb.WatchRequest], stream *connect.ServerStream[pb.WatchResponse]) error {
+	return c.watch(ctx, req.Msg.EndedLimit, stream.Send)
 }
-
-func (h *Hub) OpenCommandStream(ctx context.Context, q *connect.Request[pb.OpenCommandStreamRequest], stream *connect.ServerStream[pb.OpenCommandStreamResponse]) error {
-	return h.openCommandStream(ctx, q.Msg, stream.Send)
-}
-func (h *Hub) openCommandStream(ctx context.Context, q *pb.OpenCommandStreamRequest, send func(*pb.OpenCommandStreamResponse) error) (err error) {
-	id := q.HostId
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	n := &host{id: id, boot: q.WorkerBootId, homeDir: q.HomeDir,
-		commands: make(chan []*pb.WorkerCommand, 1), ctx: ctx, cancel: cancel}
-	err = h.write(ctx, func(c *change) error {
-		if prev := h.node(id); id == "" || n.boot == "" || (prev != nil && prev.boot > n.boot) {
-			log.Printf("worker identity or boot rejected host=%s boot=%s", id, n.boot)
-			return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "worker identity or boot mismatch")
+func (c Client) watch(ctx context.Context, limit uint32, send func(*pb.WatchResponse) error) error {
+	ch := make(chan *pb.WatchResponse, 256)
+	c.mu.Lock()
+	var frames []*pb.WatchResponse
+	for _, n := range c.hosts {
+		frames = append(frames, hostFrame(n))
+	}
+	for a, r := range c.usage {
+		frames = append(frames, usageFrame(a, r))
+	}
+	err := c.st.ReadTx(ctx, func(t *store.Tx) error {
+		for _, s := range t.Sessions(c.Jarvis, limit) {
+			frames = append(frames, upsert(s))
 		}
-		if err := c.demoteHostDispatched(id); err != nil {
-			return err
-		}
-		sessions, err := c.ListNonTerminalByHost(id)
-		if err != nil {
-			return err
-		}
-		live := map[string]int64{}
-		for _, run := range q.LiveRuns {
-			live[run.SessionId] = max(live[run.SessionId], run.Incarnation)
-		}
-		c.onCommit(func() {
-			h.publishHost(n, q.MachineId, q.CatalogRevision, q.Profiles)
-			n.push(nil) // stream acknowledgement precedes inventory commands
-			for sid, inc := range live {
-				n.stop(sid, inc)
-			}
-		})
-		for _, s := range sessions {
-			sid := s.SessionId
-			inc, found := live[sid]
-			if !found || inc != s.Incarnation {
-				if s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING && s.NativeId == "" {
-					err = c.finish(s, exitEvent(sid, true, "stopped"))
-				} else {
-					err = c.finish(s, exitEvent(sid, false, "worker disconnected"))
-				}
-			} else if s.Phase < pb.SessionPhase_SESSION_PHASE_CLOSING {
-				delete(live, sid)
-				maxSeq, err := c.MaxWorkerSeq(sid)
-				if err != nil {
-					return err
-				}
-				c.onCommit(func() { h.setOwner(sid, id, inc, maxSeq) })
-			}
-			if err != nil {
-				return err
-			}
-		}
+		frames = append(frames, &pb.WatchResponse{Update: &pb.WatchResponse_SnapshotReady{SnapshotReady: &pb.SnapshotReady{LatestSeq: t.LatestSeq()}}})
 		return nil
 	})
-	if err != nil {
-		return mapped(err)
+	if err == nil {
+		c.subs[ch] = c.Jarvis
 	}
-	log.Printf("worker connected host=%s boot=%s", id, n.boot)
-	defer func() {
-		log.Printf("worker disconnected host=%s boot=%s err=%v", id, n.boot, err)
-		h.mu.Lock()
-		if h.hosts[id] != n {
-			h.mu.Unlock()
-			return
-		}
-		h.publishHost(&host{id: id, boot: n.boot}, n.info.MachineId, n.catalogRevision, n.info.Profiles)
-		h.mu.Unlock()
-		if cleanup := h.write(context.Background(), func(c *change) error {
-			if c.node(id).online() {
-				return nil
-			}
-			if err := c.demoteHostDispatched(id); err != nil {
-				return err
-			}
-			return c.finishUnboundClosing(id)
-		}); cleanup != nil {
-			err = errors.Join(err, cleanup)
-		}
-	}()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case batch := <-n.commands:
-			for _, cmd := range batch {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				if err := send(&pb.OpenCommandStreamResponse{Command: cmd}); err != nil {
-					return err
-				}
-			}
-		}
-	}
-}
-
-func readSnapshot(r store.Reader, q *pb.GetSnapshotRequest, s *pb.GetSnapshotResponse) error {
-	var err error
-	s.LatestSeq, err = r.LatestSeq()
-	if err == nil && q != nil {
-		s.Sessions, err = r.ListSessions(q.IncludeEnded, int(q.EndedLimit))
-	}
-	return err
-}
-
-// Called under h.mu.
-func (h *Hub) inventory(s *pb.GetSnapshotResponse) {
-	s.Usage = h.usage
-	s.Hosts = h.hostInfo()
-}
-
-// Called under h.mu. Published host records are immutable.
-func (h *Hub) hostInfo() []*pb.HostInfo {
-	hosts := make([]*pb.HostInfo, 0, len(h.hosts))
-	for _, n := range h.hosts {
-		hosts = append(hosts, n.info)
-	}
-	return hosts
-}
-
-// Commit order covers both ledger reads and subscription registration.
-func (h *Hub) snapshot(ctx context.Context, q *pb.SubscribeEventsRequest, sub chan *update) (*pb.GetSnapshotResponse, error) {
-	s := new(pb.GetSnapshotResponse)
-	err := h.st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
-		err := readSnapshot(tx.Reader, q.Snapshot, s)
-		return func() {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			h.subs[sub] = q
-			h.inventory(s)
-		}, err
-	})
-	return s, mapped(err)
-}
-
-func (h *Hub) GetSnapshot(ctx context.Context, req *connect.Request[pb.GetSnapshotRequest]) (*connect.Response[pb.GetSnapshotResponse], error) {
-	s := new(pb.GetSnapshotResponse)
-	err := h.st.ReadTx(ctx, func(r store.Reader) error { return readSnapshot(r, req.Msg, s) })
-	h.mu.Lock()
-	h.inventory(s)
-	h.mu.Unlock()
-	return connect.NewResponse(s), mapped(err)
-}
-
-func (h *Hub) SubscribeEvents(ctx context.Context, q *connect.Request[pb.SubscribeEventsRequest], stream *connect.ServerStream[pb.SubscribeEventsResponse]) error {
-	return h.Subscribe(ctx, q.Msg, stream.Send)
-}
-
-// Subscribe sends the snapshot or replay and subsequent updates until send returns an error.
-func (h *Hub) Subscribe(ctx context.Context, q *pb.SubscribeEventsRequest, send func(*pb.SubscribeEventsResponse) error) error {
-	if q.Snapshot == nil && q.AfterSeq < 0 {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "negative sequence")
-	}
-	sub := make(chan *update, 128)
-	s, err := h.snapshot(ctx, q, sub)
+	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		h.mu.Lock()
-		delete(h.subs, sub)
-		h.mu.Unlock()
-	}()
-	if q.Snapshot != nil {
-		if err := send(&update{Update: &pb.SubscribeEventsResponse_Snapshot{Snapshot: s}}); err != nil {
+	defer func() { c.mu.Lock(); delete(c.subs, ch); c.mu.Unlock() }()
+	for _, u := range frames {
+		if err := send(u); err != nil {
 			return err
 		}
-	} else if err := h.replayEvents(ctx, q, s, send); err != nil {
-		return err
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case u, ok := <-sub:
+		case u, ok := <-ch:
 			if !ok {
-				latest, err := h.st.Read(ctx).LatestSeq()
-				if err != nil {
-					return mapped(err)
-				}
-				return send(&update{Update: &pb.SubscribeEventsResponse_ResyncRequired{ResyncRequired: &pb.ResyncRequired{LatestSeq: latest, Reason: "subscriber overflow"}}})
+				return send(&pb.WatchResponse{Update: &pb.WatchResponse_ResyncRequired{ResyncRequired: &pb.ResyncRequired{}}})
 			}
 			if err := send(u); err != nil {
 				return err
@@ -507,847 +207,539 @@ func (h *Hub) Subscribe(ctx context.Context, q *pb.SubscribeEventsRequest, send 
 	}
 }
 
-func (h *Hub) replayEvents(ctx context.Context, q *pb.SubscribeEventsRequest, s *pb.GetSnapshotResponse, send func(*update) error) error {
-	for _, v := range s.Hosts {
-		if err := send(&update{Update: &pb.SubscribeEventsResponse_HostUpdated{HostUpdated: v}}); err != nil {
-			return err
-		}
-	}
-	if err := send(&update{Update: &pb.SubscribeEventsResponse_UsageReplaced{UsageReplaced: s.Usage}}); err != nil {
-		return err
-	}
-	r := h.st.Read(ctx)
-	for cursor := q.AfterSeq; cursor < s.LatestSeq; {
-		events, more, err := r.ListEvents(q.SessionId, cursor, 0, 128)
-		if err != nil {
-			return mapped(err)
-		}
-		for _, e := range events {
-			cursor = e.Seq
-			if cursor > s.LatestSeq {
-				break
+func (c Client) Lookup(ctx context.Context, r *connect.Request[pb.LookupRequest]) (*connect.Response[pb.LookupResponse], error) {
+	out := new(pb.LookupResponse)
+	err := c.st.ReadTx(ctx, func(t *store.Tx) error {
+		id := r.Msg.GetSessionId()
+		if key := r.Msg.GetLaunchKey(); key != "" {
+			if !c.Jarvis {
+				return store.ErrOwner
 			}
-			if err := send(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}}); err != nil {
-				return err
-			}
+			id = t.ByKey(key)
+		} else if id == "" {
+			return store.ErrInvalid
 		}
-		if !more {
-			break
-		}
-	}
-	return nil
-}
-
-func (h *Hub) GetEvents(ctx context.Context, req *connect.Request[pb.GetEventsRequest]) (*connect.Response[pb.GetEventsResponse], error) {
-	q := req.Msg
-	events, more, err := h.st.Read(ctx).ListEvents(q.SessionId, q.AfterSeq, q.BeforeSeq, cmp.Or(q.Limit, 128))
-	return connect.NewResponse(&pb.GetEventsResponse{Events: events, HasMore: more}), mapped(err)
-}
-
-func (c *change) demoteHostDispatched(hostID string) error {
-	ids, err := c.DemoteHostDispatched(hostID)
-	for _, id := range ids {
-		c.dirty[id] = struct{}{}
-	}
-	return err
-}
-
-func exitEvent(id string, ok bool, reason string) *pb.SessionEvent {
-	return &pb.SessionEvent{SessionId: id, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: ok, Reason: reason}}}
-}
-func (c *change) finish(s *pb.Session, e *pb.SessionEvent) error {
-	exit := e.GetSessionExited()
-	phase := pb.SessionPhase_SESSION_PHASE_FAILED
-	if exit.Ok || (s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING && e.WorkerSeq > 0) {
-		phase = pb.SessionPhase_SESSION_PHASE_ENDED
-	}
-	exit.Ok = phase == pb.SessionPhase_SESSION_PHASE_ENDED
-	e.Incarnation = s.Incarnation
-	if fresh, err := c.appendEvent(s, e); err != nil || !fresh {
-		return err
-	}
-	if err := c.DemoteSessionDispatched(s.SessionId); err != nil {
-		return err
-	}
-	if s.NativeId == "" {
-		if err := c.RefuseUnboundQueued(s.SessionId, exit.Reason); err != nil {
-			return err
-		}
-	}
-	return c.FinishSession(s.SessionId, phase, exit.Reason)
-}
-
-func (c *change) apply(hostID string, e *pb.SessionEvent, drainCandidates map[string]struct{}) error {
-	s, err := c.GetSession(e.GetSessionId())
-	if err != nil {
-		return err
-	}
-	if s.HostId != hostID {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
-	}
-	if e.Incarnation != s.Incarnation {
-		return store.ErrInvalidState
-	}
-	if e.WorkerSeq <= 0 {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "durable event needs a sequence")
-	}
-	if e.GetSessionExited() != nil {
-		return c.finish(s, e)
-	}
-	c.onCommit(func() {
-		if o, ok := c.owners[e.SessionId]; ok && o.incarnation == e.Incarnation {
-			o.maxWorkerSeq = max(o.maxWorkerSeq, e.WorkerSeq)
-			c.owners[e.SessionId] = o
-		}
+		out.Session = t.Owned(id, c.Jarvis)
+		return nil
 	})
-	if refused, ok := e.Payload.(*pb.SessionEvent_InputRefusedId); ok {
-		u, err := uuid.Parse(refused.InputRefusedId)
-		if err != nil || e.ScopeId != "" {
-			return store.ErrInvalidState
-		}
-		matched, err := c.RefuseInputByEvent(s.SessionId, u.String(), s.Incarnation)
-		if matched {
-			c.dirty[s.SessionId] = struct{}{}
-			drainCandidates[s.SessionId] = struct{}{}
-		}
-		return err
-	}
-	if i := e.GetInteractionOpened(); i != nil && i.SessionId != s.SessionId {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "interaction session mismatch")
-	}
-	if v := e.GetTitleUpdated(); v != nil {
-		v.Title = sanitizeTitle(v.Title)
-	}
-	fresh, err := c.appendEvent(s, e)
-	if !fresh {
-		return err
-	}
-	if turn := e.GetTurnLifecycle(); turn != nil && !turn.Started {
-		c.onCommit(func() { c.wakeQuota(accountID{s.Provider, s.ProfileKey}) })
-		if e.ScopeId == "" && !turn.Stopped && !turn.Failed {
-			drainCandidates[s.SessionId] = struct{}{}
-		}
-	}
-	if e.GetMessage().GetInputId() != "" {
-		c.dirty[s.SessionId] = struct{}{}
-		drainCandidates[s.SessionId] = struct{}{}
-	}
-	if e.GetNativeIdBound() != nil && s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING ||
-		e.GetInteractionResolved() != nil && s.Phase == pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION {
-		drainCandidates[s.SessionId] = struct{}{}
-	}
-	return nil
+	return connect.NewResponse(out), mapped(err)
+}
+func (c Client) History(ctx context.Context, r *connect.Request[pb.HistoryRequest]) (*connect.Response[pb.HistoryResponse], error) {
+	q, out := r.Msg, new(pb.HistoryResponse)
+	err := c.st.ReadTx(ctx, func(t *store.Tx) error {
+		t.Owned(q.SessionId, c.Jarvis)
+		out.Events, out.HasMore = t.ListEvents(q.SessionId, q.AfterSeq, q.BeforeSeq, q.Limit)
+		return nil
+	})
+	return connect.NewResponse(out), mapped(err)
 }
 
-func (h *Hub) ReportEvents(ctx context.Context, req *connect.Request[pb.ReportEventsRequest]) (*connect.Response[pb.ReportEventsResponse], error) {
-	q, out := req.Msg, new(pb.ReportEventsResponse)
-	if len(q.Events) == 0 {
-		return connect.NewResponse(out), h.node(q.HostId).authenticate(q.WorkerBootId)
+func prompt(q *pb.SubmitRequest, jarvis bool) (*pb.MessageEvent, *pb.SendInput, error) {
+	id, err := uuid.Parse(q.SubmissionId)
+	if err != nil || id.String() != q.SubmissionId || q.GetNew() == nil && q.GetSession() == "" ||
+		(q.GetNew().GetLaunchKey() != "") != (jarvis && q.GetNew() != nil) || !wire.IDs(q.Model, q.GetEffort()) ||
+		len(q.Prompt) > wire.Body || strings.TrimSpace(q.Prompt) == "" && len(q.Attachments) == 0 || len(q.Attachments) > 8 {
+		return nil, nil, RefusalError(invalid, "invalid submission identity, target or prompt")
 	}
-	for _, e := range q.Events {
-		if e.GetScopeId() == "" && e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_USER {
-			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "only the hub records root user input")
+	m := &pb.MessageEvent{Text: q.Prompt}
+	input := &pb.SendInput{SubmissionId: q.SubmissionId, Prompt: q.Prompt, Model: q.Model, Effort: q.Effort}
+	left := 12 << 20
+	for _, a := range q.Attachments {
+		if a == nil || len(a.Data) > left || strings.ContainsAny(a.Filename, "/\\") || !wire.IDs(a.MimeType) {
+			return nil, nil, RefusalError(invalid, "invalid attachment")
 		}
+		left -= len(a.Data)
+		upload := proto.CloneOf(a)
+		upload.Filename = wire.Title(a.Filename)
+		input.Attachments = append(input.Attachments, upload)
+		m.Attachments = append(m.Attachments, &pb.AttachmentMeta{Filename: upload.Filename, MimeType: a.MimeType, SizeBytes: int64(len(a.Data)), Sha256: fmt.Sprintf("%x", sha256.Sum256(a.Data))})
 	}
-	for events := q.Events; len(events) > 0; {
-		partial := events[0].GetMessage().GetPartial()
-		i := 1
-		for i < len(events) && events[i].GetMessage().GetPartial() == partial {
-			i++
+	return m, input, nil
+}
+
+func (c Client) Submit(ctx context.Context, r *connect.Request[pb.SubmitRequest]) (*connect.Response[pb.SubmitResponse], error) {
+	q := r.Msg
+	m, input, err := prompt(q, c.Jarvis)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out *pb.SubmitResponse
+	var cmd *pb.WorkerCommand
+	err = c.st.WriteTx(ctx, func(t *store.Tx) error {
+		if out = t.Recover(q, c.Jarvis); out != nil {
+			return nil
 		}
-		run := events[:i]
-		var err error
-		if partial {
-			err = h.partials(q, run, out)
+		n := q.GetNew()
+		var s *pb.Session
+		var hostID, key string
+		if n != nil {
+			if !wire.IDs(n.HostId, n.ProfileKey, n.LaunchKey) || !filepath.IsAbs(n.Cwd) || len(n.Cwd) > wire.Path ||
+				n.ManualTitle != wire.Title(n.ManualTitle) || c.Jarvis && n.ParentId != "" {
+				return store.ErrInvalid
+			}
+			hostID, key = n.HostId, n.ProfileKey
 		} else {
-			err = h.write(ctx, func(c *change) error { return c.durable(q, run, out) })
+			s = t.Owned(q.GetSession(), c.Jarvis)
+			hostID, key = s.HostId, s.ProfileKey
+			if s.Lifecycle == store.Closing {
+				return store.ErrClosing
+			}
 		}
-		if err != nil {
-			return nil, mapped(err)
+		node := c.hosts[hostID]
+		if !node.online() {
+			return RefusalError(offline, hostID)
 		}
-		events = events[i:]
+		start := n != nil || s.Lifecycle != store.Active
+		if start {
+			p := node.profile(key)
+			if p == nil || p.UnavailableReason != "" || s != nil && p.Provider != s.Provider {
+				return RefusalError(invalid, "original profile unavailable")
+			}
+			if n != nil {
+				s = t.Birth(q, p.Provider)
+			} else {
+				t.Wake(s)
+			}
+		} else if s.NativeId == "" || s.ActiveTurnId != "" || s.Waiting || s.UnconfirmedSubmissionId != "" {
+			return store.ErrBusy
+		}
+		cmd = new(pb.WorkerCommand)
+		if start {
+			cmd.Kind = &pb.WorkerCommand_StartRun{StartRun: &pb.StartRunCommand{SessionId: s.SessionId, Run: s.Run, ProfileKey: key, Cwd: s.Cwd,
+				Model: s.Model, Effort: s.Effort, ResumeNativeId: s.NativeId, DisableControl: c.Jarvis, Initial: input}}
+		} else {
+			cmd.Kind = &pb.WorkerCommand_SendInput{SendInput: &pb.SendInputCommand{SessionId: s.SessionId, Run: s.Run, Input: input}}
+		}
+		out = &pb.SubmitResponse{Session: t.Admit(s, q, m), SubmissionId: q.SubmissionId, SubmissionState: pb.SubmissionState_SUBMISSION_STATE_UNCONFIRMED}
+		return nil
+	})
+	if err != nil {
+		return nil, mapped(err)
+	}
+	if cmd != nil {
+		s := out.Session
+		if cmd.GetStartRun() != nil {
+			c.owners[s.SessionId] = owner{host: s.HostId, run: s.Run, jarvis: c.Jarvis}
+		}
+		c.hosts[s.HostId].push(cmd)
+		c.publish(store.Change{Session: s})
 	}
 	return connect.NewResponse(out), nil
 }
 
-func (c *change) durable(q *pb.ReportEventsRequest, events []*pb.SessionEvent, out *pb.ReportEventsResponse) error {
-	n := c.node(q.HostId)
-	if err := n.authenticate(q.WorkerBootId); err != nil {
-		return err
+func (c Client) Wait(ctx context.Context, r *connect.Request[pb.WaitRequest]) (*connect.Response[pb.WaitResponse], error) {
+	q := r.Msg
+	if c.Jarvis && q.ParentId != "" {
+		return nil, mapped(store.ErrOwner)
 	}
-	base := len(out.FencedSessionIds)
-	drainCandidates := map[string]struct{}{}
-	for _, e := range events {
-		id, after := e.GetSessionId(), len(c.after)
-		_, hadDirty := c.dirty[id]
-		fenced, err := c.Savepoint(func() error { return c.apply(q.HostId, e, drainCandidates) })
+	timeout := time.NewTimer(time.Duration(q.TimeoutMs) * time.Millisecond)
+	defer timeout.Stop()
+	for {
+		c.mu.Lock()
+		changed := c.changed
+		c.mu.Unlock()
+		out := new(pb.WaitResponse)
+		pending, ask := 0, false
+		err := c.st.ReadTx(ctx, func(t *store.Tx) error {
+			for _, id := range q.SubmissionIds {
+				o := t.Outcome(id, q.ParentId, c.Jarvis)
+				out.Outcomes = append(out.Outcomes, o)
+				if o.TurnOutcome == pb.TurnOutcome_TURN_OUTCOME_PENDING {
+					pending++
+				}
+				ask = ask || o.TurnOutcome == pb.TurnOutcome_TURN_OUTCOME_NEEDS_INPUT
+			}
+			return nil
+		})
 		if err != nil {
-			return err
+			return nil, mapped(err)
 		}
-		if fenced {
-			c.after = c.after[:after]
-			if !hadDirty {
-				delete(c.dirty, id)
-			}
-			out.FencedSessionIds = append(out.FencedSessionIds, id)
+		if ask || pending == 0 || !q.WaitAll && pending < len(out.Outcomes) || q.TimeoutMs <= 0 {
+			return connect.NewResponse(out), nil
 		}
-	}
-	for _, id := range out.FencedSessionIds[base:] {
-		delete(drainCandidates, id)
-	}
-	for id := range drainCandidates {
-		if err := c.tryDrain(id, n); err != nil {
-			return err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timeout.C:
+			return connect.NewResponse(out), nil
+		case <-changed:
 		}
 	}
-	return nil
 }
 
-func (h *Hub) partials(q *pb.ReportEventsRequest, events []*pb.SessionEvent, out *pb.ReportEventsResponse) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if err := h.hosts[q.HostId].authenticate(q.WorkerBootId); err != nil {
-		return err
+func (c Client) Rename(ctx context.Context, r *connect.Request[pb.RenameRequest]) (*connect.Response[pb.RenameResponse], error) {
+	if c.Jarvis {
+		return nil, mapped(store.ErrOwner)
 	}
-	for _, e := range events {
-		switch o, ok := h.owners[e.SessionId]; {
-		case ok && o.host != q.HostId:
-			return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
-		case !ok || o.incarnation != e.Incarnation:
-			out.FencedSessionIds = append(out.FencedSessionIds, e.SessionId)
-		default:
-			if e.WorkerSeq > 0 {
-				if e.WorkerSeq <= o.maxWorkerSeq {
-					continue
-				}
-				o.maxWorkerSeq = e.WorkerSeq
-				h.owners[e.SessionId] = o
-			}
-			e.Seq, e.WorkerSeq = 0, 0
-			h.broadcast(&update{Update: &pb.SubscribeEventsResponse_Event{Event: e}})
-		}
+	if wire.Title(r.Msg.ManualTitle) != r.Msg.ManualTitle {
+		return nil, mapped(store.ErrInvalid)
 	}
-	return nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var s *pb.Session
+	err := c.st.WriteTx(ctx, func(t *store.Tx) error { s = t.Rename(r.Msg.SessionId, r.Msg.ManualTitle); return nil })
+	if err == nil {
+		c.publish(store.Change{Session: s})
+	}
+	return connect.NewResponse(&pb.RenameResponse{}), mapped(err)
 }
 
-func resultError(q *pb.ReportCommandResultRequest) error {
-	if q.ErrorCode == 0 && q.ErrorMessage == "" {
-		return nil
-	}
-	return RefusalError(cmp.Or(q.ErrorCode, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR), cmp.Or(q.ErrorMessage, q.ErrorCode.String()))
-}
-
-func isProvenRefusalCode(code pb.RefusalCode) bool {
-	switch code {
-	case pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING,
-		pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, pb.RefusalCode_REFUSAL_CODE_NOT_FOUND,
-		pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED,
-		pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED, pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED:
-		return true
-	}
-	return false
-}
-
-// IsProvenRefusal distinguishes a pre-consumption refusal from a lost receipt.
-func IsProvenRefusal(err error) bool {
-	ce, ok := errors.AsType[*connect.Error](err)
-	if !ok {
-		return false
-	}
-	for _, d := range ce.Details() {
-		v, _ := d.Value()
-		if detail, ok := v.(*pb.RefusalDetail); ok {
-			return isProvenRefusalCode(detail.Code)
-		}
-	}
-	return false
-}
-
-func (h *Hub) ReportCommandResult(ctx context.Context, req *connect.Request[pb.ReportCommandResultRequest]) (*connect.Response[pb.ReportCommandResultResponse], error) {
-	q := req.Msg
-	kind, key, _ := strings.Cut(q.CommandId, ":")
-	msg := cmp.Or(q.ErrorMessage, q.ErrorCode.String())
-	var err error
-	switch kind {
-	case "start", "stop":
-		id, _, _ := strings.Cut(key, ":")
-		err = h.write(ctx, func(c *change) error {
-			if err := c.node(q.HostId).authenticate(q.WorkerBootId); err != nil {
-				return err
-			}
-			s, err := c.GetSession(id)
-			if err == store.ErrNotFound {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			if s.HostId != q.HostId {
-				return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
-			}
-			if kind == "start" && q.ErrorCode != 0 && s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING && q.CommandId == startID(id, s.Incarnation) {
-				return c.finish(s, exitEvent(id, false, msg))
-			}
-			if kind == "stop" && s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING && q.CommandId == stopID(id, s.Incarnation) {
-				if q.ErrorCode == 0 {
-					msg = "stopped"
-				}
-				return c.finish(s, exitEvent(id, q.ErrorCode == 0, msg))
-			}
-			return nil
-		})
-	case "input":
-		err = h.write(ctx, func(c *change) error {
-			n := c.node(q.HostId)
-			if err := n.authenticate(q.WorkerBootId); err != nil {
-				return err
-			}
-			if q.ErrorCode == 0 {
-				return nil
-			}
-			var id, hostID string
-			var sameInc bool
-			var err error
-			if isProvenRefusalCode(q.ErrorCode) {
-				id, hostID, sameInc, err = c.RefuseInputByWorker(key, msg)
-			} else {
-				id, hostID, err = c.DemoteInputDispatched(key, msg)
-			}
-			if err != nil || id == "" {
-				return err
-			}
-			if hostID != q.HostId {
-				return RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "session host mismatch")
-			}
-			c.dirty[id] = struct{}{}
-			if sameInc {
-				return c.tryDrain(id, n)
-			}
-			return nil
-		})
-	default:
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if err := h.hosts[q.HostId].authenticate(q.WorkerBootId); err != nil {
-			return nil, err
-		}
-		if w := h.waiters[q.CommandId]; w != nil {
-			if w.node.id != q.HostId || w.node.boot != q.WorkerBootId {
-				return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED, "command host mismatch")
-			}
-			delete(h.waiters, q.CommandId)
-			w.result <- q
-		}
-	}
-	return connect.NewResponse(&pb.ReportCommandResultResponse{}), mapped(err)
-}
-
-func (h *Hub) sendAndWait(ctx context.Context, id string, cmd *pb.WorkerCommand, jarvis bool) (*pb.ReportCommandResultRequest, error) {
-	s, err := h.st.Read(ctx).GetSession(id)
-	if err == nil && cmd.GetReadDiff() == nil {
-		if err := checkOwner(s, jarvis); err != nil {
-			return nil, err
-		}
-		s, err = store.OpenOnly(s, nil)
-	}
+func (c Client) Close(ctx context.Context, r *connect.Request[pb.CloseRequest]) (*connect.Response[pb.CloseResponse], error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var changed, stops []*pb.Session
+	err := c.st.WriteTx(ctx, func(t *store.Tx) error { changed, stops = t.CloseTree(r.Msg, c.Jarvis); return nil })
 	if err != nil {
 		return nil, mapped(err)
 	}
-	if cancel := cmd.GetCancelTurn(); cancel != nil {
-		if s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING {
-			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "session is starting")
-		}
-		cancel.TurnId = cmp.Or(cancel.TurnId, s.ActiveTurnId)
-		if cancel.TurnId == "" {
-			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "no active turn")
-		}
+	for _, s := range stops {
+		c.hosts[s.HostId].stop(s.SessionId, s.Run)
 	}
-	answer, diff := cmd.GetAnswerInteraction(), cmd.GetReadDiff()
-	var orig *pb.Interaction
-	if answer != nil {
-		orig = pending(s, answer.ProviderRequestId)
-		ctx = context.WithoutCancel(ctx)
+	for _, s := range changed {
+		c.publish(store.Change{Session: s})
 	}
-	h.mu.Lock()
-	n, o := h.hosts[s.HostId], h.owners[id]
-	switch {
-	case !n.online():
-		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
-	case diff != nil:
-		diff.Cwd = cmp.Or(s.WorktreePath, s.Cwd)
-	case o.host != s.HostId || o.incarnation != s.Incarnation:
-		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, id)
-	case answer != nil && orig == nil:
-		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING, "interaction resolved")
-	}
-	if err != nil {
-		h.mu.Unlock()
-		return nil, err
-	}
-	w := h.enqueue(n, cmd)
-	h.mu.Unlock()
-	res, err := h.wait(ctx, w, 12*time.Second)
-	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, "worker command timed out")
-	}
-	if answer != nil && (err == nil || res.GetErrorCode() == pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING) {
-		if cleanup := h.writeSession(ctx, id, func(c *change, current *pb.Session) error {
-			if current.Incarnation != s.Incarnation {
-				return store.ErrSessionEnded
-			}
-			return c.settleAnswer(current, answer, orig, res)
-		}); cleanup != nil {
-			return res, mapped(cleanup)
-		}
-	}
-	return res, err
+	return connect.NewResponse(&pb.CloseResponse{}), nil
 }
 
-// Register the waiter and enqueue under the same lock, in stream order.
-func (h *Hub) enqueue(n *host, cmd *pb.WorkerCommand) *receipt {
-	if cmd.CommandId == "" {
-		cmd.CommandId = uuid.NewString()
+func (h *Hub) register(ctx context.Context, q *pb.OpenRequest) (*host, error) {
+	if q.HostId == "" || !wire.IDs(q.HostId, q.MachineId) || len(q.Profiles) > wire.Profiles {
+		return nil, mapped(store.ErrInvalid)
 	}
-	w := &receipt{key: cmd.CommandId, node: n, result: make(chan *pb.ReportCommandResultRequest, 1)}
-	h.waiters[w.key] = w
-	n.push(cmd)
-	return w
-}
-
-func (h *Hub) wait(ctx context.Context, w *receipt, timeout time.Duration) (*pb.ReportCommandResultRequest, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	var err error
-	select {
-	case res := <-w.result:
-		return res, resultError(res)
-	case <-w.node.ctx.Done():
-		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, w.node.id)
-	case <-ctx.Done():
-		err = ctx.Err()
+	n := &host{boot: q.BootGen, commands: make(chan []*pb.WorkerCommand, 1), done: make(chan struct{}),
+		info: &pb.HostInfo{HostId: q.HostId, Online: true, MachineId: q.MachineId}}
+	for _, p := range q.Profiles {
+		if n.profile(p.GetKey()) != nil || wire.NormalizeProfile(p) != nil {
+			return nil, mapped(store.ErrInvalid)
+		}
+		n.info.Profiles = append(n.info.Profiles, p)
 	}
-	// ReportCommandResult removes the waiter and buffers its receipt under this lock.
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	defer delete(h.waiters, w.key)
-	select {
-	case res := <-w.result:
-		return res, resultError(res)
-	default:
-		return nil, err
+	prev := h.hosts[q.HostId]
+	if prev != nil && q.BootGen < prev.boot {
+		return nil, RefusalError(denied, "stale worker boot")
 	}
-}
-
-func canonicalInputID(raw string) (string, error) {
-	u, err := uuid.Parse(raw)
-	if err != nil {
-		return "", RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "expected input UUID")
+	live := map[string]int64{}
+	for _, r := range q.LiveRuns {
+		live[r.SessionId] = max(live[r.SessionId], r.Run)
 	}
-	return u.String(), nil
-}
-
-func prompt(q *pb.SendMessageRequest) (*pb.MessageEvent, error) {
-	const invalid = pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT
-	id, err := canonicalInputID(q.InputId)
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(q.Text) == "" && len(q.Attachments) == 0 {
-		return nil, RefusalError(invalid, "empty prompt")
-	}
-	if len(q.Model) > 256 || len(q.GetEffort()) > 64 {
-		return nil, RefusalError(invalid, "model or effort too long")
-	}
-	m := &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_USER, InputId: id, Text: q.Text}
-	total := 0
-	for _, f := range q.Attachments {
-		if f == nil || len(q.Attachments) > 8 || len(f.Data) > 12<<20-total {
-			return nil, RefusalError(invalid, "invalid attachments")
-		}
-		total += len(f.Data)
-		m.Attachments = append(m.Attachments, &pb.AttachmentMeta{
-			Filename: f.Filename, MimeType: f.MimeType, SizeBytes: int64(len(f.Data)), Sha256: fmt.Sprintf("%x", sha256.Sum256(f.Data)),
-		})
-	}
-	if proto.Size(m)+total+64<<10 > 16<<20 {
-		return nil, RefusalError(invalid, "input too large")
-	}
-	return m, nil
-}
-
-func (h *Hub) StartSession(ctx context.Context, req *connect.Request[pb.StartSessionRequest]) (*connect.Response[pb.StartSessionResponse], error) {
-	req.Msg.ClientLaunchKey = ""
-	return h.startSession(ctx, req.Msg)
-}
-
-func (h *Hub) startSession(ctx context.Context, q *pb.StartSessionRequest) (*connect.Response[pb.StartSessionResponse], error) {
-	if q.ManualTitle != sanitizeTitle(q.ManualTitle) {
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
-	}
-	input := &pb.SendMessageRequest{SessionId: uuid.Must(uuid.NewV7()).String(), InputId: q.InputId, Text: q.InitialPrompt, Attachments: q.Attachments, Model: q.Model}
-	if q.Effort != "" {
-		input.Effort = &q.Effort
-	}
-	out, err := h.submit(ctx, input, q, q.ClientLaunchKey != "")
-	return connect.NewResponse(out), err
-}
-
-func (h *Hub) SendMessage(ctx context.Context, req *connect.Request[pb.SendMessageRequest]) (*connect.Response[pb.SendMessageResponse], error) {
-	return h.sendMessage(ctx, req.Msg, false)
-}
-
-func (h *Hub) sendMessage(ctx context.Context, q *pb.SendMessageRequest, jarvis bool) (*connect.Response[pb.SendMessageResponse], error) {
-	if q.Dispatch == nil {
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "select steer or queue")
-	}
-	out, err := h.submit(ctx, q, nil, jarvis)
-	return connect.NewResponse(&pb.SendMessageResponse{State: out.GetInputState()}), err
-}
-
-func (c *change) startRun(n *host, s *pb.Session, create *pb.StartSessionRequest) error {
-	c.mu.Lock()
-	profiles := n.info.Profiles
-	c.mu.Unlock()
-	var provider pb.Provider
-	for _, p := range profiles {
-		if p.GetKey() == s.ProfileKey && p.GetUnavailableReason() == "" {
-			provider = p.GetProvider()
-			break
-		}
-	}
-	if provider == 0 || (create == nil && provider != s.Provider) {
-		return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "profile unavailable")
-	}
-	run := &pb.StartRunCommand{SessionId: s.SessionId, Incarnation: s.Incarnation, ProfileKey: s.ProfileKey, Cwd: cmp.Or(s.WorktreePath, s.Cwd),
-		CreateWorktree: create.GetCreateWorktree(), Model: s.Model, Effort: s.Effort,
-	}
-	var err error
-	if create != nil {
-		title := sanitizeTitle(cmp.Or(strings.Join(strings.Fields(create.InitialPrompt), " "), filepath.Base(s.Cwd)))
-		err = c.CreateSession(s.SessionId, s.Cwd, create, provider, title)
-	} else {
-		c.expandAncestors = true
-		var hasHistory bool
-		run.BaseWorkerSeq, hasHistory, err = c.ReopenSession(s)
-		if hasHistory {
-			run.ResumeNativeId = s.NativeId
-		}
-	}
-	if err != nil {
-		return err
-	}
-	c.dirty[s.SessionId] = struct{}{}
-	c.onCommit(func() {
-		n.push(&pb.WorkerCommand{CommandId: startID(s.SessionId, s.Incarnation), Kind: &pb.WorkerCommand_StartRun{StartRun: run}})
-	})
-	return nil
-}
-
-func resolveHostCWD(raw, home string) (string, error) {
-	const invalid = pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT
-	if raw == "~" || strings.HasPrefix(raw, "~/") {
-		if !strings.HasPrefix(home, "/") {
-			return "", RefusalError(invalid, "host home directory unavailable")
-		}
-		base := strings.TrimRight(home, "/")
-		rest := strings.TrimPrefix(strings.TrimPrefix(raw, "~"), "/")
-		if rest == "" {
-			return cmp.Or(base, "/"), nil
-		}
-		return base + "/" + rest, nil
-	}
-	if !strings.HasPrefix(raw, "/") {
-		return "", RefusalError(invalid, "cwd must be an absolute path or start with ~/")
-	}
-	return raw, nil
-}
-
-func hasInput(s *pb.Session, state pb.InputState) bool {
-	return slices.ContainsFunc(s.PendingInputs, func(p *pb.PendingInput) bool { return p.State == state })
-}
-
-func (c *change) dispatchNow(s *pb.Session, q *pb.SendMessageRequest) (bool, error) {
-	const invalid = pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT
-	_, queue := q.Dispatch.(*pb.SendMessageRequest_Queue)
-	target := q.GetSteerTurnId()
-	switch s.Phase {
-	case pb.SessionPhase_SESSION_PHASE_CLOSING:
-		return false, store.ErrSessionClosed
-	case pb.SessionPhase_SESSION_PHASE_ENDED, pb.SessionPhase_SESSION_PHASE_FAILED:
-		if hasInput(s, pb.InputState_INPUT_STATE_QUEUED) {
-			return false, RefusalError(invalid, "session has parked queued inputs; drain or withdraw first")
-		}
-		if s.NativeId == "" {
-			return false, RefusalError(pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED, "session failed before starting")
-		}
-		if queue || target != "" {
-			return false, store.ErrSessionEnded
-		}
-		return false, nil
-	}
-	if queue {
-		return false, nil
-	}
-	if s.Phase == pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION {
-		return false, RefusalError(invalid, "answer pending interaction or queue")
-	}
-	if hasInput(s, pb.InputState_INPUT_STATE_DISPATCHED) {
-		return false, RefusalError(invalid, "input already dispatched")
-	}
-	if s.Phase == pb.SessionPhase_SESSION_PHASE_WORKING {
-		if target != s.ActiveTurnId || cmp.Or(q.Model, s.Model) != s.Model || q.Effort != nil && *q.Effort != s.Effort {
-			return false, RefusalError(invalid, "steer requires the active turn and unchanged settings")
-		}
-	} else if target != "" {
-		last, err := c.PromotableTurn(s.SessionId, s.Incarnation)
-		if err != nil {
-			return false, err
-		}
-		if target != last {
-			return false, RefusalError(invalid, "turn is no longer steerable")
-		}
-	}
-	return true, nil
-}
-
-func (h *Hub) submit(ctx context.Context, q *pb.SendMessageRequest, create *pb.StartSessionRequest, jarvis bool) (*pb.StartSessionResponse, error) {
-	var m *pb.MessageEvent
-	if create != nil && q.Text == "" && len(q.Attachments) == 0 {
-		if q.InputId != "" {
-			return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "promptless start cannot have an input id")
-		}
-	} else {
-		var err error
-		m, err = prompt(q)
-		if err != nil {
-			return nil, err
-		}
-	}
-	id := q.SessionId
-	out := new(pb.StartSessionResponse)
-	err := h.write(ctx, func(c *change) error {
-		if key := create.GetClientLaunchKey(); key != "" {
-			existing, err := c.SessionByLaunchKey(key)
-			if err != store.ErrNotFound {
-				out.Session = existing
-				if err == nil && m != nil {
-					out.InputState, err = c.InputState(existing.SessionId, m.InputId)
-				}
-				return err
+	retained := map[string]owner{}
+	var exits []store.Change
+	err := h.st.WriteTx(ctx, func(t *store.Tx) error {
+		for _, id := range t.Live(q.HostId) {
+			s := t.Session(id)
+			if run, ok := live[id]; !ok || run != s.Run {
+				e := &pb.SessionEvent{SessionId: id, Run: s.Run, TsUnixMs: time.Now().UnixMilli(),
+					Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Reason: "worker disconnected"}}}
+				exits = append(exits, t.Local(e))
+				continue
+			}
+			seq := t.MaxWorkerSeq(id, s.Run)
+			if o := h.owners[id]; o.run == s.Run {
+				seq = max(seq, o.maxSeq)
+			}
+			retained[id] = owner{q.HostId, s.Run, seq, s.LaunchKey != ""}
+			if s.Lifecycle == store.Active {
+				delete(live, id)
 			}
 		}
-		s := &pb.Session{SessionId: id, HostId: create.GetHostId(), ProfileKey: create.GetProfileKey(), Model: create.GetModel(), Effort: create.GetEffort()}
-		if create == nil {
-			var err error
-			s, err = c.GetSession(id)
-			if err != nil {
-				return err
-			}
-			if err := checkOwner(s, jarvis); err != nil {
-				return err
-			}
-			if s.Phase == pb.SessionPhase_SESSION_PHASE_STARTING {
-				return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "session is starting")
-			}
-		}
-		n := h.node(s.HostId)
-		if !n.online() {
-			return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
-		}
-		now := false
-		var err error
-		if create != nil {
-			s.Cwd, err = resolveHostCWD(create.Cwd, n.homeDir)
-		} else {
-			now, err = c.dispatchNow(s, q)
-		}
-		if err != nil {
-			return err
-		}
-		if create != nil || s.Phase >= pb.SessionPhase_SESSION_PHASE_ENDED {
-			if err := c.startRun(n, s, create); err != nil {
-				return err
-			}
-		}
-		if m != nil {
-			c.dirty[id] = struct{}{}
-			if now {
-				if err := c.AdmitDispatched(id, m.InputId, m.Text, m.Attachments, q.Attachments, q.Model, q.Effort, s.Incarnation); err != nil {
-					return err
-				}
-				c.sendInput(n, m.InputId, &pb.SendInputCommand{SessionId: id, Text: q.Text, Attachments: q.Attachments, Model: q.Model, Effort: q.Effort, ExpectedTurnId: q.GetSteerTurnId()})
-				out.InputState = pb.InputState_INPUT_STATE_DISPATCHED
-			} else {
-				if err := c.AdmitQueued(id, m.InputId, m.Text, m.Attachments, q.Attachments, q.Model, q.Effort); err != nil {
-					return err
-				}
-				out.InputState = pb.InputState_INPUT_STATE_QUEUED
-				if _, queue := q.Dispatch.(*pb.SendMessageRequest_Queue); queue {
-					if err := c.tryDrain(id, n); err != nil {
-						return err
-					}
-					out.InputState, err = c.InputState(id, m.InputId)
-					if err != nil {
-						return err
-					}
-				}
-			}
-		}
-		if create != nil {
-			out.Session, err = c.GetSession(id)
-		} else {
-			_, err = c.AckSession(id, false, s.AttentionSeq)
-		}
-		return err
-	})
-	return out, mapped(err)
-}
-
-func (c *change) sendInput(n *host, inputID string, input *pb.SendInputCommand) {
-	c.onCommit(func() {
-		n.push(&pb.WorkerCommand{CommandId: "input:" + inputID, Kind: &pb.WorkerCommand_SendInput{SendInput: input}})
-	})
-}
-
-func (c *change) claim(n *host, s *pb.Session) error {
-	id, p, err := c.ClaimNextQueued(s.SessionId, s.Incarnation)
-	if err != nil || p == nil {
-		return err
-	}
-	c.dirty[s.SessionId] = struct{}{}
-	c.sendInput(n, id, &pb.SendInputCommand{SessionId: s.SessionId, Text: p.Text, Attachments: p.Attachments, Model: p.Model, Effort: p.Effort})
-	return nil
-}
-
-func (c *change) tryDrain(id string, n *host) error {
-	s, err := c.GetSession(id)
-	if err != nil || !n.online() || s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE ||
-		!hasInput(s, pb.InputState_INPUT_STATE_QUEUED) || hasInput(s, pb.InputState_INPUT_STATE_DISPATCHED) {
-		return err
-	}
-	if unknown, err := c.HasUnresolvedUnknown(id, s.Incarnation); err != nil || unknown {
-		return err
-	}
-	if parked, err := c.QueueParked(id, s.Incarnation); err != nil || parked {
-		return err
-	}
-	return c.claim(n, s)
-}
-
-func (h *Hub) WithdrawInput(ctx context.Context, req *connect.Request[pb.WithdrawInputRequest]) (*connect.Response[pb.WithdrawInputResponse], error) {
-	return h.withdrawInput(ctx, req.Msg, false)
-}
-
-func (h *Hub) withdrawInput(ctx context.Context, q *pb.WithdrawInputRequest, jarvis bool) (*connect.Response[pb.WithdrawInputResponse], error) {
-	inputID, err := canonicalInputID(q.InputId)
-	if err != nil {
-		return nil, err
-	}
-	out := new(pb.WithdrawInputResponse)
-	err = h.write(ctx, func(c *change) error {
-		sid, p, err := c.Tx.WithdrawInput(inputID, jarvis)
-		if err != nil {
-			return err
-		}
-		c.dirty[sid] = struct{}{}
-		out.Payload = p
 		return nil
 	})
-	return connect.NewResponse(out), mapped(err)
-}
-
-func (h *Hub) DismissInput(ctx context.Context, req *connect.Request[pb.DismissInputRequest]) (*connect.Response[pb.DismissInputResponse], error) {
-	id, err := canonicalInputID(req.Msg.InputId)
 	if err != nil {
-		return nil, err
+		return nil, mapped(err)
 	}
-	err = h.write(ctx, func(c *change) error {
-		sid, err := c.Tx.DismissInput(id)
-		if err == nil {
-			c.dirty[sid] = struct{}{}
+	if prev.online() {
+		close(prev.done)
+	}
+	h.hosts[q.HostId] = n
+	for _, c := range exits {
+		h.publish(c)
+	}
+	for id, o := range retained {
+		h.owners[id] = o
+	}
+	for _, r := range q.LiveRuns {
+		if run, ok := live[r.SessionId]; ok && run == r.Run {
+			n.stop(r.SessionId, r.Run)
+			delete(live, r.SessionId)
+		} else if o, ok := retained[r.SessionId]; !ok || o.run != r.Run {
+			n.stop(r.SessionId, r.Run)
 		}
+	}
+	h.catalog(n)
+	h.probe(n)
+	return n, nil
+}
+
+func (h *Hub) disconnect(n *host) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hosts[n.info.HostId] != n {
+		return
+	}
+	close(n.done)
+	n.info = proto.CloneOf(n.info)
+	n.info.Online = false
+	h.catalog(n)
+}
+func (h *Hub) Open(ctx context.Context, r *connect.Request[pb.OpenRequest], stream *connect.ServerStream[pb.OpenResponse]) error {
+	n, err := h.register(ctx, r.Msg)
+	if err != nil {
 		return err
-	})
-	return connect.NewResponse(&pb.DismissInputResponse{}), mapped(err)
+	}
+	defer h.disconnect(n)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-n.done:
+			return nil
+		case batch := <-n.commands:
+			for _, cmd := range batch {
+				select {
+				case <-n.done:
+					return nil
+				default:
+				}
+				if err := stream.Send(&pb.OpenResponse{Command: cmd}); err != nil {
+					return err
+				}
+			}
+		}
+	}
 }
 
-func (h *Hub) DrainQueue(ctx context.Context, req *connect.Request[pb.DrainQueueRequest]) (*connect.Response[pb.DrainQueueResponse], error) {
-	return h.drainQueue(ctx, req.Msg, false)
-}
-
-func (h *Hub) drainQueue(ctx context.Context, q *pb.DrainQueueRequest, jarvis bool) (*connect.Response[pb.DrainQueueResponse], error) {
-	out := new(pb.DrainQueueResponse)
-	err := h.writeOwned(ctx, q.SessionId, jarvis, func(c *change, s *pb.Session) error {
-		n := c.node(s.HostId)
-		if !n.online() {
-			return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
+func (h *Hub) Report(ctx context.Context, r *connect.Request[pb.ReportRequest]) (*connect.Response[pb.ReportResponse], error) {
+	q := r.Msg
+	if len(q.Events) == 0 {
+		return nil, mapped(store.ErrInvalid)
+	}
+	id, run := q.Events[0].GetSessionId(), q.Events[0].GetRun()
+	var durable, partials []*pb.SessionEvent
+	for _, e := range q.Events {
+		if e == nil || e.SessionId != id || e.Run != run {
+			return nil, mapped(store.ErrInvalid)
 		}
-		if s.Phase == pb.SessionPhase_SESSION_PHASE_CLOSING {
-			return store.ErrSessionClosed
+		if m := e.GetMessage(); m != nil && m.PartialOffset != nil {
+			partials = append(partials, e)
+		} else {
+			durable = append(durable, e)
 		}
-		for _, p := range s.PendingInputs {
-			if p.State == pb.InputState_INPUT_STATE_QUEUED {
-				out.InputId = p.InputId
-				break
-			}
-		}
-		if out.InputId == "" {
-			return RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "queue is empty")
-		}
-		switch s.Phase {
-		case pb.SessionPhase_SESSION_PHASE_ENDED, pb.SessionPhase_SESSION_PHASE_FAILED:
-			if s.NativeId == "" {
-				return store.ErrSessionEnded
-			}
-			if err := c.startRun(n, s, nil); err != nil {
-				return err
-			}
-			out.State = pb.InputState_INPUT_STATE_QUEUED
-		case pb.SessionPhase_SESSION_PHASE_IDLE:
-			if hasInput(s, pb.InputState_INPUT_STATE_DISPATCHED) {
-				return store.ErrInvalidState
-			}
-			if err := c.claim(n, s); err != nil {
-				return err
-			}
-			out.State = pb.InputState_INPUT_STATE_DISPATCHED
-		default:
-			return store.ErrInvalidState
-		}
-		_, err := c.AckSession(s.SessionId, false, s.AttentionSeq)
-		return err
-	})
-	return connect.NewResponse(out), mapped(err)
-}
-
-func (h *Hub) GetInput(ctx context.Context, req *connect.Request[pb.GetInputRequest]) (*connect.Response[pb.GetInputResponse], error) {
-	return h.getInput(ctx, req.Msg, false)
-}
-
-func (h *Hub) getInput(ctx context.Context, q *pb.GetInputRequest, jarvis bool) (*connect.Response[pb.GetInputResponse], error) {
-	inputID := q.InputId
-	if inputID != "" {
-		var err error
-		inputID, err = canonicalInputID(inputID)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.hosts[q.HostId]
+	if n != nil && n.boot != q.BootGen {
+		return connect.NewResponse(&pb.ReportResponse{Fenced: true}), nil
+	}
+	if !n.online() {
+		return nil, RefusalError(offline, q.HostId)
+	}
+	o, owned := h.owners[id]
+	if owned && o.host != q.HostId {
+		return nil, mapped(store.ErrOwner)
+	}
+	var change store.Change
+	if len(durable) > 0 {
+		err := h.st.WriteTx(ctx, func(t *store.Tx) error { change = t.Report(q.HostId, durable); return nil })
 		if err != nil {
+			return nil, mapped(err)
+		}
+		h.publish(change)
+		for _, e := range durable {
+			o.maxSeq = max(o.maxSeq, e.WorkerSeq)
+		}
+	}
+	if owned && o.run == run && change.Session.GetLifecycle() < store.Ended {
+		for _, e := range partials {
+			if change.Fenced || e.WorkerSeq <= o.maxSeq {
+				continue
+			}
+			o.maxSeq = e.WorkerSeq
+			v := proto.CloneOf(e)
+			v.Seq, v.WorkerSeq = 0, 0
+			h.broadcast(&pb.WatchResponse{Update: &pb.WatchResponse_Event{Event: v}}, o.jarvis)
+		}
+		h.owners[id] = o
+	} else if len(durable) == 0 {
+		if !owned {
+			err := h.st.ReadTx(ctx, func(t *store.Tx) error {
+				if t.Session(id).HostId != q.HostId {
+					return store.ErrOwner
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, mapped(err)
+			}
+		}
+		change.Fenced = true
+	}
+	return connect.NewResponse(&pb.ReportResponse{Fenced: change.Fenced}), nil
+}
+
+func (h *Hub) Reply(_ context.Context, r *connect.Request[pb.ReplyRequest]) (*connect.Response[pb.ReplyResponse], error) {
+	q := r.Msg
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := h.hosts[q.HostId]
+	if n != nil && n.boot != q.BootGen {
+		return nil, RefusalError(denied, "stale worker boot")
+	}
+	if !n.online() {
+		return nil, RefusalError(offline, q.HostId)
+	}
+	if w := h.waiters[q.CommandId]; w != nil {
+		if w.node != n {
+			return nil, mapped(store.ErrOwner)
+		}
+		if w.profile != "" {
+			delete(h.waiters, q.CommandId)
+			if p := q.GetProbe(); p != nil {
+				return connect.NewResponse(&pb.ReplyResponse{}), h.reading(n, w.profile, p)
+			}
+		} else {
+			select {
+			case w.result <- q:
+			default:
+			}
+		}
+	}
+	return connect.NewResponse(&pb.ReplyResponse{}), nil
+}
+
+func (c Client) Cancel(ctx context.Context, r *connect.Request[pb.CancelRequest]) (*connect.Response[pb.CancelResponse], error) {
+	_, err := c.control(ctx, r.Msg.SessionId, &pb.WorkerCommand{Kind: &pb.WorkerCommand_CancelTurn{
+		CancelTurn: &pb.CancelTurnCommand{SessionId: r.Msg.SessionId, TurnId: r.Msg.TurnId}}})
+	return connect.NewResponse(&pb.CancelResponse{}), err
+}
+func (c Client) Answer(ctx context.Context, r *connect.Request[pb.AnswerRequest]) (*connect.Response[pb.AnswerResponse], error) {
+	if c.Jarvis {
+		return nil, mapped(store.ErrOwner)
+	}
+	q := r.Msg
+	if q.Answer.GetKind() == nil {
+		return nil, mapped(store.ErrInvalid)
+	}
+	_, err := c.control(context.WithoutCancel(ctx), q.SessionId, &pb.WorkerCommand{Kind: &pb.WorkerCommand_AnswerInteraction{
+		AnswerInteraction: &pb.AnswerInteractionCommand{SessionId: q.SessionId, RequestId: q.RequestId, Answer: q.Answer}}})
+	return connect.NewResponse(&pb.AnswerResponse{}), err
+}
+func (c Client) Diff(ctx context.Context, r *connect.Request[pb.DiffRequest]) (*connect.Response[pb.DiffResponse], error) {
+	if c.Jarvis {
+		return nil, mapped(store.ErrOwner)
+	}
+	if len(r.Msg.Path) > wire.Path {
+		return nil, mapped(store.ErrInvalid)
+	}
+	res, err := c.control(ctx, r.Msg.SessionId, &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadDiff{
+		ReadDiff: &pb.ReadDiffCommand{Path: r.Msg.Path, FilesOnly: r.Msg.FilesOnly}}})
+	return connect.NewResponse(&pb.DiffResponse{Diff: res.GetDiff()}), err
+}
+
+func (c Client) control(ctx context.Context, id string, cmd *pb.WorkerCommand) (*pb.ReplyRequest, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w := &waiter{result: make(chan *pb.ReplyRequest, 1)}
+	answer := cmd.GetAnswerInteraction()
+	err := c.st.ReadTx(ctx, func(t *store.Tx) error {
+		s := t.Owned(id, c.Jarvis)
+		w.node = c.hosts[s.HostId]
+		if !w.node.online() {
+			return RefusalError(offline, s.HostId)
+		}
+		if diff := cmd.GetReadDiff(); diff != nil {
+			diff.Cwd = s.Cwd
+			return nil
+		}
+		if s.Lifecycle == store.Closing {
+			return store.ErrClosing
+		}
+		if s.Lifecycle != store.Active {
+			return store.ErrEnded
+		}
+		if answer != nil {
+			answer.Run = s.Run
+			w.openingSeq = t.Opening(id, answer.RequestId)
+			if w.openingSeq == 0 {
+				return store.ErrPending
+			}
+			for _, other := range c.waiters {
+				if other.openingSeq == w.openingSeq {
+					return store.ErrPending
+				}
+			}
+		} else {
+			cancel := cmd.GetCancelTurn()
+			cancel.Run = s.Run
+			cancel.TurnId = cmp.Or(cancel.TurnId, s.ActiveTurnId, s.UnconfirmedSubmissionId)
+			if cancel.TurnId == "" {
+				return store.ErrInvalid
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, mapped(err)
+	}
+	cmd.CommandId = uuid.NewString()
+	c.waiters[cmd.CommandId] = w
+	defer delete(c.waiters, cmd.CommandId)
+	w.node.push(cmd)
+	c.mu.Unlock()
+	var result *pb.ReplyRequest
+	select {
+	case result = <-w.result:
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-w.node.done:
+		err = RefusalError(offline, id)
+	case <-time.After(12 * time.Second):
+		err = RefusalError(pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, "worker command timed out")
+	}
+	c.mu.Lock()
+	if result == nil {
+		select {
+		case result = <-w.result:
+		default:
 			return nil, err
 		}
 	}
-	out, err := h.st.Read(ctx).GetInput(q.SessionId, inputID, q.IncludePayload, jarvis)
-	return connect.NewResponse(out), mapped(err)
+	failure := result.Error
+	if answer != nil && (failure == nil || failure.Code == staleAsk) {
+		var change store.Change
+		err = c.st.WriteTx(ctx, func(t *store.Tx) error {
+			if failure != nil {
+				if t.Clear(id, answer.RequestId) {
+					change.Session = t.Session(id)
+				}
+				return nil
+			}
+			opening := t.Event(w.openingSeq)
+			if opening.Run != t.CurrentRun(id) {
+				return store.ErrEnded
+			}
+			event := &pb.InteractionResolvedEvent{ProviderRequestId: answer.RequestId, Disposition: disposition(opening.GetInteractionOpened(), answer.Answer)}
+			change = t.Local(&pb.SessionEvent{SessionId: id, Run: opening.Run, TurnId: opening.TurnId, TsUnixMs: time.Now().UnixMilli(),
+				Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: event}})
+			return nil
+		})
+		if err != nil {
+			return nil, mapped(err)
+		}
+		c.publish(change)
+	}
+	if failure != nil {
+		return nil, RefusalError(failure.Code, failure.Message)
+	}
+	return result, nil
 }
 
-func pending(s *pb.Session, id string) *pb.Interaction {
-	for _, i := range s.PendingInteractions {
-		if i.ProviderRequestId == id {
-			return i
-		}
-	}
-	return nil
-}
-func disposition(provider pb.Provider, i *pb.Interaction, a *pb.InteractionAnswer) pb.InteractionDisposition {
+func disposition(i *pb.Interaction, a *pb.InteractionAnswer) pb.InteractionDisposition {
 	switch {
-	case a.GetCancel() || (provider == pb.Provider_PROVIDER_CODEX && a.GetPermissionOptionId() == "cancel"):
+	case a.GetCancel():
 		return pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED
 	case a.GetQuestionAnswers() != nil:
 		return pb.InteractionDisposition_INTERACTION_DISPOSITION_ANSWERED
@@ -1361,401 +753,105 @@ func disposition(provider pb.Provider, i *pb.Interaction, a *pb.InteractionAnswe
 	}
 	return pb.InteractionDisposition_INTERACTION_DISPOSITION_DECLINED
 }
-func (h *Hub) AnswerInteraction(ctx context.Context, req *connect.Request[pb.AnswerInteractionRequest]) (*connect.Response[pb.AnswerInteractionResponse], error) {
-	q := req.Msg
-	if q.Answer.GetKind() == nil {
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "missing answer")
-	}
-	key := [2]string{q.SessionId, q.ProviderRequestId}
-	if _, busy := h.answers.LoadOrStore(key, struct{}{}); busy {
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING, "answer in progress")
-	}
-	defer h.answers.Delete(key)
-	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_AnswerInteraction{AnswerInteraction: &pb.AnswerInteractionCommand{SessionId: q.SessionId, ProviderRequestId: q.ProviderRequestId, Answer: q.Answer}}}
-	_, err := h.sendAndWait(ctx, q.SessionId, cmd, false)
-	return connect.NewResponse(&pb.AnswerInteractionResponse{}), err
-}
 
-func (c *change) settleAnswer(s *pb.Session, q *pb.AnswerInteractionCommand, orig *pb.Interaction, res *pb.ReportCommandResultRequest) error {
-	if s.Phase >= pb.SessionPhase_SESSION_PHASE_CLOSING {
-		return cmp.Or[error](resultError(res), RefusalError(pb.RefusalCode_REFUSAL_CODE_INTERACTION_NOT_PENDING, "interaction resolved"))
-	}
-	if res.ErrorCode != 0 {
-		// Commit stale cleanup. sendAndWait returns the worker's refusal.
-		if pending(s, q.ProviderRequestId) == nil {
-			return nil
-		}
-		c.dirty[q.SessionId] = struct{}{}
-		if err := c.DeleteInteraction(q.SessionId, q.ProviderRequestId); err != nil {
-			return err
-		}
-	} else {
-		turnID, err := c.OpeningTurn(s.SessionId, s.Incarnation, q.ProviderRequestId)
-		if err != nil {
-			return err
-		}
-		v := &pb.InteractionResolvedEvent{ProviderRequestId: q.ProviderRequestId, Disposition: disposition(s.Provider, orig, q.Answer)}
-		if _, err := c.appendEvent(s, &pb.SessionEvent{SessionId: q.SessionId, Incarnation: s.Incarnation, TurnId: turnID, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: v}}); err != nil {
-			return err
-		}
-	}
-	return c.tryDrain(s.SessionId, c.node(s.HostId))
-}
-
-func (h *Hub) RenameSession(ctx context.Context, req *connect.Request[pb.RenameSessionRequest]) (*connect.Response[pb.RenameSessionResponse], error) {
-	q := req.Msg
-	if q.ManualTitle != sanitizeTitle(q.ManualTitle) {
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "invalid title")
-	}
-	out := new(pb.RenameSessionResponse)
-	err := h.writeOwned(ctx, q.SessionId, false, func(c *change, _ *pb.Session) error {
-		s, err := c.SetManualTitle(q.SessionId, q.ManualTitle)
-		if err != nil {
-			return err
-		}
-		out.Title = s.Title
-		_, err = c.appendEvent(s, &pb.SessionEvent{SessionId: q.SessionId, Incarnation: s.Incarnation, TsUnixMs: time.Now().UnixMilli(), Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: s.Title}}})
-		return err
-	})
-	return connect.NewResponse(out), mapped(err)
-}
-
-func (h *Hub) CancelTurn(ctx context.Context, req *connect.Request[pb.CancelTurnRequest]) (*connect.Response[pb.CancelTurnResponse], error) {
-	return h.cancelTurn(ctx, req.Msg, false)
-}
-
-func (h *Hub) cancelTurn(ctx context.Context, q *pb.CancelTurnRequest, jarvis bool) (*connect.Response[pb.CancelTurnResponse], error) {
-	if q.StartingIncarnation != nil {
-		err := h.writeOwned(ctx, q.SessionId, jarvis, func(c *change, s *pb.Session) error {
-			if q.TurnId != "" || s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || s.Incarnation != *q.StartingIncarnation {
-				return store.ErrInvalidState
+func usageFrame(a account, r *pb.UsageReading) *pb.WatchResponse {
+	if r != nil {
+		r = proto.CloneOf(r)
+		now := time.Now().UnixMilli()
+		for _, w := range []**pb.QuotaWindow{&r.Week, &r.FiveHour, &r.Fable} {
+			if at := (*w).GetResetsAtUnixMs(); at > 0 && at <= now {
+				*w = nil
 			}
-			n := c.node(s.HostId)
-			if !n.online() && s.NativeId != "" {
-				return RefusalError(pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE, s.HostId)
-			}
-			if err := c.CloseStarting(s.SessionId); err != nil {
-				return err
-			}
-			return c.stop(s, n)
-		})
-		return connect.NewResponse(&pb.CancelTurnResponse{}), mapped(err)
+		}
 	}
-	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_CancelTurn{CancelTurn: &pb.CancelTurnCommand{SessionId: q.SessionId, TurnId: q.TurnId}}}
-	_, err := h.sendAndWait(ctx, q.SessionId, cmd, jarvis)
-	return connect.NewResponse(&pb.CancelTurnResponse{}), err
+	u := &pb.UsageAccount{Provider: a.provider, ProfileKey: a.key, Reading: r}
+	return &pb.WatchResponse{Update: &pb.WatchResponse_UsageUpdated{UsageUpdated: u}}
 }
-
-func (c *change) stop(s *pb.Session, n *host) error {
-	if !n.online() && s.NativeId == "" {
-		return c.finish(s, exitEvent(s.SessionId, true, "stopped"))
+func (h *Hub) catalog(n *host) {
+	h.broadcast(hostFrame(n), false)
+	available := map[account]bool{}
+	for _, node := range h.hosts {
+		for _, p := range node.info.Profiles {
+			a := account{p.Provider, p.Key}
+			available[a] = available[a] || node.online() && p.UnavailableReason == ""
+		}
 	}
-	c.dirty[s.SessionId] = struct{}{}
-	c.onCommit(func() { n.stop(s.SessionId, s.Incarnation) })
+	for a, r := range h.usage {
+		if ok, exists := available[a]; !exists {
+			delete(h.usage, a)
+		} else if !ok && r != nil {
+			h.usage[a] = nil
+			h.broadcast(usageFrame(a, nil), false)
+		}
+	}
+	for a := range available {
+		if _, ok := h.usage[a]; !ok {
+			h.usage[a] = nil
+			h.broadcast(usageFrame(a, nil), false)
+		}
+	}
+}
+func (h *Hub) reading(n *host, key string, q *pb.ProbeResult) error {
+	info := proto.CloneOf(n.info)
+	for _, p := range info.Profiles {
+		if p.Key != key {
+			continue
+		}
+		if q.ModelsErr == nil {
+			p.Models = q.Models
+		}
+		switch {
+		case q.ModelsErr.GetCode() == unauth:
+			p.UnavailableReason = cmp.Or(q.ModelsErr.Message, "sign in required")
+		case q.UsageErr.GetCode() == unauth:
+			p.UnavailableReason = cmp.Or(q.UsageErr.Message, "sign in required")
+		case q.ModelsErr == nil && q.UsageErr == nil:
+			p.UnavailableReason = ""
+		}
+		if err := wire.NormalizeProfile(p); err != nil {
+			return RefusalError(invalid, err.Error())
+		}
+		n.info = info
+		h.catalog(n)
+		if q.UsageErr == nil && p.UnavailableReason == "" {
+			a := account{p.Provider, key}
+			h.usage[a] = q.Usage
+			h.broadcast(usageFrame(a, q.Usage), false)
+		}
+	}
 	return nil
 }
-
-func (h *Hub) CloseSession(ctx context.Context, req *connect.Request[pb.CloseSessionRequest]) (*connect.Response[pb.CloseSessionResponse], error) {
-	return h.closeSession(ctx, req.Msg, false)
-}
-
-func (h *Hub) closeSession(ctx context.Context, q *pb.CloseSessionRequest, jarvis bool) (*connect.Response[pb.CloseSessionResponse], error) {
-	if q.ClearDescendantInputs && !q.IncludeChildren {
-		return nil, RefusalError(pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "clearing inputs requires children")
-	}
-	out := new(pb.CloseSessionResponse)
-	err := h.writeOwned(ctx, q.SessionId, jarvis, func(c *change, s *pb.Session) error {
-		var err error
-		if q.IncludeChildren || s.Phase < pb.SessionPhase_SESSION_PHASE_ENDED {
-			out.ClosingSessionIds, err = c.FenceSubtreeClosing(q.SessionId, q.IncludeChildren)
-			if err != nil {
-				return err
-			}
-		}
-		acked, err := c.AckSession(q.SessionId, q.IncludeChildren, q.AckThroughSeq)
-		if err != nil {
-			return err
-		}
-		for _, aid := range acked {
-			c.dirty[aid] = struct{}{}
-		}
-		if q.ClearDescendantInputs {
-			ids, err := c.ClearDescendantInputs(q.SessionId)
-			if err != nil {
-				return err
-			}
-			for _, id := range ids {
-				c.dirty[id] = struct{}{}
-			}
-		}
-		for _, id := range out.ClosingSessionIds {
-			s, err := c.GetSession(id)
-			if err != nil {
-				return err
-			}
-			if err := c.stop(s, c.node(s.HostId)); err != nil {
-				return err
-			}
-		}
-		slices.Sort(out.ClosingSessionIds)
-		return nil
-	})
-	return connect.NewResponse(out), mapped(err)
-}
-
-func (h *Hub) GetDiff(ctx context.Context, req *connect.Request[pb.GetDiffRequest]) (*connect.Response[pb.GetDiffResponse], error) {
-	cmd := &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadDiff{ReadDiff: &pb.ReadDiffCommand{Path: req.Msg.Path, FilesOnly: req.Msg.FilesOnly}}}
-	res, err := h.sendAndWait(ctx, req.Msg.SessionId, cmd, false)
-	return connect.NewResponse(&pb.GetDiffResponse{Diff: res.GetDiff()}), err
-}
-
-type accountID struct {
-	Provider pb.Provider
-	Key      string
-}
-
-func resets(r *pb.UsageReading) [3]int64 {
-	return [3]int64{r.GetWeek().GetResetsAtUnixMs(), r.GetFiveHour().GetResetsAtUnixMs(), r.GetFable().GetResetsAtUnixMs()}
-}
-
-func hasExpiredWindow(r *pb.UsageReading, nowMs int64) bool {
-	for _, at := range resets(r) {
-		if at > 0 && at <= nowMs {
-			return true
+func (h *Hub) probe(n *host) {
+	for id, w := range h.waiters {
+		if w.profile != "" && w.node.info.HostId == n.info.HostId {
+			delete(h.waiters, id)
 		}
 	}
-	return false
-}
-
-// A poll already in flight can cross an upcoming reset and return the old
-// deadline. Preserve its one earned wake before replacing the observation.
-func crossedUnservicedReset(prev, next *pb.UsageReading, resetFloor int64) bool {
-	after := resets(next)
-	for i, at := range resets(prev) {
-		if at > max(prev.GetReadAtUnixMs(), resetFloor) && after[i] == at && at <= next.ReadAtUnixMs {
-			return true
-		}
-	}
-	return false
-}
-
-// Only deadlines in the future when observed earn a wake.
-func nextReset(r *pb.UsageReading, floor int64) int64 {
-	var first int64
-	for _, at := range resets(r) {
-		if at > max(floor, r.GetReadAtUnixMs()) && (first == 0 || at < first) {
-			first = at
-		}
-	}
-	return first
-}
-
-// Called under h.mu. The channel only wakes the scheduler. The map holds the work.
-func (h *Hub) wakeQuota(id accountID) {
-	h.dirtyQuota[id] = true
-	select {
-	case h.pollWake <- struct{}{}:
-	default:
+	for _, p := range n.info.Profiles {
+		id := uuid.NewString()
+		h.waiters[id] = &waiter{node: n, profile: p.Key}
+		n.push(&pb.WorkerCommand{CommandId: id, Kind: &pb.WorkerCommand_ProbeProfile{ProbeProfile: p.Key}})
 	}
 }
-
 func (h *Hub) RunQuota(ctx context.Context) {
-	const interval, cooldown, resetSlack = 5 * time.Minute, 10 * time.Second, 2 * time.Second
-	now := time.Now()
-	sweep, lastResetFloor := now.Add(interval), now.UnixMilli()
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
+	h.runQuota(ctx, 5*time.Minute)
+}
+
+func (h *Hub) runQuota(ctx context.Context, interval time.Duration) {
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
 	for {
-		nextAt := sweep
-		h.mu.Lock()
-		for _, a := range h.usage.Accounts {
-			if at := nextReset(a.Reading, lastResetFloor); at != 0 {
-				wakeAt := time.UnixMilli(at).Add(resetSlack)
-				if wakeAt.Before(nextAt) {
-					nextAt = wakeAt
-				}
-			}
-		}
-		h.mu.Unlock()
-		timer.Reset(time.Until(nextAt))
 		select {
 		case <-ctx.Done():
 			return
-		case <-h.pollWake:
-		case <-timer.C:
-		}
-		now := time.Now()
-		all := !now.Before(sweep)
-		if all {
-			sweep = now.Add(interval)
-		}
-		through := max(lastResetFloor, now.UnixMilli()-resetSlack.Milliseconds())
-		polled := h.pollQuota(ctx, all, lastResetFloor, through)
-		lastResetFloor = through
-		if !polled {
-			continue
-		}
-		// Leave wakes buffered while the provider cools down.
-		timer.Reset(cooldown)
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-	}
-}
-
-type quotaPoll struct {
-	candidates []*host
-	reading    *pb.UsageReading
-	transient  bool
-}
-
-func (h *Hub) pollQuota(ctx context.Context, all bool, resetAfter, resetThrough int64) bool {
-	pollCtx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	h.mu.Lock()
-	select {
-	case <-h.pollWake:
-	default:
-	}
-	if !all {
-		for _, a := range h.usage.Accounts {
-			if at := nextReset(a.Reading, resetAfter); at != 0 && at <= resetThrough {
-				h.dirtyQuota[accountID{a.Provider, a.ProfileKey}] = true
-			}
-		}
-	}
-	polls := map[accountID]*quotaPoll{}
-	hosts := slices.Sorted(maps.Keys(h.hosts))
-	for _, withModels := range []bool{true, false} {
-		for _, name := range hosts {
-			n := h.hosts[name]
-			if !n.online() {
-				continue
-			}
-			for _, p := range n.info.Profiles {
-				id := accountID{p.Provider, p.Key}
-				if (len(p.Models) > 0) != withModels || p.UnavailableReason != "" || (!all && !h.dirtyQuota[id]) {
-					continue
+		case <-tick.C:
+			h.mu.Lock()
+			for _, n := range h.hosts {
+				if n.online() {
+					h.probe(n)
 				}
-				if polls[id] == nil {
-					polls[id] = new(quotaPoll)
-				}
-				polls[id].candidates = append(polls[id].candidates, n)
 			}
-		}
-	}
-	clear(h.dirtyQuota)
-	h.mu.Unlock()
-	if len(polls) == 0 {
-		return false
-	}
-
-	var wg sync.WaitGroup
-	for id, poll := range polls {
-		wg.Go(func() { h.probeQuota(pollCtx, id, poll) })
-	}
-	wg.Wait()
-	polled := false
-	for _, poll := range polls {
-		if len(poll.candidates) > 0 {
-			polled = true
-			break
-		}
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if ctx.Err() == nil {
-		h.publishUsage(polls, resetThrough)
-	}
-	return polled
-}
-
-func (h *Hub) probeQuota(ctx context.Context, id accountID, poll *quotaPoll) {
-	// Only dispatched streams count toward unanimity and cooldown.
-	candidates := poll.candidates
-	poll.candidates = candidates[:0]
-	for _, candidate := range candidates {
-		h.mu.Lock()
-		if ctx.Err() != nil {
 			h.mu.Unlock()
-			poll.transient = true
-			return
-		}
-		n := h.hosts[candidate.id]
-		if !n.online() || n.ctx.Err() != nil || !slices.ContainsFunc(n.info.Profiles, func(p *pb.ProfileInfo) bool {
-			return p.Key == id.Key && p.Provider == id.Provider && p.UnavailableReason == ""
-		}) {
-			h.mu.Unlock()
-			continue
-		}
-		w := h.enqueue(n, &pb.WorkerCommand{Kind: &pb.WorkerCommand_ReadQuotaProfileKey{ReadQuotaProfileKey: id.Key}})
-		poll.candidates = append(poll.candidates, n)
-		h.mu.Unlock()
-
-		res, err := h.wait(ctx, w, 18*time.Second)
-		if reading := res.GetReading(); reading != nil {
-			poll.reading = reading
-			poll.transient = false
-			return
-		}
-		if err != nil && res.GetErrorCode() != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
-			poll.transient = true
 		}
 	}
-	if len(poll.candidates) == 0 {
-		poll.transient = true
-	}
-}
-
-// Called under h.mu. Build fresh account records so old snapshots stay immutable.
-// The first catalog owns the label. Only available advertisements retain readings.
-func (h *Hub) publishUsage(polls map[accountID]*quotaPoll, resetFloor int64) map[accountID]*pb.UsageAccount {
-	prev := map[accountID]*pb.UsageReading{}
-	for _, a := range h.usage.Accounts {
-		prev[accountID{a.Provider, a.ProfileKey}] = a.Reading
-	}
-	byID := map[accountID]*pb.UsageAccount{}
-	for _, name := range slices.Sorted(maps.Keys(h.hosts)) {
-		n := h.hosts[name]
-		for _, p := range n.info.Profiles {
-			id := accountID{p.Provider, p.Key}
-			a := byID[id]
-			if a == nil {
-				a = &pb.UsageAccount{Provider: p.Provider, ProfileKey: p.Key, Label: cmp.Or(p.Label, p.Key)}
-				byID[id] = a
-			}
-			if p.UnavailableReason != "" {
-				continue
-			}
-			poll := polls[id]
-			switch {
-			case poll == nil || poll.transient:
-				a.Reading = prev[id]
-			case poll.reading != nil:
-				if crossedUnservicedReset(prev[id], poll.reading, resetFloor) {
-					h.wakeQuota(id)
-				}
-				a.Reading = poll.reading
-			case n.online() && !slices.Contains(poll.candidates, n):
-				a.Reading = prev[id]
-				h.wakeQuota(id)
-			}
-		}
-	}
-	next := &pb.GetQuotaResponse{Accounts: slices.SortedFunc(maps.Values(byID), func(a, b *pb.UsageAccount) int {
-		return cmp.Or(cmp.Compare(a.Provider, b.Provider), cmp.Compare(a.ProfileKey, b.ProfileKey))
-	})}
-	if !proto.Equal(h.usage, next) {
-		h.usage = next
-		h.broadcast(&update{Update: &pb.SubscribeEventsResponse_UsageReplaced{UsageReplaced: next}})
-	}
-	return byID
-}
-
-func (h *Hub) GetQuota(context.Context, *connect.Request[pb.GetQuotaRequest]) (*connect.Response[pb.GetQuotaResponse], error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return connect.NewResponse(h.usage), nil
 }

@@ -42,48 +42,34 @@ func ledger(t *testing.T, events ...*pb.SessionEvent) *exporter {
 	t.Cleanup(x.transport.CloseIdleConnections)
 	db, err := sql.Open("sqlite", "hub.sqlite")
 	check(t, err)
-	for _, ddl := range []string{`CREATE TABLE memory_export(id INTEGER PRIMARY KEY, through_seq INTEGER NOT NULL) STRICT`, `INSERT INTO memory_export VALUES(1,0)`} {
-		if Start(t.Context(), st, x.transport) == nil {
-			t.Fatal("accepted uninitialized cursor")
-		}
-		_, err = db.Exec(ddl)
+	_, err = db.Exec("DELETE FROM memory_export")
+	check(t, err)
+	if Start(t.Context(), st, x.transport) == nil {
+		t.Fatal("accepted uninitialized cursor")
+	}
+	_, err = db.Exec("INSERT INTO memory_export VALUES(1,0)")
+	check(t, err)
+	for _, id := range []string{"a", "b", "child", "jarvis"} {
+		_, err = db.Exec(`INSERT INTO sessions(id,parent_id,launch_key,native_id,host_id,provider,profile_key,cwd,lifecycle,created_ms,updated_ms)
+ VALUES(?1,iif(?1='child','a',NULL),iif(?1='jarvis','action',NULL),?1,?2,'agy',?3,'/','active',1,1)`, id, "h\x00"+strings.Repeat("界", 100), "p\x00"+strings.Repeat("x", 300))
 		check(t, err)
 	}
-	check(t, st.WriteTx(t.Context(), func(tx *store.Tx) (func(), error) {
-		for _, id := range []string{"a", "b", "child", "jarvis"} {
-			q := &pb.StartSessionRequest{HostId: "h\x00" + strings.Repeat("界", 100), ProfileKey: "p\x00" + strings.Repeat("x", 300), Cwd: "/"}
-			switch id {
-			case "child":
-				q.ParentId = "a"
-			case "jarvis":
-				q.ClientLaunchKey = "action"
-			}
-			if err := tx.CreateSession(id, q.Cwd, q, pb.Provider_PROVIDER_AGY, ""); err != nil {
-				return nil, err
-			}
-		}
-		return nil, nil
-	}))
-	// Seed bound conversations without shifting the export cursor fixtures.
-	_, err = db.Exec("UPDATE sessions SET native_id=id,lifecycle='active'")
-	check(t, err)
 	check(t, db.Close())
-	check(t, st.WriteTx(t.Context(), func(tx *store.Tx) (func(), error) {
-		for i, e := range events {
-			if m := e.GetMessage(); m.GetRole() == user && e.ScopeId == "" {
+	check(t, st.WriteTx(t.Context(), func(tx *store.Tx) error {
+		for j, e := range events {
+			e.WorkerSeq = int64(j + 1)
+			if m := e.GetMessage(); m.GetRole() == user {
 				id := uuid.NewString()
-				if err := tx.AdmitDispatched(e.SessionId, id, m.Text, m.Attachments, nil, "", nil, e.Incarnation); err != nil {
-					return nil, err
-				}
-				e.WorkerSeq = int64(i + 1)
 				e.TurnId = cmp.Or(e.TurnId, "turn")
-				e.Payload = &pb.SessionEvent_InputTakenId{InputTakenId: id}
+				if _, err := tx.Exec("INSERT OR IGNORE INTO turns(session_id,turn_id,answer_after_seq) VALUES(?,?,0)", e.SessionId, e.TurnId); err != nil {
+					return err
+				}
+				tx.Admit(tx.Session(e.SessionId), &pb.SubmitRequest{SubmissionId: id}, m)
+				e.Payload = &pb.SessionEvent_InputTaken{InputTaken: &pb.InputTakenEvent{SubmissionId: id}}
 			}
-			if _, err := tx.AppendEvent(e); err != nil {
-				return nil, err
-			}
+			tx.Report(tx.Session(e.SessionId).HostId, []*pb.SessionEvent{e})
 		}
-		return nil, nil
+		return nil
 	}))
 	return x
 }
@@ -158,11 +144,10 @@ func TestExportDialogue(t *testing.T) {
 	m.TurnId = " \n\t"
 	reply := msg("a", "ok", assistant, file)
 	reply.TurnId = "t\x00" + strings.Repeat("界", 100)
-	scoped := msg("a", "skip", assistant)
-	scoped.ScopeId = "subagent"
+	thought := msg("a", "skip", pb.MessageRole_MESSAGE_ROLE_THOUGHT)
 	x := ledger(t, msg("child", "skip", assistant), msg("jarvis", "skip", assistant), m, reply,
-		scoped,
-		&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: &pb.Interaction{SessionId: "a", ProviderRequestId: "q", Kind: &pb.Interaction_Question{Question: &pb.QuestionPrompt{Items: []*pb.QuestionItem{{Secret: true}}}}}}},
+		thought,
+		&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: &pb.Interaction{ProviderRequestId: "q", Kind: &pb.Interaction_Question{Question: &pb.QuestionPrompt{Items: []*pb.QuestionItem{{Secret: true}}}}}}},
 		&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{}}},
 		&pb.SessionEvent{SessionId: "a", Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Reason: "SIGTERM"}}})
 	var calls []packet
@@ -498,37 +483,27 @@ func TestRunBackoff(t *testing.T) {
 
 func TestOnlyTakenInputsExport(t *testing.T) {
 	x := ledger(t)
-	check(t, x.st.WriteTx(t.Context(), func(tx *store.Tx) (func(), error) {
-		for _, text := range []string{"withdrawn", "queued"} {
-			id := uuid.NewString()
-			if err := tx.AdmitQueued("a", id, text, nil, nil, "", nil); err != nil {
-				return nil, err
-			}
-			if text == "withdrawn" {
-				if _, _, err := tx.WithdrawInput(id, false); err != nil {
-					return nil, err
-				}
-			}
+	check(t, x.st.WriteTx(t.Context(), func(tx *store.Tx) error {
+		s := tx.Session("a")
+		if _, err := tx.Exec("INSERT INTO turns(session_id,turn_id,answer_after_seq) VALUES('a','t',0)"); err != nil {
+			return err
 		}
-		for _, text := range []string{"refused", "unknown", "taken", "dispatched"} {
+		for _, text := range []string{"refused", "taken", "unconfirmed"} {
 			id := uuid.NewString()
-			if err := tx.AdmitDispatched("a", id, text, nil, nil, "", nil, 0); err != nil {
-				return nil, err
-			}
-			var err error
+			tx.Admit(s, &pb.SubmitRequest{SubmissionId: id}, &pb.MessageEvent{Text: text})
+			e := &pb.SessionEvent{SessionId: "a", TurnId: "t"}
 			switch text {
 			case "refused":
-				_, err = tx.RefuseInputByEvent("a", id, 0)
-			case "unknown":
-				_, _, err = tx.DemoteInputDispatched(id, "timeout")
+				e.Payload = &pb.SessionEvent_InputRefused{InputRefused: &pb.InputRefusedEvent{SubmissionId: id, Reason: "denied"}}
 			case "taken":
-				_, err = tx.AppendEvent(&pb.SessionEvent{SessionId: "a", WorkerSeq: 1, TurnId: "t", Payload: &pb.SessionEvent_InputTakenId{InputTakenId: id}})
+				e.WorkerSeq = 1
+				e.Payload = &pb.SessionEvent_InputTaken{InputTaken: &pb.InputTakenEvent{SubmissionId: id}}
+			default:
+				continue
 			}
-			if err != nil {
-				return nil, err
-			}
+			tx.Report(s.HostId, []*pb.SessionEvent{e})
 		}
-		return nil, nil
+		return nil
 	}))
 	var got []event
 	stop := listen(t, func(_ http.ResponseWriter, p packet) bool { got = append(got, p.Events...); return true })
