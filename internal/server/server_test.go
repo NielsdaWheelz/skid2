@@ -333,6 +333,7 @@ func mcpWorker(t *testing.T, client *http.Client, base string) (*testWorker, fun
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		firstTurn := map[string]bool{}
 		for stream.Receive() {
 			cmd := stream.Msg().Command
 			receipt := &pb.ReportCommandResultRequest{HostId: "laptop", WorkerBootId: "boot", CommandId: cmd.CommandId}
@@ -340,15 +341,23 @@ func mcpWorker(t *testing.T, client *http.Client, base string) (*testWorker, fun
 			if start != nil {
 				worker.mu.Lock()
 				worker.runs[start.SessionId] = proto.CloneOf(start)
+				firstTurn[start.SessionId] = true
 				worker.mu.Unlock()
 			}
 			if start.GetModel() == "gone" || send.GetModel() == "gone" {
 				receipt.ErrorCode, receipt.ErrorMessage = pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "model refused"
+			} else if start != nil {
+				if err := worker.report(ctx, start.SessionId, &pb.SessionEvent{Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: start.SessionId}}}); err != nil {
+					t.Error(err)
+					return
+				}
 			} else if iid, prompted := strings.CutPrefix(cmd.CommandId, "input:"); prompted {
 				id, turn := send.GetSessionId(), "turn"
-				if start != nil {
-					id, turn = start.SessionId, "birth"
-				} else if send.ExpectedTurnId != "" {
+				if firstTurn[id] {
+					turn = "birth"
+					delete(firstTurn, id)
+				}
+				if send.ExpectedTurnId != "" {
 					turn = send.ExpectedTurnId
 				}
 				events := []*pb.SessionEvent{}
@@ -356,9 +365,8 @@ func mcpWorker(t *testing.T, client *http.Client, base string) (*testWorker, fun
 					events = append(events, &pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
 				}
 				events = append(events, &pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_InputTakenId{InputTakenId: iid}})
-				if start.GetInitialPrompt() == "fast" {
+				if send.Text == "fast" {
 					events = append(events,
-						&pb.SessionEvent{Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: id}}},
 						&pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Text: "already finished"}}},
 						&pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{}}},
 						&pb.SessionEvent{Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true, Reason: "exit 0"}}})
@@ -368,9 +376,18 @@ func mcpWorker(t *testing.T, client *http.Client, base string) (*testWorker, fun
 					return
 				}
 			}
-			commands <- cmd
-			if _, err := worker.ReportCommandResult(ctx, connect.NewRequest(receipt)); err != nil && ctx.Err() == nil {
-				t.Error(err)
+			if start == nil && send == nil || receipt.ErrorCode != 0 {
+				if _, err := worker.ReportCommandResult(ctx, connect.NewRequest(receipt)); err != nil && ctx.Err() == nil {
+					t.Error(err)
+					return
+				}
+			}
+			if cmd.GetReadQuotaProfileKey() != "" {
+				continue
+			}
+			select {
+			case commands <- cmd:
+			case <-ctx.Done():
 				return
 			}
 		}
@@ -494,10 +511,6 @@ func TestAgentTools(t *testing.T) {
 		t.Fatal("wait with no children", got)
 	}
 	call("delegate", map[string]any{"profile": "unknown", "prompt": "oops"}, "fresh-model")
-	call("delegate", map[string]any{"profile": "p", "prompt": "oops", "model": "gone"}, "fresh-model")
-	if nextCmd().GetStartRun().GetModel() != "gone" || nextCmd().GetStopSession() == nil {
-		t.Fatal("expected provider rejection and cleanup")
-	}
 	call("delegate", map[string]any{"profile": "p", "prompt": "oops", "session_id": root}, "not a child")
 	call("wait", map[string]any{"session_ids": []string{root}}, "not a child")
 	call("close", map[string]any{"session_id": root}, "not a descendant")
@@ -517,6 +530,7 @@ func TestAgentTools(t *testing.T) {
 
 	fast := call("delegate", map[string]any{"profile": "p", "model": "fresh-model", "prompt": "fast", "wait_s": 2}, "")
 	start := nextCmd().GetStartRun()
+	nextCmd()
 	id := start.SessionId
 	var result waitResult
 	if err := json.Unmarshal([]byte(fast), &result); err != nil || start.Cwd != "/tree" || start.Model != "fresh-model" ||
@@ -537,6 +551,7 @@ func TestAgentTools(t *testing.T) {
 	}
 	ask := call("delegate", map[string]any{"profile": "p", "prompt": "ask", "wait_s": 5}, "")
 	asking := nextCmd().GetStartRun().SessionId
+	nextCmd()
 	if !strings.Contains(ask, `"needs_input":["`+asking+`"]`) || !strings.Contains(ask, `"input_ids":{"`+asking+`":`) {
 		t.Fatal(ask)
 	}
@@ -547,6 +562,7 @@ func TestAgentTools(t *testing.T) {
 	follow := map[string]any{"profile": "p", "prompt": "again", "session_id": id}
 	call("delegate", follow, "")
 	wake := nextCmd().GetStartRun()
+	nextCmd()
 	if wake.Incarnation == 0 || wake.ResumeNativeId != id {
 		t.Fatal(wake)
 	}
@@ -603,7 +619,7 @@ func TestAgentTools(t *testing.T) {
 		t.Fatal(got)
 	}
 	call("drain_queue", map[string]any{"session_id": root}, "not a descendant")
-	call("drain_queue", map[string]any{"session_id": id}, "invalid state")
+	call("drain_queue", map[string]any{"session_id": id}, "queue is empty")
 	grandchild, err := h.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{ParentId: id, HostId: "laptop", Cwd: "/work", ProfileKey: "p"}))
 	if err != nil {
 		t.Fatal(err)
@@ -618,7 +634,7 @@ func TestAgentTools(t *testing.T) {
 		t.Fatal(closed, err)
 	}
 	events, err := h.GetEvents(ctx, connect.NewRequest(&pb.GetEventsRequest{SessionId: root}))
-	if err != nil || len(events.Msg.Events) != 3 || events.Msg.Events[0].GetWorktreeBound() == nil || events.Msg.Events[2].GetMessage().GetInputId() != parentInput {
+	if err != nil || len(events.Msg.Events) != 4 || events.Msg.Events[0].GetNativeIdBound() == nil || events.Msg.Events[1].GetWorktreeBound() == nil || events.Msg.Events[3].GetMessage().GetInputId() != parentInput {
 		t.Fatal("parent received child events", events, err)
 	}
 	emptyResult := call("delegate", map[string]any{"profile": "p", "prompt": "", "cwd": "/override"}, "")
@@ -630,7 +646,12 @@ func TestAgentTools(t *testing.T) {
 		t.Fatal("empty birth", empty, tracked)
 	}
 	call("delegate", map[string]any{"session_id": empty.SessionId, "prompt": "hello", "profile": "other"}, "fresh-model")
-	call("delegate", map[string]any{"session_id": empty.SessionId, "prompt": "hello", "model": "gone"}, "fresh-model")
+	if got := call("delegate", map[string]any{"profile": "p", "prompt": "oops", "model": "gone", "wait_s": 2}, ""); !strings.Contains(got, "model refused") || nextCmd().GetStartRun().GetModel() != "gone" {
+		t.Fatal(got)
+	}
+	if got := call("delegate", map[string]any{"session_id": empty.SessionId, "prompt": "hello", "model": "gone", "wait_s": 2}, ""); !strings.Contains(got, "model refused") {
+		t.Fatal(got)
+	}
 	if nextCmd().GetSendInput().GetModel() != "gone" {
 		t.Fatal("missing send refusal")
 	}
@@ -702,6 +723,13 @@ func TestWaitChildrenMigratedStopBeforeLateReceipt(t *testing.T) {
 	// v4 kept the worker sequence in the column alone.
 	_, err = db.Exec(string(schema) + `
 		DROP VIEW session_snapshots;
+		DROP TRIGGER enforce_session_i1_ins;
+		DROP TRIGGER enforce_session_i1_upd;
+		DROP TRIGGER enforce_starting_no_interaction_ins;
+		DROP TRIGGER enforce_starting_inputs_ins;
+		DROP TRIGGER enforce_starting_inputs_upd;
+		ALTER TABLE sessions DROP COLUMN create_worktree;
+		DROP TRIGGER apply_worker_metadata;
 		DROP TABLE inputs;
 		ALTER TABLE sessions RENAME COLUMN ack_seq TO read_seq;
 		CREATE VIEW session_snapshots AS SELECT id,parent_id,host_id,client_launch_key,lifecycle,created_at_ms,'{}' AS snapshot FROM sessions;
@@ -736,7 +764,7 @@ func TestWaitChildrenSkipsLateReceiptAfterWake(t *testing.T) {
 			ctx := t.Context()
 			ts, st := newHTTPHub(t, []string{"me"}, func(context.Context, string) (string, error) { return "me", nil })
 			h := rpc.NewSkidServiceClient(ts.Client(), ts.URL)
-			worker, _ := mcpWorker(t, ts.Client(), ts.URL)
+			worker, next := mcpWorker(t, ts.Client(), ts.URL)
 			start, err := h.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{HostId: "laptop", ProfileKey: "p", Cwd: "/work"}))
 			if err != nil {
 				t.Fatal(err)
@@ -749,12 +777,15 @@ func TestWaitChildrenSkipsLateReceiptAfterWake(t *testing.T) {
 				}
 			}
 			exit := &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{Ok: true}}
-			report(&pb.SessionEvent{Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: id}}}, &pb.SessionEvent{Payload: exit})
+			next()
+			report(&pb.SessionEvent{Payload: exit})
 			iid := uuid.NewString()
 			wake, err := h.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, InputId: iid, Text: "again", Dispatch: &pb.SendMessageRequest_SteerTurnId{}}))
-			if err != nil || wake.Msg.State != pb.InputState_INPUT_STATE_TAKEN {
+			if err != nil || wake.Msg.State != pb.InputState_INPUT_STATE_QUEUED {
 				t.Fatal(wake, err)
 			}
+			next()
+			next()
 			input, err := h.GetInput(ctx, connect.NewRequest(&pb.GetInputRequest{InputId: iid}))
 			if err != nil || input.Msg.Incarnation == 0 {
 				t.Fatal(input, err)
@@ -790,7 +821,7 @@ func TestWaitPinsTurnAcrossResync(t *testing.T) {
 	}
 	firstCmd := next()
 	id := firstCmd.GetStartRun().SessionId
-	firstID := strings.TrimPrefix(firstCmd.CommandId, "input:")
+	firstID := strings.TrimPrefix(next().CommandId, "input:")
 	subscribe := a.Subscribe
 	var first context.Context
 	a.Subscribe = func(stream context.Context, req *pb.SubscribeEventsRequest, send func(*pb.SubscribeEventsResponse) error) error {
@@ -872,7 +903,7 @@ func TestJarvisSocket(t *testing.T) {
 	defer cancel()
 	base := "http://" + serveUnixAndTCP(t, nil)
 	admin := rpc.NewSkidServiceClient(http.DefaultClient, base)
-	worker, _ := mcpWorker(t, http.DefaultClient, base)
+	worker, next := mcpWorker(t, http.DefaultClient, base)
 	local := &http.Client{Transport: UnixTransport("jarvis.sock")}
 	defer local.CloseIdleConnections()
 	j := rpc.NewSkidServiceClient(local, "http://unix")
@@ -915,6 +946,8 @@ func TestJarvisSocket(t *testing.T) {
 		t.Fatal(human, err)
 	}
 	hid := human.Msg.Session.SessionId
+	next()
+	next()
 	_, err = j.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{ParentId: hid, ClientLaunchKey: "key"}))
 	want(err, connect.CodeInvalidArgument)
 	start.Msg.InputId = uuid.NewString()
@@ -923,6 +956,8 @@ func TestJarvisSocket(t *testing.T) {
 		t.Fatal(launch, err)
 	}
 	id := launch.Msg.Session.SessionId
+	next()
+	next()
 	_, err = admin.GetSession(ctx, lookup)
 	want(err, connect.CodeUnimplemented)
 	found, err := j.GetSession(ctx, lookup)
@@ -984,7 +1019,7 @@ func TestJarvisSocket(t *testing.T) {
 	_, err = admin.WithdrawInput(ctx, withdraw)
 	want(err, connect.CodePermissionDenied)
 	payload, err := j.WithdrawInput(ctx, withdraw)
-	if err != nil || payload.Msg.Text != send.Text {
+	if err != nil || payload.Msg.Payload.Text != send.Text {
 		t.Fatal(payload, err)
 	}
 	_, err = admin.DrainQueue(ctx, connect.NewRequest(&pb.DrainQueueRequest{SessionId: id}))
@@ -1005,7 +1040,7 @@ func TestJarvisSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := j.GetEvents(ctx, connect.NewRequest(&pb.GetEventsRequest{SessionId: id}))
-	if err != nil || len(rows.Msg.Events) != 3 || !rows.Msg.Events[0].GetTurnLifecycle().GetStarted() || rows.Msg.Events[1].GetMessage().GetInputId() != start.Msg.InputId || rows.Msg.Events[2].ScopeId != "native" || rows.Msg.Events[2].GetMessage().Role != pb.MessageRole_MESSAGE_ROLE_USER {
+	if err != nil || len(rows.Msg.Events) != 4 || rows.Msg.Events[0].GetNativeIdBound() == nil || !rows.Msg.Events[1].GetTurnLifecycle().GetStarted() || rows.Msg.Events[2].GetMessage().GetInputId() != start.Msg.InputId || rows.Msg.Events[3].ScopeId != "native" || rows.Msg.Events[3].GetMessage().Role != pb.MessageRole_MESSAGE_ROLE_USER {
 		t.Fatal(rows, err)
 	}
 	// Exercise the real worker handler's read ceiling without writing a giant ledger row.
@@ -1025,11 +1060,17 @@ func TestJarvisSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	drained, err := j.DrainQueue(ctx, connect.NewRequest(&pb.DrainQueueRequest{SessionId: id}))
-	if err != nil || drained.Msg.InputId != send.InputId || drained.Msg.State != pb.InputState_INPUT_STATE_TAKEN {
+	if err != nil || drained.Msg.InputId != send.InputId || drained.Msg.State != pb.InputState_INPUT_STATE_DISPATCHED {
 		t.Fatal(drained, err)
+	}
+	if next().GetCancelTurn() == nil || next().CommandId != "input:"+send.InputId {
+		t.Fatal("missing cancel or drain")
 	}
 	if _, err = j.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: id})); err != nil {
 		t.Fatal(err)
+	}
+	if next().GetStopSession() == nil {
+		t.Fatal("missing stop")
 	}
 }
 
@@ -1043,6 +1084,7 @@ func TestWaitRevalidatesSameTurnSteer(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := next().GetStartRun().SessionId
+	next()
 	ask := &pb.Interaction{SessionId: id, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
 	if err := w.report(ctx, id, &pb.SessionEvent{TurnId: "birth", Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: ask}}); err != nil {
 		t.Fatal(err)
@@ -1085,7 +1127,7 @@ func TestWaitRevalidatesSameTurnSteer(t *testing.T) {
 	assertPending(queued.Msg.InputId)
 	iid := uuid.NewString()
 	if err := st.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
-		return nil, tx.AdmitDispatched(id, iid, "buffered", nil, "", nil, 0)
+		return nil, tx.AdmitDispatched(id, iid, "buffered", nil, nil, "", nil, 0)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1132,9 +1174,10 @@ func TestWaitLegacyAndFirstRefusal(t *testing.T) {
 			return err
 		}
 		_, err = h.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, InputId: iid, Text: "first", Model: "gone", Dispatch: &pb.SendMessageRequest_SteerTurnId{}}))
-		if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		if err != nil {
 			t.Fatal(err)
 		}
+		next()
 		snap, err = h.GetSnapshot(ctx, connect.NewRequest(q.Snapshot))
 		if err != nil {
 			return err
@@ -1142,7 +1185,7 @@ func TestWaitLegacyAndFirstRefusal(t *testing.T) {
 		return send(&pb.SubscribeEventsResponse{Update: &pb.SubscribeEventsResponse_SessionUpsert{SessionUpsert: session(snap.Msg, id)}})
 	}
 	got, err = a.WaitChildren(ctx, []string{id}, nil, true, 2*time.Second)
-	if err != nil || got.InputIDs[id] != iid || !slices.Equal(got.Done, []completion{{id, "", false, "INPUT_STATE_REFUSED"}}) {
+	if err != nil || got.InputIDs[id] != iid || !slices.Equal(got.Done, []completion{{id, "", false, "INPUT_STATE_REFUSED model refused"}}) {
 		t.Fatal(got, err)
 	}
 }
@@ -1189,32 +1232,33 @@ func TestAdminMCPInputs(t *testing.T) {
 	id := next().GetStartRun().SessionId
 	result := call("send_message", map[string]any{"session_id": id, "attachments": []map[string]any{{"filename": "x", "data": "AQI="}}})
 	cmd := next()
-	if result["state"] != "INPUT_STATE_TAKEN" || result["input_id"] != strings.TrimPrefix(cmd.CommandId, "input:") || !slices.Equal(cmd.GetSendInput().Attachments[0].Data, []byte{1, 2}) {
+	if result["state"] != "INPUT_STATE_DISPATCHED" || result["input_id"] != strings.TrimPrefix(cmd.CommandId, "input:") || !slices.Equal(cmd.GetSendInput().Attachments[0].Data, []byte{1, 2}) {
 		t.Fatal(result, cmd)
 	}
 	iid := uuid.NewString()
-	result = call("send_message", map[string]any{"session_id": id, "input_id": strings.ToUpper(iid), "text": "steer", "mode": "steer", "expected_turn_id": "turn"})
-	if result["input_id"] != iid || next().GetSendInput().GetExpectedTurnId() != "turn" {
+	result = call("send_message", map[string]any{"session_id": id, "input_id": strings.ToUpper(iid), "text": "steer", "mode": "steer", "expected_turn_id": "birth"})
+	if result["input_id"] != iid || next().GetSendInput().GetExpectedTurnId() != "birth" {
 		t.Fatal(result)
 	}
 	queued := call("send_message", map[string]any{"session_id": id, "text": "queued", "mode": "queue"})
 	if queued["state"] != "INPUT_STATE_QUEUED" {
 		t.Fatal(queued)
 	}
-	if err := w.report(ctx, id, &pb.SessionEvent{TurnId: "turn", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Failed: true}}}); err != nil {
+	if err := w.report(ctx, id, &pb.SessionEvent{TurnId: "birth", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Failed: true}}}); err != nil {
 		t.Fatal(err)
 	}
 	sessionArgs := map[string]any{"session_id": id}
 	if got := call("wait", map[string]any{"session_ids": []string{id}, "wait_s": 0}); got["done"].([]any)[0].(map[string]any)["answer"] != "queued input parked" {
 		t.Fatal(got)
 	}
-	if got := call("drain_queue", sessionArgs); got["inputId"] != queued["input_id"] || got["state"] != "INPUT_STATE_TAKEN" {
+	if got := call("drain_queue", sessionArgs); got["inputId"] != queued["input_id"] || got["state"] != "INPUT_STATE_DISPATCHED" {
 		t.Fatal(got)
 	}
 	next()
 	spawn["initial_prompt"] = "first"
 	result = call("spawn_session", spawn)
-	if cmd := next(); result["state"] != "INPUT_STATE_TAKEN" || result["input_id"] != strings.TrimPrefix(cmd.CommandId, "input:") {
+	next()
+	if cmd := next(); result["state"] != "INPUT_STATE_QUEUED" || result["input_id"] != strings.TrimPrefix(cmd.CommandId, "input:") {
 		t.Fatal(result, cmd)
 	}
 }
@@ -1233,7 +1277,7 @@ func TestDelegateKeepsInputIdentityOnError(t *testing.T) {
 	}
 	_, err = a.delegate(ctx, delegateInput{Host: "laptop", Profile: "p", Cwd: "/", Prompt: "wait", WaitS: 1})
 	cmd := next()
-	if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "session_id="+cmd.GetStartRun().SessionId+" input_id="+strings.TrimPrefix(cmd.CommandId, "input:")) {
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "session_id="+cmd.GetStartRun().SessionId+" input_id="+strings.TrimPrefix(next().CommandId, "input:")) {
 		t.Fatal(err, cmd)
 	}
 }

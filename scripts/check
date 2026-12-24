@@ -43,8 +43,12 @@ SELECT id, 'host', 'codex', 'profile', id, '/', 'closing', 1, 1 FROM ids;
 INSERT INTO events(session_id, worker_seq, kind, event_json, ts_ms) VALUES ('a', 1, 'message', '{}', 1);
 INSERT INTO pending_interactions(session_id, provider_request_id, payload_json, created_at_ms)
 VALUES ('a', 'q', '{}', 1);
-INSERT INTO inputs(input_id,session_id,text,state,incarnation,dispatch_seq)
-VALUES ('d','a','sent','dispatched',0,1), ('q','a','next','queued',NULL,NULL);
+INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,created_at_ms,updated_at_ms,create_worktree)
+VALUES ('z','host','codex','profile','/','starting',1,1,1);
+INSERT INTO inputs(input_id,session_id,text,state,incarnation,dispatch_seq,attachments_blob)
+VALUES ('d','a','sent','dispatched',0,1,X''), ('q','a','next','queued',NULL,NULL,X''),
+       ('w','a','saved','withdrawn',NULL,NULL,X'01'), ('birth','z','hello','queued',NULL,NULL,X'');
+UPDATE sessions SET lifecycle='active' WHERE id='b';
 SQL
 
 reject() {
@@ -72,8 +76,25 @@ reject 'queued with incarnation' CHECK "UPDATE inputs SET incarnation=0,dispatch
 reject 'queued with dispatch_seq' CHECK "UPDATE inputs SET dispatch_seq=2 WHERE input_id='q'"
 reject 'dispatched without dispatch_seq' CHECK "UPDATE inputs SET dispatch_seq=NULL WHERE input_id='d'"
 reject 'duplicate dispatch_seq' UNIQUE "UPDATE inputs SET state='unknown',incarnation=0,dispatch_seq=1 WHERE input_id='q'"
-reject 'dispatched with blob' CHECK "UPDATE inputs SET attachments_blob=x'01' WHERE input_id='d'"
-reject 'withdrawn with blob' CHECK "UPDATE inputs SET state='withdrawn',attachments_blob=x'01' WHERE input_id='q'"
+reject 'queued without blob' CHECK "UPDATE inputs SET attachments_blob=NULL WHERE input_id='q'"
+reject 'taken with blob' CHECK "UPDATE inputs SET state='taken' WHERE input_id='d'"
+reject 'refusal on live input' CHECK "UPDATE inputs SET refusal_reason='no' WHERE input_id='d'"
+reject 'invalid worktree flag' CHECK "UPDATE sessions SET create_worktree=2 WHERE id='a'"
+insert="INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,active_turn,active_turn_started_ms,created_at_ms,updated_at_ms)"
+reject 'active birth without binding' I1 "$insert VALUES ('c','h','codex','p','/','active','',0,1,1)"
+reject 'starting with turn' I1 "$insert VALUES ('c','h','codex','p','/','starting','turn',0,1,1)"
+reject 'activation without binding' I1 "UPDATE sessions SET lifecycle='active' WHERE id='z'"
+reject 'lost active binding' I1 "UPDATE sessions SET native_id='' WHERE id='b'"
+reject 'turn while starting' I1 "UPDATE sessions SET active_turn='turn' WHERE id='z'"
+reject 'clock while starting' I1 "UPDATE sessions SET active_turn_started_ms=1 WHERE id='z'"
+reject 'interaction while starting' I1 "INSERT INTO pending_interactions(session_id,provider_request_id,payload_json,created_at_ms) VALUES ('z','q','{}',1)"
+reject 'second birth input' I1 "INSERT INTO inputs(input_id,session_id,text,state,attachments_blob) VALUES ('new','z','two','queued',X'')"
+reject 'dispatch insert while starting' I1 "INSERT INTO inputs(input_id,session_id,text,state,incarnation,dispatch_seq) VALUES ('new','z','two','dispatched',0,1)"
+reject 'dispatch update while starting' I1 "UPDATE inputs SET state='dispatched',incarnation=0,dispatch_seq=1 WHERE input_id='birth'"
+restart="UPDATE sessions SET lifecycle='starting' WHERE id='a'"
+reject 'starting with interaction' I1 "BEGIN; DELETE FROM inputs WHERE input_id='d'; $restart"
+reject 'starting with dispatch' I1 "BEGIN; DELETE FROM pending_interactions; $restart"
+reject 'unbound starting with two queued' I1 "BEGIN; DELETE FROM pending_interactions; UPDATE inputs SET state='queued',incarnation=NULL,dispatch_seq=NULL WHERE input_id='d'; UPDATE sessions SET native_id='' WHERE id='a'; $restart"
 reject 'two dispatched on one session' UNIQUE "UPDATE inputs SET state='dispatched',incarnation=0,dispatch_seq=2 WHERE input_id='q'"
 
 python3 - <<'PY'

@@ -528,22 +528,25 @@ func TestUnreadableHome(t *testing.T) {
 }
 
 func TestWakeWaitsForAllDrainingIncarnations(t *testing.T) {
-	for _, reverse := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
+	for _, tc := range []struct {
+		reverse bool
+		native  string
+	}{{false, "same"}, {true, "same"}, {false, ""}} {
+		t.Run(fmt.Sprintf("reverse=%t/native=%s", tc.reverse, tc.native), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w, results := barrierWorker(t)
 				release := make(chan struct{})
 				opened := make(chan int64, 2)
 				w.open = func(_ context.Context, c driver.StartConfig) (driver.RunHandle, error) {
 					opened <- c.Incarnation
-					if c.Incarnation == 0 || c.Incarnation == 3 && reverse {
+					if c.Incarnation == 0 || c.Incarnation == 3 && tc.reverse {
 						<-release
 						return &barrier{done: make(chan struct{}), beforeClose: func() error { <-release; return nil }}, nil
 					}
 					return nil, errors.New("replacement opened")
 				}
 				start := func(inc int64) {
-					run := &pb.StartRunCommand{SessionId: "s", ProfileKey: "test", Incarnation: inc, ResumeNativeId: "same"}
+					run := &pb.StartRunCommand{SessionId: "s", ProfileKey: "test", Incarnation: inc, ResumeNativeId: tc.native}
 					w.command(t.Context(), &pb.WorkerCommand{CommandId: fmt.Sprint(inc), Kind: &pb.WorkerCommand_StartRun{StartRun: run}})
 				}
 				start(0)
@@ -552,7 +555,7 @@ func TestWakeWaitsForAllDrainingIncarnations(t *testing.T) {
 				}
 				start(3)
 				first, last := "3", "0"
-				if reverse {
+				if tc.reverse {
 					release <- struct{}{}
 					release <- struct{}{}
 					if inc := <-opened; inc != 3 {
@@ -607,7 +610,10 @@ func TestReconnectStopsBeforeResume(t *testing.T) {
 			if got := <-opened; got != id {
 				t.Fatalf("opened %s before %s", got, id)
 			}
-			results.expect(t, map[string]bool{id: false})
+			synctest.Wait()
+			if len(results) != 0 {
+				t.Fatal("unexpected start receipt", <-results)
+			}
 		}
 		start("old", "test", "same")
 		expect("old")
@@ -629,7 +635,7 @@ func TestReconnectStopsBeforeResume(t *testing.T) {
 		if id := <-opened; id != "new" {
 			t.Fatal(id)
 		}
-		results.expect(t, map[string]bool{"new": false, "stop:old:0": false})
+		results.expect(t, map[string]bool{"stop:old:0": false})
 		for _, id := range []string{"new", "birth", "independent"} {
 			w.stop(t.Context(), id, 0, "")
 		}
@@ -733,24 +739,25 @@ func sendCommand(id string) *pb.WorkerCommand {
 
 type slowRun struct {
 	barrier
-	release chan struct{}
+	entered, releaseTurn, releaseControls chan struct{}
 }
 
 func (r *slowRun) SendTurn(context.Context, string, string, driver.TurnInput) error {
-	time.Sleep(10 * time.Second)
+	close(r.entered)
+	<-r.releaseTurn
 	return nil
 }
 
 func (r *slowRun) Cancel(_ context.Context, turn string) error {
 	if turn == "hold" {
-		<-r.release
+		<-r.releaseControls
 	}
 	return nil
 }
 
 func (r *slowRun) Answer(_ context.Context, req string, _ *pb.InteractionAnswer) error {
 	if req == "hold" {
-		<-r.release
+		<-r.releaseControls
 	}
 	return nil
 }
@@ -759,7 +766,10 @@ func TestControlsBypassSubmissionAndEachOther(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w, results := barrierWorker(t)
 		open := make(chan struct{})
-		run := &slowRun{barrier: barrier{done: make(chan struct{})}, release: make(chan struct{})}
+		run := &slowRun{
+			barrier: barrier{done: make(chan struct{})},
+			entered: make(chan struct{}), releaseTurn: make(chan struct{}), releaseControls: make(chan struct{}),
+		}
 		w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) {
 			<-open
 			return run, nil
@@ -769,9 +779,7 @@ func TestControlsBypassSubmissionAndEachOther(t *testing.T) {
 			w.command(ctx, &pb.WorkerCommand{CommandId: "cancel-" + id, Kind: &pb.WorkerCommand_CancelTurn{CancelTurn: &pb.CancelTurnCommand{SessionId: "s", TurnId: id}}})
 			w.command(ctx, &pb.WorkerCommand{CommandId: "answer-" + id, Kind: &pb.WorkerCommand_AnswerInteraction{AnswerInteraction: &pb.AnswerInteractionCommand{SessionId: "s", ProviderRequestId: id}}})
 		}
-		start := startCommand("input:first")
-		start.GetStartRun().InitialPrompt = "first"
-		w.command(ctx, start)
+		w.command(ctx, startCommand("start:s:0"))
 		controls("before")
 		for range 2 {
 			if res := <-results; res.ErrorCode != pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED {
@@ -780,19 +788,22 @@ func TestControlsBypassSubmissionAndEachOther(t *testing.T) {
 		}
 		close(open)
 		synctest.Wait()
+		w.command(ctx, sendCommand("first"))
+		<-run.entered
 		now := time.Now()
 		controls("hold")
 		synctest.Wait()
 		controls("free")
 		results.expect(t, map[string]bool{"cancel-free": false, "answer-free": false})
-		close(run.release)
+		close(run.releaseControls)
 		results.expect(t, map[string]bool{"cancel-hold": false, "answer-hold": false})
 		if time.Since(now) != 0 || len(results) != 0 {
 			t.Fatal("control blocked on prompt")
 		}
-		results.expect(t, map[string]bool{"input:first": false})
-		if time.Since(now) != 10*time.Second {
-			t.Fatal("missing provider delay")
+		close(run.releaseTurn)
+		synctest.Wait()
+		if len(results) != 0 {
+			t.Fatal("unexpected input receipt", <-results)
 		}
 		w.stop(ctx, "s", 0, "")
 		w.wg.Wait()
@@ -851,7 +862,10 @@ func TestTerminalRefusalAfterExit(t *testing.T) {
 				w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) { return h, nil }
 				ctx := t.Context()
 				w.command(ctx, startCommand("plain"))
-				results.expect(t, map[string]bool{"plain": false})
+				synctest.Wait()
+				if len(w.registration().LiveRuns) != 1 || len(results) != 0 {
+					t.Fatal("missing publication or unexpected receipt")
+				}
 				w.command(ctx, sendCommand("failed"))
 				w.command(ctx, sendCommand("leftover"))
 				h.failure <- &driver.RefusalError{Code: code, Message: "terminal"}
@@ -908,9 +922,7 @@ func TestStartRefusalRetryAndWireBound(t *testing.T) {
 		w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) {
 			return nil, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, Message: message}
 		}
-		start := startCommand("input:failed")
-		start.GetStartRun().InitialPrompt = "first"
-		w.command(t.Context(), start)
+		w.command(t.Context(), startCommand("start:s:0"))
 		synctest.Wait()
 		if len(w.registration().LiveRuns) != 0 {
 			t.Fatal("failed start still registered")
@@ -918,7 +930,7 @@ func TestStartRefusalRetryAndWireBound(t *testing.T) {
 		w.wg.Wait()
 		w.postResult(t.Context(), &pb.ReportCommandResultRequest{CommandId: "input:unknown"}, errors.New(message))
 		w.postResult(t.Context(), &pb.ReportCommandResultRequest{CommandId: "cancel"}, &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, Message: message})
-		if attempts["input:failed"] != 2 || attempts["input:unknown"] != 1 || attempts["cancel"] != 1 {
+		if attempts["start:s:0"] != 2 || attempts["input:unknown"] != 2 || attempts["cancel"] != 1 {
 			t.Fatal(attempts)
 		}
 	})
@@ -928,8 +940,7 @@ func TestBeforeOpen(t *testing.T) {
 	for _, stage := range []string{"waiting", "cancelled", "profile", "mkdir", "worktree", "signed out", "cancel during open", "cancel with stderr", "EOF"} {
 		t.Run(stage, func(t *testing.T) {
 			w, _ := barrierWorker(t)
-			cmd := startCommand("input:initial")
-			cmd.GetStartRun().InitialPrompt = "start"
+			cmd := startCommand("start:s:0")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			r := &session{ctx: ctx, dir: t.TempDir()}
@@ -1023,8 +1034,8 @@ func TestCodexOpenRefusal(t *testing.T) {
 	w.open = driver.Open
 	w.profiles["test"] = profileSlot{Profile: codexProfile(t)}
 	check(t, os.Mkdir(filepath.Join(w.root, "pgids"), 0700))
-	cmd := startCommand("input:resume")
-	cmd.GetStartRun().InitialPrompt, cmd.GetStartRun().ResumeNativeId = "resume", "thread"
+	cmd := startCommand("start:s:0")
+	cmd.GetStartRun().ResumeNativeId = "thread"
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	w.command(ctx, cmd)
@@ -1056,7 +1067,6 @@ func TestExecuteStagedInput(t *testing.T) {
 	check(t, err)
 	defer func() { check(t, h.Close(ctx)) }()
 	r := &session{ctx: ctx, dir: dir, h: h}
-	check(t, r.execute(startCommand("plain")))
 	// A steer on an idle fresh thread proves the worker forwarded the target.
 	cmd := sendCommand(id)
 	cmd.GetSendInput().ExpectedTurnId = "stale"
@@ -1071,8 +1081,8 @@ func TestExecuteStagedInput(t *testing.T) {
 			t.Fatal(string(got))
 		}
 	}
-	start := startCommand("input:attachment")
-	start.GetStartRun().Attachments = cmd.GetSendInput().Attachments
+	start := sendCommand("attachment")
+	start.GetSendInput().Attachments = cmd.GetSendInput().Attachments
 	r.dir = filepath.Join(dir, "missing")
 	if err := r.execute(start); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_LIMIT_EXCEEDED {
 		t.Fatal(err)

@@ -59,6 +59,12 @@ func create(t *testing.T, tx *Tx, id, parent string) {
 	check(t, tx.CreateSession(id, q.Cwd, q, pb.Provider_PROVIDER_CODEX, id))
 }
 
+// These fixtures count event sequences from one, after setup.
+func bound(t *testing.T, tx *Tx, id string) {
+	t.Helper()
+	check(t, tx.change("UPDATE sessions SET native_id=id,lifecycle='active' WHERE id=?", id))
+}
+
 func event(id string, worker int64) *pb.SessionEvent {
 	return &pb.SessionEvent{SessionId: id, WorkerSeq: worker, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "hello", Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT}}}
 }
@@ -118,10 +124,9 @@ func TestTakeModelEffort(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		for _, phase := range []string{"active", "closing"} {
 			create(t, tx, phase, "")
-			_, err := tx.Activate(phase)
-			check(t, err)
+			bound(t, tx, phase)
 			if phase == "closing" {
-				_, err = tx.FenceSubtreeClosing(phase, false)
+				_, err := tx.FenceSubtreeClosing(phase, false)
 				check(t, err)
 			}
 			for n, c := range []struct {
@@ -138,7 +143,7 @@ func TestTakeModelEffort(t *testing.T) {
 				{"final", new("low"), "final", "low"},
 			} {
 				id := uuid.NewString()
-				check(t, tx.AdmitDispatched(phase, id, "text", nil, c.model, c.effort, 0))
+				check(t, tx.AdmitDispatched(phase, id, "text", nil, nil, c.model, c.effort, 0))
 				appendFresh(t, tx, takeEvent(phase, id, "turn", int64(n+1)))
 				got, err := tx.GetSession(phase)
 				check(t, err)
@@ -177,11 +182,9 @@ func TestSessionTree(t *testing.T) {
 func TestEventsAndReadCursor(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "a", "")
-		_, err := tx.Activate("a")
-		check(t, err)
 		bind := &pb.NativeIdBoundEvent{NativeId: "thread"}
 		e := &pb.SessionEvent{SessionId: "a", WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: bind}}
-		_, err = tx.AppendEvent(e)
+		_, err := tx.AppendEvent(e)
 		check(t, err)
 		e.WorkerSeq++
 		bind.NativeId = "other"
@@ -227,6 +230,9 @@ func TestTurnAttention(t *testing.T) {
 		create(t, tx, "child", "root")
 		jq := &pb.StartSessionRequest{ClientLaunchKey: "jarvis-1", HostId: "h", ProfileKey: "p", Cwd: "/"}
 		check(t, tx.CreateSession("jarvis", jq.Cwd, jq, pb.Provider_PROVIDER_CODEX, ""))
+		for _, id := range []string{"root", "child", "jarvis"} {
+			bound(t, tx, id)
+		}
 		turn := func(id, turn, scope string, started bool, worker int64, active string, needsAck bool) {
 			t.Helper()
 			e := &pb.SessionEvent{SessionId: id, WorkerSeq: worker, TurnId: turn, ScopeId: scope, TsUnixMs: 123,
@@ -401,7 +407,7 @@ func TestPublicationOrderAndRollback(t *testing.T) {
 	}
 }
 
-func TestUpgradeToV6(t *testing.T) {
+func TestUpgradeToV7(t *testing.T) {
 	seed := func(t *testing.T, ddl string) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "old.db")
@@ -414,21 +420,36 @@ func TestUpgradeToV6(t *testing.T) {
 	}
 	v5 := schema + `
 	DROP VIEW session_snapshots;
+	DROP TRIGGER enforce_session_i1_ins;
+	DROP TRIGGER enforce_session_i1_upd;
+	DROP TRIGGER enforce_starting_no_interaction_ins;
+	DROP TRIGGER enforce_starting_inputs_ins;
+	DROP TRIGGER enforce_starting_inputs_upd;
+	ALTER TABLE sessions DROP COLUMN create_worktree;
+	DROP TRIGGER apply_worker_metadata;
+	CREATE TRIGGER apply_worker_metadata AFTER INSERT ON events BEGIN SELECT 1; END;
 	DROP TABLE inputs;
 	CREATE VIEW session_snapshots AS SELECT id,parent_id,host_id,client_launch_key,lifecycle,created_at_ms,
 		json_object('sessionId',id,'attentionSeq',attention_seq,'ackSeq',ack_seq) AS snapshot FROM sessions;
 	PRAGMA user_version=5;`
+	_, inputs, _ := strings.Cut(schema, "-- migrate: inputs")
+	columns, _, _ := strings.Cut(inputs, "    refusal_reason")
+	_, indexes, _ := strings.Cut(inputs, ") STRICT;")
+	indexes, _, _ = strings.Cut(indexes, "-- migrate: triggers")
+	v6 := v5 + columns + `
+	CHECK((state IN ('queued','withdrawn')) = (incarnation IS NULL)),
+	CHECK((incarnation IS NULL) = (dispatch_seq IS NULL)),
+	CHECK(state='queued' OR attachments_blob IS NULL)
+	) STRICT;` + indexes + "PRAGMA user_version=6;"
 	v4 := v5 + `
 	ALTER TABLE sessions RENAME COLUMN ack_seq TO read_seq;
 	PRAGMA user_version=4;`
 	v3 := v4 + `PRAGMA user_version=3;`
 	v2 := v3 + `
 	DROP VIEW session_snapshots;
-	DROP TRIGGER apply_worker_metadata;
 	DROP TRIGGER apply_session_metrics;
 	DROP INDEX uq_sessions_launch_key;
 	ALTER TABLE sessions DROP COLUMN client_launch_key;
-	CREATE TRIGGER apply_worker_metadata AFTER INSERT ON events BEGIN SELECT 1; END;
 	CREATE TRIGGER apply_session_metrics AFTER INSERT ON events BEGIN SELECT 1; END;
 	CREATE VIEW session_snapshots AS SELECT id,host_id,lifecycle,created_at_ms,'{}' AS snapshot FROM sessions;
 	PRAGMA user_version=2;`
@@ -462,23 +483,25 @@ func TestUpgradeToV6(t *testing.T) {
 		"partial v0": "CREATE TABLE sessions(end_reason,lifecycle,active_turn); CREATE TABLE events(seq,event_json)",
 		"missing v0 column": `CREATE TABLE sessions(end_reason,lifecycle,active_turn); CREATE TABLE events(seq,item_id);
 			CREATE TABLE pending_interactions(x); CREATE TABLE pending_reports(x)`,
-		"foreign v1":        "CREATE TABLE foreign_data(x); PRAGMA user_version=1",
-		"missing v1 column": v1 + "ALTER TABLE pending_reports DROP COLUMN body_text;",
-		"foreign v2":        "CREATE TABLE foreign_data(x); PRAGMA user_version=2",
-		"v1 as v2":          v1 + "PRAGMA user_version=2;",
-		"missing v2 column": v2 + "ALTER TABLE active_scopes RENAME COLUMN opening_seq TO other;",
-		"v2 as v3":          v2 + "PRAGMA user_version=3;",
-		"missing view":      schema + "DROP VIEW session_snapshots;",
-		"extra table":       schema + "CREATE TABLE foreign_data(x);",
-		"v2 as v4":          v2 + "PRAGMA user_version=4;",
-		"v4 as v5":          v4 + "PRAGMA user_version=5;",
-		"missing v5 column": v5 + "ALTER TABLE sessions RENAME COLUMN ack_seq TO other;",
-		"v5 as v6":          v5 + "PRAGMA user_version=6;",
-		"v6 as v5":          schema + "PRAGMA user_version=5;",
-		"missing v6 column": schema + "ALTER TABLE inputs RENAME COLUMN attachments_blob TO other;",
-		"non-strict inputs": strings.Replace(schema, ") STRICT;\n\nCREATE INDEX idx_inputs_session", ");\n\nCREATE INDEX idx_inputs_session", 1),
-		"future":            schema + "PRAGMA user_version=7;",
-		"negative":          schema + "PRAGMA user_version=-1;",
+		"foreign v1":          "CREATE TABLE foreign_data(x); PRAGMA user_version=1",
+		"missing v1 column":   v1 + "ALTER TABLE pending_reports DROP COLUMN body_text;",
+		"foreign v2":          "CREATE TABLE foreign_data(x); PRAGMA user_version=2",
+		"v1 as v2":            v1 + "PRAGMA user_version=2;",
+		"missing v2 column":   v2 + "ALTER TABLE active_scopes RENAME COLUMN opening_seq TO other;",
+		"v2 as v3":            v2 + "PRAGMA user_version=3;",
+		"missing view":        schema + "DROP VIEW session_snapshots;",
+		"extra table":         schema + "CREATE TABLE foreign_data(x);",
+		"v2 as v4":            v2 + "PRAGMA user_version=4;",
+		"v4 as v5":            v4 + "PRAGMA user_version=5;",
+		"missing v5 column":   v5 + "ALTER TABLE sessions RENAME COLUMN ack_seq TO other;",
+		"v5 as v6":            v5 + "PRAGMA user_version=6;",
+		"v6 as v5":            v6 + "PRAGMA user_version=5;",
+		"missing v6 column":   v6 + "ALTER TABLE inputs RENAME COLUMN attachments_blob TO other;",
+		"non-strict inputs":   strings.Replace(schema, ") STRICT;\n\nCREATE INDEX idx_inputs_session", ");\n\nCREATE INDEX idx_inputs_session", 1),
+		"missing v7 refusal":  schema + "ALTER TABLE inputs RENAME COLUMN refusal_reason TO other;",
+		"missing v7 worktree": strings.Replace(schema, "create_worktree", "other", -1),
+		"future":              schema + "PRAGMA user_version=8;",
+		"negative":            schema + "PRAGMA user_version=-1;",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := seed(t, ddl)
@@ -500,6 +523,61 @@ func TestUpgradeToV6(t *testing.T) {
 		})
 	}
 
+	t.Run("v6 in-flight custody", func(t *testing.T) {
+		const historical = `{ "message" : {"text":"unchanged", "legacy":true} }`
+		db := database(t, seed(t, v6+`
+		INSERT INTO sessions(id,client_launch_key,host_id,provider,profile_key,cwd,lifecycle,created_at_ms,updated_at_ms)
+			VALUES ('h',NULL,'host','codex','p','/','ended',1,1),
+			('j','key','host','codex','p','/','failed',1,1),
+			('s',NULL,'host','codex','p','/','starting',1,1);
+		UPDATE sessions SET active_turn='old',active_turn_started_ms=42 WHERE id='s';
+		INSERT INTO events(seq,session_id,worker_seq,kind,event_json,ts_ms) VALUES (42,'s',7,'message','`+historical+`',1);
+		INSERT INTO active_scopes VALUES('s','existing',42);
+		INSERT INTO pending_interactions VALUES ('s','old',1,'{}',1);
+		INSERT INTO inputs(input_id,session_id,text,state,incarnation,dispatch_seq,attachments_blob) VALUES
+			('human','h','hello','queued',NULL,NULL,X'12030a0161'),
+			('bot','j','hello','queued',NULL,NULL,NULL),
+			('sent','s','running','dispatched',0,1,NULL),
+			('next','s','queued','queued',NULL,NULL,NULL),
+			('old','s','old','withdrawn',NULL,NULL,NULL);`))
+		write(t, db, func(tx *Tx) {
+			raw, err := value[string](tx.q.QueryRowContext(tx.ctx, "SELECT event_json FROM events WHERE seq=42 AND worker_seq=7"))
+			check(t, err)
+			equal(t, raw, historical)
+			s, err := tx.GetSession("s")
+			check(t, err)
+			if s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || s.ActiveTurnId != "" || s.ActiveTurnStartedAtUnixMs != 0 || len(s.PendingInteractions) != 0 || len(s.ActiveScopes) != 1 || len(s.PendingInputs) != 1 || s.PendingInputs[0].InputId != "next" {
+				t.Fatal(s)
+			}
+			in, err := tx.GetInput("", "sent", true, false)
+			check(t, err)
+			if in.State != pb.InputState_INPUT_STATE_UNKNOWN || in.Payload != nil || in.RefusalReason != "interrupted by v7 upgrade" {
+				t.Fatal(in)
+			}
+			in, err = tx.GetInput("", "next", true, false)
+			check(t, err)
+			if in.Payload.GetText() != "queued" || in.State != pb.InputState_INPUT_STATE_QUEUED {
+				t.Fatal(in)
+			}
+			in, err = tx.GetInput("", "old", true, false)
+			check(t, err)
+			if in.Payload != nil || in.State != pb.InputState_INPUT_STATE_WITHDRAWN {
+				t.Fatal(in)
+			}
+			for _, id := range []string{"human", "bot"} {
+				in, err = tx.GetInput("", id, true, id == "bot")
+				check(t, err)
+				if in.State != pb.InputState_INPUT_STATE_REFUSED || in.RefusalReason != "session ended before v7 upgrade" {
+					t.Fatal(in)
+				}
+				if id == "human" {
+					equal(t, in.Payload.Attachments[0].Filename, "a")
+				} else {
+					equal(t, in.Payload, nil)
+				}
+			}
+		})
+	})
 	t.Run("v5 cursors and history", func(t *testing.T) {
 		db := database(t, seed(t, v5+`
 			DROP TRIGGER apply_worker_metadata;
@@ -517,7 +595,7 @@ func TestUpgradeToV6(t *testing.T) {
 			UPDATE sessions SET attention_seq=2,ack_seq=1;`))
 		version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
 		check(t, err)
-		equal(t, version, 6)
+		equal(t, version, 7)
 		write(t, db, func(tx *Tx) {
 			acked, err := tx.AckSession("a", false, 0)
 			check(t, err)
@@ -572,7 +650,7 @@ func TestUpgradeToV6(t *testing.T) {
 			db := database(t, path)
 			version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
 			check(t, err)
-			equal(t, version, 6)
+			equal(t, version, 7)
 			attention := func(id string, want int) {
 				t.Helper()
 				got, err := value[int](db.db.QueryRow("SELECT attention_seq FROM sessions WHERE id=?", id))
@@ -639,7 +717,7 @@ func TestUpgradeToV6(t *testing.T) {
 	db := database(t, path)
 	version, err := value[int](db.db.QueryRow("PRAGMA user_version"))
 	check(t, err)
-	equal(t, version, 6)
+	equal(t, version, 7)
 	write(t, db, func(tx *Tx) {
 		create(t, tx, "human", "")
 		q := &pb.StartSessionRequest{ClientLaunchKey: "action", HostId: "h", ProfileKey: "p", Cwd: "/"}
@@ -681,7 +759,7 @@ func TestUpgradeToV6(t *testing.T) {
 	check(t, db.db.QueryRow(`SELECT user_version,(SELECT count(*) FROM pragma_foreign_key_check),
 		(SELECT count(*) FROM sqlite_schema WHERE name IN ('pending_reports','idx_pending_reports_target')),
 		(SELECT attention_seq FROM sessions WHERE id='child') FROM pragma_user_version`).Scan(&version, &violations, &retired, &attention))
-	equal(t, version, 6)
+	equal(t, version, 7)
 	equal(t, violations+retired, 0)
 	equal(t, attention, 7)
 	r := db.Read(t.Context())
@@ -701,7 +779,7 @@ func TestUpgradeToV6(t *testing.T) {
 		check(t, err)
 		equal(t, e.Seq, int64(16))
 
-		_, err = tx.ReopenSession(child)
+		_, _, err = tx.ReopenSession(child)
 		check(t, err)
 		msg := event("child", 1)
 		msg.Incarnation = child.Incarnation
@@ -811,7 +889,7 @@ func TestUpgradeToV6(t *testing.T) {
 	equal(t, ledger(db.db), before)
 	version, err = value[int](db.db.QueryRow("PRAGMA user_version"))
 	check(t, err)
-	equal(t, version, 6)
+	equal(t, version, 7)
 	r = db.Read(t.Context())
 	live, err := r.GetSession("live")
 	check(t, err)
@@ -899,13 +977,15 @@ func TestReadTxSnapshot(t *testing.T) {
 func TestInputConstraints(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "a", "")
+		bound(t, tx, "a")
 		create(t, tx, "b", "")
-		check(t, tx.AdmitDispatched("a", "d", "prompt", nil, "", nil, 0))
+		bound(t, tx, "b")
+		check(t, tx.AdmitDispatched("a", "d", "prompt", nil, nil, "", nil, 0))
 		wantError(t, tx.AdmitQueued("b", "d", "duplicate", nil, nil, "", nil), ErrConflict)
 		wantError(t, tx.AdmitQueued("b", "", "empty", nil, nil, "", nil), ErrInvalidState)
 		wantError(t, tx.exec("UPDATE inputs SET attachments_json='[' WHERE input_id='d'"), ErrInvalidState)
 		wantError(t, tx.AdmitQueued("missing", "q", "orphan", nil, nil, "", nil), ErrInvalidState)
-		wantError(t, tx.AdmitDispatched("a", "overlap", "prompt", nil, "", nil, 0), ErrConflict)
+		wantError(t, tx.AdmitDispatched("a", "overlap", "prompt", nil, nil, "", nil, 0), ErrConflict)
 		wantError(t, tx.exec(`INSERT INTO inputs(input_id,session_id,text,state,incarnation,dispatch_seq)
 			VALUES ('second','a','text','unknown',1,1)`), ErrConflict)
 		for _, state := range []string{"queued", "withdrawn", "dispatched", "unknown", "taken", "refused", "other"} {
@@ -917,9 +997,9 @@ func TestInputConstraints(t *testing.T) {
 						valid := false
 						switch state {
 						case "queued", "withdrawn":
-							valid = inc == nil && seq == nil && (state == "queued" || blob == nil)
+							valid = inc == nil && seq == nil && (state == "withdrawn" || blob != nil)
 						case "dispatched", "unknown", "taken", "refused":
-							valid = inc != nil && inc.(int) >= 0 && seq != nil && seq.(int) > 0 && blob == nil
+							valid = inc != nil && inc.(int) >= 0 && seq != nil && seq.(int) > 0 && (state != "taken" || blob == nil) || state == "refused" && inc == nil && seq == nil
 						}
 						if valid {
 							check(t, err)
@@ -937,10 +1017,11 @@ func TestInputConstraints(t *testing.T) {
 func TestInputTake(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "a", "")
+		bound(t, tx, "a")
 		create(t, tx, "b", "")
 		id := "abcdefab-cdef-4abc-8def-abcdefabcdef"
 		meta := []*pb.AttachmentMeta{{Filename: "file", MimeType: "text/plain", SizeBytes: 3, Sha256: "digest"}}
-		check(t, tx.AdmitDispatched("a", id, "hello", meta, "next", new("high"), 0))
+		check(t, tx.AdmitDispatched("a", id, "hello", meta, nil, "next", new("high"), 0))
 		encoded, err := value[bool](tx.q.QueryRowContext(tx.ctx, `SELECT attachments_json->>'$[0].mimeType'='text/plain'
 			AND attachments_json->>'$[0].sizeBytes'='3' FROM inputs WHERE input_id=?`, id))
 		check(t, err)
@@ -1004,13 +1085,13 @@ func TestInputTake(t *testing.T) {
 		check(t, err)
 		equal(t, len(events), 2)
 		equal(t, proto.Equal(events[1], e), true)
-		got, err := tx.GetInput("", id, false)
+		got, err := tx.GetInput("", id, false, false)
 		check(t, err)
 		equal(t, got.SessionId, "a")
 		equal(t, got.InputId, id)
 		equal(t, got.State, pb.InputState_INPUT_STATE_TAKEN)
 		equal(t, got.TurnId, "t")
-		_, err = tx.GetInput("b", id, false)
+		_, err = tx.GetInput("b", id, false, false)
 		wantError(t, err, ErrNotFound)
 		state, err = tx.InputState("b", id)
 		check(t, err)
@@ -1021,8 +1102,9 @@ func TestInputTake(t *testing.T) {
 func TestFailedTakeRetainsPayload(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "a", "")
+		bound(t, tx, "a")
 		id := uuid.NewString()
-		check(t, tx.AdmitDispatched("a", id, "prompt", nil, "new", nil, 0))
+		check(t, tx.AdmitDispatched("a", id, "prompt", nil, nil, "new", nil, 0))
 		check(t, tx.exec(`CREATE TRIGGER reject_insert BEFORE INSERT ON events
 			BEGIN SELECT raise(ABORT, 'failed insert'); END`))
 		e := takeEvent("a", id, "turn", 1)
@@ -1053,7 +1135,7 @@ func TestInputTakeFences(t *testing.T) {
 			sid, id := phase.String(), uuid.NewString()
 			create(t, tx, sid, "")
 			appendFresh(t, tx, &pb.SessionEvent{SessionId: sid, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: sid}}})
-			check(t, tx.AdmitDispatched(sid, id, "stale", nil, "wrong", new("high"), 0))
+			check(t, tx.AdmitDispatched(sid, id, "stale", nil, nil, "wrong", new("high"), 0))
 			reject := func(state pb.InputState) *pb.Session {
 				t.Helper()
 				before, err := tx.LatestSeq()
@@ -1075,27 +1157,28 @@ func TestInputTakeFences(t *testing.T) {
 			}
 			// Exercise the lifecycle and exit fences independently, without a savepoint.
 			check(t, tx.FinishSession(sid, phase, "closed"))
-			_, err := tx.ReopenSession(reject(pb.InputState_INPUT_STATE_DISPATCHED))
+			_, _, err := tx.ReopenSession(reject(pb.InputState_INPUT_STATE_DISPATCHED))
+			wantError(t, err, ErrInvalidState)
+			check(t, tx.DemoteSessionDispatched(sid))
+			_, _, err = tx.ReopenSession(reject(pb.InputState_INPUT_STATE_UNKNOWN))
 			check(t, err)
 			appendFresh(t, tx, &pb.SessionEvent{SessionId: sid, Payload: &pb.SessionEvent_SessionExited{SessionExited: &pb.SessionExitedEvent{}}})
-			demoted, err := tx.DemoteSessionDispatched(sid)
-			check(t, err)
-			equal(t, demoted, id)
 			check(t, tx.FinishSession(sid, phase, "closed"))
 			s := reject(pb.InputState_INPUT_STATE_UNKNOWN)
-			_, err = tx.ReopenSession(s)
+			_, _, err = tx.ReopenSession(s)
 			check(t, err)
 			reject(pb.InputState_INPUT_STATE_UNKNOWN)
+			appendFresh(t, tx, &pb.SessionEvent{SessionId: sid, WorkerSeq: 2, Incarnation: s.Incarnation, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: sid}}})
 			other := uuid.NewString()
-			check(t, tx.AdmitDispatched(sid, other, "fresh", nil, "new", nil, s.Incarnation))
-			e := takeEvent(sid, other, "next", 2)
+			check(t, tx.AdmitDispatched(sid, other, "fresh", nil, nil, "new", nil, s.Incarnation))
+			e := takeEvent(sid, other, "next", 3)
 			e.Incarnation = s.Incarnation
 			appendFresh(t, tx, e)
-			got, err := tx.GetInput(sid, other, false)
+			got, err := tx.GetInput(sid, other, false, false)
 			check(t, err)
 			equal(t, got.Incarnation, s.Incarnation)
 			equal(t, got.TurnId, "next")
-			owner, host, same, err := tx.RefuseInputByWorker(id)
+			owner, host, same, err := tx.RefuseInputByWorker(id, "invalid")
 			check(t, err)
 			equal(t, owner, sid)
 			equal(t, host, "host")
@@ -1107,8 +1190,7 @@ func TestInputTakeFences(t *testing.T) {
 func TestAppendProvenanceAndClosing(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "a", "")
-		_, err := tx.Activate("a")
-		check(t, err)
+		bound(t, tx, "a")
 		reject := func(e *pb.SessionEvent) {
 			t.Helper()
 			fresh, err := tx.AppendEvent(e)
@@ -1121,11 +1203,11 @@ func TestAppendProvenanceAndClosing(t *testing.T) {
 			reject(&pb.SessionEvent{SessionId: "a", WorkerSeq: 1, TurnId: "t", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: tl}})
 		}
 		id := uuid.NewString()
-		check(t, tx.AdmitDispatched("a", id, "prompt", nil, "", nil, 0))
+		check(t, tx.AdmitDispatched("a", id, "prompt", nil, nil, "", nil, 0))
 		seq := int64(0)
 		for _, closing := range []bool{false, true} {
 			if closing {
-				_, err = tx.FenceSubtreeClosing("a", false)
+				_, err := tx.FenceSubtreeClosing("a", false)
 				check(t, err)
 			}
 			for _, scope := range []string{"", "child"} {
@@ -1184,8 +1266,7 @@ func TestBadEndClearsOnlyOwnedRequests(t *testing.T) {
 		for _, failed := range []bool{false, true} {
 			id := uuid.NewString()
 			create(t, tx, id, "")
-			_, err := tx.Activate(id)
-			check(t, err)
+			bound(t, tx, id)
 			open := func(turn, request string, blocking bool, seq int64) {
 				t.Helper()
 				appendFresh(t, tx, &pb.SessionEvent{SessionId: id, WorkerSeq: seq, TurnId: turn,
@@ -1229,15 +1310,16 @@ func TestBadEndClearsOnlyOwnedRequests(t *testing.T) {
 func TestQueueCustody(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "a", "")
+		bound(t, tx, "a")
 		j := &pb.StartSessionRequest{HostId: "jarvis", ProfileKey: "p", Cwd: "/", ClientLaunchKey: "key"}
 		check(t, tx.CreateSession("j", j.Cwd, j, pb.Provider_PROVIDER_CODEX, ""))
-		_, err := tx.GetInput("", "", false)
+		_, err := tx.GetInput("", "", false, false)
 		wantError(t, err, ErrInvalidState)
-		_, err = tx.GetInput("j", "", false)
+		_, err = tx.GetInput("j", "", false, false)
 		wantError(t, err, ErrPermissionDenied)
-		_, err = tx.GetInput("j", "", true)
+		_, err = tx.GetInput("j", "", false, true)
 		wantError(t, err, ErrNotFound)
-		_, err = tx.GetInput("missing", "", false)
+		_, err = tx.GetInput("missing", "", false, false)
 		wantError(t, err, ErrNotFound)
 		inputID, q, err := tx.ClaimNextQueued("a", 0)
 		check(t, err)
@@ -1256,13 +1338,13 @@ func TestQueueCustody(t *testing.T) {
 		check(t, tx.AdmitQueued("a", first, "  first\r\nline  ", meta, uploads, "base", nil))
 		check(t, tx.AdmitQueued("a", second, strings.Repeat("𐀀", 81), nil, []*pb.AttachmentUpload{}, "", nil))
 		empty, err := value[bool](tx.q.QueryRowContext(tx.ctx,
-			"SELECT attachments_blob IS NULL AND attachments_json='[]' FROM inputs WHERE input_id=?", second))
+			"SELECT attachments_blob=X'' AND attachments_json='[]' FROM inputs WHERE input_id=?", second))
 		check(t, err)
 		equal(t, empty, true)
 		s, err := tx.GetSession("j")
 		check(t, err)
 		equal(t, s.PendingInputs[0].Preview, "[attachment]")
-		_, err = tx.GetInput("", file, false)
+		_, err = tx.GetInput("", file, false, false)
 		wantError(t, err, ErrPermissionDenied)
 		sid, w, err := tx.WithdrawInput(file, false)
 		wantError(t, err, ErrPermissionDenied)
@@ -1273,12 +1355,12 @@ func TestQueueCustody(t *testing.T) {
 		sid, w, err = tx.WithdrawInput(file, true)
 		check(t, err)
 		equal(t, sid, "j")
-		equal(t, proto.Equal(w, &pb.WithdrawInputResponse{Attachments: uploads, Model: "model", Effort: new("")}), true)
+		equal(t, proto.Equal(w, &pb.InputPayload{Attachments: uploads, Model: "model", Effort: new("")}), true)
 		sid, w, err = tx.WithdrawInput(file, true)
 		wantError(t, err, ErrInvalidState)
 		equal(t, sid, "")
 		equal(t, w, nil)
-		res, err := tx.GetInput("j", "", true)
+		res, err := tx.GetInput("j", "", false, true)
 		check(t, err)
 		equal(t, res.InputId, file)
 		equal(t, res.State, pb.InputState_INPUT_STATE_WITHDRAWN)
@@ -1292,7 +1374,7 @@ func TestQueueCustody(t *testing.T) {
 		}
 		wantError(t, tx.AdmitQueued("a", uuid.NewString(), "overflow", nil, nil, "", nil), ErrLimitExceeded)
 		last := uuid.NewString()
-		check(t, tx.AdmitDispatched("a", last, "steer", nil, "", nil, 0))
+		check(t, tx.AdmitDispatched("a", last, "steer", nil, nil, "", nil, 0))
 		s, err = tx.GetSession("a")
 		check(t, err)
 		equal(t, len(s.PendingInputs), 33)
@@ -1301,7 +1383,7 @@ func TestQueueCustody(t *testing.T) {
 		equal(t, s.PendingInputs[0].Preview, "first  line")
 		equal(t, len(s.PendingInputs[1].Preview), 320)
 		equal(t, s.PendingInputs[32].State, pb.InputState_INPUT_STATE_DISPATCHED)
-		res, err = tx.GetInput("a", "", false)
+		res, err = tx.GetInput("a", "", false, false)
 		check(t, err)
 		equal(t, res.InputId, last)
 		inputID, q, err = tx.ClaimNextQueued("a", 0)
@@ -1311,15 +1393,16 @@ func TestQueueCustody(t *testing.T) {
 		changed, err := tx.RefuseInputByEvent("a", last, 0)
 		check(t, err)
 		equal(t, changed, true)
+		wantError(t, tx.AdmitDispatched("a", uuid.NewString(), "over cap", nil, nil, "", nil, 0), ErrLimitExceeded)
 		inputID, q, err = tx.ClaimNextQueued("a", 0)
 		check(t, err)
 		equal(t, inputID, first)
-		equal(t, proto.Equal(q, &pb.WithdrawInputResponse{Text: "  first\r\nline  ", Attachments: uploads, Model: "base"}), true)
+		equal(t, proto.Equal(q, &pb.InputPayload{Text: "  first\r\nline  ", Attachments: uploads, Model: "base"}), true)
 		_, _, err = tx.WithdrawInput(first, false)
 		wantError(t, err, ErrInvalidState)
 		blobs, err := value[int](tx.q.QueryRowContext(tx.ctx, "SELECT count(attachments_blob) FROM inputs"))
 		check(t, err)
-		equal(t, blobs, 0)
+		equal(t, blobs, 33)
 		appendFresh(t, tx, takeEvent("a", first, "turn", 1))
 		events, _, err := tx.ListEvents("a", 0, 0, 10)
 		check(t, err)
@@ -1333,13 +1416,132 @@ func TestQueueCustody(t *testing.T) {
 		equal(t, len(q.Attachments), 0)
 		s, err = tx.GetSession("a")
 		check(t, err)
-		equal(t, len(s.PendingInputs), 31)
+		equal(t, len(s.PendingInputs), 32)
+	})
+}
+
+func TestLateTakePreservesNewerSettings(t *testing.T) {
+	write(t, database(t, ":memory:"), func(tx *Tx) {
+		create(t, tx, "s", "")
+		bound(t, tx, "s")
+		a, b := uuid.NewString(), uuid.NewString()
+		check(t, tx.AdmitDispatched("s", a, "first", nil, nil, "old", new("low"), 0))
+		_, _, err := tx.DemoteInputDispatched(a, "timeout")
+		check(t, err)
+		state, err := tx.InputState("s", a)
+		check(t, err)
+		equal(t, state, pb.InputState_INPUT_STATE_UNKNOWN)
+		check(t, tx.AdmitDispatched("s", b, "second", nil, nil, "new", new("high"), 0))
+		appendFresh(t, tx, takeEvent("s", b, "b", 1))
+		appendFresh(t, tx, takeEvent("s", a, "a", 2))
+		s, err := tx.GetSession("s")
+		check(t, err)
+		equal(t, s.Model, "new")
+		equal(t, s.Effort, "high")
+		state, err = tx.InputState("s", a)
+		check(t, err)
+		equal(t, state, pb.InputState_INPUT_STATE_TAKEN)
+		events, _, err := tx.ListEvents("s", 0, 0, 10)
+		check(t, err)
+		equal(t, len(events), 2)
+		equal(t, events[0].GetMessage().GetInputId(), b)
+		equal(t, events[1].GetMessage().GetInputId(), a)
+		equal(t, events[1].GetMessage().GetText(), "first")
+	})
+	t.Run("same-turn steer", func(t *testing.T) {
+		write(t, database(t, ":memory:"), func(tx *Tx) {
+			q := &pb.StartSessionRequest{HostId: "host", ProfileKey: "profile", Model: "m0", Effort: "high"}
+			check(t, tx.CreateSession("s", "/src", q, pb.Provider_PROVIDER_CODEX, "s"))
+			bound(t, tx, "s")
+			a, b := uuid.NewString(), uuid.NewString()
+			check(t, tx.AdmitDispatched("s", a, "first", nil, nil, "m1", nil, 0))
+			_, _, err := tx.DemoteInputDispatched(a, "timeout")
+			check(t, err)
+			check(t, tx.AdmitDispatched("s", b, "steer", nil, nil, "", nil, 0))
+			appendFresh(t, tx, takeEvent("s", b, "turn", 1))
+			appendFresh(t, tx, takeEvent("s", a, "turn", 2))
+			s, err := tx.GetSession("s")
+			check(t, err)
+			equal(t, s.Model, "m1")
+			equal(t, s.Effort, "")
+		})
+	})
+}
+
+func TestUnsettledPayload(t *testing.T) {
+	write(t, database(t, ":memory:"), func(tx *Tx) {
+		id := uuid.NewString()
+		create(t, tx, "a", "")
+		bound(t, tx, "a")
+		check(t, tx.AdmitDispatched("a", id, "text", nil, nil, "", nil, 0))
+		_, err := tx.DismissInput(id)
+		wantError(t, err, ErrInvalidState)
+		_, _, err = tx.DemoteInputDispatched(id, "timed out")
+		check(t, err)
+		for range 2 {
+			_, err = tx.DismissInput(id)
+			check(t, err)
+		}
+		appendFresh(t, tx, takeEvent("a", id, "turn", 1))
+		in, err := tx.GetInput("a", id, true, false)
+		check(t, err)
+		if in.State != pb.InputState_INPUT_STATE_TAKEN || in.Payload != nil || in.RefusalReason != "" || in.TurnId != "turn" {
+			t.Fatal(in)
+		}
+		_, err = tx.DismissInput(id)
+		wantError(t, err, ErrInvalidState)
+		check(t, tx.AdmitQueued("a", "save", "draft", nil, nil, "m", new("")))
+		_, _, err = tx.WithdrawInput("save", false)
+		check(t, err)
+		in, err = tx.GetInput("a", "save", false, false)
+		check(t, err)
+		equal(t, in.Payload, nil)
+		in, err = tx.GetInput("a", "save", true, false)
+		check(t, err)
+		equal(t, proto.Equal(in.Payload, &pb.InputPayload{Text: "draft", Model: "m", Effort: new("")}), true)
+		reason := strings.Repeat("a", 511)
+		check(t, tx.FinishSession("a", pb.SessionPhase_SESSION_PHASE_FAILED, reason+"é"))
+		list, err := tx.ListSessions(false, 0)
+		check(t, err)
+		equal(t, len(list), 0)
+		list, err = tx.ListSessions(true, 0)
+		check(t, err)
+		equal(t, len(list), 1)
+		equal(t, list[0].EndReason, reason)
+		_, err = tx.DismissInput("save")
+		check(t, err)
+		list, err = tx.ListSessions(true, 0)
+		check(t, err)
+		equal(t, len(list), 0)
+	})
+}
+
+func TestJarvisDispatchDropsPayload(t *testing.T) {
+	write(t, database(t, ":memory:"), func(tx *Tx) {
+		q := &pb.StartSessionRequest{HostId: "host", ProfileKey: "p", ClientLaunchKey: "key"}
+		check(t, tx.CreateSession("j", "/", q, pb.Provider_PROVIDER_CODEX, ""))
+		check(t, tx.AdmitQueued("j", "first", "initial", nil, nil, "", nil))
+		_, err := tx.DismissInput("first")
+		wantError(t, err, ErrPermissionDenied)
+		bound(t, tx, "j")
+		_, payload, err := tx.ClaimNextQueued("j", 0)
+		check(t, err)
+		equal(t, payload.Text, "initial")
+		_, _, _, err = tx.RefuseInputByWorker("first", "gone")
+		check(t, err)
+		check(t, tx.AdmitDispatched("j", "direct", "text", nil, nil, "", nil, 0))
+		for _, id := range []string{"first", "direct"} {
+			in, err := tx.GetInput("j", id, true, true)
+			check(t, err)
+			equal(t, in.Payload, nil)
+		}
 	})
 }
 
 func TestInputErrorsReturnNoPayload(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "a", "")
+		bound(t, tx, "a")
 		id := uuid.NewString()
 		check(t, tx.AdmitQueued("a", id, "prompt", nil, nil, "", nil))
 		check(t, tx.exec(`CREATE TRIGGER reject_withdrawal BEFORE UPDATE ON inputs WHEN NEW.state='withdrawn'
@@ -1352,8 +1554,8 @@ func TestInputErrorsReturnNoPayload(t *testing.T) {
 		// Force the turn lookup to miss after the input lookup succeeds.
 		_, _, err = tx.ClaimNextQueued("a", 0)
 		check(t, err)
-		check(t, tx.exec("UPDATE inputs SET state='taken' WHERE input_id=?", id))
-		got, err := tx.GetInput("a", id, false)
+		check(t, tx.exec("UPDATE inputs SET state='taken',attachments_blob=NULL WHERE input_id=?", id))
+		got, err := tx.GetInput("a", id, false, false)
 		wantError(t, err, ErrNotFound)
 		equal(t, got, nil)
 	})
@@ -1366,20 +1568,22 @@ func TestDispatchOrderAndRecovery(t *testing.T) {
 	other := uuid.NewString()
 	write(t, db, func(tx *Tx) {
 		create(t, tx, "s", "")
+		bound(t, tx, "s")
 		create(t, tx, "other", "")
+		bound(t, tx, "other")
 		check(t, tx.exec("UPDATE sessions SET host_id='elsewhere' WHERE id='other'"))
-		check(t, tx.AdmitDispatched("s", a, "a", nil, "", nil, 0))
+		check(t, tx.AdmitDispatched("s", a, "a", nil, nil, "", nil, 0))
 		check(t, tx.AdmitQueued("s", b, "b", nil, []*pb.AttachmentUpload{{Data: []byte("file")}}, "", nil))
-		check(t, tx.AdmitDispatched("other", other, "other", nil, "", nil, 0))
+		check(t, tx.AdmitDispatched("other", other, "other", nil, nil, "", nil, 0))
 		refs, err := tx.DemoteHostDispatched("host")
 		check(t, err)
 		equal(t, len(refs), 1)
-		equal(t, refs[0], InputRef{"s", a})
+		equal(t, refs[0], "s")
 		state, err := tx.InputState("other", other)
 		check(t, err)
 		equal(t, state, pb.InputState_INPUT_STATE_DISPATCHED)
 		// d overtakes queued b. After restart, b will dispatch last.
-		check(t, tx.AdmitDispatched("s", d, "d", nil, "", nil, 0))
+		check(t, tx.AdmitDispatched("s", d, "d", nil, nil, "", nil, 0))
 	})
 	check(t, db.Close())
 	write(t, database(t, path), func(tx *Tx) {
@@ -1418,9 +1622,7 @@ func TestDispatchOrderAndRecovery(t *testing.T) {
 			check(t, err)
 			equal(t, got, c.want)
 		}
-		id, err := tx.DemoteSessionDispatched("s")
-		check(t, err)
-		equal(t, id, "")
+		check(t, tx.DemoteSessionDispatched("s"))
 	})
 }
 
@@ -1429,10 +1631,11 @@ func TestWorkerRefusal(t *testing.T) {
 	id := uuid.NewString()
 	write(t, db, func(tx *Tx) {
 		create(t, tx, "a", "")
-		check(t, tx.AdmitDispatched("a", id, "prompt", nil, "", nil, 0))
+		bound(t, tx, "a")
+		check(t, tx.AdmitDispatched("a", id, "prompt", nil, nil, "", nil, 0))
 	})
 	err := db.WriteTx(t.Context(), func(tx *Tx) (func(), error) {
-		sid, host, same, err := tx.RefuseInputByWorker(id)
+		sid, host, same, err := tx.RefuseInputByWorker(id, "invalid")
 		check(t, err)
 		equal(t, sid, "a")
 		equal(t, host, "host")
@@ -1441,20 +1644,22 @@ func TestWorkerRefusal(t *testing.T) {
 	})
 	wantError(t, err, ErrPermissionDenied)
 	write(t, db, func(tx *Tx) {
-		for _, want := range []bool{true, false} {
-			changed, err := tx.DemoteInputDispatched(id)
+		for range 2 {
+			sid, host, err := tx.DemoteInputDispatched(id, "timeout")
 			check(t, err)
-			equal(t, changed, want)
+			equal(t, sid, "a")
+			equal(t, host, "host")
 		}
 		for _, want := range []string{"a", ""} {
-			sid, _, _, err := tx.RefuseInputByWorker(id)
+			sid, _, _, err := tx.RefuseInputByWorker(id, "invalid")
 			check(t, err)
 			equal(t, sid, want)
 		}
-		changed, err := tx.DemoteInputDispatched(id)
+		sid, host, err := tx.DemoteInputDispatched(id, "timeout")
 		check(t, err)
-		equal(t, changed, false)
-		res, err := tx.GetInput("a", id, false)
+		equal(t, sid, "")
+		equal(t, host, "")
+		res, err := tx.GetInput("a", id, false, false)
 		check(t, err)
 		equal(t, res.State, pb.InputState_INPUT_STATE_REFUSED)
 		_, err = tx.AppendEvent(takeEvent("a", id, "t", 1))
@@ -1468,8 +1673,7 @@ func TestWorkerRefusal(t *testing.T) {
 func TestIdleTurnQueries(t *testing.T) {
 	write(t, database(t, ":memory:"), func(tx *Tx) {
 		create(t, tx, "s", "")
-		_, err := tx.Activate("s")
-		check(t, err)
+		bound(t, tx, "s")
 		idle := func(inc int64, promotable string, parked bool) {
 			t.Helper()
 			got, err := tx.PromotableTurn("s", inc)
@@ -1489,7 +1693,7 @@ func TestIdleTurnQueries(t *testing.T) {
 			t.Helper()
 			seq++
 			id := uuid.NewString()
-			check(t, tx.AdmitDispatched("s", id, "input", nil, "", nil, 0))
+			check(t, tx.AdmitDispatched("s", id, "input", nil, nil, "", nil, 0))
 			appendFresh(t, tx, takeEvent("s", id, turn, seq))
 		}
 		idle(0, "", false)

@@ -299,9 +299,6 @@ public struct SelectedDocument {
             }
             onEvent(.sessionsChanged(oldSelected: oldSelected, isSnapshot: false))
             if refolded { onEvent(.selectedDocumentChanged) }
-        case .inputUpdated(let update):
-            recordInput(update.inputID, sessionID: update.sessionID, state: update.state)
-            onEvent(.inputsChanged)
         case .event(let event):
             receive(event)
         case .resyncRequired(let resync): return resync.reason

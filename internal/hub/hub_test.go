@@ -88,7 +88,7 @@ func registerWorker(t *testing.T, h *Hub, q *pb.OpenCommandStreamRequest) (<-cha
 	case <-time.After(3 * time.Second):
 		t.Fatal("registration timed out")
 	}
-	stop := sync.OnceFunc(func() { cancel(); <-done })
+	stop := sync.OnceFunc(func() { cancel(); _ = <-done })
 	t.Cleanup(stop)
 	return commands, stop
 }
@@ -192,23 +192,23 @@ func (p testPeer) event(e *pb.SessionEvent) {
 	}
 }
 
-func (p testPeer) beginStart(ctx context.Context, req *pb.StartSessionRequest) (*pb.WorkerCommand, <-chan error) {
+func (p testPeer) beginStart(ctx context.Context, req *pb.StartSessionRequest) *pb.WorkerCommand {
 	p.t.Helper()
 	req.HostId, req.ProfileKey, req.Cwd = p.id, "test", "/"
-	done := make(chan error, 1)
-	go func() { _, err := call(p.StartSession, ctx, req); done <- err }()
-	return next(p.t, p.commands), done
+	out, err := call(p.StartSession, ctx, req)
+	check(p.t, err)
+	cmd := next(p.t, p.commands)
+	if out.Session.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || cmd.CommandId != startID(out.Session.SessionId, 0) || (req.InputId != "") != (out.InputState == pb.InputState_INPUT_STATE_QUEUED) {
+		p.t.Fatal(out, cmd)
+	}
+	return cmd
 }
 
 func (p testPeer) start(parent, key string) string {
 	p.t.Helper()
-	cmd, done := p.beginStart(p.t.Context(), &pb.StartSessionRequest{ParentId: parent, ManualTitle: key})
-	id := cmd.GetStartRun().GetSessionId()
-	if id == "" {
-		p.t.Fatal(cmd)
-	}
-	p.ack(cmd, done)
-	return id
+	cmd := p.beginStart(p.t.Context(), &pb.StartSessionRequest{ParentId: parent, ManualTitle: key})
+	p.bind(cmd.GetStartRun())
+	return cmd.GetStartRun().SessionId
 }
 
 func (p testPeer) ack(cmd *pb.WorkerCommand, done <-chan error) {
@@ -228,9 +228,14 @@ func TestSubscriberOverflow(t *testing.T) {
 	err := h.Subscribe(ctx, &pb.SubscribeEventsRequest{}, func(u *update) error {
 		if u.GetHostUpdated() != nil {
 			// Fill the queue before the subscription can consume live events.
-			for i := int64(1); i <= 130; i++ {
-				p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: i, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "x"}}})
-			}
+			check(t, h.writeSession(ctx, id, func(c *change, s *pb.Session) error {
+				for i := int64(2); i <= 131; i++ {
+					if _, err := c.appendEvent(s, &pb.SessionEvent{SessionId: id, WorkerSeq: i, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "x"}}}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
 		}
 		if e := u.GetEvent(); e != nil {
 			if e.Seq <= latest {
@@ -241,7 +246,7 @@ func TestSubscriberOverflow(t *testing.T) {
 		resync = u.GetResyncRequired()
 		return nil
 	})
-	if err != nil || resync.GetLatestSeq() != 130 {
+	if err != nil || resync.GetLatestSeq() != 131 {
 		t.Fatal(resync, err)
 	}
 }
@@ -257,10 +262,10 @@ func TestSnapshotFirstSubscription(t *testing.T) {
 		if seq == 1 {
 			p, _ := registerHost(t, h, "a", "1")
 			id = p.start("", "start")
-			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
+			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
 		}
 		unary, err := call(h.GetSnapshot, ctx, q.Snapshot)
-		if err != nil || unary.LatestSeq != seq || len(unary.Sessions) != int(seq) {
+		if err != nil || unary.LatestSeq != 2*seq || len(unary.Sessions) != int(seq) {
 			t.Fatal(unary, err)
 		}
 		first := true
@@ -276,7 +281,7 @@ func TestSnapshotFirstSubscription(t *testing.T) {
 				_, err := call(h.RenameSession, ctx, &pb.RenameSessionRequest{SessionId: id, ManualTitle: "live"})
 				return err
 			}
-			if e := u.GetEvent(); e.GetSeq() != 2 || e.GetTitleUpdated().GetTitle() != "live" {
+			if e := u.GetEvent(); e.GetSeq() != 3 || e.GetTitleUpdated().GetTitle() != "live" {
 				t.Fatal(u)
 			}
 			return received
@@ -294,13 +299,13 @@ func TestReplayToLiveWatermark(t *testing.T) {
 	message := func(n int64, partial bool) *pb.SessionEvent {
 		return &pb.SessionEvent{SessionId: id, WorkerSeq: n, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: fmt.Sprint(n), Partial: partial, Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT}}}
 	}
-	p.event(message(1, false))
 	p.event(message(2, false))
+	p.event(message(3, false))
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	var seqs []int64
 	var prefix []*update
-	err := h.Subscribe(ctx, &pb.SubscribeEventsRequest{SessionId: id, AfterSeq: 1}, func(u *update) error {
+	err := h.Subscribe(ctx, &pb.SubscribeEventsRequest{SessionId: id, AfterSeq: 2}, func(u *update) error {
 		if len(seqs) == 0 && u.GetEvent() == nil {
 			prefix = append(prefix, u)
 		}
@@ -308,7 +313,7 @@ func TestReplayToLiveWatermark(t *testing.T) {
 			// The watermark is fixed but replay has not read its first page.
 			p.event(message(0, true))
 			var writers sync.WaitGroup
-			for _, n := range []int64{3, 4} {
+			for _, n := range []int64{4, 5} {
 				writers.Go(func() { p.event(message(n, false)) })
 			}
 			writers.Wait()
@@ -327,7 +332,7 @@ func TestReplayToLiveWatermark(t *testing.T) {
 	if len(prefix) != 2 || prefix[0].GetHostUpdated().GetHostId() != "a" || prefix[1].GetUsageReplaced() != h.usage {
 		t.Fatalf("expected host then usage before replay, got %v", prefix)
 	}
-	if !errors.Is(err, context.Canceled) || !slices.Equal(seqs, []int64{2, 0, 3, 4}) {
+	if !errors.Is(err, context.Canceled) || !slices.Equal(seqs, []int64{3, 0, 4, 5}) {
 		t.Fatal("lost or duplicated updates across watermark", seqs, err)
 	}
 	if s := p.session(id); s.AttentionSeq != 0 || s.AckSeq != 0 {
@@ -392,64 +397,60 @@ func TestPartialWhileWriterBusy(t *testing.T) {
 }
 
 func TestExitBeforeStartReceipt(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		exitOK, refused bool
-	}{
-		{"ended", true, false},
-		{"failed", false, false},
-		{"refused", true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h, ctx := newTestHub(t), t.Context()
-			p, _ := registerHost(t, h, "a", "1")
-			done := make(chan error, 1)
-			go func() {
-				r, err := call(h.StartSession, ctx, &pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/", InitialPrompt: "fast", InputId: uuid.NewString()})
-				if !tc.refused && err == nil && (r.Session.EndReason != "early exit" || r.InputState != pb.InputState_INPUT_STATE_TAKEN) {
-					err = fmt.Errorf("unexpected start result: %v", r)
-				}
-				done <- err
-			}()
-			cmd := next(t, p.commands)
-			id := cmd.GetStartRun().SessionId
-			exit := exitEvent(id, tc.exitOK, "early exit")
-			exit.WorkerSeq = 2
-			msg := &pb.SessionEvent{SessionId: id, WorkerSeq: 1, TurnId: "turn", Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "done", Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT}}}
-			batch := []*pb.SessionEvent{msg, exit}
-			if !tc.refused {
-				msg.WorkerSeq, exit.WorkerSeq = 2, 3
-				batch = []*pb.SessionEvent{taken(id, 0, 1, "turn", cmd), msg, exit}
+	for _, bound := range []bool{false, true} {
+		h, ctx := newTestHub(t), t.Context()
+		p, _ := registerHost(t, h, "a", "1")
+		iid := uuid.NewString()
+		cmd := p.beginStart(ctx, &pb.StartSessionRequest{InitialPrompt: "fast", InputId: iid})
+		id := cmd.GetStartRun().SessionId
+		exit := exitEvent(id, true, "early exit")
+		exit.WorkerSeq = 1
+		batch := []*pb.SessionEvent{exit}
+		want := pb.InputState_INPUT_STATE_REFUSED
+		if bound {
+			input := p.activate(cmd)
+			exit.WorkerSeq = 4
+			msg := &pb.SessionEvent{SessionId: id, WorkerSeq: 3, TurnId: "turn", Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "done", Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT}}}
+			batch = []*pb.SessionEvent{taken(id, 0, 2, "turn", input), msg, exit}
+			want = pb.InputState_INPUT_STATE_TAKEN
+		}
+		r, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot, Events: batch})
+		if err != nil || len(r.FencedSessionIds) != 0 {
+			t.Fatal(r, err)
+		}
+		p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, ErrorCode: pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED})
+		p.assertState(id, iid, want)
+		rows, err := call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: id})
+		if err != nil || len(rows.Events) != int(exit.WorkerSeq) || rows.Events[len(rows.Events)-1].GetSessionExited().GetReason() != "early exit" {
+			t.Fatal(rows, err)
+		}
+		if bound {
+			e := rows.Events[1]
+			if e.Incarnation != 0 || e.TurnId != "turn" || e.GetMessage().GetRole() != pb.MessageRole_MESSAGE_ROLE_USER || e.GetMessage().Text != "fast" {
+				t.Fatal(e)
 			}
-			r, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot, Events: batch})
-			if err != nil || len(r.FencedSessionIds) != 0 {
-				t.Fatal(r, err)
-			}
-			receipt := &pb.ReportCommandResultRequest{CommandId: cmd.CommandId}
-			if tc.refused {
-				receipt.ErrorCode = pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED
-			}
-			p.result(receipt)
-			err = <-done
-			if tc.refused {
-				codeIs(t, err, receipt.ErrorCode)
-			} else {
-				check(t, err)
-			}
-			history, err := call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: id})
-			if err != nil || len(history.Events) < 2 || history.Events[len(history.Events)-1].GetSessionExited().GetReason() != "early exit" {
-				t.Fatal(history, err)
-			}
-			if tc.refused {
-				p.assertState(id, strings.TrimPrefix(cmd.CommandId, "input:"), pb.InputState_INPUT_STATE_REFUSED)
-				if len(history.Events) != 2 {
-					t.Fatal("refused input recorded", history)
-				}
-			} else if len(history.Events) != 3 || history.Events[0].Incarnation != 0 || history.Events[0].TurnId != "turn" ||
-				history.Events[0].GetMessage().GetRole() != pb.MessageRole_MESSAGE_ROLE_USER || history.Events[0].GetMessage().Text != "fast" {
-				t.Fatal("missing accepted input", history)
-			}
-		})
+		}
+	}
+}
+
+func TestBindAndExitBatchKeepsBirthQueued(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, _ := registerHost(t, h, "a", "1")
+	iid := uuid.NewString()
+	id := p.beginStart(ctx, &pb.StartSessionRequest{InitialPrompt: "first", InputId: iid}).GetStartRun().SessionId
+	exit := exitEvent(id, true, "done")
+	exit.WorkerSeq = 2
+	out, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot, Events: []*pb.SessionEvent{
+		{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "empty"}}},
+		exit,
+	}})
+	check(t, err)
+	if s := p.session(id); len(out.FencedSessionIds) != 0 || s.NativeId != "empty" || s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED {
+		t.Fatal(s, out)
+	}
+	p.assertState(id, iid, pb.InputState_INPUT_STATE_QUEUED)
+	if run := p.drain(id, iid).GetStartRun(); run.ResumeNativeId != "" || p.session(id).NativeId != "empty" {
+		t.Fatal(run)
 	}
 }
 
@@ -472,44 +473,40 @@ func TestDetachedStartSettlesAfterCallerCancel(t *testing.T) {
 	h := newTestHub(t)
 	p, _ := registerHost(t, h, "a", "1")
 	ctx, cancel := context.WithCancel(t.Context())
-	cmd, done := p.beginStart(ctx, &pb.StartSessionRequest{})
+	cmd := p.beginStart(ctx, &pb.StartSessionRequest{})
 	cancel()
-	p.ack(cmd, done)
+	p.bind(cmd.GetStartRun())
 	id := cmd.GetStartRun().SessionId
-	if _, err := uuid.Parse(cmd.CommandId); err != nil || p.session(id).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
-		t.Fatal(cmd, err)
+	if cmd.CommandId != startID(id, 0) || p.session(id).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal(cmd)
 	}
 	_, err := call(h.GetInput, t.Context(), &pb.GetInputRequest{SessionId: id})
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_NOT_FOUND)
 }
 
-func TestStartFailureAndTimeout(t *testing.T) {
+func TestUnpublishedStartFailure(t *testing.T) {
 	for _, code := range []pb.RefusalCode{pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR} {
 		h := newTestHub(t)
 		p, _ := registerHost(t, h, "a", "1")
 		ctx, cancel := context.WithCancel(t.Context())
 		iid := uuid.NewString()
-		cmd, done := p.beginStart(ctx, &pb.StartSessionRequest{InputId: iid, InitialPrompt: "first", Attachments: []*pb.AttachmentUpload{{Filename: "a"}}})
+		cmd := p.beginStart(ctx, &pb.StartSessionRequest{InputId: iid, InitialPrompt: "first", Attachments: []*pb.AttachmentUpload{{Filename: "a"}}})
 		cancel()
 		run := cmd.GetStartRun()
-		if run.GetInitialPrompt() != "first" || len(run.Attachments) != 1 || cmd.CommandId != "input:"+iid {
+		if cmd.CommandId != startID(run.SessionId, 0) {
 			t.Fatal(cmd)
 		}
 		id := run.SessionId
 		p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, ErrorCode: code, ErrorMessage: "initial turn failed"})
-		codeIs(t, <-done, code)
-		want := pb.InputState_INPUT_STATE_UNKNOWN
-		if code == pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED {
-			want = pb.InputState_INPUT_STATE_REFUSED
-		}
-		p.assertState(id, iid, want)
-		if stop := next(t, p.commands); stop.GetStopSession().GetSessionId() != id || stop.CommandId != "stop:"+id+":0" {
-			t.Fatal(stop)
+		p.assertState(id, iid, pb.InputState_INPUT_STATE_REFUSED)
+		got, err := call(h.GetInput, t.Context(), &pb.GetInputRequest{InputId: iid, IncludePayload: true})
+		if err != nil || got.RefusalReason != "initial turn failed" || got.Payload.Text != "first" || got.Payload.Effort != nil || got.Payload.Attachments[0].Filename != "a" {
+			t.Fatal(got, err)
 		}
 		if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason == "" {
 			t.Fatal(s)
 		}
-		_, err := call(h.SendMessage, t.Context(), steer(id, "retry", ""))
+		_, err = call(h.SendMessage, t.Context(), steer(id, "retry", ""))
 		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
 		if !strings.Contains(err.Error(), "session failed before starting") {
 			t.Fatal(err)
@@ -518,6 +515,196 @@ func TestStartFailureAndTimeout(t *testing.T) {
 		if err != nil || len(rows.Events) != 1 || rows.Events[0].GetSessionExited() == nil {
 			t.Fatal(rows, err)
 		}
+	}
+}
+
+func TestOnlyBindingActivatesAndFencedRunCannotDrain(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, _ := registerHost(t, h, "a", "1")
+	iid := uuid.NewString()
+	run := p.beginStart(ctx, &pb.StartSessionRequest{InputId: iid, InitialPrompt: "first", CreateWorktree: true}).GetStartRun()
+	id := run.SessionId
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_WorktreeBound{WorktreeBound: &pb.WorktreeBoundEvent{WorktreePath: "/wt"}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: "title"}}})
+	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || !s.CreateWorktree || s.WorktreePath != "/wt" || s.Title != "title" {
+		t.Fatal(s)
+	}
+	for _, q := range []*pb.SendMessageRequest{steer(id, "new", ""), queued(id, "new")} {
+		_, err := call(h.SendMessage, ctx, q)
+		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+		if !strings.Contains(err.Error(), "session is starting") {
+			t.Fatal(err)
+		}
+	}
+	out, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot, Events: []*pb.SessionEvent{
+		{SessionId: id, WorkerSeq: 3, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "native"}}},
+		{SessionId: id, WorkerSeq: 4, Incarnation: 1, Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: "stale"}}},
+	}})
+	check(t, err)
+	if s := p.session(id); !slices.Equal(out.FencedSessionIds, []string{id}) || s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || s.NativeId != "native" || s.Title != "title" {
+		t.Fatal(s, out)
+	}
+	p.assertState(id, iid, pb.InputState_INPUT_STATE_QUEUED)
+}
+
+func TestOfflineStartingRejectsSend(t *testing.T) {
+	h, ctx := newTestHub(t), t.Context()
+	p, drop := registerHost(t, h, "a", "1")
+	run := p.beginStart(ctx, &pb.StartSessionRequest{}).GetStartRun()
+	drop()
+	_, err := call(h.SendMessage, ctx, steer(run.SessionId, "new", ""))
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+	if !strings.Contains(err.Error(), "session is starting") {
+		t.Fatal(err)
+	}
+}
+
+func TestCommandResultAuthenticatesBeforeLookup(t *testing.T) {
+	h := newTestHub(t)
+	p, drop := registerHost(t, h, "a", "2")
+	q := &pb.ReportCommandResultRequest{HostId: p.id, WorkerBootId: "1", CommandId: "stop:missing:0"}
+	_, err := call(h.ReportCommandResult, t.Context(), q)
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED)
+	p.result(q)
+	drop()
+	_, err = call(h.ReportCommandResult, t.Context(), q)
+	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE)
+}
+
+func TestTargetedStartCancel(t *testing.T) {
+	ctx, h := t.Context(), newTestHub(t)
+	p, drop := registerHost(t, h, "a", "1")
+	root := p.start("", "parent")
+	child := p.start(root, "child")
+	cancel := func(inc *int64, turn string) error {
+		_, err := call(h.CancelTurn, ctx, &pb.CancelTurnRequest{SessionId: root, StartingIncarnation: inc, TurnId: turn})
+		return err
+	}
+	codeIs(t, cancel(new(int64), ""), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+	inc := p.dormant(root)
+	q := steer(root, "wake", "")
+	p.send(q)
+	for _, err := range []error{cancel(nil, ""), cancel(new(int64), ""), cancel(&inc, "turn")} {
+		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+	}
+	drop()
+	codeIs(t, cancel(&inc, ""), pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE)
+	commands, _ := registerWorker(t, h, &pb.OpenCommandStreamRequest{HostId: p.id, WorkerBootId: p.boot, LiveRuns: []*pb.LiveRun{{SessionId: root, Incarnation: inc}, {SessionId: child}}})
+	check(t, cancel(&inc, ""))
+	stop := next(t, commands)
+	if stop.CommandId != stopID(root, inc) || p.session(root).Phase != pb.SessionPhase_SESSION_PHASE_CLOSING || p.session(child).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal(stop)
+	}
+	p.result(&pb.ReportCommandResultRequest{CommandId: stop.CommandId, ErrorCode: pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, ErrorMessage: "stop failed"})
+	if s := p.session(root); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason != "stop failed" {
+		t.Fatal(s)
+	}
+	p.assertState(root, q.InputId, pb.InputState_INPUT_STATE_QUEUED)
+	out, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: root, AckThroughSeq: p.latestSeq()})
+	check(t, err)
+	if s := p.session(root); len(out.ClosingSessionIds) != 0 || s.AckSeq != s.AttentionSeq || p.session(child).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal(s, out)
+	}
+}
+
+func TestUnboundStop(t *testing.T) {
+	for _, mode := range []string{"offline cancel", "offline close", "disconnect", "reconnect", "hub restart"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, h := t.Context(), newTestHub(t)
+			p, drop := registerHost(t, h, "a", "1")
+			iid := uuid.NewString()
+			id := p.beginStart(ctx, &pb.StartSessionRequest{InitialPrompt: "draft", InputId: iid}).GetStartRun().SessionId
+			online := mode == "disconnect" || mode == "reconnect"
+			if !online {
+				drop()
+			}
+			switch mode {
+			case "offline close":
+				_, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id})
+				check(t, err)
+			case "hub restart":
+				check(t, h.st.WriteTx(ctx, func(tx *store.Tx) (func(), error) { return nil, tx.CloseStarting(id) }))
+				var err error
+				h, err = New(h.st)
+				check(t, err)
+			default:
+				_, err := call(h.CancelTurn, ctx, &pb.CancelTurnRequest{SessionId: id, StartingIncarnation: new(int64)})
+				check(t, err)
+				if online {
+					if stop := next(t, p.commands); stop.CommandId != stopID(id, 0) || p.session(id).Phase != pb.SessionPhase_SESSION_PHASE_CLOSING {
+						t.Fatal(stop)
+					}
+					if mode == "reconnect" {
+						// Replace the stream before the old stream's deferred cleanup.
+						registerHost(t, h, p.id, p.boot)
+					}
+					drop()
+				}
+			}
+			if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || s.EndReason != "stopped" || s.AttentionSeq != 0 {
+				t.Fatal(s)
+			}
+			get := func() *pb.GetInputResponse {
+				t.Helper()
+				in, err := call(h.GetInput, ctx, &pb.GetInputRequest{InputId: iid, IncludePayload: true})
+				check(t, err)
+				return in
+			}
+			if in := get(); in.State != pb.InputState_INPUT_STATE_REFUSED || in.Payload.GetText() != "draft" || in.RefusalReason != "stopped" {
+				t.Fatal(in)
+			}
+			_, err := call(h.DismissInput, ctx, &pb.DismissInputRequest{InputId: iid})
+			check(t, err)
+			if in := get(); in.Payload != nil || in.State != pb.InputState_INPUT_STATE_REFUSED || len(p.session(id).PendingInputs) != 0 {
+				t.Fatal(in)
+			}
+			p, _ = registerHost(t, h, "a", "2", id)
+			if stop := next(t, p.commands); stop.CommandId != stopID(id, 0) {
+				t.Fatal(stop)
+			}
+		})
+	}
+}
+
+func TestCloseDescendantCustody(t *testing.T) {
+	for _, clearInputs := range []bool{false, true} {
+		ctx, h := t.Context(), newTestHub(t)
+		p, drop := registerHost(t, h, "a", "1")
+		root := p.start("", "root")
+		child := p.start(root, "child")
+		grandchild := p.start(child, "grandchild")
+		own, flight := steer(root, "own", ""), steer(child, "in flight", "")
+		p.send(own)
+		p.send(flight)
+		saved := p.queue(queued(child, "queued"))
+		p.send(steer(grandchild, "first", ""))
+		deep := p.queue(queued(grandchild, "deep"))
+		_, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: root, ClearDescendantInputs: true})
+		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+		out, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: root, IncludeChildren: true, ClearDescendantInputs: clearInputs})
+		check(t, err)
+		if len(out.ClosingSessionIds) != 3 {
+			t.Fatal(out)
+		}
+		assert := func(iid string, state pb.InputState, retained bool) {
+			t.Helper()
+			in, err := call(h.GetInput, ctx, &pb.GetInputRequest{InputId: iid, IncludePayload: true})
+			check(t, err)
+			if in.State != state || (in.Payload != nil) != retained {
+				t.Fatal(in)
+			}
+		}
+		assert(own.InputId, pb.InputState_INPUT_STATE_DISPATCHED, true)
+		assert(flight.InputId, pb.InputState_INPUT_STATE_DISPATCHED, !clearInputs)
+		want := pb.InputState_INPUT_STATE_QUEUED
+		if clearInputs {
+			want = pb.InputState_INPUT_STATE_WITHDRAWN
+		}
+		assert(saved, want, !clearInputs)
+		assert(deep, want, !clearInputs)
+		drop()
+		assert(flight.InputId, pb.InputState_INPUT_STATE_UNKNOWN, !clearInputs)
+		assert(own.InputId, pb.InputState_INPUT_STATE_UNKNOWN, true)
 	}
 }
 
@@ -567,7 +754,7 @@ func TestAncestorClosureAndOrderedUpsert(t *testing.T) {
 	_, err := call(h.StartSession, ctx, &pb.StartSessionRequest{ParentId: middle, HostId: "a", ProfileKey: "test", Cwd: "/"})
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
 	upserts()
-	p.ack(p.send(&pb.SendMessageRequest{SessionId: child, Text: "wake"}))
+	p.activate(p.send(&pb.SendMessageRequest{SessionId: child, Text: "wake"}))
 	// The first three frames publish the wake. Activation updates just the child.
 	if got := upserts(); !slices.Equal(got, []string{root, middle, child, child}) {
 		t.Fatal("wake and activation upserts", got)
@@ -626,21 +813,21 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 			t.Fatal("terminal scope survived", s)
 		}
 	}
-	scope(1, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "first")
-	scope(2, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "renamed")
+	scope(2, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "first")
+	scope(3, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "renamed")
 	reply := &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT}}
-	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 3, ScopeId: "s", Payload: reply})
-	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 4, ScopeId: "s", Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
-	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 5, Payload: reply})
+	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 4, ScopeId: "s", Payload: reply})
+	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 5, ScopeId: "s", Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
+	p.event(&pb.SessionEvent{SessionId: child, WorkerSeq: 6, Payload: reply})
 	if len(sub) != 3 || (<-sub).GetEvent().GetScopeId() != "s" || (<-sub).GetEvent().GetToolCall() == nil || (<-sub).GetEvent().GetMessage() == nil || p.session(child).AttentionSeq > p.session(child).AckSeq {
 		t.Fatal("history dirtied child")
 	}
-	scope(6, pb.ScopeStatus_SCOPE_STATUS_COMPLETED, "")
-	scope(7, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "again")
-	scope(8, pb.ScopeStatus_SCOPE_STATUS_FAILED, "")
-	scope(9, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "again")
-	scope(10, pb.ScopeStatus_SCOPE_STATUS_CANCELLED, "")
-	scope(11, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "open")
+	scope(7, pb.ScopeStatus_SCOPE_STATUS_COMPLETED, "")
+	scope(8, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "again")
+	scope(9, pb.ScopeStatus_SCOPE_STATUS_FAILED, "")
+	scope(10, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "again")
+	scope(11, pb.ScopeStatus_SCOPE_STATUS_CANCELLED, "")
+	scope(12, pb.ScopeStatus_SCOPE_STATUS_RUNNING, "open")
 	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: child}); err != nil {
 		t.Fatal(err)
 	}
@@ -648,7 +835,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 		t.Fatal("missing child stop")
 	}
 	exit := exitEvent(child, false, "signal SIGTERM")
-	exit.WorkerSeq = 12
+	exit.WorkerSeq = 13
 	p.event(exit)
 	if s := p.session(child); s.AttentionSeq > s.AckSeq || s.Phase != pb.SessionPhase_SESSION_PHASE_ENDED || len(s.ActiveScopes) != 0 {
 		t.Fatal(s)
@@ -660,12 +847,12 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 	other := p.start(root, "failed")
 	i := &pb.Interaction{SessionId: other, ProviderRequestId: "q", Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
 	failed := exitEvent(other, false, "crash")
-	failed.WorkerSeq = 3
-	p.event(&pb.SessionEvent{SessionId: other, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
+	failed.WorkerSeq = 4
+	p.event(&pb.SessionEvent{SessionId: other, WorkerSeq: 2, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
 	if s := p.session(other); s.AttentionSeq != 0 {
 		t.Fatal("interaction advanced attention_seq", s)
 	}
-	errEv := &pb.SessionEvent{SessionId: other, WorkerSeq: 2, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "oops"}}}
+	errEv := &pb.SessionEvent{SessionId: other, WorkerSeq: 3, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "oops"}}}
 	p.event(errEv)
 	if s := p.session(other); s.AttentionSeq != errEv.Seq || s.AckSeq != 0 {
 		t.Fatal("missing error attention", s)
@@ -681,7 +868,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 		t.Fatal("settle did not ack", s)
 	}
 	rows, err = call(h.GetEvents, ctx, &pb.GetEventsRequest{SessionId: root})
-	if err != nil || len(rows.Events) != 0 || p.session(root).AttentionSeq > p.session(root).AckSeq {
+	if err != nil || len(rows.Events) != 1 || rows.Events[0].GetNativeIdBound() == nil || p.session(root).AttentionSeq > p.session(root).AckSeq {
 		t.Fatal("child exit changed parent", rows, err)
 	}
 	for len(sub) > 0 {
@@ -689,14 +876,14 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 			t.Fatal("child exit dirtied root", s)
 		}
 	}
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 1, ScopeId: "s", Payload: reply})
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 2, ScopeId: "s", Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 3, ScopeId: "s", Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{}}})
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 2, ScopeId: "s", Payload: reply})
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 3, ScopeId: "s", Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 4, ScopeId: "s", Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{}}})
 	if len(sub) != 3 || (<-sub).GetEvent().GetMessage() == nil || (<-sub).GetEvent().GetToolCall() == nil || (<-sub).GetEvent().GetError() == nil || p.session(root).AttentionSeq > p.session(root).AckSeq {
 		t.Fatal("scoped history dirtied root")
 	}
 	blocking := &pb.Interaction{SessionId: root, ProviderRequestId: "q", IsBlocking: true, Kind: i.Kind}
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 4, ScopeId: "s", Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: blocking}})
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 5, ScopeId: "s", Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: blocking}})
 	if len(sub) != 2 || (<-sub).GetEvent().GetInteractionOpened() == nil {
 		t.Fatal("expected scoped interaction and upsert")
 	}
@@ -704,7 +891,7 @@ func TestActiveScopesAndChildAttention(t *testing.T) {
 		t.Fatal("missing blocking interaction", s)
 	}
 	resolved := &pb.InteractionResolvedEvent{ProviderRequestId: "q", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED}
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 5, ScopeId: "s", Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: resolved}})
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 6, ScopeId: "s", Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: resolved}})
 	if len(sub) != 2 || (<-sub).GetEvent().GetInteractionResolved() == nil {
 		t.Fatal("expected scoped resolution and upsert")
 	}
@@ -1220,7 +1407,7 @@ func TestClosePreservesObservedExit(t *testing.T) {
 		}
 	}
 	exit := exitEvent(child, false, "signal SIGTERM")
-	exit.WorkerSeq = 1
+	exit.WorkerSeq = 2
 	p.event(exit)
 	p.result(&pb.ReportCommandResultRequest{CommandId: "stop:" + child + ":0"})
 	drop()
@@ -1265,7 +1452,6 @@ func nextUpdate(t *testing.T, sub <-chan *update) *update {
 	}
 }
 
-// Both frames must be published before the test tears down the database.
 func (p testPeer) failDrain(id, inputID string, cmd *pb.WorkerCommand) chan *update {
 	p.t.Helper()
 	if cmd.CommandId != "input:"+inputID {
@@ -1275,10 +1461,11 @@ func (p testPeer) failDrain(id, inputID string, cmd *pb.WorkerCommand) chan *upd
 	_, err := p.snapshot(p.t.Context(), &pb.SubscribeEventsRequest{SessionId: id}, sub)
 	check(p.t, err)
 	p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId, ErrorCode: pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR, ErrorMessage: "boom"})
-	u := nextUpdate(p.t, sub).GetInputUpdated()
 	s := nextUpdate(p.t, sub).GetSessionUpsert()
-	if !proto.Equal(u, &pb.InputUpdate{SessionId: id, InputId: inputID, State: pb.InputState_INPUT_STATE_UNKNOWN}) || s.GetSessionId() != id || hasInput(s, pb.InputState_INPUT_STATE_DISPATCHED) {
-		p.t.Fatal(u, s)
+	if s.GetSessionId() != id || hasInput(s, pb.InputState_INPUT_STATE_DISPATCHED) || !slices.ContainsFunc(s.PendingInputs, func(i *pb.PendingInput) bool {
+		return i.InputId == inputID && i.State == pb.InputState_INPUT_STATE_UNKNOWN
+	}) {
+		p.t.Fatal(s)
 	}
 	return sub
 }
@@ -1288,8 +1475,8 @@ func TestConcurrentAnswer(t *testing.T) {
 	p, _ := registerHost(t, h, "a", "1")
 	root := p.start("", "root")
 	i := &pb.Interaction{SessionId: root, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_Permission{Permission: &pb.PermissionPrompt{Options: []*pb.PermissionOption{{OptionId: "remember", OptionKind: pb.PermissionOptionKind_PERMISSION_OPTION_KIND_ALLOW_ALWAYS}}}}}
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
-	delayed := &pb.SessionEvent{SessionId: root, WorkerSeq: 3, Payload: &pb.SessionEvent_Message{
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 2, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
+	delayed := &pb.SessionEvent{SessionId: root, WorkerSeq: 4, Payload: &pb.SessionEvent_Message{
 		Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Partial: true, Text: "late"}}}
 	done := make(chan error, 2)
 	q := &pb.AnswerInteractionRequest{SessionId: root, ProviderRequestId: "q", Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_PermissionOptionId{PermissionOptionId: "remember"}}}
@@ -1313,7 +1500,7 @@ func TestConcurrentAnswer(t *testing.T) {
 
 	i2 := proto.CloneOf(i)
 	i2.ProviderRequestId = "q2"
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 2, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i2}})
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 3, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i2}})
 	queuedID := p.queue(queued(root, "follow-up"))
 	q.ProviderRequestId = "q2"
 	go func() { _, err := call(h.AnswerInteraction, t.Context(), q); done <- err }()
@@ -1323,7 +1510,7 @@ func TestConcurrentAnswer(t *testing.T) {
 		t.Fatal(s)
 	}
 	sub := p.failDrain(root, queuedID, next(t, p.commands))
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 4, Payload: &pb.SessionEvent_InteractionResolved{
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 5, Payload: &pb.SessionEvent_InteractionResolved{
 		InteractionResolved: &pb.InteractionResolvedEvent{ProviderRequestId: "q2", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED}}})
 	resolution := nextUpdate(t, sub).GetEvent().GetInteractionResolved()
 	upsert := nextUpdate(t, sub).GetSessionUpsert()
@@ -1341,7 +1528,7 @@ func TestLostAnswerReceiptReconcilesOnRetry(t *testing.T) {
 	p, drop := registerHost(t, h, "a", "1")
 	id := p.start("", "parent")
 	i := &pb.Interaction{SessionId: id, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
-	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}})
 	q := &pb.AnswerInteractionRequest{SessionId: id, ProviderRequestId: "q", Answer: &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: true}}}
 	queuedID := p.queue(queued(id, "follow-up"))
 	done := make(chan error, 1)
@@ -1423,9 +1610,9 @@ func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
 	active := p.start("", "active")
-	turn := &pb.SessionEvent{SessionId: active, WorkerSeq: 1, TurnId: "live", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}}
+	turn := &pb.SessionEvent{SessionId: active, WorkerSeq: 2, TurnId: "live", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}}
 	p.event(turn)
-	cmd, done := p.beginStart(ctx, &pb.StartSessionRequest{})
+	cmd := p.beginStart(ctx, &pb.StartSessionRequest{})
 	id := cmd.GetStartRun().GetSessionId()
 	sub := make(chan *update, 8)
 	h.mu.Lock()
@@ -1433,18 +1620,18 @@ func TestReconnectPreservesActiveTurnWithoutUpsert(t *testing.T) {
 	h.subs[sub] = &pb.SubscribeEventsRequest{SessionId: active}
 	h.mu.Unlock()
 	p, _ = registerHost(t, h, "a", "1", active, id)
-	if stop := next(t, p.commands); stop.GetStopSession().GetSessionId() != id {
-		t.Fatal(stop)
+	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING {
+		t.Fatal(s)
 	}
-	codeIs(t, <-done, pb.RefusalCode_REFUSAL_CODE_HOST_OFFLINE)
-	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason != "worker disconnected" {
+	p.bind(cmd.GetStartRun())
+	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
 		t.Fatal(s)
 	}
 	if s := p.session(active); s.Phase != pb.SessionPhase_SESSION_PHASE_WORKING || s.ActiveTurnId != turn.TurnId || s.ActiveTurnStartedAtUnixMs != turn.TsUnixMs {
 		t.Fatal(s)
 	}
 	delta := &pb.SessionEvent{SessionId: active, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Partial: true}}}
-	p.event(&pb.SessionEvent{SessionId: active, WorkerSeq: 1, Payload: delta.Payload}) // already durable before reconnect
+	p.event(&pb.SessionEvent{SessionId: active, WorkerSeq: 2, Payload: delta.Payload}) // already durable before reconnect
 	p.event(delta)                                                                     // unnumbered partial still passes
 	if len(sub) != 2 || (<-sub).GetHostUpdated() == nil || (<-sub).GetEvent() != delta {
 		t.Fatal("expected only host update and partial for the surviving session")
@@ -1461,7 +1648,7 @@ func TestReconnectRollbackKeepsPreviousStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	if _, err = db.Exec("CREATE TRIGGER block_exit BEFORE INSERT ON events BEGIN SELECT raise(ABORT,'rollback'); END"); err != nil {
+	if _, err = db.Exec("CREATE TRIGGER block_exit BEFORE INSERT ON events WHEN NEW.kind='session_exited' BEGIN SELECT raise(ABORT,'rollback'); END"); err != nil {
 		t.Fatal(err)
 	}
 	err = h.openCommandStream(ctx, &pb.OpenCommandStreamRequest{HostId: "a", WorkerBootId: "2", LiveRuns: []*pb.LiveRun{{SessionId: "orphan"}}}, func(*pb.OpenCommandStreamResponse) error { t.Fatal("rolled-back stream opened"); return nil })
@@ -1479,7 +1666,7 @@ func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 	h := testHubAt(t, path)
 	p, _ := registerHost(t, h, "a", "1")
 	id := p.start("", "run")
-	other := p.start(id, "owner")
+	other := p.beginStart(ctx, &pb.StartSessionRequest{ParentId: id}).GetStartRun().SessionId
 	bind := &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "taken"}}
 	p.event(&pb.SessionEvent{SessionId: other, WorkerSeq: 1, Payload: bind})
 	sub := make(chan *update, 32)
@@ -1499,12 +1686,12 @@ func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 	i := &pb.Interaction{SessionId: id, ProviderRequestId: "q", IsBlocking: true, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{}}}
 	events := []*pb.SessionEvent{
 		partial(),
-		{SessionId: id, WorkerSeq: 1, TurnId: "t", TsUnixMs: 42, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}},
-		{SessionId: id, WorkerSeq: 2, Payload: bind},
-		{SessionId: id, WorkerSeq: 3, Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}},
+		{SessionId: id, WorkerSeq: 2, TurnId: "t", TsUnixMs: 42, Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}},
+		{SessionId: id, WorkerSeq: 3, Payload: bind},
+		{SessionId: id, WorkerSeq: 4, Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}},
 		partial(), partial(),
-		{SessionId: id, WorkerSeq: 4, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}},
-		{SessionId: id, WorkerSeq: 5, Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: &pb.InteractionResolvedEvent{ProviderRequestId: "q", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED}}},
+		{SessionId: id, WorkerSeq: 5, Payload: &pb.SessionEvent_InteractionOpened{InteractionOpened: i}},
+		{SessionId: id, WorkerSeq: 6, Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: &pb.InteractionResolvedEvent{ProviderRequestId: "q", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED}}},
 	}
 	report := func(events ...*pb.SessionEvent) []string {
 		t.Helper()
@@ -1536,26 +1723,26 @@ func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 			if u.GetEvent() != events[index] {
 				t.Fatalf("event %d: %v", index, u)
 			}
-		} else if s := u.GetSessionUpsert(); s.GetActiveTurnId() != "t" || s.ActiveTurnStartedAtUnixMs != 42 || s.NativeId != "" || len(s.PendingInteractions) != 0 {
+		} else if s := u.GetSessionUpsert(); s.GetActiveTurnId() != "t" || s.ActiveTurnStartedAtUnixMs != 42 || s.NativeId != "native-"+id || len(s.PendingInteractions) != 0 {
 			t.Fatal("bad snapshot after run", u)
 		}
 	}
-	if p.session(id).AttentionSeq != 0 || p.latestSeq() != 5 {
+	if p.session(id).AttentionSeq != 0 || p.latestSeq() != 6 {
 		t.Fatal("unexpected attention or committed rejected event")
 	}
 	// The exit is already queued when the last write fails.
-	if _, err := db.Exec(`CREATE TRIGGER reject_exit BEFORE UPDATE OF lifecycle ON sessions
+	if _, err := db.Exec(`CREATE TRIGGER reject_exit BEFORE UPDATE OF lifecycle ON sessions WHEN NEW.lifecycle IN ('ended','failed')
 		BEGIN SELECT raise(ABORT,'rejected'); END`); err != nil {
 		t.Fatal(err)
 	}
 	exit := exitEvent(other, true, "done")
-	exit.WorkerSeq = 2
-	if got := report(exit); !slices.Equal(got, []string{other}) || len(sub) != 0 || p.latestSeq() != 5 || p.session(other).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+	exit.WorkerSeq = 3
+	if got := report(exit); !slices.Equal(got, []string{other}) || len(sub) != 0 || p.latestSeq() != 6 || p.session(other).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
 		t.Fatal("failed exit leaked state or frames", got)
 	}
-	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 6, Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
-	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 7, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_THOUGHT}}})
-	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 8, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 7, Payload: &pb.SessionEvent_ToolCall{ToolCall: &pb.ToolCallEvent{}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 8, Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_THOUGHT}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 9, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{}}})
 	if len(sub) != 3 || (<-sub).GetEvent() == nil || (<-sub).GetEvent() == nil || (<-sub).GetEvent() == nil {
 		t.Fatal("tool, thought, or unchanged usage dirtied session")
 	}
@@ -1563,28 +1750,27 @@ func TestReportEventsBatchingSavepointAndDirty(t *testing.T) {
 		WHEN NEW.model=OLD.model AND NEW.effort=OLD.effort BEGIN SELECT raise(ABORT,'redundant update'); END`); err != nil {
 		t.Fatal(err)
 	}
-	p.event(lifecycle(id, 9, "t", &pb.TurnLifecycleEvent{}))
+	p.event(lifecycle(id, 10, "t", &pb.TurnLifecycleEvent{}))
 	if len(sub) != 2 || (<-sub).GetEvent().GetTurnLifecycle() == nil || (<-sub).GetSessionUpsert().GetPhase() != pb.SessionPhase_SESSION_PHASE_IDLE {
 		t.Fatal("missing idle boundary")
 	}
-	seq := int64(9)
+	seq := int64(10)
 	for _, q := range []*pb.SendMessageRequest{
 		{SessionId: id, Text: "change", Model: "m", Effort: new("high")},
 		{SessionId: id, Text: "same", Model: "m"},
 		{SessionId: id, Text: "clear", Effort: new("")},
 	} {
-		cmd, done := p.send(q)
+		cmd := p.send(q)
 		if !proto.Equal(cmd.GetSendInput(), &pb.SendInputCommand{SessionId: id, Text: q.Text, Model: q.Model, Effort: q.Effort}) {
 			t.Fatal(cmd)
 		}
-		p.ack(cmd, done)
 		seq++
 		p.event(lifecycle(id, seq, q.Text, &pb.TurnLifecycleEvent{Started: true}))
 		seq++
 		p.event(taken(id, 0, seq, q.Text, cmd))
 		seq++
 		p.event(lifecycle(id, seq, q.Text, &pb.TurnLifecycleEvent{}))
-		if len(sub) != 8 || !hasInput((<-sub).GetSessionUpsert(), pb.InputState_INPUT_STATE_DISPATCHED) || (<-sub).GetSessionUpsert().GetAckSeq() == 0 || !(<-sub).GetEvent().GetTurnLifecycle().GetStarted() || (<-sub).GetSessionUpsert().GetActiveTurnId() != q.Text || (<-sub).GetEvent().GetMessage().GetText() != q.Text {
+		if dispatch := (<-sub).GetSessionUpsert(); len(sub) != 6 || !hasInput(dispatch, pb.InputState_INPUT_STATE_DISPATCHED) || dispatch.GetAckSeq() == 0 || !(<-sub).GetEvent().GetTurnLifecycle().GetStarted() || (<-sub).GetSessionUpsert().GetActiveTurnId() != q.Text || (<-sub).GetEvent().GetMessage().GetText() != q.Text {
 			t.Fatal("missing dispatch or take", q, len(sub))
 		}
 		snap := (<-sub).GetSessionUpsert()
@@ -1629,18 +1815,18 @@ func TestRecoverLaunchAfterCancellation(t *testing.T) {
 	}
 	replay(pb.SessionPhase_SESSION_PHASE_STARTING)
 	replayed, err := call(j.StartSession, ctx, &pb.StartSessionRequest{ClientLaunchKey: "key", InitialPrompt: "run", InputId: iid})
-	if err != nil || replayed.InputState != pb.InputState_INPUT_STATE_DISPATCHED || len(replayed.Session.PendingInputs) != 1 || replayed.Session.PendingInputs[0].InputId != iid {
+	if err != nil || replayed.InputState != pb.InputState_INPUT_STATE_QUEUED || len(replayed.Session.PendingInputs) != 1 || replayed.Session.PendingInputs[0].InputId != iid {
 		t.Fatal(replayed, err)
 	}
-	p.event(taken(id, 0, 1, "t1", cmd))
-	p.ack(cmd, done)
+	check(t, <-done)
+	p.event(taken(id, 0, 2, "t1", p.activate(cmd)))
 	replay(pb.SessionPhase_SESSION_PHASE_IDLE)
 	rows, err := call(j.GetEvents, ctx, &pb.GetEventsRequest{SessionId: id})
-	if err != nil || len(rows.Events) != 1 || rows.Events[0].GetMessage().GetText() != "run" {
+	if err != nil || len(rows.Events) != 2 || rows.Events[1].GetMessage().GetText() != "run" {
 		t.Fatal(rows, err)
 	}
 	exit := exitEvent(id, false, "failed")
-	exit.WorkerSeq = 2
+	exit.WorkerSeq = 3
 	p.event(exit)
 	drop()
 	replay(pb.SessionPhase_SESSION_PHASE_FAILED)
@@ -1673,26 +1859,25 @@ func TestClosingBeforeReceipt(t *testing.T) {
 		h, ctx := newTestHub(t), t.Context()
 		p, _ := registerHost(t, h, "a", "1")
 		id := p.start("", "empty")
-		cmd, done := p.send(&pb.SendMessageRequest{SessionId: id, Text: "accepted", Model: "late"})
+		cmd := p.send(&pb.SendMessageRequest{SessionId: id, Text: "accepted", Model: "late"})
 		_, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: id})
 		check(t, err)
 		if take {
-			p.event(taken(id, 0, 1, "t", cmd))
-			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, TurnId: "t", Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Text: "reply"}}})
-			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 3, TurnId: "t", Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "closing"}}})
-			p.event(lifecycle(id, 4, "t", &pb.TurnLifecycleEvent{Stopped: true}))
+			p.event(taken(id, 0, 2, "t", cmd))
+			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 3, TurnId: "t", Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Role: pb.MessageRole_MESSAGE_ROLE_ASSISTANT, Text: "reply"}}})
+			p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 4, TurnId: "t", Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "closing"}}})
+			p.event(lifecycle(id, 5, "t", &pb.TurnLifecycleEvent{Stopped: true}))
 		}
-		p.ack(cmd, done)
 		s := p.session(id)
 		rows, _, err := h.st.Read(ctx).ListEvents(id, 0, 0, 8)
 		if err != nil || s.Phase != pb.SessionPhase_SESSION_PHASE_CLOSING || s.AttentionSeq != 0 {
 			t.Fatal(s, rows, err)
 		}
 		if take {
-			if len(rows) != 4 || rows[0].GetMessage().GetText() != "accepted" || rows[0].GetMessage().Role != pb.MessageRole_MESSAGE_ROLE_USER || s.Model != "late" {
+			if len(rows) != 5 || rows[1].GetMessage().GetText() != "accepted" || rows[1].GetMessage().Role != pb.MessageRole_MESSAGE_ROLE_USER || s.Model != "late" {
 				t.Fatal(s, rows)
 			}
-		} else if len(rows) != 0 || s.Model != "" {
+		} else if len(rows) != 1 || rows[0].GetNativeIdBound() == nil || s.Model != "" {
 			t.Fatal(s, rows)
 		}
 	}
@@ -1704,31 +1889,29 @@ func TestAttentionAndSettlement(t *testing.T) {
 	root := p.start("", "root")
 
 	// Turn completion sets attention_seq on human root.
-	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 1, TurnId: "t1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
-	end1 := &pb.SessionEvent{SessionId: root, WorkerSeq: 2, TurnId: "t1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: false}}}
+	p.event(&pb.SessionEvent{SessionId: root, WorkerSeq: 2, TurnId: "t1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
+	end1 := &pb.SessionEvent{SessionId: root, WorkerSeq: 3, TurnId: "t1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: false}}}
 	p.event(end1)
 	if s := p.session(root); s.AttentionSeq != end1.Seq || s.AckSeq != 0 {
 		t.Fatal("missing turn attention", s)
 	}
 
 	// Fast error racing SendMessage receipt is NOT swallowed by preSendAttention ack.
-	cmd, done := p.send(&pb.SendMessageRequest{SessionId: root, Text: "next"})
-	errEv := &pb.SessionEvent{SessionId: root, WorkerSeq: 3, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "fast fail"}}}
+	cmd := p.send(&pb.SendMessageRequest{SessionId: root, Text: "next"})
+	errEv := &pb.SessionEvent{SessionId: root, WorkerSeq: 4, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "fast fail"}}}
 	p.event(errEv)
-	p.ack(cmd, done)
 	if s := p.session(root); s.AckSeq != end1.Seq || s.AttentionSeq != errEv.Seq {
 		t.Fatal("send receipt swallowed post-dispatch error", s)
 	}
 
-	p.event(taken(root, 0, 4, "next", cmd))
-	// Late send receipt after close must NOT advance ack_seq.
-	cmd2, done2 := p.send(&pb.SendMessageRequest{SessionId: root, Text: "late"})
+	p.event(taken(root, 0, 5, "next", cmd))
+	// The second admission acknowledges only the preceding error.
+	p.send(&pb.SendMessageRequest{SessionId: root, Text: "late"})
 	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: root}); err != nil {
 		t.Fatal(err)
 	}
 	next(t, p.commands) // drain stop_session for root
-	p.ack(cmd2, done2)
-	if s := p.session(root); s.AckSeq != end1.Seq {
+	if s := p.session(root); s.AckSeq != errEv.Seq {
 		t.Fatal("receipt after close advanced ack_seq", s)
 	}
 
@@ -1738,14 +1921,14 @@ func TestAttentionAndSettlement(t *testing.T) {
 	liveChild := p.start(parent, "live-child")
 	failedChild := p.start(parent, "failed-child")
 	cleanChild := p.start(parent, "clean-child")
-	p.event(&pb.SessionEvent{SessionId: parent, WorkerSeq: 1, TurnId: "p1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
-	pEnd := &pb.SessionEvent{SessionId: parent, WorkerSeq: 2, TurnId: "p1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: false}}}
+	p.event(&pb.SessionEvent{SessionId: parent, WorkerSeq: 2, TurnId: "p1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: true}}})
+	pEnd := &pb.SessionEvent{SessionId: parent, WorkerSeq: 3, TurnId: "p1", Payload: &pb.SessionEvent_TurnLifecycle{TurnLifecycle: &pb.TurnLifecycleEvent{Started: false}}}
 	p.event(pEnd)
 	fExit := exitEvent(failedChild, false, "boom")
-	fExit.WorkerSeq = 1
+	fExit.WorkerSeq = 2
 	p.event(fExit)
 	cExit := exitEvent(cleanChild, true, "done")
-	cExit.WorkerSeq = 1
+	cExit.WorkerSeq = 2
 	p.event(cExit)
 
 	if _, err := call(h.CloseSession, ctx, &pb.CloseSessionRequest{SessionId: parent, IncludeChildren: false, AckThroughSeq: fExit.Seq}); err == nil {
@@ -1790,41 +1973,33 @@ func TestAttentionAndSettlement(t *testing.T) {
 		t.Fatal("clean child mutated", s)
 	}
 
-	// Wake-path receipt ack: failed wake leaves ack_seq untouched; succeeded wake advances ack_seq to preSendAttention.
+	// Each wake acknowledges the previous exit, including when startup fails.
 	wake := p.start("", "wake")
-	p.event(&pb.SessionEvent{SessionId: wake, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "n-wake"}}})
 	wExit := exitEvent(wake, false, "crash")
-	wExit.WorkerSeq = 2
+	wExit.WorkerSeq = 3
 	p.event(wExit)
 	if s := p.session(wake); s.AttentionSeq != wExit.Seq || s.AckSeq != 0 {
 		t.Fatal("failed wake seed mismatch", s)
 	}
-	wCmd, wDone := p.send(&pb.SendMessageRequest{SessionId: wake, Text: "retry 1"})
+	wCmd := p.send(&pb.SendMessageRequest{SessionId: wake, Text: "retry 1"})
 	p.result(&pb.ReportCommandResultRequest{CommandId: wCmd.CommandId, ErrorCode: pb.RefusalCode_REFUSAL_CODE_INTERNAL, ErrorMessage: "spawn failed"})
-	if err := <-wDone; err == nil {
-		t.Fatal("expected failed wake")
-	}
-	next(t, p.commands) // drain stop_session enqueued by failed wake cleanup
 	failedWakeSeq := p.session(wake).AttentionSeq
-	if s := p.session(wake); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.AckSeq != 0 || failedWakeSeq <= wExit.Seq {
+	if s := p.session(wake); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.AckSeq != wExit.Seq || failedWakeSeq <= wExit.Seq {
 		t.Fatal("failed wake mutated ack_seq or missed exit attention", s)
 	}
-	wCmd2, wDone2 := p.send(&pb.SendMessageRequest{SessionId: wake, Text: "retry 2"})
-	p.ack(wCmd2, wDone2)
+	head := p.session(wake).PendingInputs[0].InputId
+	p.activate(p.drain(wake, head))
 	if s := p.session(wake); s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || s.AckSeq != failedWakeSeq {
 		t.Fatal("succeeded wake did not ack preSendAttention", s)
 	}
 
 	// Jarvis CloseSession cannot advance acks (attention_seq is always 0).
 	j := Jarvis{Hub: h}
-	go func() {
-		cmd := next(t, p.commands)
-		_, _ = call(h.ReportCommandResult, ctx, &pb.ReportCommandResultRequest{HostId: "a", WorkerBootId: "1", CommandId: cmd.CommandId})
-	}()
 	started, err := j.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/", ClientLaunchKey: "k1"}))
 	check(t, err)
 	jid := started.Msg.Session.SessionId
-	p.event(&pb.SessionEvent{SessionId: jid, WorkerSeq: 1, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "err"}}})
+	p.bind(next(t, p.commands).GetStartRun())
+	p.event(&pb.SessionEvent{SessionId: jid, WorkerSeq: 2, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "err"}}})
 	_, err = j.CloseSession(ctx, connect.NewRequest(&pb.CloseSessionRequest{SessionId: jid, AckThroughSeq: 999}))
 	check(t, err)
 	if s := p.session(jid); s.AttentionSeq != 0 || s.AckSeq != 0 {
@@ -1873,7 +2048,7 @@ func TestInputAdmission(t *testing.T) {
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_NOT_FOUND)
 
 	q.InputId = strings.ToUpper(q.InputId)
-	cmd, done := p.send(q)
+	cmd := p.send(q)
 	iid := strings.ToLower(q.InputId)
 	if cmd.CommandId != "input:"+iid {
 		t.Fatal(cmd)
@@ -1881,12 +2056,11 @@ func TestInputAdmission(t *testing.T) {
 	p.assertState(id, q.InputId, pb.InputState_INPUT_STATE_DISPATCHED)
 	_, err = call(h.SendMessage, ctx, steer(id, "interleave", ""))
 	codeIs(t, err, invalid)
-	e := taken(id, 0, 1, "t", cmd)
+	e := taken(id, 0, 2, "t", cmd)
 	retry := proto.CloneOf(e)
 	p.event(e)
 	p.event(retry)
-	p.ack(cmd, done)
-	if p.latestSeq() != 1 || e.GetMessage().GetText() != q.Text {
+	if p.latestSeq() != 2 || e.GetMessage().GetText() != q.Text {
 		t.Fatal(e)
 	}
 	row, err := call(h.GetInput, ctx, &pb.GetInputRequest{InputId: q.InputId})
@@ -1896,7 +2070,7 @@ func TestInputAdmission(t *testing.T) {
 	q.InputId = iid
 	_, err = call(h.SendMessage, ctx, q)
 	codeIs(t, err, invalid)
-	p.event(lifecycle(id, 2, "t", &pb.TurnLifecycleEvent{Started: true}))
+	p.event(lifecycle(id, 3, "t", &pb.TurnLifecycleEvent{Started: true}))
 	for _, q := range []*pb.SendMessageRequest{steer(id, "idle", ""), steer(id, "wrong", "other"), steer(id, "model", "t"), steer(id, "effort", "t")} {
 		if q.Text == "model" {
 			q.Model = "new"
@@ -1927,43 +2101,37 @@ func TestInputAdmission(t *testing.T) {
 	_, err = h.snapshot(ctx, &pb.SubscribeEventsRequest{SessionId: id}, watch)
 	check(t, err)
 	got, err := call(h.WithdrawInput, ctx, withdraw)
-	if err != nil || !proto.Equal(got, &pb.WithdrawInputResponse{Text: data.Text, Model: data.Model, Effort: data.Effort, Attachments: data.Attachments}) {
+	if err != nil || !proto.Equal(got.Payload, &pb.InputPayload{Text: data.Text, Model: data.Model, Effort: data.Effort, Attachments: data.Attachments}) {
 		t.Fatal(got, err)
 	}
 	p.assertState(id, first, pb.InputState_INPUT_STATE_WITHDRAWN)
-	if u := nextUpdate(t, watch).GetInputUpdated(); u.GetState() != pb.InputState_INPUT_STATE_WITHDRAWN || u.InputId != first || u.SessionId != id {
-		t.Fatal(u)
-	}
-	if s := nextUpdate(t, watch).GetSessionUpsert(); len(s.GetPendingInputs()) != 31 {
+	if s := nextUpdate(t, watch).GetSessionUpsert(); len(s.GetPendingInputs()) != 32 || s.PendingInputs[0].InputId != first || s.PendingInputs[0].State != pb.InputState_INPUT_STATE_WITHDRAWN {
 		t.Fatal(s)
 	}
 	_, err = call(h.WithdrawInput, ctx, withdraw)
 	codeIs(t, err, invalid)
 }
 
-func TestStartReceiptTimeout(t *testing.T) {
+func TestNoHubStartOrInputDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := newTestHub(t)
-		p, _ := registerHost(t, h, "a", "1")
-		for _, refused := range []bool{false, true} {
-			iid := uuid.NewString()
-			cmd, done := p.beginStart(t.Context(), &pb.StartSessionRequest{InitialPrompt: "timeout", InputId: iid})
-			id := cmd.GetStartRun().SessionId
-			if refused {
-				p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: iid}})
-				codeIs(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-				p.assertState(id, iid, pb.InputState_INPUT_STATE_REFUSED)
-			} else {
-				if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatal(err)
-				}
-				p.assertState(id, iid, pb.InputState_INPUT_STATE_UNKNOWN)
-			}
-			if stop := next(t, p.commands); stop.CommandId != stopID(id, 0) || p.session(id).Phase != pb.SessionPhase_SESSION_PHASE_FAILED {
-				t.Fatal(stop)
-			}
-			_, err := call(h.SendMessage, t.Context(), steer(id, "retry", ""))
-			codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
+		p, _ := registerHost(t, newTestHub(t), "a", "1")
+		iid := uuid.NewString()
+		cmd := p.beginStart(t.Context(), &pb.StartSessionRequest{InitialPrompt: "slow", InputId: iid})
+		id := cmd.GetStartRun().SessionId
+		time.Sleep(time.Minute)
+		if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || s.NativeId != "" {
+			t.Fatal(s)
+		}
+		p.assertState(id, iid, pb.InputState_INPUT_STATE_QUEUED)
+		input := p.activate(cmd)
+		time.Sleep(time.Minute)
+		p.assertState(id, iid, pb.InputState_INPUT_STATE_DISPATCHED)
+		p.event(taken(id, 0, 2, "t", input))
+		p.assertState(id, iid, pb.InputState_INPUT_STATE_TAKEN)
+		_, err := call(p.GetDiff, t.Context(), &pb.GetDiffRequest{SessionId: id})
+		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
+		if !strings.Contains(err.Error(), "worker command timed out") {
+			t.Fatal(err)
 		}
 	})
 }
@@ -1973,36 +2141,38 @@ func TestAttentionFollowsInputEvidence(t *testing.T) {
 		h, ctx := newTestHub(t), t.Context()
 		p, _ := registerHost(t, h, "a", "1")
 		id := p.start("", "attention")
-		notice := &pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "notice"}}}
+		notice := &pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_Error{Error: &pb.ErrorEvent{Message: "notice"}}}
 		p.event(notice)
+		_, err := call(h.SendMessage, ctx, steer(id, "stale steer", "missing"))
+		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+		if s := p.session(id); s.AttentionSeq != notice.Seq || s.AckSeq != 0 {
+			t.Fatal(s)
+		}
 		q := steer(id, "refused", "")
-		cmd, done := p.send(q)
-		refused := &pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: strings.ToUpper(q.InputId)}}
+		cmd := p.send(q)
+		refused := &pb.SessionEvent{SessionId: id, WorkerSeq: 3, Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: strings.ToUpper(q.InputId)}}
 		p.event(refused)
 		p.event(proto.CloneOf(refused))
-		p.result(&pb.ReportCommandResultRequest{CommandId: cmd.CommandId})
-		codeIs(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-		if s := p.session(id); s.AckSeq != 0 {
+		if s := p.session(id); s.AckSeq != notice.Seq {
 			t.Fatal(s)
 		}
 		p.assertState(id, q.InputId, pb.InputState_INPUT_STATE_REFUSED)
 		q = steer(id, "lost receipt", "")
-		cmd, done = p.send(q)
-		p.event(taken(id, 0, 3, "t", cmd))
-		check(t, <-done) // actual receipt timeout, reconciled against the take
+		cmd = p.send(q)
+		p.event(taken(id, 0, 4, "t", cmd))
 		if s := p.session(id); s.AckSeq != notice.Seq {
 			t.Fatal(s)
 		}
 		p.assertState(id, q.InputId, pb.InputState_INPUT_STATE_TAKEN)
 		notice = proto.CloneOf(notice)
-		notice.WorkerSeq = 4
+		notice.WorkerSeq = 5
 		p.event(notice)
-		p.event(lifecycle(id, 5, "t", &pb.TurnLifecycleEvent{Started: true}))
+		p.event(lifecycle(id, 6, "t", &pb.TurnLifecycleEvent{Started: true}))
 		p.queue(queued(id, "later"))
 		if s := p.session(id); s.AckSeq != notice.Seq {
 			t.Fatal(s)
 		}
-		_, err := call(h.DrainQueue, ctx, &pb.DrainQueueRequest{SessionId: id})
+		_, err = call(h.DrainQueue, ctx, &pb.DrainQueueRequest{SessionId: id})
 		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
 	})
 }
@@ -2015,7 +2185,7 @@ func TestDispatchRecovery(t *testing.T) {
 	foreign, _ := registerHost(t, h, "b", "1")
 	other := foreign.start("", "other")
 	first := steer(id, "first", "")
-	p.ack(p.send(first))
+	p.send(first)
 	queuedID := p.queue(queued(id, "queued"))
 	watch := make(chan *update, 32)
 	_, err := h.snapshot(ctx, &pb.SubscribeEventsRequest{SessionId: id}, watch)
@@ -2027,10 +2197,7 @@ func TestDispatchRecovery(t *testing.T) {
 	if nextUpdate(t, watch).GetHostUpdated().GetOnline() {
 		t.Fatal("expected disconnect")
 	}
-	if u := nextUpdate(t, watch).GetInputUpdated(); u.GetState() != pb.InputState_INPUT_STATE_UNKNOWN || u.InputId != first.InputId {
-		t.Fatal(u)
-	}
-	if s := nextUpdate(t, watch).GetSessionUpsert(); len(s.GetPendingInputs()) != 1 || s.PendingInputs[0].InputId != queuedID {
+	if s := nextUpdate(t, watch).GetSessionUpsert(); len(s.GetPendingInputs()) != 2 || s.PendingInputs[0].State != pb.InputState_INPUT_STATE_UNKNOWN || s.PendingInputs[0].InputId != first.InputId || s.PendingInputs[1].InputId != queuedID {
 		t.Fatal(s)
 	}
 	_, err = call(h.SendMessage, ctx, queued(id, "offline"))
@@ -2046,7 +2213,7 @@ func TestDispatchRecovery(t *testing.T) {
 	p.result(receipt)
 	p.result(proto.CloneOf(receipt))
 	p.assertState(id, first.InputId, pb.InputState_INPUT_STATE_REFUSED)
-	if nextUpdate(t, watch).GetHostUpdated() == nil || nextUpdate(t, watch).GetInputUpdated().GetState() != pb.InputState_INPUT_STATE_REFUSED {
+	if nextUpdate(t, watch).GetHostUpdated() == nil || !hasInput(nextUpdate(t, watch).GetSessionUpsert(), pb.InputState_INPUT_STATE_REFUSED) {
 		t.Fatal("missing refusal")
 	}
 	p.failDrain(id, queuedID, next(t, p.commands))
@@ -2057,19 +2224,18 @@ func TestDispatchRecovery(t *testing.T) {
 	}
 	// A replacement stream must also demote an acknowledged, untaken steer.
 	second := steer(id, "second", "")
-	p.ack(p.send(second))
+	p.send(second)
 	p, _ = registerHost(t, h, "a", "1", id)
 	p.assertState(id, second.InputId, pb.InputState_INPUT_STATE_UNKNOWN)
-	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: second.InputId}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: second.InputId}})
 	p.assertState(id, second.InputId, pb.InputState_INPUT_STATE_REFUSED)
 	third := steer(id, "third", "")
-	cmd, done := p.send(third)
-	p.ack(cmd, done)
+	cmd := p.send(third)
 	p, _ = registerHost(t, h, "a", "1", id)
-	p.event(taken(id, 0, 2, "live", cmd))
+	p.event(taken(id, 0, 3, "live", cmd))
 	p.assertState(id, third.InputId, pb.InputState_INPUT_STATE_TAKEN)
 	last := steer(id, "interrupted", "")
-	p.ack(p.send(last))
+	p.send(last)
 	restarted, err := New(h.st)
 	check(t, err)
 	row, err := call(restarted.GetInput, ctx, &pb.GetInputRequest{InputId: last.InputId})
@@ -2082,37 +2248,27 @@ func TestStartDisconnectBeforeReturn(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, drop := registerHost(t, h, "a", "1")
 	iid := uuid.NewString()
-	result := make(chan *pb.StartSessionResponse, 1)
-	go func() {
-		r, err := h.StartSession(ctx, connect.NewRequest(&pb.StartSessionRequest{HostId: "a", ProfileKey: "test", Cwd: "/", InitialPrompt: "run", InputId: iid}))
-		if connect.CodeOf(err) != connect.CodeUnavailable {
-			t.Errorf("disconnect: %v", err)
-		}
-		result <- r.Msg
-	}()
-	cmd := next(t, p.commands)
+	cmd := p.beginStart(ctx, &pb.StartSessionRequest{InitialPrompt: "run", InputId: iid})
+	id := cmd.GetStartRun().SessionId
 	drop()
-	if got := <-result; got.GetInputState() != pb.InputState_INPUT_STATE_UNKNOWN {
-		t.Fatal(got)
+	p.assertState(id, iid, pb.InputState_INPUT_STATE_QUEUED)
+	registerHost(t, h, "a", "2")
+	p.assertState(id, iid, pb.InputState_INPUT_STATE_REFUSED)
+	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_FAILED || s.EndReason != "worker disconnected" {
+		t.Fatal(s)
 	}
-	p.assertState(cmd.GetStartRun().SessionId, iid, pb.InputState_INPUT_STATE_UNKNOWN)
 }
 
-func (p testPeer) drain(id, inputID string) (*pb.WorkerCommand, <-chan error) {
+func (p testPeer) drain(id, inputID string) *pb.WorkerCommand {
 	p.t.Helper()
-	done := make(chan error, 1)
-	go func() {
-		out, err := call(p.DrainQueue, p.t.Context(), &pb.DrainQueueRequest{SessionId: id})
-		if err == nil && (out.InputId != inputID || out.State != pb.InputState_INPUT_STATE_TAKEN) {
-			err = fmt.Errorf("drain: %v", out)
-		}
-		done <- err
-	}()
+	wake := p.session(id).Phase >= pb.SessionPhase_SESSION_PHASE_ENDED
+	out, err := call(p.DrainQueue, p.t.Context(), &pb.DrainQueueRequest{SessionId: id})
+	check(p.t, err)
 	cmd := next(p.t, p.commands)
-	if cmd.CommandId != "input:"+inputID {
-		p.t.Fatal(cmd)
+	if out.InputId != inputID || (wake && (cmd.GetStartRun() == nil || out.State != pb.InputState_INPUT_STATE_QUEUED)) || (!wake && (cmd.CommandId != "input:"+inputID || out.State != pb.InputState_INPUT_STATE_DISPATCHED)) {
+		p.t.Fatal(cmd, out)
 	}
-	return cmd, done
+	return cmd
 }
 
 func TestParkingAndManualDrain(t *testing.T) {
@@ -2120,36 +2276,34 @@ func TestParkingAndManualDrain(t *testing.T) {
 		h, ctx := newTestHub(t), t.Context()
 		p, _ := registerHost(t, h, "a", "1")
 		id := p.start("", "parking")
-		p.event(lifecycle(id, 1, "t", &pb.TurnLifecycleEvent{Started: true}))
+		p.event(lifecycle(id, 2, "t", &pb.TurnLifecycleEvent{Started: true}))
 		head := queued(id, "head")
 		head.Model, head.Effort = "m", new("high")
 		head.Attachments = []*pb.AttachmentUpload{{Filename: "q", Data: []byte{1, 2}}}
 		p.queue(head)
-		p.event(lifecycle(id, 2, "t", bad))
+		p.event(lifecycle(id, 3, "t", bad))
 		_, err := call(h.SendMessage, ctx, steer(id, "late", "t"))
 		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-		p.event(lifecycle(id, 3, "continuation", &pb.TurnLifecycleEvent{Started: true}))
-		p.event(lifecycle(id, 4, "continuation", &pb.TurnLifecycleEvent{}))
+		p.event(lifecycle(id, 4, "continuation", &pb.TurnLifecycleEvent{Started: true}))
+		p.event(lifecycle(id, 5, "continuation", &pb.TurnLifecycleEvent{}))
 		second := p.queue(queued(id, "second"))
 		p.assertState(id, head.InputId, pb.InputState_INPUT_STATE_QUEUED)
-		cmd, done := p.drain(id, head.InputId)
+		cmd := p.drain(id, head.InputId)
 		if !proto.Equal(cmd.GetSendInput(), &pb.SendInputCommand{SessionId: id, Text: head.Text, Model: head.Model, Effort: head.Effort, Attachments: head.Attachments}) {
 			t.Fatal(cmd)
 		}
 		_, err = call(h.WithdrawInput, ctx, &pb.WithdrawInputRequest{InputId: head.InputId})
 		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-		p.event(lifecycle(id, 5, "head", &pb.TurnLifecycleEvent{Started: true}))
-		p.event(taken(id, 0, 6, "head", cmd))
-		p.ack(cmd, done)
-		p.event(lifecycle(id, 7, "head", &pb.TurnLifecycleEvent{}))
+		p.event(lifecycle(id, 6, "head", &pb.TurnLifecycleEvent{Started: true}))
+		p.event(taken(id, 0, 7, "head", cmd))
+		p.event(lifecycle(id, 8, "head", &pb.TurnLifecycleEvent{}))
 		p.failDrain(id, second, next(t, p.commands))
 		_, err = call(h.SendMessage, ctx, steer(id, "stale", "continuation"))
 		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-		cmd, done = p.send(steer(id, "promote", "head"))
+		cmd = p.send(steer(id, "promote", "head"))
 		if cmd.GetSendInput().GetExpectedTurnId() != "head" {
 			t.Fatal(cmd)
 		}
-		p.ack(cmd, done)
 	}
 }
 
@@ -2158,7 +2312,6 @@ func TestWakeDrainsAfterEarlyDone(t *testing.T) {
 		h, ctx := newTestHub(t), t.Context()
 		p, _ := registerHost(t, h, "a", "1")
 		id := p.start("", "drain wake")
-		p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 1, Payload: &pb.SessionEvent_NativeIdBound{NativeIdBound: &pb.NativeIdBoundEvent{NativeId: "native"}}})
 		p.event(lifecycle(id, 2, "work", &pb.TurnLifecycleEvent{Started: true}))
 		first := p.queue(queued(id, "wake"))
 		second := p.queue(queued(id, "after"))
@@ -2167,18 +2320,21 @@ func TestWakeDrainsAfterEarlyDone(t *testing.T) {
 		p.event(exit)
 		_, err := call(h.SendMessage, ctx, steer(id, "bypass", ""))
 		codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-		cmd, done := p.drain(id, first)
-		if run := cmd.GetStartRun(); run.GetInitialPrompt() != "wake" || run.BaseWorkerSeq != 3 || run.Incarnation != exit.Seq {
+		cmd := p.drain(id, first)
+		if run := cmd.GetStartRun(); run.GetResumeNativeId() != "native-"+id || run.BaseWorkerSeq != 3 || run.Incarnation != exit.Seq {
 			t.Fatal(run)
 		}
-		start := lifecycle(id, 4, "wake", &pb.TurnLifecycleEvent{Started: true})
-		end := lifecycle(id, 6, "wake", &pb.TurnLifecycleEvent{})
+		cmd = p.activate(cmd)
+		if cmd.CommandId != "input:"+first || cmd.GetSendInput().Text != "wake" {
+			t.Fatal(cmd)
+		}
+		start := lifecycle(id, 5, "wake", &pb.TurnLifecycleEvent{Started: true})
+		end := lifecycle(id, 7, "wake", &pb.TurnLifecycleEvent{})
 		start.Incarnation, end.Incarnation = exit.Seq, exit.Seq
 		p.event(start)
-		p.event(taken(id, exit.Seq, 5, "wake", cmd))
+		p.event(taken(id, exit.Seq, 6, "wake", cmd))
 		p.event(end)
-		p.assertState(id, second, pb.InputState_INPUT_STATE_QUEUED)
-		p.ack(cmd, done)
+		p.assertState(id, second, pb.InputState_INPUT_STATE_DISPATCHED)
 		if s := p.session(id); s.AckSeq != exit.Seq || s.AttentionSeq != end.Seq {
 			t.Fatal(s)
 		}
@@ -2191,33 +2347,31 @@ func TestPostBatchDrainAndDispatchOrder(t *testing.T) {
 	p, _ := registerHost(t, h, "a", "1")
 	id := p.start("", "late take")
 	a := queued(id, "a")
-	cmd, done := p.send(a)
-	p.ack(cmd, done)
+	cmd := p.send(a)
 	b := p.queue(queued(id, "b"))
-	p.event(lifecycle(id, 1, "a", &pb.TurnLifecycleEvent{Started: true}))
-	p.event(lifecycle(id, 2, "a", &pb.TurnLifecycleEvent{}))
+	p.event(lifecycle(id, 2, "a", &pb.TurnLifecycleEvent{Started: true}))
+	p.event(lifecycle(id, 3, "a", &pb.TurnLifecycleEvent{}))
 	p.assertState(id, b, pb.InputState_INPUT_STATE_QUEUED)
-	p.event(taken(id, 0, 3, "a", cmd))
+	p.event(taken(id, 0, 4, "a", cmd))
 	// The later take makes this completed turn eligible. Losing b's receipt
 	// must hold the next queue item until an explicit later take.
 	p.failDrain(id, b, next(t, p.commands))
 	d := p.queue(queued(id, "d"))
-	cmd, done = p.send(steer(id, "overtake", ""))
-	start := lifecycle(id, 5, "overtake", &pb.TurnLifecycleEvent{Started: true})
-	res, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot, Events: []*pb.SessionEvent{taken(id, 0, 4, "overtake", cmd), start}})
+	cmd = p.send(steer(id, "overtake", ""))
+	start := lifecycle(id, 6, "overtake", &pb.TurnLifecycleEvent{Started: true})
+	res, err := call(h.ReportEvents, ctx, &pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot, Events: []*pb.SessionEvent{taken(id, 0, 5, "overtake", cmd), start}})
 	if err != nil || len(res.FencedSessionIds) != 0 {
 		t.Fatal(res, err)
 	}
-	p.ack(cmd, done)
 	p.assertState(id, d, pb.InputState_INPUT_STATE_QUEUED)
-	p.event(lifecycle(id, 6, "overtake", &pb.TurnLifecycleEvent{}))
+	p.event(lifecycle(id, 7, "overtake", &pb.TurnLifecycleEvent{}))
 	p.failDrain(id, d, next(t, p.commands))
 	// d was admitted before "overtake" but dispatched after it.
 	last := p.queue(queued(id, "last"))
-	p.event(lifecycle(id, 7, "unsolicited", &pb.TurnLifecycleEvent{Started: true}))
-	p.event(lifecycle(id, 8, "unsolicited", &pb.TurnLifecycleEvent{}))
+	p.event(lifecycle(id, 8, "unsolicited", &pb.TurnLifecycleEvent{Started: true}))
+	p.event(lifecycle(id, 9, "unsolicited", &pb.TurnLifecycleEvent{}))
 	p.assertState(id, last, pb.InputState_INPUT_STATE_QUEUED)
-	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 9, Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: d}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 10, Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: d}})
 	p.failDrain(id, last, next(t, p.commands))
 }
 
@@ -2225,12 +2379,12 @@ func TestWithdrawVersusDrain(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
 	id := p.start("", "race")
-	p.event(lifecycle(id, 1, "t", &pb.TurnLifecycleEvent{Started: true}))
+	p.event(lifecycle(id, 2, "t", &pb.TurnLifecycleEvent{Started: true}))
 	first := p.queue(queued(id, "first"))
 	second := p.queue(queued(id, "second"))
 	done := make(chan error, 1)
 	go func() { _, err := call(h.WithdrawInput, ctx, &pb.WithdrawInputRequest{InputId: first}); done <- err }()
-	p.event(lifecycle(id, 2, "t", &pb.TurnLifecycleEvent{}))
+	p.event(lifecycle(id, 3, "t", &pb.TurnLifecycleEvent{}))
 	cmd := next(t, p.commands)
 	if err := <-done; err == nil {
 		p.assertState(id, first, pb.InputState_INPUT_STATE_WITHDRAWN)
@@ -2265,10 +2419,10 @@ func TestDetachedAnswerSettlesAfterCallerCancel(t *testing.T) {
 	h := newTestHub(t)
 	p, _ := registerHost(t, h, "a", "1")
 	id := p.start("", "overlap")
-	p.event(askEvent(id, 1, "t", "cmd", true))
+	p.event(askEvent(id, 2, "t", "cmd", true))
 	first := p.queue(queued(id, "follow-up"))
 	cmd, done := p.answer(t.Context(), id, "cmd")
-	p.event(askEvent(id, 2, "t", "file", true))
+	p.event(askEvent(id, 3, "t", "file", true))
 	p.ack(cmd, done)
 	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION || pending(s, "file") == nil || pending(s, "cmd") != nil {
 		t.Fatal(s)
@@ -2279,7 +2433,7 @@ func TestDetachedAnswerSettlesAfterCallerCancel(t *testing.T) {
 	cancel()
 	p.ack(cmd, done)
 	rows, _, err := h.st.Read(t.Context()).ListEvents(id, 0, 0, 8)
-	if err != nil || len(rows) != 4 || rows[3].GetInteractionResolved().GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_ACCEPTED || rows[3].TurnId != "t" {
+	if err != nil || len(rows) != 5 || rows[4].GetInteractionResolved().GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_ACCEPTED || rows[4].TurnId != "t" {
 		t.Fatal(rows, err)
 	}
 	p.failDrain(id, first, next(t, p.commands))
@@ -2291,11 +2445,11 @@ func TestAnswerAfterTurnStop(t *testing.T) {
 	id := p.start("", "cancel")
 	_, err := call(h.CancelTurn, ctx, &pb.CancelTurnRequest{SessionId: id})
 	codeIs(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-	p.event(lifecycle(id, 1, "t1", &pb.TurnLifecycleEvent{Started: true}))
-	p.event(askEvent(id, 2, "t1", "prior", false))
-	p.event(lifecycle(id, 3, "t1", &pb.TurnLifecycleEvent{}))
-	p.event(lifecycle(id, 4, "t2", &pb.TurnLifecycleEvent{Started: true}))
-	p.event(askEvent(id, 5, "t2", "blocking", true))
+	p.event(lifecycle(id, 2, "t1", &pb.TurnLifecycleEvent{Started: true}))
+	p.event(askEvent(id, 3, "t1", "prior", false))
+	p.event(lifecycle(id, 4, "t1", &pb.TurnLifecycleEvent{}))
+	p.event(lifecycle(id, 5, "t2", &pb.TurnLifecycleEvent{Started: true}))
+	p.event(askEvent(id, 6, "t2", "blocking", true))
 	queuedID := p.queue(queued(id, "parked"))
 	cmd, done := p.answer(ctx, id, "blocking")
 	prior, priorDone := p.answer(ctx, id, "prior")
@@ -2306,18 +2460,18 @@ func TestAnswerAfterTurnStop(t *testing.T) {
 		t.Fatal(cancelCmd)
 	}
 	p.ack(cancelCmd, cancelled)
-	p.event(lifecycle(id, 6, "t2", &pb.TurnLifecycleEvent{Stopped: true}))
+	p.event(lifecycle(id, 7, "t2", &pb.TurnLifecycleEvent{Stopped: true}))
 	if s := p.session(id); s.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || pending(s, "blocking") != nil || pending(s, "prior") == nil {
 		t.Fatal(s)
 	}
 	p.ack(cmd, done)
 	p.ack(prior, priorDone)
 	rows, _, err := h.st.Read(ctx).ListEvents(id, 0, 0, 10)
-	if err != nil || len(rows) != 8 {
+	if err != nil || len(rows) != 9 {
 		t.Fatal(rows, err)
 	}
 	for i, turn := range []string{"t2", "t1"} {
-		if e := rows[i+6]; e.TurnId != turn || e.GetInteractionResolved().GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_ACCEPTED {
+		if e := rows[i+7]; e.TurnId != turn || e.GetInteractionResolved().GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_ACCEPTED {
 			t.Fatal(e)
 		}
 	}
@@ -2328,11 +2482,11 @@ func TestNonBlockingExpiryDoesNotDrain(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
 	id := p.start("", "expiry")
-	p.event(askEvent(id, 1, "t", "ask", false))
+	p.event(askEvent(id, 2, "t", "ask", false))
 	// Simulate a queue left at an idle boundary while the host was offline.
 	iid := uuid.NewString()
 	check(t, h.write(ctx, func(c *change) error { return c.AdmitQueued(id, iid, "parked", nil, nil, "", nil) }))
-	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 2, TurnId: "t", Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: &pb.InteractionResolvedEvent{ProviderRequestId: "ask", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED}}})
+	p.event(&pb.SessionEvent{SessionId: id, WorkerSeq: 3, TurnId: "t", Payload: &pb.SessionEvent_InteractionResolved{InteractionResolved: &pb.InteractionResolvedEvent{ProviderRequestId: "ask", Disposition: pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED}}})
 	p.assertState(id, iid, pb.InputState_INPUT_STATE_QUEUED)
 }
 
@@ -2340,8 +2494,8 @@ func TestControlRefusalsReachWaiters(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
 	id := p.start("", "controls")
-	p.event(lifecycle(id, 1, "t", &pb.TurnLifecycleEvent{Started: true}))
-	p.event(askEvent(id, 2, "t", "q", true))
+	p.event(lifecycle(id, 2, "t", &pb.TurnLifecycleEvent{Started: true}))
+	p.event(askEvent(id, 3, "t", "q", true))
 	for _, f := range []func() error{
 		func() error { _, err := call(h.CancelTurn, ctx, &pb.CancelTurnRequest{SessionId: id}); return err },
 		func() error { _, err := call(h.GetDiff, ctx, &pb.GetDiffRequest{SessionId: id}); return err },
@@ -2365,7 +2519,7 @@ func TestDurableUsesOneOnlineDecision(t *testing.T) {
 	h, ctx := newTestHub(t), t.Context()
 	p, _ := registerHost(t, h, "a", "1")
 	id := p.start("", "online")
-	p.event(lifecycle(id, 1, "t", &pb.TurnLifecycleEvent{Started: true}))
+	p.event(lifecycle(id, 2, "t", &pb.TurnLifecycleEvent{Started: true}))
 	head := p.queue(queued(id, "head"))
 	tail := p.queue(queued(id, "tail"))
 	sub := make(chan *update, 8)
@@ -2384,14 +2538,14 @@ func TestDurableUsesOneOnlineDecision(t *testing.T) {
 	}}
 	check(t, h.write(disconnect, func(c *change) error {
 		armed.Store(true)
-		return c.durable(&pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot}, []*pb.SessionEvent{lifecycle(id, 2, "t", &pb.TurnLifecycleEvent{})}, new(pb.ReportEventsResponse))
+		return c.durable(&pb.ReportEventsRequest{HostId: p.id, WorkerBootId: p.boot}, []*pb.SessionEvent{lifecycle(id, 3, "t", &pb.TurnLifecycleEvent{})}, new(pb.ReportEventsResponse))
 	}))
 	if nextUpdate(t, sub).GetHostUpdated() == nil || nextUpdate(t, sub).GetEvent().GetTurnLifecycle() == nil || !hasInput(nextUpdate(t, sub).GetSessionUpsert(), pb.InputState_INPUT_STATE_DISPATCHED) {
 		t.Fatal("batch reconsidered host liveness")
 	}
-	u := nextUpdate(t, sub).GetInputUpdated()
-	s := nextUpdate(t, sub).GetSessionUpsert()
-	if u.GetInputId() != head || u.State != pb.InputState_INPUT_STATE_UNKNOWN || len(s.GetPendingInputs()) != 1 || s.PendingInputs[0].InputId != tail {
-		t.Fatal(u, s)
-	}
+	p.assertState(id, head, pb.InputState_INPUT_STATE_DISPATCHED)
+	p.assertState(id, tail, pb.InputState_INPUT_STATE_QUEUED)
+	registerHost(t, h, "a", "1", id)
+	p.assertState(id, head, pb.InputState_INPUT_STATE_UNKNOWN)
+	p.assertState(id, tail, pb.InputState_INPUT_STATE_QUEUED)
 }

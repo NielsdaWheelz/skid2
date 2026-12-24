@@ -60,6 +60,21 @@ func TestInputCommands(t *testing.T) {
 	if state, err := db.Read(ctx).InputState("s", id); err != nil || state != pb.InputState_INPUT_STATE_WITHDRAWN {
 		t.Fatal(state, err)
 	}
+	if input, err := db.Read(ctx).GetInput("s", id, true, false); err != nil || input.GetPayload().GetText() != "draft" {
+		t.Fatal(input, err)
+	}
+	if err := run(ctx, []string{"dismiss", id}); err != nil {
+		t.Fatal(err)
+	}
+	if input, err := db.Read(ctx).GetInput("s", id, true, false); err != nil || input.Payload != nil {
+		t.Fatal(input, err)
+	}
+	if err := run(ctx, []string{"close", "--clear-inputs", "s"}); err == nil {
+		t.Fatal("cleared without --children")
+	}
+	if err := run(ctx, []string{"close", "--children", "--ack", "--clear-inputs", "s"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := run(ctx, []string{"drain", "s"}); err == nil || !strings.Contains(err.Error(), "offline") {
 		t.Fatal(err)
 	}

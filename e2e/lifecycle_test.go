@@ -164,7 +164,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	var session pb.Session
 	check(t, protojson.Unmarshal(root.Session, &session))
 	id := session.SessionId
-	if id == "" || session.Cwd != filepath.Join(dir, "repo") || root.InputID != birth || root.State == "" {
+	if id == "" || session.Cwd != filepath.Join(dir, "repo") || root.InputID != birth || root.State != "INPUT_STATE_QUEUED" || session.Phase != pb.SessionPhase_SESSION_PHASE_STARTING {
 		t.Fatal(&session, root.submission)
 	}
 	var input pb.GetInputResponse
@@ -249,7 +249,18 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	if child < 0 || !bytes.Contains(receipt, []byte(list.Sessions[child].SessionId)) || !bytes.Contains(receipt, []byte("claude")) {
 		t.Fatalf("lost piped delegate: %s", receipt)
 	}
-	exerciseMCP(t, &mcp.CommandTransport{Command: command(scoped...)}, repo, id, attach, list.Sessions[child].SessionId)
+	waitIdle := func(childID string) {
+		t.Helper()
+		eventually(t, func() bool {
+			run(&list, "ls")
+			return slices.ContainsFunc(list.Sessions, func(row *pb.Session) bool {
+				return row.SessionId == childID && row.Phase == pb.SessionPhase_SESSION_PHASE_IDLE
+			})
+		})
+	}
+	delegated := list.Sessions[child].SessionId
+	waitIdle(delegated)
+	exerciseMCP(t, &mcp.CommandTransport{Command: command(scoped...)}, repo, id, attach, delegated)
 
 	var children []string
 	for _, inherited := range []string{id, "overridden"} {
@@ -261,13 +272,16 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 		cmd.Env = append(cmd.Env, "SKID_SESSION_ID="+inherited)
 		out, err := cmd.Output()
 		check(t, err)
-		var child pb.StartSessionResponse
-		check(t, protojson.Unmarshal(out, &child))
-		if child.Session.ParentId != id {
+		var child struct{ Session json.RawMessage }
+		check(t, json.Unmarshal(out, &child))
+		var row pb.Session
+		check(t, protojson.Unmarshal(child.Session, &row))
+		waitIdle(row.SessionId)
+		if row.ParentId != id {
 			t.Fatal(&child)
 		}
-		children = append(children, child.Session.SessionId)
-		run(new(pb.CloseSessionResponse), "close", child.Session.SessionId)
+		children = append(children, row.SessionId)
+		run(new(pb.CloseSessionResponse), "close", row.SessionId)
 	}
 	wait := command("wait", children[0], "--timeout", "5s", children[1])
 	wait.Env = append(wait.Env, "SKID_SESSION_ID="+id)
@@ -299,7 +313,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	var draft pb.WithdrawInputResponse
 	run(&draft, "withdraw", queued.InputID)
 	run(&input, "input", id)
-	if draft.Text != "discard" || input.InputId != queued.InputID || input.State != pb.InputState_INPUT_STATE_WITHDRAWN {
+	if draft.Payload.Text != "discard" || input.InputId != queued.InputID || input.State != pb.InputState_INPUT_STATE_WITHDRAWN {
 		t.Fatal(&draft, &input)
 	}
 	run(new(pb.AnswerInteractionResponse), "answer", id, q, "--reject-plan")
@@ -329,16 +343,11 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 
 	// Kill the real worker while initialize is still unanswered. A live group
 	// in the journal proves OnStart ran before the handshake completed.
-	interrupted := command(append(start, "--title", "dormant", "pending")...)
-	var interruptedErr bytes.Buffer
-	interrupted.Stderr = &interruptedErr
-	check(t, interrupted.Start())
-	t.Cleanup(func() {
-		if interrupted.ProcessState == nil {
-			_ = interrupted.Process.Kill()
-			_ = interrupted.Wait()
-		}
-	})
+	var interrupted submission
+	run(&interrupted, append(start, "--title", "dormant", "pending")...)
+	if interrupted.State != "INPUT_STATE_QUEUED" {
+		t.Fatal(interrupted)
+	}
 	journals := filepath.Join(dir, "cache", "skid", "pgids")
 	var pid int
 	defer func() {
@@ -357,14 +366,10 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 		return pid > 1 && err == nil
 	})
 	failedID := list.Sessions[0].SessionId
-	check(t, interrupted.Process.Signal(os.Interrupt))
-	if err := interrupted.Wait(); err == nil || interrupted.ProcessState.ExitCode() != 1 || !strings.HasPrefix(interruptedErr.String(), "input_id=") {
-		t.Fatal("lost input on interrupt", err, interruptedErr.String())
-	}
-	lost, _, _ := strings.Cut(strings.TrimPrefix(interruptedErr.String(), "input_id="), ": ")
+	lost := interrupted.InputID
 	check(t, uuid.Validate(lost))
 	run(&input, "input", "--input-id", lost)
-	if input.SessionId != failedID || input.State != pb.InputState_INPUT_STATE_DISPATCHED {
+	if input.SessionId != failedID || input.State != pb.InputState_INPUT_STATE_QUEUED {
 		t.Fatal(&input)
 	}
 	check(t, worker.Process.Kill())
@@ -394,7 +399,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 		t.Fatal("lost failed start", &list)
 	}
 	run(&input, "input", "--input-id", lost)
-	if input.SessionId != failedID || input.State != pb.InputState_INPUT_STATE_UNKNOWN {
+	if input.SessionId != failedID || input.State != pb.InputState_INPUT_STATE_REFUSED || input.RefusalReason != "worker disconnected" {
 		t.Fatal(&input)
 	}
 	out, err = command("wait", failedID, "--timeout", "0s", "--hub", "unix://"+socket).Output()
@@ -477,18 +482,23 @@ func exerciseMCP(t *testing.T, transport mcp.Transport, dir, parent, attach, del
 	if id == "" || start.Session.ParentId != parent {
 		t.Fatal(&start)
 	}
+	waitIdle := func(id string) {
+		t.Helper()
+		eventually(t, func() bool {
+			var list pb.GetSnapshotResponse
+			call("list_sessions", nil, &list)
+			return slices.ContainsFunc(list.Sessions, func(row *pb.Session) bool {
+				return row.SessionId == id && row.Phase == pb.SessionPhase_SESSION_PHASE_IDLE
+			})
+		})
+	}
+	waitIdle(id)
 	var sent submission
 	call("send_message", map[string]any{"session_id": id, "text": "hello", "attachments": []map[string]any{
 		{"filename": "../../escape?", "data": "AP8="}, {"filename": "..", "data": "YWJj"},
 	}}, &sent)
 	if uuid.Validate(sent.InputID) != nil || sent.State == "" {
 		t.Fatal(sent)
-	}
-	for name, want := range map[string][]byte{sent.InputID + "-0-escape": {0, 255}, sent.InputID + "-1-file": []byte("abc")} {
-		got, err := os.ReadFile(filepath.Join(attach, id+"-0", name))
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatal(name, got, err)
-		}
 	}
 	var pending *pb.Interaction
 	var input pb.GetInputResponse
@@ -507,6 +517,12 @@ func exerciseMCP(t *testing.T, transport mcp.Transport, dir, parent, attach, del
 		}
 		return false
 	})
+	for name, want := range map[string][]byte{sent.InputID + "-0-escape": {0, 255}, sent.InputID + "-1-file": []byte("abc")} {
+		got, err := os.ReadFile(filepath.Join(attach, id+"-0", name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatal(name, got, err)
+		}
+	}
 	var quota pb.GetQuotaResponse
 	call("get_quota", nil, &quota)
 	if len(quota.Accounts) != 1 || quota.Accounts[0].Label != "claude" {
@@ -549,6 +565,7 @@ func exerciseMCP(t *testing.T, transport mcp.Transport, dir, parent, attach, del
 		if start.Session.ParentId != id {
 			t.Fatal("stale MCP parent", &start)
 		}
+		waitIdle(start.Session.SessionId)
 		closing = append(closing, start.Session.SessionId)
 	}
 	var closed pb.CloseSessionResponse
@@ -586,11 +603,9 @@ func TestUnpublishedWorktreeCleanup(t *testing.T) {
 			if stage == "mid checkout" {
 				git(t, dir, "config", "filter.hold.smudge", "touch '"+marker+"'; sleep 30; cat")
 			}
-			result := make(chan error, 1)
-			go func() {
-				_, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: dir, CreateWorktree: true}))
-				result <- err
-			}()
+			launch, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: dir, CreateWorktree: true}))
+			check(t, err)
+			id := launch.Msg.Session.SessionId
 			if stage == "mid checkout" {
 				eventually(t, func() bool { _, err := os.Stat(marker); return err == nil })
 				run := snapshot(t, s).Sessions[0]
@@ -602,9 +617,12 @@ func TestUnpublishedWorktreeCleanup(t *testing.T) {
 				_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: run.SessionId}))
 				check(t, err)
 			}
-			err := <-result
-			if err == nil || stage == "failed open" && connect.CodeOf(err) != connect.CodeUnauthenticated {
-				t.Fatal(err)
+			if stage == "failed open" {
+				if reason := failedStart(t, s, id); !strings.Contains(reason, "sign-in") {
+					t.Fatal(reason)
+				}
+			} else {
+				eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
 			}
 			eventually(t, func() bool {
 				trees, err := os.ReadDir(filepath.Join(dir, ".skid-worktrees"))
@@ -700,7 +718,7 @@ func TestStopReceiptWaitsForExitReport(t *testing.T) {
 
 func TestUnlimitedTreeAndClosingAncestor(t *testing.T) {
 	replayEnv(t)
-	p := profile(t, "claude", "fault_idle", "fault_idle", "fault_wake", "fault_wake", "fault_idle")
+	p := profile(t, "claude", "fault_idle", "fault_idle", "fault_wake_high", "fault_wake_clear", "fault_idle")
 	initial, drop := context.WithCancel(t.Context())
 	defer drop()
 	resume := make(chan struct{})
@@ -843,14 +861,24 @@ func TestFailedInitialTurnCleanup(t *testing.T) {
 	_, err = s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
 		InputId: inputID, HostId: "host", ProfileKey: p.Key, Cwd: cwd, Attachments: []*pb.AttachmentUpload{{Filename: "file", Data: []byte("attachment")}},
 	}))
-	if err == nil || !strings.Contains(err.Error(), "rejected initial attachment") {
-		t.Fatal(err)
-	}
+	check(t, err)
 	id := snapshot(t, s).Sessions[0].SessionId
-	if in := getInput(t, s, "", inputID); in.State != pb.InputState_INPUT_STATE_REFUSED || in.SessionId != id || in.TurnId != "" {
+	eventually(t, func() bool { return getInput(t, s, "", inputID).State == pb.InputState_INPUT_STATE_REFUSED })
+	if in := getInput(t, s, "", inputID); in.State != pb.InputState_INPUT_STATE_REFUSED || in.SessionId != id || in.TurnId != "" || !strings.Contains(in.RefusalReason, "rejected initial attachment") {
 		t.Fatal(in)
 	}
-	if _, err := os.Stat(filepath.Join(s.cache, "skid", "attach", id+"-0")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("failed start retained attachments", err)
+	if row := session(t, s, id); row.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || row.NativeId == "" {
+		t.Fatal(row)
 	}
+	r, err := s.GetInput(t.Context(), connect.NewRequest(&pb.GetInputRequest{InputId: inputID, IncludePayload: true}))
+	check(t, err)
+	if string(r.Msg.Payload.Attachments[0].Data) != "attachment" {
+		t.Fatal(r.Msg)
+	}
+	_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
+	check(t, err)
+	eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(s.cache, "skid", "attach", id+"-0"))
+		return errors.Is(err, os.ErrNotExist)
+	})
 }

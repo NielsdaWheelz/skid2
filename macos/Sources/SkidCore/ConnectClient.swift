@@ -67,6 +67,7 @@ public final class SkidClient: Sendable {
     public func startSession(_ req: Skid_V1_StartSessionRequest) async throws -> Skid_V1_StartSessionResponse { try await unary("StartSession", req) }
     public func sendMessage(_ req: Skid_V1_SendMessageRequest) async throws -> Skid_V1_SendMessageResponse { try await unary("SendMessage", req) }
     public func getInput(_ req: Skid_V1_GetInputRequest) async throws -> Skid_V1_GetInputResponse { try await unary("GetInput", req) }
+    public func dismissInput(_ req: Skid_V1_DismissInputRequest) async throws -> Skid_V1_DismissInputResponse { try await unary("DismissInput", req) }
     public func withdrawInput(_ req: Skid_V1_WithdrawInputRequest) async throws -> Skid_V1_WithdrawInputResponse { try await unary("WithdrawInput", req) }
     public func drainQueue(_ req: Skid_V1_DrainQueueRequest) async throws -> Skid_V1_DrainQueueResponse { try await unary("DrainQueue", req) }
     public func answerInteraction(_ req: Skid_V1_AnswerInteractionRequest) async throws -> Skid_V1_AnswerInteractionResponse { try await unary("AnswerInteraction", req) }

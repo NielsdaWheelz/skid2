@@ -49,7 +49,6 @@ func ledger(t *testing.T, events ...*pb.SessionEvent) *exporter {
 		_, err = db.Exec(ddl)
 		check(t, err)
 	}
-	check(t, db.Close())
 	check(t, st.WriteTx(t.Context(), func(tx *store.Tx) (func(), error) {
 		for _, id := range []string{"a", "b", "child", "jarvis"} {
 			q := &pb.StartSessionRequest{HostId: "h\x00" + strings.Repeat("界", 100), ProfileKey: "p\x00" + strings.Repeat("x", 300), Cwd: "/"}
@@ -63,10 +62,17 @@ func ledger(t *testing.T, events ...*pb.SessionEvent) *exporter {
 				return nil, err
 			}
 		}
+		return nil, nil
+	}))
+	// Seed bound conversations without shifting the export cursor fixtures.
+	_, err = db.Exec("UPDATE sessions SET native_id=id,lifecycle='active'")
+	check(t, err)
+	check(t, db.Close())
+	check(t, st.WriteTx(t.Context(), func(tx *store.Tx) (func(), error) {
 		for i, e := range events {
 			if m := e.GetMessage(); m.GetRole() == user && e.ScopeId == "" {
 				id := uuid.NewString()
-				if err := tx.AdmitDispatched(e.SessionId, id, m.Text, m.Attachments, "", nil, e.Incarnation); err != nil {
+				if err := tx.AdmitDispatched(e.SessionId, id, m.Text, m.Attachments, nil, "", nil, e.Incarnation); err != nil {
 					return nil, err
 				}
 				e.WorkerSeq = int64(i + 1)
@@ -169,7 +175,7 @@ func TestExportDialogue(t *testing.T) {
 		t.Fatal(calls)
 	}
 	c, ev := calls[0].Conversation, calls[0].Events
-	if c.Provider != "antigravity" || c.NativeID != "" || c.Host != "h�"+strings.Repeat("界", 84) || c.Profile != "p�"+strings.Repeat("x", 252) {
+	if c.Provider != "antigravity" || c.NativeID != "a" || c.Host != "h�"+strings.Repeat("界", 84) || c.Profile != "p�"+strings.Repeat("x", 252) {
 		t.Fatal(c)
 	}
 	if ev[0].ID != "3/text/0" || ev[0].Kind != "text" || ev[0].Text != text || len(ev[0].Attributes) != 0 || ev[0].Role != "user" || ev[0].TurnID != "" || ev[0].OccurredAt != "1970-01-01T00:00:01.234Z" || ev[3].Role != "assistant" || ev[3].TurnID != "t�"+strings.Repeat("界", 84) {
@@ -506,7 +512,7 @@ func TestOnlyTakenInputsExport(t *testing.T) {
 		}
 		for _, text := range []string{"refused", "unknown", "taken", "dispatched"} {
 			id := uuid.NewString()
-			if err := tx.AdmitDispatched("a", id, text, nil, "", nil, 0); err != nil {
+			if err := tx.AdmitDispatched("a", id, text, nil, nil, "", nil, 0); err != nil {
 				return nil, err
 			}
 			var err error
@@ -514,7 +520,7 @@ func TestOnlyTakenInputsExport(t *testing.T) {
 			case "refused":
 				_, err = tx.RefuseInputByEvent("a", id, 0)
 			case "unknown":
-				_, err = tx.DemoteInputDispatched(id)
+				_, _, err = tx.DemoteInputDispatched(id, "timeout")
 			case "taken":
 				_, err = tx.AppendEvent(&pb.SessionEvent{SessionId: "a", WorkerSeq: 1, TurnId: "t", Payload: &pb.SessionEvent_InputTakenId{InputTakenId: id}})
 			}

@@ -50,6 +50,9 @@ const (
 	// SkidServiceWithdrawInputProcedure is the fully-qualified name of the SkidService's WithdrawInput
 	// RPC.
 	SkidServiceWithdrawInputProcedure = "/skid.v1.SkidService/WithdrawInput"
+	// SkidServiceDismissInputProcedure is the fully-qualified name of the SkidService's DismissInput
+	// RPC.
+	SkidServiceDismissInputProcedure = "/skid.v1.SkidService/DismissInput"
 	// SkidServiceDrainQueueProcedure is the fully-qualified name of the SkidService's DrainQueue RPC.
 	SkidServiceDrainQueueProcedure = "/skid.v1.SkidService/DrainQueue"
 	// SkidServiceGetInputProcedure is the fully-qualified name of the SkidService's GetInput RPC.
@@ -93,6 +96,7 @@ type SkidServiceClient interface {
 	GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error)
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error)
+	DismissInput(context.Context, *connect.Request[v1.DismissInputRequest]) (*connect.Response[v1.DismissInputResponse], error)
 	DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error)
 	GetInput(context.Context, *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error)
 	AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error)
@@ -149,6 +153,12 @@ func NewSkidServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			httpClient,
 			baseURL+SkidServiceWithdrawInputProcedure,
 			connect.WithSchema(skidServiceMethods.ByName("WithdrawInput")),
+			connect.WithClientOptions(opts...),
+		),
+		dismissInput: connect.NewClient[v1.DismissInputRequest, v1.DismissInputResponse](
+			httpClient,
+			baseURL+SkidServiceDismissInputProcedure,
+			connect.WithSchema(skidServiceMethods.ByName("DismissInput")),
 			connect.WithClientOptions(opts...),
 		),
 		drainQueue: connect.NewClient[v1.DrainQueueRequest, v1.DrainQueueResponse](
@@ -216,6 +226,7 @@ type skidServiceClient struct {
 	getSession        *connect.Client[v1.GetSessionRequest, v1.GetSessionResponse]
 	sendMessage       *connect.Client[v1.SendMessageRequest, v1.SendMessageResponse]
 	withdrawInput     *connect.Client[v1.WithdrawInputRequest, v1.WithdrawInputResponse]
+	dismissInput      *connect.Client[v1.DismissInputRequest, v1.DismissInputResponse]
 	drainQueue        *connect.Client[v1.DrainQueueRequest, v1.DrainQueueResponse]
 	getInput          *connect.Client[v1.GetInputRequest, v1.GetInputResponse]
 	answerInteraction *connect.Client[v1.AnswerInteractionRequest, v1.AnswerInteractionResponse]
@@ -255,6 +266,11 @@ func (c *skidServiceClient) SendMessage(ctx context.Context, req *connect.Reques
 // WithdrawInput calls skid.v1.SkidService.WithdrawInput.
 func (c *skidServiceClient) WithdrawInput(ctx context.Context, req *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error) {
 	return c.withdrawInput.CallUnary(ctx, req)
+}
+
+// DismissInput calls skid.v1.SkidService.DismissInput.
+func (c *skidServiceClient) DismissInput(ctx context.Context, req *connect.Request[v1.DismissInputRequest]) (*connect.Response[v1.DismissInputResponse], error) {
+	return c.dismissInput.CallUnary(ctx, req)
 }
 
 // DrainQueue calls skid.v1.SkidService.DrainQueue.
@@ -310,6 +326,7 @@ type SkidServiceHandler interface {
 	GetSession(context.Context, *connect.Request[v1.GetSessionRequest]) (*connect.Response[v1.GetSessionResponse], error)
 	SendMessage(context.Context, *connect.Request[v1.SendMessageRequest]) (*connect.Response[v1.SendMessageResponse], error)
 	WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error)
+	DismissInput(context.Context, *connect.Request[v1.DismissInputRequest]) (*connect.Response[v1.DismissInputResponse], error)
 	DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error)
 	GetInput(context.Context, *connect.Request[v1.GetInputRequest]) (*connect.Response[v1.GetInputResponse], error)
 	AnswerInteraction(context.Context, *connect.Request[v1.AnswerInteractionRequest]) (*connect.Response[v1.AnswerInteractionResponse], error)
@@ -362,6 +379,12 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 		SkidServiceWithdrawInputProcedure,
 		svc.WithdrawInput,
 		connect.WithSchema(skidServiceMethods.ByName("WithdrawInput")),
+		connect.WithHandlerOptions(opts...),
+	)
+	skidServiceDismissInputHandler := connect.NewUnaryHandler(
+		SkidServiceDismissInputProcedure,
+		svc.DismissInput,
+		connect.WithSchema(skidServiceMethods.ByName("DismissInput")),
 		connect.WithHandlerOptions(opts...),
 	)
 	skidServiceDrainQueueHandler := connect.NewUnaryHandler(
@@ -432,6 +455,8 @@ func NewSkidServiceHandler(svc SkidServiceHandler, opts ...connect.HandlerOption
 			skidServiceSendMessageHandler.ServeHTTP(w, r)
 		case SkidServiceWithdrawInputProcedure:
 			skidServiceWithdrawInputHandler.ServeHTTP(w, r)
+		case SkidServiceDismissInputProcedure:
+			skidServiceDismissInputHandler.ServeHTTP(w, r)
 		case SkidServiceDrainQueueProcedure:
 			skidServiceDrainQueueHandler.ServeHTTP(w, r)
 		case SkidServiceGetInputProcedure:
@@ -481,6 +506,10 @@ func (UnimplementedSkidServiceHandler) SendMessage(context.Context, *connect.Req
 
 func (UnimplementedSkidServiceHandler) WithdrawInput(context.Context, *connect.Request[v1.WithdrawInputRequest]) (*connect.Response[v1.WithdrawInputResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.WithdrawInput is not implemented"))
+}
+
+func (UnimplementedSkidServiceHandler) DismissInput(context.Context, *connect.Request[v1.DismissInputRequest]) (*connect.Response[v1.DismissInputResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("skid.v1.SkidService.DismissInput is not implemented"))
 }
 
 func (UnimplementedSkidServiceHandler) DrainQueue(context.Context, *connect.Request[v1.DrainQueueRequest]) (*connect.Response[v1.DrainQueueResponse], error) {

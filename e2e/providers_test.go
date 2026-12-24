@@ -45,11 +45,15 @@ func TestSubscriptionAccounts(t *testing.T) {
 				t.Fatalf("probe: %v", err)
 			}
 			s := newStack(t, []driver.Profile{profile(t, name, "fault_api_key")}, nil)
-			_, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
+			launch, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
 				HostId: "host", ProfileKey: name, Cwd: t.TempDir(), InitialPrompt: "must not run", InputId: uuid.NewString(),
 			}))
-			if connect.CodeOf(err) != connect.CodeUnauthenticated {
-				t.Fatalf("launch: %v", err)
+			check(t, err)
+			id := launch.Msg.Session.SessionId
+			reason := failedStart(t, s, id)
+			in := getInput(t, s, id, "")
+			if !strings.Contains(reason, "requires") || in.State != pb.InputState_INPUT_STATE_REFUSED || in.RefusalReason != reason {
+				t.Fatal(reason, in)
 			}
 			for _, e := range events(t, s, "") {
 				if e.GetNativeIdBound() != nil || e.GetMessage() != nil {
@@ -80,6 +84,12 @@ func TestCodexPaginationAndLegacyQuota(t *testing.T) {
 	})
 }
 
+func failedStart(t *testing.T, s *stack, id string) string {
+	t.Helper()
+	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_FAILED })
+	return session(t, s, id).EndReason
+}
+
 func startFault(t *testing.T, p driver.Profile, model, effort string) (*stack, string) {
 	t.Helper()
 	s := newStack(t, []driver.Profile{p}, nil)
@@ -88,6 +98,7 @@ func startFault(t *testing.T, p driver.Profile, model, effort string) (*stack, s
 	r, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: cwd, Model: model, Effort: effort}))
 	check(t, err)
 	id := r.Msg.Session.SessionId
+	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_IDLE })
 	if !slices.ContainsFunc(spawns(t, p), func(x spawn) bool {
 		return x.CWD == cwd && x.Env["SKID_SESSION_ID"] == id && x.Env["SKID_HUB_URL"] == s.url
 	}) {
@@ -132,7 +143,7 @@ func withdrawParked(t *testing.T, s *stack, id, inputID, text string) {
 	}
 	r, err := s.WithdrawInput(t.Context(), connect.NewRequest(&pb.WithdrawInputRequest{InputId: inputID}))
 	check(t, err)
-	if r.Msg.Text != text || getInput(t, s, id, inputID).State != pb.InputState_INPUT_STATE_WITHDRAWN {
+	if r.Msg.Payload.Text != text || getInput(t, s, id, inputID).State != pb.InputState_INPUT_STATE_WITHDRAWN {
 		t.Fatal(r.Msg)
 	}
 }
@@ -388,9 +399,24 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 				t.Helper()
 				q := steer(id, turn, "reject")
 				q.Model, q.Effort = model, effort
-				_, err := s.SendMessage(t.Context(), connect.NewRequest(q))
-				if connect.CodeOf(err) != code {
-					t.Fatalf("switch %q: %v", model, err)
+				r, err := s.SendMessage(t.Context(), connect.NewRequest(q))
+				if turn != "" {
+					if connect.CodeOf(err) != code {
+						t.Fatalf("switch %q: %v", model, err)
+					}
+				} else {
+					check(t, err)
+					if r.Msg.State != pb.InputState_INPUT_STATE_DISPATCHED {
+						t.Fatal(r.Msg)
+					}
+					want := pb.InputState_INPUT_STATE_REFUSED
+					if code == connect.CodeFailedPrecondition {
+						want = pb.InputState_INPUT_STATE_UNKNOWN
+					}
+					eventually(t, func() bool { return getInput(t, s, id, q.InputId).State != pb.InputState_INPUT_STATE_DISPATCHED })
+					if in := getInput(t, s, id, q.InputId); in.State != want || in.RefusalReason == "" {
+						t.Fatal(in)
+					}
 				}
 				if row := session(t, s, id); row.Model != "first" || row.Effort != "low" {
 					t.Fatal(row)
@@ -478,9 +504,57 @@ func TestCodexMalformedAndFailedResume(t *testing.T) {
 	}) {
 		t.Fatal("no malformed frame error")
 	}
-	_, err := s.SendMessage(t.Context(), connect.NewRequest(steer(id, "", "wake")))
-	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "-32600") {
-		t.Fatal(err)
+	wake, err := s.SendMessage(t.Context(), connect.NewRequest(steer(id, "", "wake")))
+	check(t, err)
+	if reason := failedStart(t, s, id); wake.Msg.State != pb.InputState_INPUT_STATE_QUEUED || !strings.Contains(reason, "-32600") {
+		t.Fatal(wake, reason)
+	}
+}
+
+func TestCodexWakeBeforeFirstTurn(t *testing.T) {
+	replayEnv(t)
+	p := profile(t, "codex", "fault_idle", "session_full")
+	s, id := startFault(t, p, "gpt-6.2-sol", "low")
+	if native := session(t, s, id).NativeId; native != "empty" {
+		t.Fatal(native)
+	}
+	_, err := s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
+	check(t, err)
+	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
+	// session_full requires thread/start and returns a different thread.
+	completedTurn(t, s, id, sendTurn(t, s, id, "run echo hello and reply ok", "", nil))
+	if row := session(t, s, id); row.NativeId != "id-3" || row.Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal(row)
+	}
+}
+
+func TestClaudeWakeBeforeFirstTurn(t *testing.T) {
+	replayEnv(t)
+	p := profile(t, "claude", "fault_idle", "resume")
+	s, id := startFault(t, p, "", "")
+	native := session(t, s, id).NativeId
+	_, err := s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
+	check(t, err)
+	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
+	history := completedTurn(t, s, id, sendTurn(t, s, id, "reply with one word ok", "", nil))
+	var identities []string
+	for _, run := range spawns(t, p) {
+		if run.Env["SKID_SESSION_ID"] == id {
+			identities = append(identities, run.Argv[slices.Index(run.Argv, "--mcp-config")-1])
+		}
+	}
+	fresh := session(t, s, id).NativeId
+	if fresh == "" || fresh == native || !slices.Equal(identities, []string{"--session-id=" + native, "--session-id=" + fresh}) {
+		t.Fatal(identities)
+	}
+	var users int
+	for _, e := range history {
+		if e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_USER {
+			users++
+		}
+	}
+	if users != 1 || session(t, s, id).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+		t.Fatal(history)
 	}
 }
 
@@ -550,13 +624,16 @@ func TestAgySignInAndRefusal(t *testing.T) {
 	check(t, err)
 	start := connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: cwd})
 	for range 3 {
-		if _, err := s.StartSession(t.Context(), start); connect.CodeOf(err) != connect.CodeUnauthenticated {
-			t.Fatal(err)
+		launch, err := s.StartSession(t.Context(), start)
+		check(t, err)
+		if reason := failedStart(t, s, launch.Msg.Session.SessionId); !strings.Contains(strings.ReplaceAll(reason, "-", " "), "sign in") {
+			t.Fatal(reason)
 		}
 	}
 	r, err := s.StartSession(t.Context(), start)
 	check(t, err)
 	id := r.Msg.Session.SessionId
+	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_IDLE })
 	turn := sendTurn(t, s, id, "go", "", nil)
 	discard := queue(t, s, id, "discard")
 	check(t, os.WriteFile(filepath.Join(p.Home, "refuse"), nil, 0600))
@@ -623,7 +700,7 @@ func TestRecordedProviders(t *testing.T) {
 			inputID := uuid.NewString()
 			start, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{InputId: inputID, HostId: "host", ProfileKey: p.Key, Cwd: repo, CreateWorktree: true, Model: tc.model, Effort: tc.effort, InitialPrompt: prompt}))
 			check(t, err)
-			if start.Msg.InputState != pb.InputState_INPUT_STATE_TAKEN && start.Msg.InputState != pb.InputState_INPUT_STATE_DISPATCHED {
+			if start.Msg.InputState != pb.InputState_INPUT_STATE_QUEUED || start.Msg.Session.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || !start.Msg.Session.CreateWorktree {
 				t.Fatal(start.Msg)
 			}
 			id := start.Msg.Session.SessionId
@@ -724,9 +801,10 @@ func TestFailedOnStart(t *testing.T) {
 	s := newStack(t, []driver.Profile{p}, nil)
 	journal := filepath.Join(s.cache, "skid", "pgids")
 	check(t, os.Remove(journal))
-	_, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: t.TempDir()}))
-	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), journal) {
-		t.Fatal(err)
+	launch, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: t.TempDir()}))
+	check(t, err)
+	if reason := failedStart(t, s, launch.Msg.Session.SessionId); !strings.Contains(reason, journal) {
+		t.Fatal(reason)
 	}
 }
 

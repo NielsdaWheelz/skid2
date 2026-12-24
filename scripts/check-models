@@ -19,7 +19,12 @@ check() {
     model=$1 weak=${2:-strong} target=${3:-}
     sed "s/Weak = \"strong\"/Weak = \"$weak\"/" "$model.cfg" > run.cfg
     status=0
-    "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -cleanup -config run.cfg "$model" > tlc.log 2>&1 || status=$?
+    # Mutants exit before the JVM's optimizing compiler pays for itself.
+    set -- -XX:+UseParallelGC
+    [ "$weak" = strong ] || set -- "$@" -XX:TieredStopAtLevel=1
+    # Check liveness on the full graph. A partial graph can report a mutant's
+    # liveness failure before its designated safety counterexample (skip-reap).
+    "$java" "$@" -cp "$jar" tlc2.TLC -lncheck final -workers auto -cleanup -config run.cfg "$model" > tlc.log 2>&1 || status=$?
     if [ "$weak" = strong ]; then
         expect='Model checking completed\. No error has been found\.'
         code=0
@@ -61,7 +66,11 @@ check SessionDispatch exit-keeps-receipt AcceptedPreserved
 
 check WorkerReconnect
 check WorkerReconnect active-only-close StartingCanClose
-check WorkerReconnect revive-start ReconciledStartFailed
+check WorkerReconnect revive-start ReconciledStarts
+check WorkerReconnect kill-start ReconciledStarts
+check WorkerReconnect fail-unbound-stop ReconciledStarts
+check WorkerReconnect stale-cancel CurrentRunOnly
+check WorkerReconnect cancel-subtree TargetedCancel
 check WorkerReconnect stale-boot CurrentWorkerOnly
 check WorkerReconnect skip-reap NoDualNativeWriter
 check WorkerReconnect forget-opening NoDualNativeWriter
@@ -77,6 +86,10 @@ check WorkerReconnect stale-ack CurrentRunOnly
 check WorkerReconnect last-only NoDualNativeWriter
 
 check InputDispatch
+# Binding must follow publication, precede exit in a batch, and leave the head queued on wake.
+check InputDispatch activate-before-execution NaturalPromotionHonored
+check InputDispatch drop-batch-bind WithdrawHonored
+check InputDispatch manual-wake-wrong-target ManualDrainHonored
 check InputDispatch log-on-submit TranscriptIsTaken
 check InputDispatch wrong-turn-stamp TranscriptIsTaken
 check InputDispatch withdraw-dispatched WithdrawDisjoint
@@ -92,7 +105,6 @@ check InputDispatch drain-while-working NaturalPromotionHonored
 check InputDispatch manual-drain-while-working NoDrainAfterBadEnd
 check InputDispatch manual-drain-while-blocked NoDispatchWhileBlocked
 check InputDispatch no-idle-manual-drain ManualDrainHonored
-check InputDispatch manual-wake-wrong-target ManualDrainHonored
 check InputDispatch wake-bypass-parked NoDrainAfterBadEnd
 check InputDispatch unsolicited-unparks NoDrainAfterBadEnd
 check InputDispatch bad-delayed-take-unparks NaturalPromotionHonored
@@ -143,7 +155,6 @@ check InputDispatch hub-drop-init-promote NaturalPromotionHonored
 check InputDispatch forget-promotable NaturalPromotionHonored
 check InputDispatch obsolete-idle-phase NaturalPromotionHonored
 check InputDispatch no-post-exit-activate NaturalPromotionHonored
-check InputDispatch activate-before-execution NaturalPromotionHonored
 check InputDispatch skip-activate-drain NoStrandedQueue
 check InputDispatch skip-post-exit-activate-drain NoStrandedQueue
 check InputDispatch skip-answer-drain NoStrandedQueue
@@ -157,7 +168,6 @@ check InputDispatch drop-lost-unknown NaturalPromotionHonored
 check InputDispatch admit-seq-heal NaturalPromotionHonored
 check InputDispatch cancel-race-steer NoSteerAfterBadEnd
 check InputDispatch drop-start-turn HubTurnSynced
-check InputDispatch no-starting-cancel CancelUnblocked
 check InputDispatch hub-cancel-blocked-by-delay CancelUnblocked
 check InputDispatch hub-cancel-drop CancelUnblocked
 check InputDispatch cancel-withdraws-queue CancelUnblocked
