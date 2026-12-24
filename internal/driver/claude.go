@@ -12,7 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
+
 	"strings"
 	"time"
 
@@ -133,13 +133,9 @@ func claudeSettings(c StartConfig) error {
 	if err := claudeProfileSettings(c.Profile); err != nil {
 		return err
 	}
-	cwd := c.ResolvedCWD
-	if cwd == "" {
-		var err error
-		cwd, err = filepath.EvalSymlinks(c.CWD)
-		if err != nil {
-			return err
-		}
+	cwd, err := filepath.EvalSymlinks(c.CWD)
+	if err != nil {
+		return err
 	}
 	return CheckProjectSettings(cwd)
 }
@@ -149,30 +145,23 @@ func claudeControl(id, subtype string, body object) object {
 	return object{"type": "control_request", "request_id": id, "request": body}
 }
 
-type claudeBuffered struct {
-	id, model, effort string
-	setSettings       bool
-	ack               chan error
-}
-
 type claudeRun struct {
 	*stdioProc
 	tools                                map[string][2]string
-	toolToTask                           map[string]string
-	buffered                             *claudeBuffered
+	awaiting                             string
 	lastText, model, effort, activeModel string
 	desync                               bool
 	contextUsed, contextSize             int64
 }
 
-func claudeInit(ctx context.Context, c StartConfig, argv []string) (*claudeRun, object, error) {
+func claudeInit(ctx context.Context, c StartConfig, argv []string, native string) (*claudeRun, object, error) {
 	if !settingsChecked(ctx) {
 		if err := claudeSettings(c); err != nil {
 			return nil, nil, err
 		}
 	}
 	r := &claudeRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort,
-		tools: make(map[string][2]string), toolToTask: make(map[string]string)}
+		tools: make(map[string][2]string)}
 	base := strings.Fields("--print --input-format stream-json --output-format stream-json --verbose")
 	err := r.spawn(ctx, c, "claude", claudeHomeEnv, append(base, argv...), nil, []string{"CLAUDECODE"}, r.frame, claudeControl, nil, nil)
 	if err != nil {
@@ -193,8 +182,8 @@ func claudeInit(ctx context.Context, c StartConfig, argv []string) (*claudeRun, 
 			!slices.Contains([]string{"pro", "max", "team", "ultra"}, plan) {
 			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "claude requires a subscription"}
 		}
-		if c.NativeID != "" { // probes have no session
-			return r.bind(c.NativeID)
+		if native != "" { // probes have no session
+			return r.bind(native)
 		}
 		return nil
 	})
@@ -205,15 +194,16 @@ func claudeInit(ctx context.Context, c StartConfig, argv []string) (*claudeRun, 
 	return r, init, nil
 }
 
-func claudeOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
-	identity := "--resume=" + c.NativeID
-	if c.NativeID == "" {
-		c.NativeID = uuid.NewString()
-		identity = "--session-id=" + c.NativeID
+func claudeOpen(ctx context.Context, c StartConfig) (Run, error) {
+	native := c.ResumeNativeId
+	identity := "--resume=" + native
+	if native == "" {
+		native = uuid.NewString()
+		identity = "--session-id=" + native
 	}
 	argv := []string{"--include-partial-messages", "--replay-user-messages", "--permission-mode", "bypassPermissions",
 		"--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio", identity}
-	if c.SessionID != "" {
+	if c.Control.Binary != "" {
 		skid := object{"command": c.Control.Binary, "args": c.mcpArgs()}
 		argv = append(argv, "--mcp-config", jsonText(object{"mcpServers": object{"skid": skid}}))
 	}
@@ -222,7 +212,7 @@ func claudeOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 			argv = append(argv, opt[0], opt[1])
 		}
 	}
-	r, _, err := claudeInit(ctx, c, argv)
+	r, _, err := claudeInit(ctx, c, argv, native)
 	if err != nil {
 		return nil, err
 	}
@@ -236,35 +226,12 @@ func nullable(s string) any {
 	return s
 }
 
-func (r *claudeRun) writeUser(ctx context.Context, b *claudeBuffered, in TurnInput, eligible func() error) error {
-	blocks := inputBlocks(in, func(a StagedAttachment) object {
-		return inlineImage(a, func(data string) object {
-			return object{"type": "image", "source": object{"type": "base64", "media_type": a.MimeType, "data": data}}
-		})
-	})
-	err := r.writePrompt(ctx, func() (object, error) {
-		if err := eligible(); err != nil {
-			return nil, err
-		}
-		b.ack = make(chan error, 1)
-		r.buffered = b
-		return object{"type": "user", "uuid": b.id, "message": object{"role": "user", "content": blocks}}, nil
-	})
-	if err != nil {
-		r.mu.Lock()
-		if r.buffered == b {
-			r.buffered = nil
-		}
-		r.mu.Unlock()
-		return wrapStep("user", err)
-	}
-	return wrapStep("user", r.awaitAck(ctx, b.ack))
-}
-
-func (r *claudeRun) submitStart(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
+func (r *claudeRun) Submit(ctx context.Context, in Input) error {
+	ctx, cancel := context.WithTimeout(ctx, promptAckTimeout)
+	defer cancel()
 	// A background task can start (and finish) a continuation between writes.
 	idleEligible := func() error {
-		if r.active != "" || r.buffered != nil || r.hasBlockingPending() || (expectedTurnID != "" && r.promotableTurnID != expectedTurnID) {
+		if r.active != "" || r.awaiting != "" || r.hasBlockingPending() {
 			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "claude session no longer eligible for this start"}
 		}
 		return nil
@@ -298,25 +265,38 @@ func (r *claudeRun) submitStart(ctx context.Context, expectedTurnID, inputID str
 			return r.prePromptErr(err)
 		}
 	}
-	return r.writeUser(ctx, &claudeBuffered{id: inputID, model: model, effort: effort, setSettings: true}, in, idleEligible)
-}
-
-func (r *claudeRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
-	turnCtx, cancel := context.WithTimeout(ctx, promptAckTimeout)
-	defer cancel()
-	if expectedTurnID == "" {
-		return r.submitStart(turnCtx, "", inputID, in)
-	}
-	err := r.writeUser(turnCtx, &claudeBuffered{id: inputID}, in, func() error {
-		if r.buffered != nil {
-			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "claude input pending"}
-		}
-		return r.prepareSteerLocked(expectedTurnID, in.settingsChanged(r.model, r.effort))
+	done := make(chan error, 1)
+	blocks := inputBlocks(in, func(a StagedAttachment) object {
+		return inlineImage(a, func(data string) object {
+			return object{"type": "image", "source": object{"type": "base64", "media_type": a.MimeType, "data": data}}
+		})
 	})
-	if errors.Is(err, errPromote) {
-		return r.submitStart(turnCtx, expectedTurnID, inputID, in)
+	err := r.writePrompt(ctx, func() (object, error) {
+
+		if err := idleEligible(); err != nil {
+			return nil, err
+		}
+		r.awaiting = in.ID
+		r.calls.Store(in.ID, func(m object, err error) {
+			r.awaiting = ""
+			if m["state"] == "started" {
+				r.model, r.effort, r.desync = model, effort, false
+				if r.active == "" {
+					r.startTurn(in.ID)
+				}
+				r.inputTaken(in.ID, r.active)
+			} else {
+				r.refuse(in.ID, "cancelled before taken")
+				err = reported{invalid("cancelled before taken")}
+			}
+			done <- err
+		})
+		return object{"type": "user", "uuid": in.ID, "message": object{"role": "user", "content": blocks}}, nil
+	}, nil)
+	if err == nil {
+		err = r.awaitAck(ctx, done)
 	}
-	return err
+	return wrapStep("user", err)
 }
 
 func (r *claudeRun) Cancel(ctx context.Context, expectedTurnID string) error {
@@ -342,7 +322,8 @@ func (r *claudeRun) frame(m object) {
 	}
 	req := obj(m["request"])
 	parent := str(m["parent_tool_use_id"])
-	scope := cmp.Or(str(m["agent_id"]), r.toolToTask[parent], parent)
+	agent := str(m["agent_id"])
+	child := parent != "" || agent != ""
 	output := slices.Contains([]string{"assistant", "user", "stream_event", "result"}, kind)
 	if output && m["isReplay"] == true {
 		return
@@ -351,42 +332,16 @@ func (r *claudeRun) frame(m object) {
 	if (output || permission) && r.rejectBeforeBind("claude emitted "+kind+" before session binding") {
 		return
 	}
-	if scope != "" && (kind == "stream_event" || kind == "result") {
+	if output && child {
 		return
 	}
-	if scope == "" && r.active == "" && (output || permission) {
-		r.startTurn(uuid.NewString())
+	if !child && r.active == "" && (output || permission) {
+		r.startTurn(fmt.Sprintf("%d:u%d", r.run, r.counter.Add(1)))
 	}
 	switch kind {
 	case "command_lifecycle":
-		cmdUUID := str(m["command_uuid"])
-		if r.buffered == nil || r.buffered.id != cmdUUID {
-			return
-		}
-		b := r.buffered
-		var err error
-		switch m["state"] {
-		case "queued":
-		case "started":
-			r.buffered = nil
-			if b.setSettings {
-				r.model, r.effort, r.desync = b.model, b.effort, false
-			}
-			if r.active == "" {
-				r.startTurn(cmdUUID)
-			}
-			r.inputTaken(cmdUUID, r.active)
-		case "cancelled":
-			err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "steer cancelled before taken"}
-			r.buffered = nil
-			r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: cmdUUID}})
-		default:
-			return
-		}
-		// queued and started can arrive together before the writer wakes.
-		select {
-		case b.ack <- err:
-		default:
+		if m["command_uuid"] == r.awaiting && (m["state"] == "started" || m["state"] == "cancelled") {
+			r.resolveCall(r.awaiting, m, nil)
 		}
 	case "control_cancel_request":
 		r.resolved(reqID, pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED)
@@ -395,7 +350,7 @@ func (r *claudeRun) frame(m object) {
 		switch m["subtype"] {
 		case "init":
 			if id := str(m["session_id"]); r.nativeID != "" && id != "" && id != r.nativeID {
-				r.fail(fmt.Errorf("claude reported session %q, expected %q", id, r.nativeID))
+				r.fail(r.active, fmt.Errorf("claude reported session %q, expected %q", id, r.nativeID))
 				r.halt()
 			}
 		case "session_title_changed":
@@ -403,43 +358,41 @@ func (r *claudeRun) frame(m object) {
 				r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: title}}})
 			}
 		case "task_started":
-			if tool != "" && task != "" {
-				r.toolToTask[tool] = task
+			if task != "" && slices.Contains([]string{"local_agent", "remote_agent", "in_process_teammate"}, str(m["task_type"])) {
+				r.agentCalls[task] = r.agent(cmp.Or(tool, task), r.active, cmp.Or(str(m["description"]), str(m["subagent_type"])))
 			}
-			r.scope(task, tool, &pb.ScopeLifecycleEvent{Label: cmp.Or(str(m["description"]), str(m["subagent_type"])), Status: pb.ScopeStatus_SCOPE_STATUS_RUNNING})
 		case "task_notification":
-			status := pb.ScopeStatus_SCOPE_STATUS_FAILED
-			switch m["status"] {
-			case "stopped":
-				status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
-			case "completed":
-				status = pb.ScopeStatus_SCOPE_STATUS_COMPLETED
-			}
-			delete(r.toolToTask, tool)
-			r.scope(task, "", &pb.ScopeLifecycleEvent{Status: status})
+			status := map[string]pb.ToolCallStatus{"stopped": stopped, "completed": completed}
+			r.finishAgent(r.agentByID(task), cmp.Or(status[str(m["status"])], failed))
 		}
 	case "control_request":
 		if permission {
-			r.askTool(reqID, req)
+			turn := r.active
+			if child {
+				turn = cmp.Or(r.agentByID(parent).origin(), r.agentByID(agent).origin())
+			}
+			r.askTool(reqID, turn, req)
 		} else {
 			msg := fmt.Sprintf("unsupported control request %q", str(req["subtype"]))
 			r.reply(object{"type": "control_response", "response": object{"subtype": "error", "request_id": reqID, "error": msg}})
 		}
 	case "assistant", "user", "stream_event":
 		msg := obj(m["message"])
-		if kind == "assistant" && scope == "" {
+		if kind == "assistant" {
 			r.assistantUsage(msg)
 		}
 		blocks := arr(msg["content"])
 		partial := kind == "stream_event"
 		if partial {
-			blocks = []any{obj(m["event"])["delta"]}
+			event := obj(m["event"])
+			item = fmt.Sprintf("%s:%v", str(m["api_message_id"]), event["index"])
+			blocks = []any{event["delta"]}
 		}
 		var texts []string
 		runStart := 0
 		flushText := func() {
 			if runStart < len(texts) {
-				r.message(r.active, scope, item, strings.Join(texts[runStart:], "\n"), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
+				r.message(r.active, item, strings.Join(texts[runStart:], "\n"), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
 				runStart = len(texts)
 			}
 		}
@@ -456,17 +409,19 @@ func (r *claudeRun) frame(m object) {
 			case "text":
 				text := str(b["text"])
 				if partial {
-					r.message(r.active, scope, item, text, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
+					r.message(r.active, item, text, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
 				} else if kind == "assistant" {
 					texts = append(texts, text)
-				} else if scope != "" {
-					r.message(r.active, scope, item, text, pb.MessageRole_MESSAGE_ROLE_USER, false)
 				}
 			case "thinking":
-				r.message(r.active, scope, item, str(b["thinking"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, partial)
+				r.message(r.active, item, str(b["thinking"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, partial)
 			case "tool_use":
 				id := str(b["id"])
 				name, summary := r.claudeTool(str(b["name"]), b)
+				if name == "agent" {
+					r.agent(id, r.active, summary)
+					continue
+				}
 				intent := str(obj(b["input"])["description"])
 				if id != "" {
 					if _, seen := r.tools[id]; seen {
@@ -474,7 +429,7 @@ func (r *claudeRun) frame(m object) {
 					}
 					r.tools[id] = [2]string{name, summary}
 				}
-				r.tool(r.active, scope, id, name, summary, intent, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
+				r.tool(r.active, id, name, summary, intent, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS)
 			case "tool_result":
 				id := str(b["tool_use_id"])
 				status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
@@ -486,37 +441,39 @@ func (r *claudeRun) frame(m object) {
 				} else if b["is_error"] == true {
 					status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
 				}
+				if a := r.agentByID(id); a != nil {
+					r.finishAgent(a, status)
+					continue
+				}
 				var t [2]string
 				if id != "" {
 					t = r.tools[id]
 					delete(r.tools, id)
 				}
-				r.tool(r.active, scope, id, cmp.Or(t[0], "tool"), t[1], "", status)
+				r.tool(r.active, id, cmp.Or(t[0], "tool"), t[1], "", status)
 			}
 		}
 		flushText()
-		if scope == "" && len(texts) > 0 {
+		if len(texts) > 0 {
 			r.lastText = strings.Join(texts, "\n")
 		}
 	case "result":
 		r.resultUsage(obj(m["modelUsage"]))
 		reason := str(m["terminal_reason"])
 		stopped := reason == "aborted_streaming" || reason == "aborted_tools"
+		var err error
 		if !stopped {
 			result, subtype, problems := str(m["result"]), str(m["subtype"]), arr(m["errors"])
 			if m["is_error"] == true || (subtype != "" && subtype != "success") || len(problems) > 0 {
-				r.fail(errors.New(strings.TrimSpace(subtype + " " + result + " " + fmt.Sprintln(problems...))))
+				err = errors.New(strings.TrimSpace(subtype + " " + result + " " + fmt.Sprintln(problems...)))
 			} else if reason != "" && reason != "completed" {
-				r.fail(errors.New("claude turn ended with " + reason))
+				err = errors.New("claude turn ended with " + reason)
 			} else if result != "" && result != r.lastText {
-				r.message(r.active, "", item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
+				r.message(r.active, item, result, pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
 			}
 		}
 		r.lastText = ""
-		if r.endTurn(r.active, stopped) && r.buffered != nil {
-			// A delayed interrupt must spare unrelated buffered input.
-			r.reply(claudeControl(strconv.FormatUint(r.counter.Add(1), 10), "interrupt", object{"for_user_message_uuids": []string{r.buffered.id}}))
-		}
+		r.endTurn(r.active, stopped, err)
 	}
 }
 
@@ -531,7 +488,7 @@ func (r *claudeRun) assistantUsage(msg object) {
 	}
 	r.contextUsed = used
 	if r.contextSize > 0 {
-		r.emitUsage()
+		r.usage(r.active, r.contextUsed, r.contextSize)
 	}
 }
 
@@ -546,57 +503,33 @@ func (r *claudeRun) resultUsage(models object) {
 		r.contextSize = size
 	}
 	if r.contextUsed > 0 && r.contextSize > 0 {
-		r.emitUsage()
+		r.usage(r.active, r.contextUsed, r.contextSize)
 	}
 	r.contextUsed = 0
 }
 
-func (r *claudeRun) emitUsage() {
-	r.emit(&pb.SessionEvent{TurnId: r.active, Payload: &pb.SessionEvent_UsageUpdated{
-		UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: r.contextUsed, ContextSize: r.contextSize},
-	}})
-}
-
-var leadingCD = regexp.MustCompile(`^cd[ \t]+(?:--[ \t]+)?(` + singleQuoted + `|"[^$\x60\\"]*"|[A-Za-z0-9._/@:+-]+)[ \t]*(?:&&|;)[ \t]*`)
-
-func (r *claudeRun) stripCD(command string) string {
-	match := leadingCD.FindStringSubmatch(command)
-	if match == nil || strings.TrimSpace(command[len(match[0]):]) == "" {
-		return command
-	}
-	path := match[1]
-	switch path[0] {
-	case '\'':
-		path = strings.ReplaceAll(path[1:len(path)-1], `'\''`, "'")
-	case '"':
-		path = path[1 : len(path)-1]
-	}
-	if !filepath.IsAbs(path) || hasParent(path) {
-		return command
-	}
-	path = filepath.Clean(path)
-	if path == r.resolvedCWD || !hasParent(r.cwd) && path == filepath.Clean(r.cwd) {
-		return command[len(match[0]):]
-	}
-	return command
-}
-
 func (r *claudeRun) claudeTool(tool string, fields object) (string, string) {
-	tool = strings.TrimSpace(tool)
-	if strings.HasPrefix(strings.ToLower(tool), "mcp__") {
-		server, name, _ := strings.Cut(tool[len("mcp__"):], "__")
-		if summary := mcpSummary(server, name); summary != "" {
-			return "mcp", summary
-		}
+	p := obj(fields["input"])
+	if s, ok := strings.CutPrefix(tool, "mcp__"); ok {
+		return "mcp", strings.Replace(s, "__", "/", 1)
 	}
-	name := normalizeToolName(tool)
-	if command := str(obj(fields["input"])["command"]); name == "bash" && strings.TrimSpace(command) != "" {
-		return name, toolLine(r.stripCD(command))
+	switch tool {
+	case "Bash":
+		return "bash", str(p["command"])
+	case "Read":
+		return "read", r.path(str(p["file_path"]))
+	case "Edit", "Write", "MultiEdit":
+		return "edit", r.path(str(p["file_path"]))
+	case "Grep", "Glob":
+		return strings.ToLower(tool), str(p["pattern"])
+	case "Agent", "Task":
+		return "agent", str(p["description"])
+	case "WebFetch", "WebSearch":
+		return "web", cmp.Or(str(p["url"]), str(p["query"]))
 	}
-	return name, r.summarizeInput(fields)
+	return "tool", tool
 }
-
-func (r *claudeRun) askTool(id any, req object) {
+func (r *claudeRun) askTool(id any, turn string, req object) {
 	input, tool := object{}, str(req["tool_name"])
 	maps.Copy(input, obj(req["input"]))
 	wrap := func(body object) object {
@@ -622,16 +555,16 @@ func (r *claudeRun) askTool(id any, req object) {
 		}
 		choices = append(choices, permissionChoice{"reject_once", "reject once", "reject_once", deny})
 		i, respond := permission(p, choices, deny, wrap)
-		r.ask(id, i, respond)
+		r.ask(id, turn, i, respond)
 		return
 	}
-	r.ask(id, i, answerFrame(deny, func(a *pb.InteractionAnswer) (object, error) {
+	r.ask(id, turn, i, answerFrame(deny, func(a *pb.InteractionAnswer) (object, error) {
 		plan, hasPlan := a.GetKind().(*pb.InteractionAnswer_ApprovePlan)
 		switch {
 		case i.GetQuestion() != nil && a.GetQuestionAnswers() != nil:
 			answers := map[string]string{}
 			for _, q := range i.GetQuestion().Items {
-				values := a.GetQuestionAnswers().Answers[q.Id].GetValues()
+				values := values(a.GetQuestionAnswers().Answers[q.Id])
 				if len(values) == 0 {
 					return nil, fmt.Errorf("missing answer for %q", q.Id)
 				}
@@ -647,19 +580,6 @@ func (r *claudeRun) askTool(id any, req object) {
 		}
 		return nil, errors.New("invalid claude interaction answer")
 	}, wrap))
-}
-
-func claudeProbe(ctx context.Context, p Profile) (*claudeRun, object, error) {
-	return claudeInit(ctx, p.probeConfig(), []string{"--no-session-persistence"})
-}
-
-func claudeModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
-	r, init, err := claudeProbe(ctx, p)
-	if err != nil {
-		return nil, err
-	}
-	defer r.stop()
-	return parseClaudeModels(arr(init["models"])), nil
 }
 
 func parseClaudeModels(rows []any) []*pb.ModelInfo {
@@ -695,12 +615,7 @@ func parseClaudeModels(rows []any) []*pb.ModelInfo {
 
 var fableFamily = regexp.MustCompile(`(?i)^fable\b`)
 
-func claudeQuota(ctx context.Context, p Profile) (*pb.UsageReading, error) {
-	r, _, err := claudeProbe(ctx, p)
-	if err != nil {
-		return nil, err
-	}
-	defer r.stop()
+func (r *claudeRun) quota(ctx context.Context) (*pb.UsageReading, error) {
 	reply, err := r.call(ctx, "get_usage", object{"skip_behaviors": true})
 	if err != nil {
 		return nil, err

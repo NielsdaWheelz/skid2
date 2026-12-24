@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 
 usage() {
     cat <<'HELP'
-usage: scripts/deploy --hub URL --hub-host SSH --worker ID:SSH:OS:/smoke/cwd [--worker ...]
+usage: scripts/deploy [--flag-day] --hub URL --hub-host SSH --worker ID:SSH:OS:/smoke/cwd [--worker ...]
+  --flag-day skips the live preflight for the one-time v7 to v8 cutover.
   Defaults: SKID_HUB_URL and SKID_HUB_HOST. SSH is an alias, user@host or local.
   Include every online worker with a unique ID and target, linux (amd64) or
   darwin (arm64), and an existing directory. Example:
@@ -26,8 +27,10 @@ trap 'rm -rf "$tmp"' 0
 trap 'exit 1' HUP INT TERM
 hub_url=${SKID_HUB_URL-}
 hub_host=${SKID_HUB_HOST-}
+flag_day=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --flag-day) flag_day=1; shift; continue ;;
         -h|--help) usage; exit 0 ;;
         --hub) hub_url=${2:?missing hub URL} ;;
         --hub-host) hub_host=${2:?missing hub SSH target} ;;
@@ -182,6 +185,7 @@ import json
 import subprocess
 import sys
 import time
+import uuid
 
 skid, hub, *args = sys.argv[1:]
 
@@ -218,7 +222,10 @@ def snapshots(seconds, *flags):
 def preflight(workers):
     # ProtoJSON omits empty lists and false booleans.
     state = rpc("ls")
-    if state is None or state.get("sessions", []) != []:
+    sessions = state.get("sessions", []) if state is not None else None
+    if not isinstance(sessions, list) or any(
+            not isinstance(s, dict) or s.get("lifecycle") not in ("LIFECYCLE_ENDED", "LIFECYCLE_FAILED")
+            for s in sessions):
         sys.exit("expected zero live sessions")
     with open(workers) as f:
         configured = {line.split(":", 1)[0] for line in f}
@@ -245,44 +252,40 @@ def online_profile(host):
 def smoke(host, cwd, title):
     profile = online_profile(host)
     print(f"starting {title} ({profile})", flush=True)
-    # A dropped start reply must never cause a second start. Resolve the
-    # exact title once, then follow the session id through close.
-    reply = rpc("start", "--host", host, "--profile", profile,
-                "--cwd", cwd, "--title", title, timeout=50)
-    row = (reply or {}).get("session") or {}
-    idle, ended, failed = "SESSION_PHASE_IDLE", "SESSION_PHASE_ENDED", "SESSION_PHASE_FAILED"
-
-    def wait(want):
-        nonlocal row
+    submission = str(uuid.uuid4())
+    reply = rpc("start", "--host", host, "--profile", profile, "--cwd", cwd,
+                "--submission-id", submission, "--title", title, "reply ok", timeout=50)
+    sid = ((reply or {}).get("session") or {}).get("sessionId")
+    # Recover a lost response without a second submission.
+    if not sid:
         for state in snapshots(50, "--all"):
-            sid = row.get("sessionId")
-            for session in state.get("sessions", []):
-                if (session.get("sessionId") == sid if sid else session.get("title") == title):
-                    row = session
-                    if row.get("phase") in (want, ended, failed):
-                        return True
-                    break
-        return False
-
-    def status():
-        return f"{row.get('phase', 'unknown')} {row.get('endReason', '')}"
-
-    try:
-        ready = wait(idle) and row.get("phase") == idle
-        if not ready:
-            print(f"{title} did not reach idle: {status()}", file=sys.stderr)
-    finally:
-        sid = row.get("sessionId")
-        if sid:
-            rpc("close", "--ack", sid)
+            sid = next((s.get("sessionId") for s in state.get("sessions", [])
+                        if s.get("title") == title), None)
+            if sid:
+                break
     if not sid:
         sys.exit(f"could not reconcile {title}")
-    if not wait(ended):
-        sys.exit(f"{title} did not settle: {status()}")
-    if int(row.get("attentionSeq") or 0) > int(row.get("ackSeq") or 0):
+    try:
+        result = rpc("wait", "--timeout", "50s", submission, timeout=55)
+        rows = (result or {}).get("outcomes", [])
+        row = rows[0] if len(rows) == 1 else {}
+        ready = (row.get("submissionId") == submission and row.get("sessionId") == sid
+                 and row.get("turnOutcome") == "TURN_OUTCOME_DONE"
+                 and row.get("submissionState") == "SUBMISSION_STATE_TAKEN")
+        if not ready:
+            print(f"{title} did not complete: {row.get('answer') or row.get('turnOutcome')}", file=sys.stderr)
+    finally:
         rpc("close", "--ack", sid)
-    if not ready or row.get("phase") != ended:
-        sys.exit(f"{title}: {status()}")
+    for state in snapshots(50, "--all"):
+        row = next((s for s in state.get("sessions", []) if s.get("sessionId") == sid), {})
+        lifecycle = row.get("lifecycle")
+        if lifecycle in ("LIFECYCLE_ENDED", "LIFECYCLE_FAILED"):
+            if int(row.get("attentionSeq") or 0) > int(row.get("ackSeq") or 0):
+                rpc("close", "--ack", sid)
+            if not ready or lifecycle != "LIFECYCLE_ENDED":
+                sys.exit(f"{title}: {lifecycle}")
+            return
+    sys.exit(f"{title} did not settle")
 
 if len(args) == 1:
     preflight(*args)
@@ -298,7 +301,7 @@ stage "$hub_host" "$tmp/linux" skid-hub
 stage "$hub_host" deploy/skid-hub.service skid-hub.service
 workers stage_worker
 
-control "$tmp/workers"
+[ "$flag_day" = 1 ] || control "$tmp/workers"
 if [ "$native" = Darwin:arm64 ]; then
     if pgrep -x SkidApp >/dev/null; then
         die 'quit Skid.app and rebuild it from this revision on the flag day'
@@ -323,6 +326,7 @@ on "$hub_host" "sudo install -m 0755 skid-hub.new-$run_id /usr/local/bin/skid2.n
     sudo systemctl daemon-reload
     rm skid-hub.new-$run_id skid-hub.service.new-$run_id"
 workers promote_worker
+on "$hub_host" "sudo -u skid /usr/local/bin/skid2 migrate-v8 --db \"$db\""
 on "$hub_host" "$hub_start"
 workers start_worker on
 

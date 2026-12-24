@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math/big"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,16 +18,27 @@ import (
 
 const codexHomeEnv = "CODEX_HOME"
 
+type codexCompleted struct{ raw, local string }
 type codexRun struct {
 	*stdioProc
-	lastCompleted, model, effort string
-	turnEnded                    chan struct{}
-	scopes                       map[string]struct{}
-	completed                    map[string]struct{}
+	rawTurn, localTurn, model, effort string
+	turnNumber                        int
+	completed                         []codexCompleted
+}
+
+func (r *codexRun) mapTurn(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if r.rawTurn != raw {
+		r.turnNumber++
+		r.rawTurn, r.localTurn = raw, fmt.Sprintf("%d:t%d", r.run, r.turnNumber)
+	}
+	return r.localTurn
 }
 
 func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
-	r := &codexRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort, scopes: make(map[string]struct{})}
+	r := &codexRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort}
 	if err := r.spawn(ctx, c, "codex", codexHomeEnv, []string{"app-server", "--listen", "stdio://"}, nil, nil, r.frame, rpcCall, nil, nil); err != nil {
 		return nil, err
 	}
@@ -37,7 +46,7 @@ func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
 	init := object{"clientInfo": object{"name": "skid", "version": "1"}, "capabilities": object{"experimentalApi": true, "optOutNotificationMethods": optOut}}
 	_, err := r.call(ctx, "initialize", init)
 	if err == nil {
-		err = wrapStep("initialized", r.writeFrame(ctx, object{"method": "initialized"}))
+		err = wrapStep("initialized", r.writeFrame(ctx, fixed(object{"method": "initialized"}), nil))
 	}
 	if err == nil {
 		var login object
@@ -53,16 +62,16 @@ func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
 	return r, nil
 }
 
-func codexOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
+func codexOpen(ctx context.Context, c StartConfig) (Run, error) {
 	r, err := codexStart(ctx, c)
 	if err != nil {
 		return nil, err
 	}
 	method, params := "thread/start", object{"cwd": c.CWD, "approvalPolicy": "never", "sandbox": "danger-full-access"}
-	if c.NativeID != "" {
-		method, params["threadId"] = "thread/resume", c.NativeID
+	if c.ResumeNativeId != "" {
+		method, params["threadId"] = "thread/resume", c.ResumeNativeId
 	}
-	if c.SessionID != "" {
+	if c.Control.Binary != "" {
 		skid := object{"command": c.Control.Binary, "args": c.mcpArgs(), "tool_timeout_sec": 600}
 		params["config"] = object{"mcp_servers": object{"skid": skid}}
 	}
@@ -77,249 +86,170 @@ func codexOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 	return r, nil
 }
 
-// Once written, keep the take callback through cancellation. Only the
-// scanner knows whether the provider accepted input before EOF.
-func (r *codexRun) turnRPC(ctx context.Context, method, inputID string, in TurnInput, prepare func(object) error, taken func(object) error) error {
-	rpcCtx, cancel := context.WithTimeout(ctx, promptAckTimeout)
+// Keep the callback after timeout. Only the decoder can settle a written prompt.
+func (r *codexRun) Submit(ctx context.Context, in Input) error {
+	ctx, cancel := context.WithTimeout(ctx, promptAckTimeout)
 	defer cancel()
-	blocks := inputBlocks(in, func(a StagedAttachment) object {
-		return object{"type": "localImage", "path": a.HostPath}
-	})
 	id := strconv.FormatUint(r.counter.Add(1), 10)
 	done := make(chan error, 1)
-	err := r.writePrompt(rpcCtx, func() (object, error) {
-		params := object{"threadId": r.nativeID, "input": blocks}
-		if err := prepare(params); err != nil {
-			return nil, err
+	blocks := inputBlocks(in, func(a StagedAttachment) object { return object{"type": "localImage", "path": a.HostPath} })
+	err := r.writePrompt(ctx, func() (object, error) {
+		if r.active != "" || r.hasBlockingPending() {
+			return nil, invalid("codex session is not idle")
 		}
+		model, effort := resolveModelEffort(r.model, r.effort, in.Model, in.Effort)
+		params := object{"threadId": r.nativeID, "input": blocks, "model": model, "effort": effort}
+		maps.DeleteFunc(params, func(_ string, v any) bool { return v == "" })
+		startIdx := len(r.completed)
+		r.rawTurn, r.localTurn = "", ""
 		r.calls.Store(id, func(result object, err error) {
-			if err == nil {
-				err = taken(result)
-			} else if num(result["code"]) == -32600 {
-				err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, cmp.Or(str(result["message"]), err.Error())}
+			raw := str(obj(result["turn"])["id"])
+			switch {
+			case err != nil && num(result["code"]) == -32600:
+				reason := cmp.Or(str(result["message"]), err.Error())
+				r.refuse(in.ID, reason)
+				err = reported{invalid(reason)}
+			case err != nil:
+			case raw == "":
+				err = errors.New("turn/start returned no turn id")
+			default:
+				for i, c := range r.completed[startIdx:] {
+					if c.raw == raw {
+						r.inputTaken(in.ID, c.local)
+						if r.active == "" && startIdx+i+1 == len(r.completed) {
+							r.model, r.effort = model, effort
+						}
+						done <- nil
+						return
+					}
+				}
+				loc := r.mapTurn(raw)
+				if r.active != loc {
+					r.startTurn(loc)
+				}
+				r.inputTaken(in.ID, loc)
+				r.model, r.effort = model, effort
 			}
-			if done != nil {
-				done <- err
-			} else if ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT && inputID != "" {
-				r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: inputID}})
-			}
+			done <- err
 		})
-		return rpcCall(id, method, params), nil
-	})
+		return rpcCall(id, "turn/start", params), nil
+	}, nil)
 	if err != nil {
 		r.calls.Delete(id)
-		return wrapStep(method, err)
+	} else {
+		err = r.awaitAck(ctx, done)
 	}
-	err = r.awaitAck(rpcCtx, done)
-	if errors.Is(err, context.DeadlineExceeded) {
-		r.mu.Lock()
-		select {
-		case err = <-done:
-		default:
-			done = nil
-		}
-		r.mu.Unlock()
-	}
-	return wrapStep(method, err)
+	return wrapStep("turn/start", err)
 }
 
-func (r *codexRun) submitStart(ctx context.Context, inputID string, in TurnInput) error {
-	var model, effort string
-	return r.turnRPC(ctx, "turn/start", inputID, in, func(params object) error {
-		if r.active != "" || r.hasBlockingPending() {
-			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "codex session is not idle"}
-		}
-		model, effort = resolveModelEffort(r.model, r.effort, in.Model, in.Effort)
-		params["model"], params["effort"] = model, effort
-		maps.DeleteFunc(params, func(_ string, v any) bool { return v == "" })
-		return nil
-	}, func(result object) error {
-		id := str(obj(result["turn"])["id"])
-		if id == "" {
-			return errors.New("turn/start returned no turn id")
-		}
-		_, finished := r.completed[id]
-		if !finished && r.active != id {
-			r.startTurn(id)
-		}
-		r.inputTaken(inputID, id)
-		if !finished || (r.active == "" && id == r.lastCompleted) {
-			r.model, r.effort = model, effort
-		}
-		return nil
-	})
-}
-
-func (r *codexRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, in TurnInput) error {
-	if expectedTurnID == "" {
-		return r.submitStart(ctx, inputID, in)
-	}
-	err := r.turnRPC(ctx, "turn/steer", inputID, in, func(params object) error {
-		params["expectedTurnId"] = expectedTurnID
-		return r.prepareSteerLocked(expectedTurnID, in.settingsChanged(r.model, r.effort))
-	}, func(result object) error {
-		r.inputTaken(inputID, cmp.Or(str(result["turnId"]), expectedTurnID))
-		return nil
-	})
-	if errors.Is(err, errPromote) {
-		return r.submitStart(ctx, inputID, in)
-	}
-	if ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT || !strings.Contains(strings.ToLower(err.Error()), "no active turn") {
-		return err
-	}
-
-	// A stale-steer reply carries no outcome. Wait only for the missing
-	// completion, with a bound below the hub's command deadline.
-	r.mu.Lock()
-	if r.active == expectedTurnID {
-		ch := make(chan struct{})
-		r.turnEnded = ch
-		r.mu.Unlock()
-		t := time.NewTimer(5 * time.Second)
-		defer t.Stop()
-		select {
-		case <-ch:
-		case <-t.C:
-		case <-r.read:
-		case <-ctx.Done():
-		}
-		r.mu.Lock()
-		r.turnEnded = nil
-	}
-	promote := r.active == "" && r.promotableTurnID == expectedTurnID && !r.hasBlockingPending()
-	r.mu.Unlock()
-	if promote {
-		return r.submitStart(ctx, inputID, in)
-	}
-	return err
-}
-
-func (r *codexRun) Cancel(ctx context.Context, expectedTurnID string) error {
-	return r.cancelTurn(expectedTurnID, func(arm func() error) error {
-		_, err := r.callPrepared(ctx, arm, "turn/interrupt", object{"threadId": r.nativeID, "turnId": expectedTurnID})
+func (r *codexRun) Cancel(ctx context.Context, target string) error {
+	return r.cancelTurn(target, func(arm func() error) error {
+		params := object{"threadId": r.nativeID}
+		_, err := r.callPrepared(ctx, func() error { params["turnId"] = r.rawTurn; return arm() }, "turn/interrupt", params)
 		return err
 	})
 }
-
-func (r *codexRun) openScope(child, item, label, model string) {
-	if _, open := r.scopes[child]; open || child == "" {
-		return
+func codexStatus(it object) pb.ToolCallStatus {
+	switch it["status"] {
+	case "interrupted":
+		return stopped
+	case "failed", "declined":
+		return failed
 	}
-	r.scopes[child] = struct{}{}
-	r.scope(child, item, &pb.ScopeLifecycleEvent{Label: label, Model: model, Status: pb.ScopeStatus_SCOPE_STATUS_RUNNING})
+	if it["success"] == false || it["failure"] != nil {
+		return failed
+	}
+	return completed
 }
-
 func (r *codexRun) frame(m object) {
 	if r.resolveRPC(m, 0) {
 		return
 	}
 	method, p, id := str(m["method"]), obj(m["params"]), m["id"]
-	turn, item, scope := str(p["turnId"]), str(p["itemId"]), ""
-	if thread := str(p["threadId"]); id == nil && r.nativeID != "" && thread != "" && thread != r.nativeID && method != "serverRequest/resolved" {
-		_, open := r.scopes[thread]
-		switch method {
-		case "turn/started":
-			r.openScope(thread, "", thread, "")
-			return
-		case "turn/completed":
-			if open {
-				delete(r.scopes, thread)
-				status := pb.ScopeStatus_SCOPE_STATUS_COMPLETED
-				switch obj(p["turn"])["status"] {
-				case "interrupted":
-					status = pb.ScopeStatus_SCOPE_STATUS_CANCELLED
-				case "failed":
-					status = pb.ScopeStatus_SCOPE_STATUS_FAILED
-				}
-				r.scope(thread, "", &pb.ScopeLifecycleEvent{Status: status})
-			}
-			return
-		case "item/started", "item/completed":
-			if !open {
-				return
-			}
-			turn, scope = r.active, thread
-		default:
-			return
+	expected, thread := cmp.Or(r.nativeID, r.resumeID), str(p["threadId"])
+	child := expected != "" && thread != "" && thread != expected
+	t := obj(p["turn"])
+	if child && id == nil && method != "serverRequest/resolved" {
+		if method == "turn/completed" {
+			r.finishAgent(r.agentCalls[thread], codexStatus(t))
 		}
+		return
 	}
-	if r.opening {
-		switch method {
-		case "turn/started", "turn/completed", "item/started", "item/completed",
-			"item/agentMessage/delta", "item/plan/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
-			"mcpServer/elicitation/request", "item/tool/requestUserInput",
-			"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
-			r.rejectBeforeBind("codex emitted " + method + " before thread binding")
-			return
-		}
+	if (strings.HasPrefix(method, "turn/") || strings.HasPrefix(method, "item/") || id != nil) && r.rejectBeforeBind("codex emitted "+method+" before thread binding") {
+		return
+	}
+	turn, item := r.active, str(p["itemId"])
+	if child {
+		turn = r.agentCalls[thread].origin()
+	} else if turn == "" {
+		turn = r.mapTurn(str(p["turnId"]))
 	}
 	switch method {
 	case "turn/started":
-		if id := str(obj(p["turn"])["id"]); r.active != id {
-			r.startTurn(id)
+		if loc := r.mapTurn(str(t["id"])); loc != "" && r.active != loc {
+			r.startTurn(loc)
 		}
 	case "turn/completed":
-		t := obj(p["turn"])
-		if t["status"] == "failed" {
-			r.fail(errors.New(cmp.Or(str(obj(t["error"])["message"]), "codex turn failed")))
+		raw := str(t["id"])
+		loc := r.mapTurn(raw)
+		if loc == "" {
+			return
 		}
-		r.lastCompleted = str(t["id"])
-		if r.lastCompleted != "" {
-			if r.completed == nil {
-				r.completed = make(map[string]struct{})
-			}
-			r.completed[r.lastCompleted] = struct{}{}
+		r.completed = append(r.completed, codexCompleted{raw, loc})
+		r.rawTurn, r.localTurn = "", ""
+		var err error
+		status := str(t["status"])
+		if status != "completed" && status != "interrupted" {
+			err = errors.New(cmp.Or(str(obj(t["error"])["message"]), "codex turn ended with status "+cmp.Or(status, "unknown")))
 		}
-		r.endTurn(r.lastCompleted, t["status"] == "interrupted")
-		if r.turnEnded != nil {
-			close(r.turnEnded)
-			r.turnEnded = nil
-		}
+		r.endTurn(loc, status == "interrupted", err)
 	case "item/agentMessage/delta", "item/plan/delta":
-		r.message(turn, "", item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true)
+		r.message(turn, item, str(p["delta"]), assistant, true)
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
-		r.message(turn, "", item, str(p["delta"]), pb.MessageRole_MESSAGE_ROLE_THOUGHT, true)
+		r.message(turn, item, str(p["delta"]), thought, true)
 	case "item/started", "item/completed":
 		it := obj(p["item"])
-		id, kind := str(it["id"]), str(it["type"])
-		started := method == "item/started"
-		switch {
-		case started && kind == "subAgentActivity" && it["kind"] == "started":
-			model := strings.TrimSpace(str(it["model"]) + " " + str(it["reasoningEffort"]))
-			r.openScope(str(it["agentThreadId"]), id, str(it["agentPath"]), model)
-		case !started && scope != "" && kind == "userMessage":
-			for _, part := range arr(it["content"]) {
-				if block := obj(part); block["type"] == "text" {
-					r.message(turn, scope, id, str(block["text"]), pb.MessageRole_MESSAGE_ROLE_USER, false)
+		key, kind, start := str(it["id"]), str(it["type"]), method == "item/started"
+		switch kind {
+		case "collabAgentToolCall":
+			if start {
+				r.agent(key, turn, str(it["tool"]))
+			} else {
+				r.finishAgent(r.agentByID(key), codexStatus(it))
+			}
+		case "subAgentActivity":
+			if start && (it["kind"] == "started" || it["kind"] == "interacted") {
+				call := r.agent(key, turn, str(it["agentPath"]))
+				if thread := str(it["agentThreadId"]); thread != "" {
+					r.agentCalls[thread] = call
 				}
 			}
-		case !started && (kind == "agentMessage" || kind == "plan"):
-			r.message(turn, scope, id, str(it["text"]), pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
-		case !started && kind == "reasoning":
-			var paragraphs []string
-			for _, part := range append(arr(it["summary"]), arr(it["content"])...) {
-				paragraphs = append(paragraphs, str(part))
+		case "agentMessage", "plan":
+			if !start {
+				r.message(turn, key, str(it["text"]), assistant, false)
 			}
-			r.message(turn, scope, id, strings.Join(paragraphs, "\n"), pb.MessageRole_MESSAGE_ROLE_THOUGHT, false)
-		case slices.Contains([]string{"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall",
-			"webSearch", "imageView", "imageGeneration", "functionCallOutput", "sleep"}, kind):
+		case "reasoning":
+			if !start {
+				var lines []string
+				for _, v := range append(arr(it["summary"]), arr(it["content"])...) {
+					lines = append(lines, str(v))
+				}
+				r.message(turn, key, strings.Join(lines, "\n"), thought, false)
+			}
+		case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "imageView", "imageGeneration", "functionCallOutput", "sleep":
 			name, summary := r.codexTool(kind, it)
-			status := pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED
-			if started {
-				status = pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS
-			} else if it["status"] == "interrupted" {
-				status = pb.ToolCallStatus_TOOL_CALL_STATUS_STOPPED
-			} else if it["status"] == "failed" || it["status"] == "declined" || it["success"] == false || it["failure"] != nil {
-				status = pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED
+			status := codexStatus(it)
+			if start {
+				status = progress
 			}
-			r.tool(turn, scope, id, name, summary, "", status)
+			r.tool(turn, key, name, summary, "", status)
 		}
 	case "thread/name/updated":
 		r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: str(p["threadName"])}}})
 	case "thread/tokenUsage/updated":
 		u := obj(p["tokenUsage"])
 		last := obj(u["last"])
-		r.emit(&pb.SessionEvent{TurnId: turn, Payload: &pb.SessionEvent_UsageUpdated{UsageUpdated: &pb.UsageUpdatedEvent{ContextUsed: int64(num(last["totalTokens"])), ContextSize: int64(num(u["modelContextWindow"]))}}})
+		r.usage(turn, int64(num(last["totalTokens"])), int64(num(u["modelContextWindow"])))
 	case "serverRequest/resolved":
 		r.resolved(p["requestId"], pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
 	case "mcpServer/elicitation/request":
@@ -330,28 +260,28 @@ func (r *codexRun) frame(m object) {
 			r.reply(object{"id": id, "result": object{"action": "accept", "content": object{}}})
 		} else {
 			i, respond := form(id, schema, strings.TrimSpace(str(p["message"])+" "+str(p["url"])), false)
-			r.ask(id, i, respond)
+			r.ask(id, turn, i, respond)
 		}
 	case "item/tool/requestUserInput":
 		interaction := &pb.Interaction{IsBlocking: p["isBlocking"] != false, Kind: &pb.Interaction_Question{Question: questionItems(arr(p["questions"]))}}
-		r.ask(id, interaction, answerFrame(object{"answers": object{}}, func(a *pb.InteractionAnswer) (object, error) {
+		r.ask(id, turn, interaction, answerFrame(object{"answers": object{}}, func(a *pb.InteractionAnswer) (object, error) {
 			answers := object{}
 			if a.GetQuestionAnswers() == nil {
 				return nil, errors.New("expected question answers")
 			}
 			for key, ans := range a.GetQuestionAnswers().Answers {
-				answers[key] = object{"answers": append([]string{}, ans.GetValues()...)}
+				answers[key] = object{"answers": values(ans)}
 			}
 			return object{"answers": answers}, nil
 		}, rpcResult(id)))
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
-		codexApproval(r, id, method, p)
+		codexApproval(r, id, method, turn, p)
 	default:
 		r.unsupported(m)
 	}
 }
 
-func codexApproval(r *codexRun, id any, method string, p object) {
+func codexApproval(r *codexRun, id any, method, turn string, p object) {
 	tool := strings.Split(method, "/")[1]
 	name, summary := r.codexTool(tool, p)
 	prompt := &pb.PermissionPrompt{ToolName: name, Summary: summary, RawInputJson: jsonText(p), ToolCallId: str(p["itemId"])}
@@ -364,7 +294,7 @@ func codexApproval(r *codexRun, id any, method string, p object) {
 			{"session", "allow this session", "allow_always", object{"permissions": grant, "scope": "session"}},
 			{"decline", "deny", "reject_once", deny},
 		}, deny, rpcResult(id))
-		r.ask(id, i, respond)
+		r.ask(id, turn, i, respond)
 		return
 	}
 	offered := arr(p["availableDecisions"])
@@ -424,90 +354,34 @@ func codexApproval(r *codexRun, id any, method string, p object) {
 		choices = append(choices, permissionChoice{key, label, kind, object{"decision": decision}})
 	}
 	i, respond := permission(prompt, choices, object{"decision": "cancel"}, rpcResult(id))
-	r.ask(id, i, respond)
+	r.ask(id, turn, i, respond)
 }
 
-var (
-	shellPrefix = regexp.MustCompile(`^(?:/bin/|/usr/bin/)?(?:zsh|bash|sh)[ \t]+-(?:lc|cl|c)[ \t]+`)
-	shellQuoted = regexp.MustCompile(`(?s)^(?:` + singleQuoted + `|"(?:[^"\\]|\\.)*")$`)
-)
-
-func unwrapCommand(command string) string {
-	prefix := shellPrefix.FindString(command)
-	if prefix == "" {
-		return command
-	}
-	rest := strings.TrimRight(command[len(prefix):], " \t")
-	if strings.TrimSpace(rest) == "" {
-		return command
-	}
-	if !shellQuoted.MatchString(rest) {
-		return rest
-	}
-	body := rest[1 : len(rest)-1]
-	if rest[0] == '\'' {
-		body = strings.ReplaceAll(body, `'\''`, "'")
-	} else {
-		body = strings.NewReplacer("\\\"", "\"", "\\\\", "\\", "\\$", "$", "\\`", "`", "\\\n", "").Replace(body)
-	}
-	if strings.TrimSpace(body) == "" {
-		return command
-	}
-	return body
-}
-
-func (r *codexRun) codexTool(kind string, fields object) (string, string) {
-	var name string
+func (r *codexRun) codexTool(kind string, it object) (string, string) {
 	switch kind {
 	case "commandExecution":
-		command := toolLine(unwrapCommand(r.inputSummary(fields, false)))
-		actions := arr(fields["commandActions"])
-		if len(actions) == 0 {
-			return "bash", command
-		}
-		name = "read"
-		var paths []string
-		for _, raw := range actions {
-			action := obj(raw)
-			switch action["type"] {
-			case "read":
-				if path := r.displayPath(str(action["path"])); path != "" {
-					paths = append(paths, path)
-				}
-			case "search", "listFiles":
-				name = "grep"
-			default:
-				return "bash", command
-			}
-		}
-		if len(paths) == len(actions) {
-			return name, toolLine(strings.Join(paths, ", "))
-		}
-		return name, command
-	case "mcpToolCall":
-		name = "mcp"
-		if summary := mcpSummary(str(fields["server"]), str(fields["tool"])); summary != "" {
-			return name, summary
-		}
+		return "bash", str(it["command"])
 	case "fileChange":
-		name = "edit"
-	case "collabAgentToolCall":
-		name = "agent"
-	case "webSearch", "imageView", "permissions":
-		name = normalizeToolName(kind)
-	default:
-		name = normalizeToolName(cmp.Or(str(fields["tool"]), str(fields["name"]), kind))
+		var paths []string
+		for _, v := range arr(it["changes"]) {
+			paths = append(paths, r.path(str(obj(v)["path"])))
+		}
+		if len(paths) == 0 {
+			paths = slices.Sorted(maps.Keys(obj(it["changes"])))
+		}
+		return "edit", strings.Join(paths, ", ")
+	case "mcpToolCall":
+		return "mcp", cmp.Or(mcpSummary(str(it["server"]), str(it["tool"])), str(obj(it["arguments"])["query"]))
+	case "webSearch":
+		return "web", str(it["query"])
+	case "imageView":
+		return "read", r.path(str(it["path"]))
+	case "permissions":
+		return "perms", str(it["reason"])
 	}
-	return name, r.summarizeInput(fields)
+	return "tool", str(it["tool"])
 }
-
-func codexModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {
-	r, err := codexStart(ctx, p.probeConfig())
-	if err != nil {
-		return nil, err
-	}
-	defer r.stop()
-
+func (r *codexRun) models(ctx context.Context) ([]*pb.ModelInfo, error) {
 	var models []*pb.ModelInfo
 	seen := map[string]bool{}
 	params := object{"includeHidden": false, "limit": 100}
@@ -548,13 +422,7 @@ func parseCodexModels(rows []any) []*pb.ModelInfo {
 	return models
 }
 
-func codexQuota(ctx context.Context, p Profile) (*pb.UsageReading, error) {
-	r, err := codexStart(ctx, p.probeConfig())
-	if err != nil {
-		return nil, err
-	}
-	defer r.stop()
-
+func (r *codexRun) quota(ctx context.Context) (*pb.UsageReading, error) {
 	limits, err := r.call(ctx, "account/rateLimits/read", object{})
 	if err != nil {
 		return nil, err
@@ -588,7 +456,7 @@ func parseCodexQuota(limits object) (*pb.UsageReading, error) {
 			if !ok {
 				return nil, errors.New("invalid codex window duration")
 			}
-			if minutes.Cmp(big.NewRat(10080, 1)) != 0 || w["usedPercent"] == nil {
+			if minutes != 10080 || w["usedPercent"] == nil {
 				continue
 			}
 			used, err := parseMilliPercent(w["usedPercent"])

@@ -178,6 +178,9 @@ case "$1" in
     -u) test "$2" = skid
         case $3 in
             sqlite3) shift 2; exec "$@" ;;
+            /usr/local/bin/skid2)
+                test "$4 $5 $6" = "migrate-v8 --db /var/lib/skid/hub.sqlite"
+                exec "$HOME$3" "$4" "$5" "$HOME$6" ;;
             chmod) chmod "$4" "$HOME$5" ;;
             *) exit 1 ;;
         esac ;;
@@ -263,10 +266,10 @@ time.sleep = sleep
                      'launchctl bootout gui/', 'systemctl stop skid-hub.service',
                      "WHERE lifecycle NOT IN ('ended','failed')", '.backup /var/lib/skid/hub.sqlite.pre-',
                      f'sudo mv -f /usr/local/bin/skid2{suffix} /usr/local/bin/skid2',
-                     'sudo systemctl daemon-reload', 'sudo systemctl start skid-hub.service',
+                     'sudo systemctl daemon-reload', 'sudo -u skid /usr/local/bin/skid2 migrate-v8 --db /var/lib/skid/hub.sqlite', 'sudo systemctl start skid-hub.service',
                      'systemctl --user daemon-reload', 'systemctl --user start skid2-worker.service',
-                     'launchctl bootstrap gui/', 'start --host desktop', 'close --ack id-desktop',
-                     'start --host pro', 'close --ack id-pro', 'close --ack id-pro')
+                     'launchctl bootstrap gui/', 'start --host desktop', 'wait --timeout 50s', 'close --ack id-desktop',
+                     'start --host pro', 'wait --timeout 50s', 'close --ack id-pro', 'close --ack id-pro')
         self.assertEqual(self.calls.count('\ndarwin --json --hub https://hub start '), 2)
         self.assertEqual(self.calls.count('darwin --hub https://hub close '), 3)
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
@@ -276,7 +279,7 @@ time.sleep = sleep
         finally:
             conn.close()
         for host in ['desktop', 'pro']:
-            self.assertIn(f'--title deploy-smoke-{tag}-{host}\n', self.calls)
+            self.assertIn(f'--title deploy-smoke-{tag}-{host} reply ok\n', self.calls)
         for path, target in zip(self.binaries, ['linux/amd64', 'linux/amd64', 'darwin/arm64']):
             self.assertIn(target, path.read_text())
             self.assertEqual(path.stat().st_mode & 0o777, 0o755)
@@ -294,6 +297,63 @@ time.sleep = sleep
                                                      str(self.mac / '.config/skid2/worker.json')])
         self.assertTrue(agent['KeepAlive'])
         self.assertNotIn('RunAtLoad', agent)
+
+    def prepare_v7(self):
+        # Promote the real native binary on the simulated Linux hub. The
+        # simulated Darwin build host keeps its local smoke CLI fixture.
+        subprocess.run(["go", "build", "-o", self.root / "skid2", "./cmd/skid"], check=True)
+        self.stub("go", 'if [ "$GOOS" = linux ]; then cp "$ROOT/skid2" "$3"; else cp "$ROOT/bin/skid2" "$3"; fi')
+        self.env["LIVE"] = "1"
+        self.db.unlink()
+        schema = subprocess.check_output(["git", "show", "f189260b035fdb281f9b0afb0ab5bc9140883583:internal/store/schema.sql"], text=True)
+        self.sql(schema + """
+            INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,created_at_ms,updated_at_ms)
+            VALUES ('previous','desktop','claude','p','/repo','ended',1,2);
+        """)
+
+    def test_flag_day(self):
+        self.prepare_v7()
+        self.script("deploy", "--flag-day", *self.args)
+        self.assertNotIn("https://hub ls", self.calls.split("systemctl stop skid-hub.service")[0])
+        self.ordered("stop skid-hub.service", "WHERE lifecycle NOT IN", ".backup", "sudo mv -f",
+                     "sudo -u skid /usr/local/bin/skid2 migrate-v8 --db", "start skid-hub.service",
+                     "https://hub ls", "start --host", "wait --timeout", "close --ack")
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (8,))
+
+            self.assertEqual(db.execute("SELECT id,cwd,lifecycle FROM sessions").fetchall(), [('previous', '/repo', 'ended')])
+            self.assertEqual(db.execute("SELECT count(*) FROM submissions").fetchone(), (0,))
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+        backup, = self.db.parent.glob("hub.sqlite.pre-*")
+        with sqlite3.connect(backup) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (7,))
+
+    def test_flag_day_queued(self):
+        self.prepare_v7()
+        self.sql("INSERT INTO inputs(input_id,session_id,text,state,attachments_blob) VALUES('queued','previous','keep','queued',X'')")
+        out = self.script("deploy", "--flag-day", *self.args, success=False)
+        self.assertIn("queued prompts or upload bytes require --discard-queued", out)
+        self.assertIn("manual rollback", out)
+        self.ordered(".backup", "sudo mv -f", "sudo -u skid /usr/local/bin/skid2 migrate-v8 --db")
+        self.assertNotIn("systemctl start skid-hub.service", self.calls)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(db.execute("SELECT text,state FROM inputs").fetchall(), [('keep', 'queued')])
+
+    def test_flag_day_cold_race(self):
+        self.sql("INSERT INTO sessions VALUES ('active')")
+        out = self.script("deploy", *self.args, "--flag-day", success=False)
+        self.assertIn("cold database has 1 live sessions", out)
+        self.assertNotIn("migrate-v8", self.calls)
+
+    def test_migration_failure(self):
+        out = self.deploy(FAIL="migrate")
+        self.assertNotIn("systemctl start skid-hub.service", self.calls)
+        self.ordered(".backup", "sudo mv -f", "migrate-v8 --db")
+        for part in ["manual rollback", "stop skid-hub.service", "cp -p", "hub.sqlite-wal",
+                     "/usr/local/bin/skid2.prev", "start skid-hub.service", "start skid2-worker"]:
+            self.assertIn(part, out)
+            out = out.split(part, 1)[1]
 
     def test_invalid_plist(self):
         (self.repo / 'deploy' / self.units[-1].name).write_text('<plist>')
@@ -356,13 +416,21 @@ time.sleep = sleep
         self.assertIn('clean', out)
         self.assertNotIn('go build', self.calls)
 
+    def test_unacked_terminal_sessions(self):
+        self.env["LIVE"] = "terminal"
+        self.script("deploy", *self.args)
+        self.ordered("https://hub ls", "systemctl stop skid-hub.service", "migrate-v8 --db", "close --ack")
+
     def test_before_stop(self):
         for settings, message in [(dict(CORRUPT='mac:.local/bin/skid2'), 'SHA-256'),
                                   (dict(CORRUPT='mac:dev.niels.skid2.worker.plist'), 'SHA-256'),
                                   (dict(APP='running'), 'quit Skid.app'),
                                   (dict(ARCH='x86_64'), 'unsupported'),
                                   (dict(FAIL='sqlite'), 'sqlite3'),
-                                  (dict(LIVE='1'), 'zero live sessions')]:
+                                  (dict(LIVE='1'), 'zero live sessions'),
+                                  (dict(LIVE='closing'), 'zero live sessions'),
+                                  (dict(LIVE='malformed'), 'zero live sessions'),
+                                  (dict(LIVE='badrow'), 'zero live sessions')]:
             with self.subTest(**settings):
                 self.assertIn(message, self.deploy(**settings))
                 for key in settings:
@@ -413,7 +481,7 @@ time.sleep = sleep
 
     def test_failed_stop(self):
         out = self.deploy(FAIL='stop')
-        self.assertIn('cleanup broke', out)
+        self.assertIn('LIFECYCLE_FAILED', out)
         self.assertEqual(self.calls.count('darwin --hub https://hub close --ack id-pro'), 2)
         backup, = self.db.parent.glob('hub.sqlite.pre-*')
         for text in ['manual rollback', 'systemctl --user stop', 'launchctl bootout',
@@ -428,12 +496,14 @@ time.sleep = sleep
 
     def test_start_timeout(self):
         out = self.deploy(FAIL='stuck')
-        self.assertIn('did not reach idle', out)
+        self.assertIn('did not complete: TURN_OUTCOME_PENDING', out)
         self.assertIn('close --ack id-desktop', self.calls)
-        self.assertEqual(self.calls.splitlines().count('sleep 1'), 52)  # reconnect + 50 starting + closing
+        self.assertEqual(self.calls.splitlines().count('sleep 1'), 2)  # reconnect and closing, Wait owns the deadline
 
     def test_real_cli(self):
         del self.env['PYTHONPATH']
+        self.db.unlink()
+        self.sql(Path("internal/store/schema.sql").read_text())
         adapter = self.root / 'adapter.go'
         adapter.write_text(ADAPTER)
         for binary, source in [('skid2', './cmd/skid'), ('adapter', adapter)]:
@@ -453,23 +523,28 @@ time.sleep = sleep
         url = bridge.stdout.readline().strip()
         self.assertTrue(url.startswith('http://127.0.0.1:'))
         self.env['SKID_HUB_URL'] = url
-        close = ('CloseSession', {'sessionId': 'smoke', 'ackThroughSeq': '9223372036854775807'})
+        close = ('Close', {'sessionId': 'smoke', 'ackThrough': '9223372036854775807'})
         for hang in (False, True):
             with self.subTest(hang=hang):
                 server.calls = []
                 server.hang = hang
                 out = self.script('deploy', *self.args[:4], success=not hang)
-                self.assertEqual(server.calls[:2], [('GetSnapshot', {}), ('GetSnapshot', {})])
+                self.assertEqual(server.calls[:2], [('Watch', {}), ('Watch', {})])
                 method, start = server.calls[2]
-                self.assertEqual(method, 'StartSession')
+                self.assertEqual(method, 'Submit')
+                self.assertEqual(start.pop('prompt'), 'reply ok')
+                sub = start.pop('submissionId')
+                self.assertRegex(sub, r'^[a-f0-9-]{36}$')
+                self.assertEqual(set(start), {'new'})
+                start = start['new']
                 title = start.pop('manualTitle')
                 self.assertRegex(title, rf'^deploy-smoke-{self.sha}-[0-9]{{8}}T[0-9]{{6}}Z-[0-9]+-desktop$')
                 self.assertEqual(start, {'hostId': 'desktop', 'profileKey': 'p', 'cwd': '/home/me/a folder'})
-                self.assertEqual([call for call in server.calls if call[0] == 'CloseSession'],
+                self.assertEqual([call for call in server.calls if call[0] == 'Close'],
                                  [close] if hang else [close, close])
-                for method, query in server.calls[3::2]:
-                    self.assertEqual(method, 'GetSnapshot')
-                    self.assertTrue(query['includeEnded'])
+                self.assertEqual(server.calls[3:5], [('Wait', {'submissionIds': [sub], 'timeoutMs': '50000'}), close])
+                if not hang:
+                    self.assertEqual(server.calls[5:], [('Watch', {'endedLimit': 200}), close])
                 if hang:
                     self.assertLess(time.monotonic() - server.close_time, 10)
                     self.assertIn('timed out', out)
@@ -484,10 +559,13 @@ class Hub(BaseHTTPRequestHandler):
         method = self.path.split('/')[-1]
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.calls.append((method, body))
-        row = dict(sessionId='smoke', phase='SESSION_PHASE_IDLE')
-        if method == 'StartSession':
-            reply = dict(session=row)
-        elif method == 'CloseSession':
+        row = dict(sessionId='smoke', lifecycle='LIFECYCLE_ACTIVE')
+        if method == 'Submit':
+            reply = dict(session=row, submissionId=body['submissionId'], submissionState='SUBMISSION_STATE_UNCONFIRMED')
+        elif method == 'Wait':
+            reply = dict(outcomes=[dict(sessionId='smoke', submissionId=body['submissionIds'][0],
+                                        submissionState='SUBMISSION_STATE_TAKEN', turnOutcome='TURN_OUTCOME_DONE')])
+        elif method == 'Close':
             if self.server.hang:
                 # The adapter cancels this request when the CLI disconnects.
                 self.server.close_time = time.monotonic()
@@ -495,13 +573,13 @@ class Hub(BaseHTTPRequestHandler):
                 self.connection.recv(1)
                 return
             reply = {}
-        elif body.get('includeEnded'):
-            if any(name == 'CloseSession' for name, _ in self.server.calls):
-                row.update(phase='SESSION_PHASE_ENDED', attentionSeq='9007199254740993',
+        elif body.get('endedLimit'):
+            if any(name == 'Close' for name, _ in self.server.calls):
+                row.update(lifecycle='LIFECYCLE_ENDED', attentionSeq='9007199254740993',
                            ackSeq='9007199254740992')
-            reply = dict(sessions=[row])
+            reply = dict(sessionUpsert=row)
         else:
-            reply = dict(hosts=[dict(hostId='desktop', online=True, profiles=[dict(key='p')])])
+            reply = dict(hostUpdated=dict(hostId='desktop', online=True, profiles=[dict(key='p')]))
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(reply).encode())
@@ -545,9 +623,27 @@ func route[Q, R any](path string) {
 }
 
 func main() {
-    route[pb.GetSnapshotRequest, pb.GetSnapshotResponse](rpc.SkidServiceGetSnapshotProcedure)
-    route[pb.StartSessionRequest, pb.StartSessionResponse](rpc.SkidServiceStartSessionProcedure)
-    route[pb.CloseSessionRequest, pb.CloseSessionResponse](rpc.SkidServiceCloseSessionProcedure)
+    path := rpc.SkidServiceWatchProcedure
+    http.Handle(path, connect.NewServerStreamHandler(path, func(ctx context.Context,q *connect.Request[pb.WatchRequest],s *connect.ServerStream[pb.WatchResponse])error{
+        data,err:=protojson.Marshal(q.Msg)
+        if err!=nil{return err}
+        req,err:=http.NewRequestWithContext(ctx,"POST",os.Args[1]+path,bytes.NewReader(data))
+        if err!=nil{return err}
+        res,err:=http.DefaultClient.Do(req)
+        if err!=nil{return err}
+        defer res.Body.Close()
+        b,err:=io.ReadAll(res.Body)
+        if err!=nil{return err}
+        msg:=new(pb.WatchResponse)
+        if err=protojson.Unmarshal(b,msg);err!=nil{return err}
+        if err=s.Send(msg);err!=nil{return err}
+        if err=s.Send(&pb.WatchResponse{Update:&pb.WatchResponse_SnapshotReady{SnapshotReady:new(pb.SnapshotReady)}});err!=nil{return err}
+        <-ctx.Done()
+        return ctx.Err()
+    }))
+    route[pb.SubmitRequest,pb.SubmitResponse](rpc.SkidServiceSubmitProcedure)
+    route[pb.WaitRequest,pb.WaitResponse](rpc.SkidServiceWaitProcedure)
+    route[pb.CloseRequest,pb.CloseResponse](rpc.SkidServiceCloseProcedure)
     ln, err := net.Listen("tcp", "127.0.0.1:0")
     if err != nil { panic(err) }
     fmt.Println("http://" + ln.Addr().String())
@@ -560,6 +656,10 @@ func main() {
 
 CLI = r'''
 test -z "${SKID_SESSION_ID+x}"
+if [ "$1" = migrate-v8 ]; then
+    test "${FAIL-}" != migrate
+    exec /usr/bin/sqlite3 "$3" "PRAGMA user_version=8"
+fi
 if [ "$1" = --hub ]; then
     test "$*" = "--hub https://hub close --ack id-$(cat "$ROOT/host")"
     touch "$ROOT/closed"
@@ -570,7 +670,11 @@ shift 3
 case "$*" in
     ls)
         if [ ! -f "$ROOT/up" ]; then
-            if [ "${LIVE-}" = 1 ]; then echo '{"sessions":[{"phase":"SESSION_PHASE_IDLE"}]}'
+            if [ "${LIVE-}" = 1 ]; then echo '{"sessions":[{"lifecycle":"LIFECYCLE_ACTIVE"}]}'
+            elif [ "${LIVE-}" = closing ]; then echo '{"sessions":[{"lifecycle":"LIFECYCLE_CLOSING"}]}'
+            elif [ "${LIVE-}" = terminal ]; then echo '{"sessions":[{"lifecycle":"LIFECYCLE_ENDED","attentionSeq":"7","ackSeq":"1"},{"lifecycle":"LIFECYCLE_FAILED","attentionSeq":"8"}]}'
+            elif [ "${LIVE-}" = malformed ]; then echo '{"sessions":{}}'
+            elif [ "${LIVE-}" = badrow ]; then echo '{"sessions":[1]}'
             elif [ "${FAIL-}" = omitted ]; then
                 echo '{"hosts":[{"hostId":"missing-a","online":true},{"hostId":"offline-id"},{"hostId":"missing-b","online":true}]}'
             else echo '{}'; fi
@@ -581,14 +685,24 @@ case "$*" in
             echo '{"hosts":[{"hostId":"desktop","online":true,"profiles":[{"key":"bad","unavailableReason":"busy"},{"key":"p"}]},{"hostId":"pro","online":true,"profiles":[{"key":"q","unavailableReason":""}]}]}'
         fi ;;
     start\ *)
-        test "$#" = 9
-        test "$2 $4 $6 $8" = '--host --profile --cwd --title'
+        test "$#" = 12
+        test "$2 $4 $6 $8" = '--host --profile --cwd --submission-id'
+        test "${10} ${12}" = "--title reply ok"
         test "$3:$5:$7" = 'desktop:p:/home/me/a folder' || test "$3:$5:$7" = 'pro:q:/Users/me/src'
         echo "$3" > "$ROOT/host"
-        echo "$9" > "$ROOT/title"
+        echo "$9" > "$ROOT/submission"
+        echo "${11}" > "$ROOT/title"
         rm -f "$ROOT/closed" "$ROOT/closing" "$ROOT/starting"
         if [ "$3" = pro ] || [ "${FAIL-}" = lost ]; then exit 1; fi
         echo '{"session":{"sessionId":"id-desktop"}}' ;;
+    wait\ *)
+        test "$*" = "wait --timeout 50s $(cat "$ROOT/submission")"
+        state=TAKEN outcome=DONE reason=ok
+        case "${FAIL-}" in
+          start) state=REFUSED outcome=FAILED reason='provider unavailable' ;;
+          stuck) state=UNCONFIRMED outcome=PENDING reason='' ;;
+        esac
+        printf '{"outcomes":[{"sessionId":"id-%s","submissionId":"%s","submissionState":"SUBMISSION_STATE_%s","turnOutcome":"TURN_OUTCOME_%s","answer":"%s"}]}\n' "$(cat "$ROOT/host")" "$4" "$state" "$outcome" "$reason" ;;
     'ls --all')
         if [ "${FAIL-}" = lost ]; then echo '{}'; exit 0; fi
         host=$(cat "$ROOT/host")
@@ -601,12 +715,10 @@ case "$*" in
             elif [ "$host" = pro ]; then
                 phase=ENDED
                 extra=',"attentionSeq":"9007199254740993","ackSeq":"9007199254740992"'
-                if [ "${FAIL-}" = stop ]; then phase=FAILED; extra="$extra,"'"endReason":"cleanup broke"'; fi
+                if [ "${FAIL-}" = stop ]; then phase=FAILED; fi
             else phase=ENDED; fi
-        elif [ "${FAIL-}" = start ]; then phase=FAILED; extra=',"endReason":"provider unavailable"'
-        elif [ ! -f "$ROOT/starting" ] || [ "${FAIL-}" = stuck ]; then touch "$ROOT/starting"; phase=STARTING
-        else phase=IDLE; fi
-        printf '{"sessions":[{"title":"%s-old","sessionId":"other","phase":"SESSION_PHASE_FAILED"},{"title":"%s","sessionId":"id-%s","phase":"SESSION_PHASE_%s"%s}]}\n' "$title" "$title" "$host" "$phase" "$extra" ;;
+        else phase=ACTIVE; fi
+        printf '{"sessions":[{"title":"%s-old","sessionId":"other","lifecycle":"LIFECYCLE_FAILED"},{"title":"%s","sessionId":"id-%s","lifecycle":"LIFECYCLE_%s"%s}]}\n' "$title" "$title" "$host" "$phase" "$extra" ;;
     *) exit 1 ;;
 esac
 '''

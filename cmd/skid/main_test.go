@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/hub"
 	"github.com/NielsdaWheelz/skid2/internal/store"
@@ -31,58 +30,25 @@ func TestInputCommands(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	id := uuid.NewString()
-	if err := db.WriteTx(ctx, func(tx *store.Tx) (func(), error) {
-		if err := tx.CreateSession("s", "/", &pb.StartSessionRequest{HostId: "offline", ProfileKey: "p"}, pb.Provider_PROVIDER_CODEX, ""); err != nil {
-			return nil, err
-		}
-		return nil, tx.AdmitQueued("s", id, "draft", nil, nil, "", nil)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	h, err := hub.New(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, handler := rpc.NewSkidServiceHandler(hub.Admin{Hub: h})
+	_, handler := rpc.NewSkidServiceHandler(hub.Client{Hub: hub.New(db)})
 	srv := httptest.NewUnstartedServer(handler)
 	srv.Config.Protocols = new(http.Protocols)
 	srv.Config.Protocols.SetUnencryptedHTTP2(true)
 	srv.Start()
 	defer srv.Close()
 	t.Setenv("SKID_HUB_URL", srv.URL)
-	for _, args := range [][]string{
-		{"input", "s"}, {"input", "--input-id", id}, {"input", "--input-id", id, "s"}, {"withdraw", id},
-	} {
+	for _, args := range [][]string{{"ls", "--json"}, {"quota"}, {"wait", "--all", "--timeout", "0s", id}} {
 		if err := run(ctx, args); err != nil {
 			t.Fatal(args, err)
 		}
 	}
-	if state, err := db.Read(ctx).InputState("s", id); err != nil || state != pb.InputState_INPUT_STATE_WITHDRAWN {
-		t.Fatal(state, err)
+	for _, args := range [][]string{{"input", "s"}, {"withdraw", id}, {"drain", "s"}, {"dismiss", id}, {"start", "--worktree", "go"}, {"send", "s", "--queue", "hello"}, {"send", "s", "--turn", "t", "hello"}, {"close", "--clear-inputs", "s"}} {
+		if err := run(ctx, args); err == nil {
+			t.Fatal(args)
+		}
 	}
-	if input, err := db.Read(ctx).GetInput("s", id, true, false); err != nil || input.GetPayload().GetText() != "draft" {
-		t.Fatal(input, err)
-	}
-	if err := run(ctx, []string{"dismiss", id}); err != nil {
-		t.Fatal(err)
-	}
-	if input, err := db.Read(ctx).GetInput("s", id, true, false); err != nil || input.Payload != nil {
-		t.Fatal(input, err)
-	}
-	if err := run(ctx, []string{"close", "--clear-inputs", "s"}); err == nil {
-		t.Fatal("cleared without --children")
-	}
-	if err := run(ctx, []string{"close", "--children", "--ack", "--clear-inputs", "s"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(ctx, []string{"drain", "s"}); err == nil || !strings.Contains(err.Error(), "offline") {
-		t.Fatal(err)
-	}
-	if err := run(ctx, []string{"send", "s", "--queue", "--turn", "t", "hello"}); err == nil || err.Error() != "queue cannot target a turn" {
-		t.Fatal(err)
-	}
-	if err := run(ctx, []string{"send", "absent", "--turn", "t", "hello"}); !hub.IsProvenRefusal(err) {
-		t.Fatal(err)
+	if err := run(ctx, []string{"send", "absent", "hello"}); err == nil {
+		t.Fatal("missing session accepted")
 	} else if _, uncertain := errors.AsType[*uncertainInputError](err); uncertain {
 		t.Fatal(err)
 	}
@@ -92,14 +58,14 @@ func TestUncertainInput(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	id := uuid.NewString()
-	if err := run(ctx, []string{"start", "--input-id", id}); err == nil || !strings.Contains(err.Error(), "requires a prompt") {
+	if err := run(ctx, []string{"start", "--submission-id", id}); err == nil || !strings.Contains(err.Error(), "requires a prompt") {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"start"}, {"send", "s", "--queue"}} {
+	for _, args := range [][]string{{"start"}, {"send", "s"}} {
 		for _, raw := range []string{"", strings.ToUpper(id)} {
-			err := run(ctx, append(args, "--input-id", raw, "hello"))
+			err := run(ctx, append(args, "--submission-id", raw, "hello"))
 			e, ok := errors.AsType[*uncertainInputError](err)
-			if !ok || !errors.Is(e, ctx.Err()) || !strings.HasPrefix(err.Error(), "input_id="+e.id+": ") ||
+			if !ok || !errors.Is(e, ctx.Err()) || !strings.HasPrefix(err.Error(), "submission_id="+e.id+": ") ||
 				uuid.Validate(e.id) != nil || raw != "" && e.id != id {
 				t.Fatal(args, raw, err)
 			}
@@ -243,13 +209,13 @@ func TestHubConfig(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", "")
 	defer syscall.Umask(syscall.Umask(0077))
 	for extra, want := range map[string]string{
-		`"database":"oops"`:                  `unknown field "database"`,
-		`"DB":""`:                            `unknown field "DB"`,
-		`"MEMORY_INGEST_SOCKET":""`:          `unknown field "MEMORY_INGEST_SOCKET"`,
-		`"memory_ingest_socket":""`:          `duplicate field "memory_ingest_socket"`,
-		`"db":"","d\u0062":""`:               `duplicate field "db"`,
-		`"tls_domain":""} {`:                 "unexpected trailing",
-		`"db":"file:missing.sqlite?mode=rw"`: "unable to open database",
+		`"database":"oops"`:         `unknown field "database"`,
+		`"DB":""`:                   `unknown field "DB"`,
+		`"MEMORY_INGEST_SOCKET":""`: `unknown field "MEMORY_INGEST_SOCKET"`,
+		`"memory_ingest_socket":""`: `duplicate field "memory_ingest_socket"`,
+		`"db":"","d\u0062":""`:      `duplicate field "db"`,
+		`"tls_domain":""} {`:        "unexpected trailing",
+		`"db":"."`:                  "unable to open database",
 	} {
 		config := `{"listen":"127.0.0.1:0","memory_ingest_socket":"ingest.sock",` + extra + `}`
 		if err := os.WriteFile("hub.json", []byte(config), 0600); err != nil {
@@ -306,5 +272,24 @@ func TestSharedSocket(t *testing.T) {
 			t.Fatalf("socket gid=%d mode=%o err=%v", st.Gid, st.Mode, err)
 		}
 		break
+	}
+}
+
+func TestMigrateV8(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.sqlite")
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"migrate-v8", "--db", path}, {"migrate-v8", "--db", path, "--discard-queued"}} {
+		if err := run(t.Context(), args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := run(t.Context(), []string{"migrate-v8", "--db", path + ".missing"}); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
 	}
 }

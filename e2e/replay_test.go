@@ -118,6 +118,109 @@ func expand(v, actual any, vars object) any {
 	return v
 }
 
+// Match v8 traffic against the original recordings. Keep the captured
+// output, including late replies to commands no longer sent.
+func playback(cfg replayConfig, path string, vars object) []object {
+	steps := transcript(path)
+	vendor, name := steps[0]["provider"], steps[0]["scenario"]
+	if name == "stale_steer" {
+		// This probe predates notification filtering. Match the current handshake from models.
+		recorded := transcript(cfg.Models)[1]["in"].(object)["params"].(object)["capabilities"]
+		steps[1]["in"].(object)["params"].(object)["capabilities"] = recorded
+	}
+	if path == cfg.Models && vendor == "codex" {
+		var count int
+		for _, step := range steps {
+			if m, _ := step["in"].(object); m["method"] == "model/list" {
+				count++
+			}
+		}
+		if count > 0 {
+			q := transcript(cfg.Quota)
+			pair := q[len(q)-2:]
+			if pair[0]["in"].(object)["method"] != "account/rateLimits/read" {
+				panic("missing quota request")
+			}
+			for _, key := range []string{"in", "out"} {
+				for _, step := range pair {
+					if m, ok := step[key].(object); ok {
+						m["id"] = fmt.Sprint(3 + count)
+					}
+				}
+			}
+			steps = append(steps, pair...)
+		}
+	}
+	// v8 serializes prompts. Move the successor to just after completion.
+	if vendor == "agy" && name == "edge" {
+		for _, n := range []int{16, 18} {
+			steps[n], steps[n+1] = steps[n+1], steps[n]
+		}
+	}
+	if vendor == "agy" && name == "steer" {
+		for _, n := range []int{14, 25} {
+			steps[n], steps[n+1] = steps[n+1], steps[n]
+		}
+	}
+	if vendor == "claude" && name == "interrupt" {
+		steps[25], steps[26], steps[27], steps[28], steps[29] = steps[26], steps[28], steps[29], steps[25], steps[27]
+	}
+	if strings.HasSuffix(path, "/fault_deferred_config_and_partial_switch.jsonl") {
+		// The initial low setting now requires a first prompt. Reuse the
+		// recorded end_turn exchange before exercising the rejected switches.
+		steps = append(steps[:10:10], append([]object{decodeJSONCopy(steps[20]), decodeJSONCopy(steps[30])}, steps[10:]...)...)
+		steps[11]["out"].(object)["id"] = "$var:prompt1"
+	}
+	var out []object
+	ids := map[any]string{}
+	n := 0
+	for _, step := range steps {
+		in, _ := step["in"].(object)
+		reply, _ := step["out"].(object)
+		if vendor == "agy" && (name == "permission" && in["id"] == "$capture:p2" || name == "edge" && in["id"] == "$capture:p5") {
+			vars[strings.TrimPrefix(in["id"].(string), "$capture:")] = "retired"
+			out = append(out, object{"wait": "busy"})
+			continue
+		}
+		if vendor == "codex" && in["id"] != nil && in["method"] != nil {
+			if in["method"] == "turn/steer" {
+				ids[in["id"]] = "retired-" + fmt.Sprint(in["id"])
+				if name == "turn_events" {
+					out = append(out, object{"wait": "busy"})
+				}
+				continue
+			}
+			n++
+			ids[in["id"]] = fmt.Sprint(n)
+			in["id"] = fmt.Sprint(n)
+		}
+		if id, ok := ids[reply["id"]]; ok && reply["method"] == nil {
+			reply["id"] = id
+		}
+		if id, _ := in["uuid"].(string); vendor == "claude" && (id == "$capture:user20" || id == "$capture:id-33" || id == "$capture:steer") {
+			vars[strings.TrimPrefix(id, "$capture:")] = "retired"
+			out = append(out, object{"wait": "busy"})
+			continue
+		}
+		out = append(out, step)
+		if name == "interactions" && reply != nil {
+			b, err := json.Marshal(reply)
+			must(err)
+			for _, word := range []string{"hmm", "ok"} {
+				if (bytes.Contains(b, []byte("delta")) || bytes.Contains(b, []byte("Delta")) || bytes.Contains(b, []byte("_chunk"))) && bytes.Contains(b, []byte(fmt.Sprintf("%q", word))) {
+					out = append(out, object{"wait": word})
+				}
+			}
+		}
+	}
+	return out
+}
+func decodeJSONCopy(v object) object {
+	b, err := json.Marshal(v)
+	must(err)
+	return decode(b)
+}
+
 func runReplay(home string, args []string) {
 	// Observe a closed stdin even when TERM arrives in the same driver call.
 	probe := os.Getenv("SKID_SESSION_ID") == ""
@@ -177,13 +280,18 @@ func runReplay(home string, args []string) {
 	} else {
 		claimFile, marker, _ = claimSlot("probe-")
 		path = cfg.Models
+		if filepath.Base(path) == "fault_delayed_signout.jsonl" {
+			if _, err := os.Stat(filepath.Join(home, "signout")); errors.Is(err, os.ErrNotExist) {
+				path = filepath.Join(filepath.Dir(path), "models.jsonl")
+			}
+		}
 		if args[0] == "usage" {
 			path = cfg.Quota
 		}
 		must(os.WriteFile(claimFile, []byte(path), 0600))
 	}
 	done := func() { must(os.WriteFile(filepath.Join(home, marker), nil, 0600)) }
-	steps := transcript(path)
+	steps := playback(cfg, path, vars)
 	ignore := steps[0]["ignore_term"] == true
 	input := scanner(os.Stdin)
 	for steps = steps[1:]; len(steps) > 0; steps = steps[1:] {
@@ -197,27 +305,21 @@ func runReplay(home string, args []string) {
 					input = pipePressure(args[0] == "acp")
 				}
 			}
+			if want["method"] == "session/cancel" {
+				must(os.WriteFile(filepath.Join(home, "preopening"), nil, 0600))
+			}
 			if !input.Scan() {
 				must(input.Err())
-				// ListModels stops after initialize. Agy close is best effort.
-				if probe && args[0] == "--print" && want["request"].(object)["subtype"] == "get_usage" ||
-					args[0] == "acp" && want["method"] == "session/close" && len(steps) == 2 && steps[1]["out"] != nil {
+				// v8 closes ACP by closing stdin.
+				if args[0] == "acp" && want["method"] == "session/close" && len(steps) == 2 && steps[1]["out"] != nil {
 					done()
 					return
 				}
 				panic(fmt.Sprintf("%s: unconsumed %v", path, want))
 			}
 			got := decode(input.Bytes())
-			if probe && args[0] == "app-server" && want["method"] == "model/list" && got["method"] == "account/rateLimits/read" {
-				path = cfg.Quota
-				must(os.WriteFile(claimFile, []byte(path), 0600))
-				steps = transcript(path)
-				for ; len(steps) > 0; steps = steps[1:] {
-					want, _ = steps[0]["in"].(object)
-					if want["method"] == got["method"] {
-						break
-					}
-				}
+			if want["method"] == "session/close" {
+				panic("obsolete ACP close RPC")
 			}
 			// The recordings predate per-run MCP injection. Match the entire
 			// launch request, including this worker's executable and parent.

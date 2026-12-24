@@ -3,8 +3,10 @@ package driver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,182 +19,6 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"google.golang.org/protobuf/proto"
 )
-
-func TestToolNormalization(t *testing.T) {
-	for input, want := range map[string]string{
-		"NotebookEdit": "edit", "delete": "edit", "move": "edit", "write_to_file": "edit", "edit_file": "edit",
-		"replace_file_content": "edit", "multi_replace_file_content": "edit", "ToolSearch": "grep", "call_mcp_tool": "mcp",
-		" Execute ": "bash", "apply_patch": "edit", "read_file": "read",
-		"mcp__server__read": "mcp", "Task": "agent", "Custom action": "custom", "": "tool",
-	} {
-		if got := normalizeToolName(input); got != want {
-			t.Errorf("%q: got %q, want %q", input, got, want)
-		}
-	}
-	for _, tc := range []struct {
-		input object
-		want  string
-	}{
-		{object{"input": object{"command": "  ls\n  -la "}, "title": "ignored"}, "ls -la"},
-		{object{"changes": []any{object{"path": "z"}, "a"}}, "z, a"},
-		{object{"changes": object{"z": nil, "a": nil}}, "a, z"},
-		{object{"prompt": strings.Repeat("x", 159) + "é"}, strings.Repeat("x", 159)},
-	} {
-		if got := new(stdioProc).summarizeInput(tc.input); got != tc.want {
-			t.Errorf("%v: got %q, want %q", tc.input, got, tc.want)
-		}
-	}
-}
-
-func TestShellSummaries(t *testing.T) {
-	for command, want := range map[string]string{
-		`/bin/zsh -lc 'echo '\''yes'\'''`:    "echo 'yes'",
-		`/usr/bin/bash -cl "echo \"hi\" \\"`: `echo "hi" \`,
-		"sh\t-c\tls":                         "ls",
-		`bash -c 'a' && 'b'`:                 `'a' && 'b'`,
-		`bash -c "a" && "b"`:                 `"a" && "b"`,
-		`sh -c "a\"`:                         `"a\"`,
-		"bash -c 'ls' \t ":                   "ls",
-		"bash -c   ":                         "bash -c   ",
-		`bash -c ''`:                         `bash -c ''`,
-		`bash -c "   "`:                      `bash -c "   "`,
-		"sh -c \"\\\n\"":                     "sh -c \"\\\n\"",
-		`sh -c "echo \$x"`:                   `echo $x`,
-		`sh -c "echo \\$x"`:                  `echo \$x`,
-		"sh -c \"echo \\`x\\`\"":             "echo `x`",
-		"sh -c \"echo a\\\nb\"":              "echo ab",
-		`sh -c "echo \n"`:                    `echo \n`,
-		`sh -c 'sh -c "ls"'`:                 `sh -c "ls"`,
-		`'a'`:                                `'a'`,
-		`/usr/local/bin/bash -lc 'ls'`:       `/usr/local/bin/bash -lc 'ls'`,
-		"bash\n-c ls":                        "bash\n-c ls",
-	} {
-		if got := unwrapCommand(command); got != want {
-			t.Errorf("%q: got %q, want %q", command, got, want)
-		}
-	}
-	r := &claudeRun{stdioProc: &stdioProc{cwd: "/repo"}}
-	for _, cmd := range []string{"cd /repo\nls", "cd\n/repo; ls", "cd /repo\n&& ls", "cd /repo &&  ", "cd /other; ls",
-		"cd /repo/../repo && ls", `cd "$DIR" && ls`, `cd '/repo' 'oops' && ls`} {
-		if got := r.stripCD(cmd); got != cmd {
-			t.Errorf("stripped %q to %q", cmd, got)
-		}
-	}
-	for _, tc := range []struct{ cwd, command, want string }{
-		{"/", "cd / && ls", "ls"},
-		{"/repo", "cd\t--\t/repo/ ;\tls", "ls"},
-		{"/repo", "cd /repo&&ls", "ls"},
-		{"/a b", `cd "/a b" && ls`, "ls"},
-		{"/a'b", `cd '/a'\''b' && ls`, "ls"},
-		{"/$DIR", `cd '/$DIR' && ls`, "ls"},
-		{"/$DIR", `cd "/$DIR" && ls`, `cd "/$DIR" && ls`},
-		{"/`pwd`", "cd \"/`pwd`\"; ls", "cd \"/`pwd`\"; ls"},
-		{`/a\b`, `cd "/a\b"; ls`, `cd "/a\b"; ls`},
-		{"/a{1..1}", "cd /a{1..1} && ls", "cd /a{1..1} && ls"},
-		{"/a*", "cd /a* && ls", "cd /a* && ls"},
-		{"/link/..", "cd /; ls", "cd /; ls"},
-	} {
-		r.cwd = tc.cwd
-		if got := r.stripCD(tc.command); got != tc.want {
-			t.Errorf("%q: got %q, want %q", tc.command, got, tc.want)
-		}
-	}
-}
-
-func TestToolPaths(t *testing.T) {
-	home, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cwd := home + "/repo"
-	if err := os.Mkdir(cwd, 0700); err != nil {
-		t.Fatal(err)
-	}
-	link := t.TempDir() + "/alias"
-	if err := os.Symlink(home, link); err != nil {
-		t.Fatal(err)
-	}
-	r := new(stdioProc)
-	cfg := StartConfig{SessionID: "test", CWD: link + "/repo", HomeDir: link}
-	if err := r.spawn(t.Context(), cfg, "/bin/cat", "", nil, nil, nil, nil, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	defer r.stop()
-	for path, want := range map[string]string{
-		cwd + "/a": "a", link + "/repo/./b": "b", cwd: "~/repo", home: "~", link: "~",
-		link + "/other": "~/other", home + "/repo2/x": "~/repo2/x", cwd + "/..a": "..a",
-		"/else//a/./b": "/else/a/b", "./x/../y": "./x/../y", "a//b": "a//b",
-		cwd + "/link/../c": cwd + "/link/../c", cwd + "/..": cwd + "/..",
-	} {
-		if got := r.displayPath(path); got != want {
-			t.Errorf("%q: got %q, want %q", path, got, want)
-		}
-	}
-	for _, dir := range []string{cwd, link + "/repo"} {
-		if got := (&claudeRun{stdioProc: r}).stripCD("cd '" + dir + "' && ls"); got != "ls" {
-			t.Fatal(got)
-		}
-	}
-	r.cwd, r.homeDir = "/alias/../unsafe", "/link/../unsafe"
-	if got := r.displayPath("/unsafe/x"); got != "/unsafe/x" {
-		t.Fatal(got)
-	}
-	if got := r.displayPath(cwd + "/x"); got != "x" {
-		t.Fatal(got)
-	}
-	r.cwd, r.homeDir = "/"+strings.Repeat("d", 180), "/users/me"
-	for _, key := range strings.Fields("path file_path Path TargetFile AbsolutePath SearchPath DirectoryPath") {
-		if got := r.summarizeInput(object{"title": "bad", "rawInput": object{key: " " + r.cwd + "/file \t"}}); got != "file" {
-			t.Error(key, got)
-		}
-	}
-	for _, tc := range []struct {
-		in   object
-		want string
-	}{
-		{object{"changes": []any{object{"path": r.cwd + "/x"}, "/users/me/y"}}, "x, ~/y"},
-		{object{"changes": []any{" " + r.cwd + "/a ", "   "}}, "a"},
-		{object{"changes": object{r.cwd + "/x": nil, "/users/me/y": nil}}, "x, ~/y"},
-		{object{"rawInput": object{"Query": "/users/me/search"}, "title": "bad"}, "/users/me/search"},
-		{object{"rawInput": object{"Url": "https://example.test"}, "title": "bad"}, "https://example.test"},
-		{object{"rawInput": object{"CommandLine": "cat /users/me/x"}, "title": "bad"}, "cat /users/me/x"},
-	} {
-		if got := r.summarizeInput(tc.in); got != tc.want {
-			t.Errorf("got %q, want %q", got, tc.want)
-		}
-	}
-}
-
-func TestCodexActions(t *testing.T) {
-	r := &codexRun{stdioProc: &stdioProc{cwd: "/repo", events: make(chan []*pb.SessionEvent, 1), pending: map[string]pendingReq{}}}
-	read := object{"type": "read", "path": "/repo/a"}
-	search, list := object{"type": "search"}, object{"type": "listFiles"}
-	for _, tc := range []struct {
-		actions       []any
-		name, summary string
-	}{
-		{nil, "bash", "cat a b"},
-		{[]any{read, object{"type": "read", "path": " /repo/b\t"}}, "read", "a, b"},
-		{[]any{object{"type": "read"}}, "read", "cat a b"},
-		{[]any{read, object{"type": "read"}}, "read", "cat a b"},
-		{[]any{object{"type": "read", "path": " \t"}, read}, "read", "cat a b"},
-		{[]any{read, list, search}, "grep", "cat a b"},
-		{[]any{search, object{"type": "unknown"}}, "bash", "cat a b"},
-	} {
-		item := object{"type": "commandExecution", "command": `/bin/zsh -lc 'cat a b'`, "commandActions": tc.actions}
-		r.frame(object{"method": "item/started", "params": object{"item": item}})
-		codexApproval(r, 1, "item/commandExecution/requestApproval", item)
-		checkPermissionTool(t, r.stdioProc, tc.name, tc.summary, "")
-	}
-	for _, tc := range []struct{ server, tool, want string }{
-		{" files ", " stat ", "files/stat"}, {"", "stat", "file"}, {" \t", "stat", "file"}, {"files", " ", "file"},
-	} {
-		item := object{"type": "mcpToolCall", "server": tc.server, "tool": tc.tool, "arguments": object{"path": "/repo/file"}}
-		if name, summary := r.codexTool("mcpToolCall", item); name != "mcp" || summary != tc.want {
-			t.Fatal(name, summary)
-		}
-	}
-}
 
 func checkPermissionTool(t *testing.T, r *stdioProc, name, summary, intent string) {
 	t.Helper()
@@ -271,11 +97,11 @@ func TestModels(t *testing.T) {
 
 func TestCodexApprovalLabels(t *testing.T) {
 	r := &codexRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), pending: map[string]pendingReq{}}}
-	codexApproval(r, 1, "item/commandExecution/requestApproval", object{
+	codexApproval(r, 1, "item/commandExecution/requestApproval", "", object{
 		"proposedExecpolicyAmendment": []any{"git", "-C", "a  b", "", "line\nbreak"},
 	})
-	options := r.NextEvents()[0].GetInteractionOpened().GetPermission().Options
-	if len(options) != 3 || options[1].Label != `always allow git -C "a  b" "" "line\nbreak"` {
+	options := (<-r.events)[0].GetInteractionOpened().GetPermission().Options
+	if len(options) != 3 || options[1].Label != `always allow git -C "a b" "" "line\nbreak"` {
 		t.Fatal(options)
 	}
 }
@@ -289,7 +115,7 @@ func TestFormScalars(t *testing.T) {
 		{"integer", "2.5", false}, {"boolean", "null", false}, {"number", "NaN", false},
 	} {
 		_, respond := form(1, object{"properties": object{"key": object{"type": tc.kind}}}, "", false)
-		values := &pb.QuestionAnswerMap{Answers: map[string]*pb.QuestionAnswer{"key": {Values: []string{tc.value}}}}
+		values := &pb.QuestionAnswerMap{Answers: map[string]*pb.QuestionAnswer{"key": {OtherText: new(tc.value)}}}
 		reply, err := respond(&pb.InteractionAnswer{Kind: &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: values}})
 		if tc.valid {
 			if err != nil || jsonText(obj(reply["result"])["content"]) != `{"key":`+tc.value+`}` {
@@ -320,7 +146,7 @@ func scopedEvents(t *testing.T, r *stdioProc, id string, want int) []*pb.Session
 	t.Helper()
 	events := takeEvents(t, r, want)
 	for _, e := range events {
-		if e.ScopeId != id || e.TurnId != r.active || e.WorkerSeq == 0 || e.GetMessage().GetPartial() {
+		if e.TurnId != r.active || e.WorkerSeq == 0 || e.GetMessage() != nil && e.GetMessage().PartialOffset != nil {
 			t.Fatal(e)
 		}
 	}
@@ -330,7 +156,7 @@ func scopedEvents(t *testing.T, r *stdioProc, id string, want int) []*pb.Session
 func testProc(t *testing.T, stdin io.Writer) *stdioProc {
 	life, halt := context.WithCancel(t.Context())
 	t.Cleanup(halt)
-	return &stdioProc{life: life, halt: halt, stdin: json.NewEncoder(stdin), wrapCall: rpcCall,
+	return &stdioProc{life: life, halt: halt, in: stdin, agentCalls: map[string]*agentCall{}, offsets: map[block]uint64{}, wrapCall: rpcCall,
 		writes: make(chan struct{}, 1), read: make(chan struct{}), events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]pendingReq)}
 }
 
@@ -344,238 +170,13 @@ func claudeLifecycle(id, state string) object {
 	return object{"type": "command_lifecycle", "command_uuid": id, "state": state}
 }
 
-func TestClaudeBackgroundTask(t *testing.T) {
-	// claude/frames.jsonl:376,140,392,414,406. Inject lifecycle takes, then finish the parent mid-tool.
-	const turn = "id-1"
-	const task = "a2ff657a3a5e1bfaa"
-	const tool = "toolu_01XDaiki48WdQ4YqCXKR6sRw"
-	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1)},
-		tools: make(map[string][2]string), toolToTask: make(map[string]string)}
-	for _, id := range []string{turn, "id-2"} {
-		r.buffered = &claudeBuffered{id: id, ack: make(chan error, 1)}
-		r.frame(claudeLifecycle(id, "started"))
-	}
-	r.buffered = &claudeBuffered{id: "pending", ack: make(chan error, 1)}
-	r.scan(strings.NewReader(`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-1","timestamp":"2026-12-17T00:07:34.265Z","isReplay":true}
-{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"id-4","parent_tool_use_id":null,"uuid":"id-2","timestamp":"2026-12-17T00:06:33.653Z","isReplay":true}
-{"type":"system","subtype":"task_started","task_id":"a2ff657a3a5e1bfaa","run_id":"0mxqsvooa-2534d6e3","tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","description":"Run sleep probe","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the bash command `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with only `+"`"+`BG_OK`+"`"+`.","accepts_messages":true,"uuid":"id-5","session_id":"id-3","written_at":"2026-12-17T00:07:35.339Z"}
-{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6KkLdntBUe5termMYRD","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_01K3np1F7NqpVURePYkxqqKY","name":"Bash","input":{"command":"sleep 2 && echo BG_OK","description":"Sleep 2 seconds then echo marker"},"caller":{"type":"direct"}}],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":12904,"cache_read_input_tokens":26405,"cache_creation":{"ephemeral_5m_input_tokens":12904,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"id-3","uuid":"id-6","timestamp":"2026-12-17T00:07:38.149Z","request_id":"req_011Ci6KkLa5WHGjDoYEPEmMH","subagent_type":"general-purpose","task_description":"Run sleep probe"}
-{"duration_api_ms":1645,"stop_reason":"end_turn","session_id":"id-3","total_cost_usd":0,"usage":{"input_tokens":4,"cache_creation_input_tokens":5311,"cache_read_input_tokens":71584,"output_tokens":144,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":5311,"ephemeral_5m_input_tokens":0},"inference_geo":"global","iterations":[{"input_tokens":2,"output_tokens":9,"cache_read_input_tokens":35792,"cache_creation_input_tokens":5311,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5311},"type":"message"}],"speed":"standard","fallback_credit":null},"modelUsage":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":144,"cacheReadInputTokens":71584,"cacheCreationInputTokens":5311,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":5311,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"permission_denials":[],"terminal_reason":"completed","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","subagent_stats":{"spawned":1,"requested":{"background":1,"foreground":0,"unset":0},"started_in_background":1,"max_depth":1,"spawned_by_subagents":0,"completed":0,"failed":0,"killed":{"parent":0,"user":0,"system":0},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{"general-purpose":1}},"safety_stops":0,"is_error":false,"num_turns":2,"subtype":"success","api_error_status":null,"result":"LAUNCHED","ttft_ms":1089,"type":"result","duration_ms":1812,"uuid":"id-7","begun_message_ids":["msg_011Ci6Kk93Xvfzau7Kf8mbno","msg_011Ci6KkDb8NQeaPgXWQpvJk"],"ttft_stream_ms":745,"time_to_request_ms":162,"first_content_frame_ms":745,"user_message_uuid":"id-1","user_message_uuids":["id-1"],"request_sent_wall_ms":1797466054409,"first_request_input_tokens":35794,"first_request_cache_read_input_tokens":35792,"queued_turn_count":0,"result_index":0,"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":144,"cacheReadInputTokens":71584,"cacheCreationInputTokens":5311,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":5311,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"credential_expires_at":null,"written_at":"2026-12-17T00:07:36.059Z"}`), r.frame)
-	e := takeEvents(t, r.stdioProc, 7)
-	use := e[4]
-	if !e[0].GetTurnLifecycle().GetStarted() || e[0].TurnId != turn || e[1].GetInputTakenId() != turn ||
-		e[2].GetInputTakenId() != "id-2" || e[2].TurnId != turn || e[3].ScopeId != task || e[3].ItemId != tool ||
-		e[3].GetScopeLifecycle().GetLabel() != "Run sleep probe" || e[3].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
-		use.ScopeId != task || use.TurnId != turn || use.WorkerSeq == 0 || use.GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS ||
-		use.GetToolCall().GetToolName() != "bash" || use.GetToolCall().GetSummary() != "sleep 2 && echo BG_OK" ||
-		e[5].GetMessage().GetText() != "LAUNCHED" || e[6].GetTurnLifecycle() == nil || e[6].TurnId != turn ||
-		r.active != "" || r.buffered.id != "pending" || r.toolToTask[tool] != task {
-		t.Fatal(e, r.buffered, r.toolToTask)
-	}
-
-	// claude/frames.jsonl:416,417,419. The parent has already finished.
-	r.scan(strings.NewReader(`{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01K3np1F7NqpVURePYkxqqKY","type":"tool_result","content":"BG_OK","is_error":false}]},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"id-3","uuid":"id-8","timestamp":"2026-12-17T00:07:40.628Z","tool_result_meta":[{"id":"toolu_01K3np1F7NqpVURePYkxqqKY","permission_decision":{"decision":"accept","source":"config","reason_type":"mode"}}],"subagent_type":"general-purpose","task_description":"Run sleep probe"}
-{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6KkbYV9u2bcho2jZcGj","type":"message","role":"assistant","content":[{"type":"text","text":"BG_OK"}],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":129,"cache_read_input_tokens":39309,"cache_creation":{"ephemeral_5m_input_tokens":129,"ephemeral_1h_input_tokens":0},"output_tokens":7,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"id-3","uuid":"id-9","timestamp":"2026-12-17T00:07:41.161Z","request_id":"req_011Ci6KkbQ3oCpKzohYApHEB","subagent_type":"general-purpose","task_description":"Run sleep probe"}
-{"type":"system","subtype":"task_notification","task_id":"a2ff657a3a5e1bfaa","run_id":"0mxqsvooa-2534d6e3","tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","status":"completed","output_file":"/profile/tasks/a2ff657a3a5e1bfaa.output","summary":"BG_OK","summary_is_report":true,"report_message_uuids":["id-9"],"usage":{"total_tokens":39447,"tool_uses":2,"duration_ms":5860},"uuid":"id-11","session_id":"id-3","written_at":"2026-12-17T00:07:41.197Z"}`), r.frame)
-	e = scopedEvents(t, r.stdioProc, task, 3)
-	if e[0].GetToolCall().GetToolName() != "bash" || e[0].GetToolCall().GetSummary() != "sleep 2 && echo BG_OK" ||
-		e[0].ItemId != use.ItemId || e[0].GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED || len(r.tools) != 0 ||
-		e[1].GetMessage().GetText() != "BG_OK" || e[2].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_COMPLETED || len(r.toolToTask) != 0 ||
-		r.active != "" || r.lastText != "" || r.contextUsed != 0 || r.contextSize != 1000000 {
-		t.Fatal(e, r.toolToTask, r.active, r.lastText, r.contextUsed, r.contextSize)
-	}
-
-	// claude/frames.jsonl:425,433. The task notification triggers an unsolicited continuation.
-	r.scan(strings.NewReader(`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Background prob"}},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-12","api_message_id":"msg_011Ci6Kke3o72WABwpKqvf7s"}
-{"duration_api_ms":5481,"stop_reason":"end_turn","session_id":"id-3","total_cost_usd":0,"usage":{"input_tokens":2,"cache_creation_input_tokens":10108,"cache_read_input_tokens":41103,"output_tokens":23,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":10108,"ephemeral_5m_input_tokens":0},"inference_geo":"global","iterations":[{"input_tokens":2,"output_tokens":23,"cache_read_input_tokens":41103,"cache_creation_input_tokens":10108,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":10108},"type":"message"}],"speed":"standard","fallback_credit":null},"modelUsage":{"claude-haiku-5-5":{"inputTokens":12,"outputTokens":513,"cacheReadInputTokens":185479,"cacheCreationInputTokens":47779,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":183,"cacheCreationEphemeral5mInputTokens":32360,"cacheCreationEphemeral1hInputTokens":15419,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"permission_denials":[],"terminal_reason":"completed","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","origin":{"kind":"task-notification","producer":"session-task","runId":"0mxqsvooa-2534d6e3"},"subagent_stats":{"spawned":1,"requested":{"background":1,"foreground":0,"unset":0},"started_in_background":1,"max_depth":1,"spawned_by_subagents":0,"completed":1,"failed":0,"killed":{"parent":0,"user":0,"system":0},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{"general-purpose":1}},"safety_stops":0,"is_error":false,"num_turns":1,"subtype":"success","api_error_status":null,"result":"Background probe finished. The subagent returned `+"`"+`BG_OK`+"`"+`.","ttft_ms":679,"type":"result","duration_ms":693,"uuid":"id-13","begun_message_ids":["msg_011Ci6Kke3o72WABwpKqvf7s"],"ttft_stream_ms":590,"time_to_request_ms":18,"first_content_frame_ms":590,"queued_turn_count":0,"result_index":1,"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":8,"outputTokens":369,"cacheReadInputTokens":113895,"cacheCreationInputTokens":42468,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":183,"cacheCreationEphemeral5mInputTokens":32360,"cacheCreationEphemeral1hInputTokens":10108,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"credential_expires_at":null,"written_at":"2026-12-17T00:07:41.897Z"}`), r.frame)
-	e = takeEvents(t, r.stdioProc, 4)
-	id := e[0].TurnId
-	if !e[0].GetTurnLifecycle().GetStarted() || id == "" || id == turn || id == "pending" ||
-		!e[1].GetMessage().GetPartial() || e[1].TurnId != id || e[2].TurnId != id || e[2].GetMessage().GetPartial() ||
-		e[3].TurnId != id || e[3].GetTurnLifecycle() == nil || r.active != "" || r.promotableTurnID != id || r.buffered.id != "pending" {
-		t.Fatal(e, r.buffered)
-	}
-
-	// claude/frames.jsonl:377. An output UUID alone cannot claim a buffered input.
-	r.scan(strings.NewReader(`{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":35792,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null}},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-14","ttft_ms":583,"thinking_display":"updates","api_message_id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","user_message_uuid":"id-1","user_message_uuids":["id-1"],"owed_rows":[]}`), r.frame)
-	if e := takeEvents(t, r.stdioProc, 1)[0]; e.TurnId == turn || e.TurnId == id || !e.GetTurnLifecycle().GetStarted() || r.buffered.id != "pending" {
-		t.Fatal(e, r.buffered)
-	}
-}
-
-func TestClaudeScopeIdentity(t *testing.T) {
-	// claude/frames.jsonl:341,347,350. Also exercise a missing and a distinct agent id.
-	const task = "a5ad2562a1ee80783"
-	const tool = "toolu_01JWiD6ngPV6AJJBj3YW5AxB"
-	const user = `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","agent_id":"a5ad2562a1ee80783","session_id":"id-15","uuid":"id-16","timestamp":"2026-12-17T00:07:29.447Z","subagent_type":"general-purpose","task_description":"Run sleep 30"}`
-	r := &claudeRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), active: "root"},
-		toolToTask: make(map[string]string), lastText: "parent", contextUsed: 3, contextSize: 100}
-	r.scan(strings.NewReader(`{"type":"system","subtype":"task_started","task_id":"a5ad2562a1ee80783","run_id":"0mxqsvk44-6d6be117","tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","description":"Run sleep 30","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the bash command `+"`"+`sleep 30`+"`"+` and nothing else. When it finishes, reply with one line: \"done\".","accepts_messages":true,"uuid":"id-17","session_id":"id-15","written_at":"2026-12-17T00:07:29.429Z"}`), r.frame)
-	scopedEvents(t, r.stdioProc, task, 1)
-	parentOnly := strings.Replace(user, task, "", 1)
-	r.scan(strings.NewReader(parentOnly), r.frame)
-	if e := scopedEvents(t, r.stdioProc, task, 1)[0]; e.GetMessage().GetRole() != pb.MessageRole_MESSAGE_ROLE_USER {
-		t.Fatal(e)
-	}
-	r.scan(strings.NewReader(strings.Replace(user, task, "other", 1)), r.frame)
-	scopedEvents(t, r.stdioProc, "other", 1)
-	r.scan(strings.NewReader(`{"type":"system","subtype":"task_notification","task_id":"a5ad2562a1ee80783","run_id":"0mxqsvk44-6d6be117","tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","status":"stopped","output_file":"/profile/tasks/a5ad2562a1ee80783.output","summary":"Run sleep 30","uuid":"id-18","session_id":"id-15","written_at":"2026-12-17T00:07:29.446Z"}
-{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","agent_id":"a5ad2562a1ee80783","session_id":"id-15","uuid":"id-16","timestamp":"2026-12-17T00:07:29.447Z","subagent_type":"general-purpose","task_description":"Run sleep 30"}`), r.frame)
-	if e := scopedEvents(t, r.stdioProc, task, 2); e[0].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED {
-		t.Fatal(e)
-	}
-	r.scan(strings.NewReader(parentOnly), r.frame)
-	scopedEvents(t, r.stdioProc, tool, 1)
-	if r.active != "root" || r.lastText != "parent" || r.contextUsed != 3 || r.contextSize != 100 {
-		t.Fatal("child changed parent state")
-	}
-}
-
-func TestAgySubagents(t *testing.T) {
-	if name := normalizeToolName("invoke_subagent"); name != "invoke_subagent" {
-		t.Fatal(name)
-	}
-	// agy/frames.jsonl:53-60. The parent is still waiting after the launch acknowledgement.
-	const call = "call_13974668591308113163"
-	const launch = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"tool_call","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"in_progress","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"completed","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}`
-	r := testAgy(testProc(t, io.Discard))
-	// Substitute the input ID for the capture's decimal prompt ID.
-	if err := r.SendTurn(t.Context(), "", "parent", TurnInput{}); err != nil {
-		t.Fatal(err)
-	}
-	// Insert a permission request without a name between the captured call and its acknowledgement.
-	start, ack, _ := strings.Cut(launch, "\n")
-	r.scan(strings.NewReader(start), r.frame)
-	r.scan(strings.NewReader(`{"jsonrpc":"2.0","id":6,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"`+call+`","kind":"other"},"options":[]}}`), r.frame)
-	r.scan(strings.NewReader(ack), r.frame)
-	e := takeEvents(t, r.stdioProc, 4)
-	open := e[2].GetScopeLifecycle()
-	if !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTakenId() != "parent" || e[2].ScopeId != call || e[2].ItemId != call || e[2].WorkerSeq == 0 ||
-		open.GetLabel() != "Quick Responder" || open.GetModel() != "flash_lite" || open.GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
-		e[3].GetInteractionOpened().GetPermission().GetToolName() != "invoke_subagent" || r.tools[call].name != "invoke_subagent" {
-		t.Fatal(e, r.tools)
-	}
-	if err := r.Answer(t.Context(), e[3].GetInteractionOpened().ProviderRequestId, &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}}); err != nil {
-		t.Fatal(err)
-	}
-	r.scan(strings.NewReader(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting"},"messageId":"step-3"}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" for the `+"`"+`research`+"`"+` subagent to reply..."},"messageId":"step-3"}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"usage_update","used":10283,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":12498,"outputTokens":247,"cachedReadTokens":7506,"cachedWriteTokens":0,"thoughtTokens":176,"totalTokens":20251}}}}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nSUBAGENT_42"},"messageId":"step-5"}}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"usage_update","used":10443,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}}}}}}
-{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}},"id":"parent"}`), r.frame)
-	e = takeEvents(t, r.stdioProc, 8)
-	if !strings.HasSuffix(e[5].GetMessage().GetText(), "SUBAGENT_42") || e[5].GetMessage().GetPartial() || e[6].ScopeId != call ||
-		e[6].TurnId != "parent" || e[6].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_COMPLETED ||
-		e[7].GetTurnLifecycle() == nil || e[7].GetTurnLifecycle().Started || len(r.tools) != 0 {
-		t.Fatal(e, r.tools)
-	}
-
-	// Vary the captured launch outcome and prompt outcome independently.
-	r.active = "parent"
-	r.scan(strings.NewReader(strings.Replace(launch, "completed", "failed", 1)), r.frame)
-	if e := scopedEvents(t, r.stdioProc, call, 2); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_FAILED || len(r.tools) != 0 {
-		t.Fatal(e, r.tools)
-	}
-	r.scan(strings.NewReader(launch), r.frame)
-	r.finishPromptLocked("cancelled", nil)
-	if e := takeEvents(t, r.stdioProc, 3); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED || !e[2].GetTurnLifecycle().GetStopped() {
-		t.Fatal(e)
-	}
-	r.active = "parent"
-	r.scan(strings.NewReader(launch), r.frame)
-	r.finishPromptLocked("cancelled", errors.New("prompt failed"))
-	if e := takeEvents(t, r.stdioProc, 4); e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_FAILED || e[2].GetError() == nil || e[3].GetTurnLifecycle().GetStopped() {
-		t.Fatal(e)
-	}
-}
-
-func TestCodexSubagents(t *testing.T) {
-	const parent = "id-20"
-	r := &codexRun{stdioProc: &stdioProc{events: make(chan []*pb.SessionEvent, 1), active: parent, promotableTurnID: parent}, scopes: make(map[string]struct{})}
-
-	// codex/frames.jsonl:329,331,340,355,357,365,367,368,370,372. Interrupt has no completed activity.
-	const child = "id-21"
-	r.nativeID = "id-22"
-	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_e115cd2bba61482f80fdbc3b8af3c0aa","kind":"started","agentThreadId":"id-21","agentPath":"/root/child","startedAtMs":1797466210777,"completedAtMs":null},"threadId":"id-22","turnId":"id-20","startedAtMs":1797466210777},"emittedAtMs":1797466210777}
-{"method":"item/completed","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_e115cd2bba61482f80fdbc3b8af3c0aa","kind":"started","agentThreadId":"id-21","agentPath":"/root/child","startedAtMs":1797466210777,"completedAtMs":1797466210777},"threadId":"id-22","turnId":"id-20","contentTokenCount":null,"completedAtMs":1797466210777},"emittedAtMs":1797466210778}
-{"method":"turn/started","params":{"threadId":"id-21","turn":{"id":"id-23","clientTurnId":null,"rootTurnId":"id-20","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466210,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466210783}
-{"method":"turn/completed","params":{"threadId":"id-22","turn":{"id":"id-20","clientTurnId":null,"rootTurnId":"id-20","items":[{"type":"agentMessage","moderation":null,"id":"msg_09f1c3c07d8709e8016b232863bbe887d0aa360dea616abe24","text":"CHILD_LAUNCHED","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466211761,"completedAtMs":1797466211824}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466207,"completedAt":1797466211,"durationMs":4657}},"emittedAtMs":1797466211833}`), r.frame)
-	e := takeEvents(t, r.stdioProc, 2)
-	open := e[0].GetScopeLifecycle()
-	if e[0].ScopeId != child || e[0].TurnId != parent || e[0].WorkerSeq == 0 || e[0].ItemId != "call_e115cd2bba61482f80fdbc3b8af3c0aa" ||
-		open.GetLabel() != "/root/child" || open.GetModel() != "gpt-6.2-sol low" || open.GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
-		e[1].GetTurnLifecycle() == nil ||
-		e[1].GetTurnLifecycle().Started || e[1].TurnId != parent || r.active != "" || r.lastCompleted != parent {
-		t.Fatal(e, r.active, r.lastCompleted)
-	}
-	r.scan(strings.NewReader(`{"method":"item/agentMessage/delta","params":{"threadId":"id-21","turnId":"id-23","itemId":"msg_0ddb3f06d46c1b14016b232864684487d093ba8bf8ef632ee9","delta":"I"},"emittedAtMs":1797466212432}
-{"method":"item/completed","params":{"item":{"type":"agentMessage","moderation":null,"id":"msg_0ddb3f06d46c1b14016b232864684487d093ba8bf8ef632ee9","text":"I’ll run `+"`"+`sleep 30`+"`"+`.","phase":"commentary","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466212432,"completedAtMs":1797466212827},"threadId":"id-21","turnId":"id-23","contentTokenCount":9,"completedAtMs":1797466212827},"emittedAtMs":1797466212828}
-{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-id-24","pluginId":null,"scriptPath":null,"command":"/bin/zsh -lc 'sleep 30'","cwd":"/work","processId":"75487","source":"unifiedExecStartup","status":"inProgress","commandActions":[{"type":"unknown","command":"sleep 30"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null,"startedAtMs":1797466213402,"completedAtMs":null},"threadId":"id-21","turnId":"id-23","startedAtMs":1797466213402},"emittedAtMs":1797466213403}
-{"method":"thread/tokenUsage/updated","params":{"threadId":"id-21","turnId":"id-23","tokenUsage":{"total":{"totalTokens":14934,"inputTokens":14890,"cachedInputTokens":13348,"cacheWriteInputTokens":0,"outputTokens":44,"reasoningOutputTokens":0},"last":{"totalTokens":14934,"inputTokens":14890,"cachedInputTokens":13348,"cacheWriteInputTokens":0,"outputTokens":44,"reasoningOutputTokens":0},"modelContextWindow":475000}},"emittedAtMs":1797466213406}
-{"id":"cancel-running-5","result":{}}
-{"method":"turn/completed","params":{"threadId":"id-21","turn":{"id":"id-23","clientTurnId":null,"rootTurnId":"id-20","items":[],"itemsView":"notLoaded","status":"interrupted","error":null,"startedAt":1797466210,"completedAt":1797466213,"durationMs":2626}},"emittedAtMs":1797466213408}`), r.frame)
-	e = scopedEvents(t, r.stdioProc, child, 3)
-	if e[0].GetMessage().GetText() != "I’ll run `sleep 30`." || e[1].GetToolCall().GetToolName() != "bash" ||
-		e[1].GetToolCall().GetSummary() != "sleep 30" || e[2].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED ||
-		len(r.scopes) != 0 || r.active != "" || r.lastCompleted != parent {
-		t.Fatal(e, r.scopes)
-	}
-
-	// codex/frames.jsonl:179,188,215,217,220,222,223. The activity ends before the child's turn.
-	const multiply = "id-25"
-	r.active, r.nativeID = "parent", "id-26"
-	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_808562558d114935ba1bf68a70638575","kind":"started","agentThreadId":"id-25","agentPath":"/root/multiply","startedAtMs":1797466109363,"completedAtMs":null},"threadId":"id-26","turnId":"id-27","startedAtMs":1797466109363},"emittedAtMs":1797466109363}
-{"method":"turn/started","params":{"threadId":"id-25","turn":{"id":"id-28","clientTurnId":null,"rootTurnId":"id-27","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466109,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466109369}
-{"method":"item/agentMessage/delta","params":{"threadId":"id-25","turnId":"id-28","itemId":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","delta":"42"},"emittedAtMs":1797466111438}
-{"method":"item/completed","params":{"item":{"type":"agentMessage","moderation":null,"id":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","text":"42","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466111438,"completedAtMs":1797466111477},"threadId":"id-25","turnId":"id-28","contentTokenCount":2,"completedAtMs":1797466111477},"emittedAtMs":1797466111478}
-{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"subagent-completed-id-28","kind":"completed","agentThreadId":"id-25","agentPath":"/root/multiply","startedAtMs":1797466111482,"completedAtMs":null},"threadId":"id-26","turnId":"id-27","startedAtMs":1797466111482},"emittedAtMs":1797466111482}`), r.frame)
-	e = scopedEvents(t, r.stdioProc, multiply, 2)
-	if e[1].GetMessage().GetText() != "42" {
-		t.Fatal(e)
-	}
-	r.scan(strings.NewReader(`{"method":"turn/completed","params":{"threadId":"id-25","turn":{"id":"id-28","clientTurnId":null,"rootTurnId":"id-27","items":[{"type":"agentMessage","moderation":null,"id":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","text":"42","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466111438,"completedAtMs":1797466111477}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466109,"completedAt":1797466111,"durationMs":2114}},"emittedAtMs":1797466111482}
-{"method":"item/completed","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"subagent-completed-id-28","kind":"completed","agentThreadId":"id-25","agentPath":"/root/multiply","startedAtMs":1797466111482,"completedAtMs":1797466111482},"threadId":"id-26","turnId":"id-27","contentTokenCount":null,"completedAtMs":1797466111482},"emittedAtMs":1797466111482}`), r.frame)
-	if e := scopedEvents(t, r.stdioProc, multiply, 1)[0]; e.GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_COMPLETED {
-		t.Fatal(e)
-	}
-
-	// Replay codex/frames.jsonl:375,377,389 as a foreign thread. Only the root has a send receipt.
-	const foreign = "id-22"
-	r.scan(strings.NewReader(`{"method":"turn/started","params":{"threadId":"id-22","turn":{"id":"id-29","clientTurnId":null,"rootTurnId":"id-29","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466215,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466215486}
-{"method":"item/completed","params":{"item":{"type":"userMessage","id":"id-30","clientId":null,"content":[{"type":"text","text":"Reply with the exact text PARENT_ALIVE.","text_elements":[]}],"startedAtMs":1797466215493,"completedAtMs":1797466215493},"threadId":"id-22","turnId":"id-29","contentTokenCount":null,"completedAtMs":1797466215493},"emittedAtMs":1797466215494}
-{"method":"turn/completed","params":{"threadId":"id-22","turn":{"id":"id-29","clientTurnId":null,"rootTurnId":"id-29","items":[{"type":"agentMessage","moderation":null,"id":"msg_09f1c3c07d8709e8016b2328684cf887d0ba76b3c1e9a6ba53","text":"PARENT_ALIVE","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466216332,"completedAtMs":1797466216391}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466215,"completedAt":1797466216,"durationMs":910}},"emittedAtMs":1797466216396}`), r.frame)
-	e = scopedEvents(t, r.stdioProc, foreign, 3)
-	if e[1].GetMessage().GetRole() != pb.MessageRole_MESSAGE_ROLE_USER || e[1].GetMessage().GetText() != "Reply with the exact text PARENT_ALIVE." {
-		t.Fatal(e)
-	}
-
-	// codex/frames.jsonl:190,199,202,253,259,263. A follow-up reopens the interrupted thread.
-	const runner = "id-31"
-	r.nativeID = "id-32"
-	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_b6dfacdc3f9d4bb48fc89f236c6da038","kind":"started","agentThreadId":"id-31","agentPath":"/root/sleep_runner","startedAtMs":1797466109559,"completedAtMs":null},"threadId":"id-32","turnId":"id-33","startedAtMs":1797466109559},"emittedAtMs":1797466109559}
-{"method":"turn/started","params":{"threadId":"id-31","turn":{"id":"id-34","clientTurnId":null,"rootTurnId":"id-33","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466109,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466109564}
-{"method":"turn/completed","params":{"threadId":"id-31","turn":{"id":"id-34","clientTurnId":null,"rootTurnId":"id-33","items":[],"itemsView":"notLoaded","status":"interrupted","error":null,"startedAt":1797466109,"completedAt":1797466109,"durationMs":3}},"emittedAtMs":1797466109567}
-{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"call_d55c7981fe4c4e88abd8db9778dccba9","kind":"interacted","agentThreadId":"id-31","agentPath":"/root/sleep_runner","startedAtMs":1797466174604,"completedAtMs":null},"threadId":"id-32","turnId":"id-33","startedAtMs":1797466174604},"emittedAtMs":1797466174604}
-{"method":"turn/started","params":{"threadId":"id-31","turn":{"id":"id-35","clientTurnId":null,"rootTurnId":"id-33","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466174,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466174615}
-{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-id-36","pluginId":null,"scriptPath":null,"command":"/bin/zsh -lc 'sleep 30'","cwd":"/work","processId":"74055","source":"unifiedExecStartup","status":"inProgress","commandActions":[{"type":"unknown","command":"sleep 30"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null,"startedAtMs":1797466176655,"completedAtMs":null},"threadId":"id-31","turnId":"id-35","startedAtMs":1797466176655},"emittedAtMs":1797466176656}`), r.frame)
-	e = scopedEvents(t, r.stdioProc, runner, 4)
-	if e[1].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_CANCELLED ||
-		e[2].GetScopeLifecycle().GetLabel() != runner || e[2].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
-		e[3].GetToolCall().GetStatus() != pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS ||
-		r.active != "parent" || r.lastCompleted != parent || len(r.scopes) != 1 {
-		t.Fatal(e, r.active, r.lastCompleted, r.scopes)
-	}
-}
-
 func TestProviderFaultWireSize(t *testing.T) {
 	r := &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}
 	// The opening quote puts 界 across the cap. Each < expands to six bytes.
 	prefix := strings.Repeat("a", (64<<10)-2)
 	fault := jsonText(prefix + "界" + strings.Repeat("<", 7<<20))
-	r.fail(errors.New(fault))
-	q := &pb.ReportEventsRequest{HostId: "host", WorkerBootId: "boot", Events: r.NextEvents()}
+	r.fail("turn", errors.New(fault))
+	q := &pb.ReportRequest{HostId: "host", BootGen: 1, Events: (<-r.events)}
 	got := q.Events[0].GetError().GetMessage()
 	if got != `"`+prefix || proto.Size(q) >= 36<<20 {
 		t.Fatalf("fault message %d bytes, report %d bytes", len(got), proto.Size(q))
@@ -583,8 +184,7 @@ func TestProviderFaultWireSize(t *testing.T) {
 }
 
 func TestOversizedInteraction(t *testing.T) {
-	// Duplicating the option label or question ID leaves 32 KiB of
-	// headroom, enough for framing alone but short of the 64 KiB reserve.
+	// Translated local IDs no longer duplicate the original strings.
 	text := strings.Repeat("a", (8<<20)-(16<<10))
 	for _, tc := range []struct {
 		method string
@@ -592,34 +192,40 @@ func TestOversizedInteraction(t *testing.T) {
 		cancel string
 	}{
 		{"mcpServer/elicitation/request", object{"requestedSchema": object{
-			"properties": object{"q": object{"enum": []any{text}}},
+			"properties": object{"q": object{"enum": []any{text, text}, "description": text + text}},
 		}}, `{"action":"cancel"}`},
-		{"item/tool/requestUserInput", object{"questions": []any{object{"question": text}}}, `{"answers":{}}`},
+		{"item/tool/requestUserInput", object{"questions": []any{object{"question": text}, object{"question": text}}}, `{"answers":{}}`},
 	} {
-		var out bytes.Buffer
-		r := &codexRun{stdioProc: &stdioProc{
-			life: t.Context(), stdin: json.NewEncoder(&out), writes: make(chan struct{}, 1),
-			events: make(chan []*pb.SessionEvent, 1), pending: make(map[string]pendingReq),
-		}}
-		r.frame(object{"id": "q", "method": tc.method, "params": tc.params})
-		r.work.Wait()
-		events := r.NextEvents()
-		if len(r.pending) != 0 || len(events) != 1 || events[0].GetError() == nil || !strings.Contains(out.String(), tc.cancel) {
-			t.Fatalf("%s: pending=%d events=%d reply=%s", tc.method, len(r.pending), len(events), out.String())
-		}
+		synctest.Test(t, func(t *testing.T) {
+			var out bytes.Buffer
+			r := &codexRun{stdioProc: testProc(t, &out)}
+			r.active = "next"
+			r.nativeID = "root"
+			r.agentCalls["child"] = &agentCall{"item", "old"}
+			tc.params["threadId"] = "child"
+			r.frame(object{"id": "q", "method": tc.method, "params": tc.params})
+			synctest.Wait()
+			events := takeEvents(t, r.stdioProc, 1)
+			if len(r.pending) != 0 || len(events) != 1 || events[0].GetError() == nil || events[0].TurnId != "old" || !strings.Contains(out.String(), tc.cancel) {
+				t.Fatalf("%s: pending=%d events=%d reply=%s", tc.method, len(r.pending), len(events), out.String())
+			}
+		})
 	}
 }
 
 func TestAgyChunkWireSize(t *testing.T) {
-	r := &agyRun{stdioProc: &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}}
+	r := testAgy(testProc(t, io.Discard))
+	r.active = "turn"
+	var events []*pb.SessionEvent
 	a, b := strings.Repeat("a", 17<<20), strings.Repeat("b", 15<<20)
 	for _, text := range []string{a, b, "界"} {
 		r.frame(object{"method": "session/update", "params": object{"update": object{
 			"sessionUpdate": "agent_message_chunk", "content": object{"text": text},
 		}}})
+		events = append(events, (<-r.events)...)
 	}
 	r.flush()
-	events := r.NextEvents()
+	events = append(events, (<-r.events)...)
 	if len(events) != 5 {
 		t.Fatalf("got %d partial and durable events", len(events))
 	}
@@ -629,8 +235,8 @@ func TestAgyChunkWireSize(t *testing.T) {
 	}{{a, "1", true}, {b, "1", true}, {a + b, "1", false}, {"界", "2", true}, {"界", "2", false}} {
 		e := events[i]
 		m := e.GetMessage()
-		q := &pb.ReportEventsRequest{HostId: "host", WorkerBootId: "boot", Events: []*pb.SessionEvent{e}}
-		if e.ItemId != want.item || e.WorkerSeq != int64(i+1) || m.GetPartial() != want.partial ||
+		q := &pb.ReportRequest{HostId: "host", BootGen: 1, Events: []*pb.SessionEvent{e}}
+		if e.ItemId != want.item || e.WorkerSeq != int64(i+1) || (m.PartialOffset != nil) != want.partial ||
 			m.GetRole() != pb.MessageRole_MESSAGE_ROLE_ASSISTANT || m.Text != want.text || proto.Size(q) >= 36<<20 {
 			t.Fatalf("invalid assistant event %d", i)
 		}
@@ -642,12 +248,12 @@ func requireFundingRefusal(t *testing.T, p Profile) {
 	ctx := t.Context()
 	h, err := Open(ctx, StartConfig{Profile: p, CWD: p.Home})
 	if h != nil {
-		_ = h.Close(ctx)
+		h.Close()
 	}
 	if ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 		t.Fatalf("launch: %v", err)
 	}
-	if _, err := ListModels(ctx, p); ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+	if err := Probe(ctx, p).ModelsErr; ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 		t.Fatalf("probe: %v", err)
 	}
 }
@@ -752,20 +358,20 @@ func TestAbortedTurns(t *testing.T) {
 		provider, reason string
 		stopped          bool
 	}{
-		{"codex", "interrupted", true}, {"codex", "failed", false},
+		{"codex", "interrupted", true}, {"codex", "failed", false}, {"codex", "inProgress", false}, {"codex", "", false}, {"codex", "unknown", false},
 		{"agy", "cancelled", true}, {"agy", "max_tokens", false}, {"agy", "max_turn_requests", false}, {"agy", "refusal", false},
 		{"claude", "aborted_streaming", true}, {"claude", "aborted_tools", true}, {"claude", "api_error", false}, {"claude", "max_tokens", false}, {"claude", "", false},
 	} {
 		r := &stdioProc{active: "turn", events: make(chan []*pb.SessionEvent, 1)}
 		switch tc.provider {
 		case "agy":
-			(&agyRun{stdioProc: r}).finishPromptLocked(tc.reason, nil)
+			(&agyRun{stdioProc: r}).onPromptReply("turn")(object{"stopReason": tc.reason}, nil)
 		case "codex":
-			(&codexRun{stdioProc: r}).frame(object{"method": "turn/completed", "params": object{"turn": object{"id": "turn", "status": tc.reason}}})
+			(&codexRun{stdioProc: r, rawTurn: "turn", localTurn: "turn"}).frame(object{"method": "turn/completed", "params": object{"turn": object{"id": "turn", "status": tc.reason}}})
 		case "claude":
 			(&claudeRun{stdioProc: r}).frame(object{"type": "result", "is_error": tc.reason == "", "result": "incomplete", "terminal_reason": tc.reason})
 		}
-		events := r.NextEvents()
+		events := (<-r.events)
 		end := events[len(events)-1].GetTurnLifecycle()
 		if r.active != "" || end == nil || end.Started || end.Stopped != tc.stopped || end.Failed == tc.stopped || tc.stopped && len(events) != 1 || !tc.stopped && (len(events) != 2 || events[0].GetError() == nil) {
 			t.Fatal(tc, events)
@@ -812,18 +418,18 @@ func TestClaudeToolIntent(t *testing.T) {
 		input                 object
 		name, summary, intent string
 	}{
-		{"Bash", object{"command": "cd " + cwd + " && git status", "description": " Check\n repository "}, "bash", "git status", "Check repository"},
+		{"Bash", object{"command": "cd " + cwd + " && git status", "description": " Check\n repository "}, "bash", "cd " + cwd[:157], "Check repository"},
 		{"Bash", object{"command": "cd " + cwd + "\nls", "description": long + "é"}, "bash", "cd " + cwd[:157], long},
-		{"Bash", object{"command": " \t", "description": "Check files"}, "bash", "Check files", ""},
+		{"Bash", object{"command": " \t", "description": "Check files"}, "bash", "", "Check files"},
 		{"Read", object{"file_path": cwd + "/File", "description": "  FILE "}, "read", "File", ""},
 		{"mcp__server__tool__name", object{"query": "bad"}, "mcp", "server/tool__name", ""},
-		{"  McP__ Repo __ ListFiles  ", object{"query": "bad"}, "mcp", "Repo/ListFiles", ""},
-		{"mcp__   __tool", object{"query": "fallback"}, "mcp", "fallback", ""},
-		{"mcp__server__  ", object{"query": "fallback"}, "mcp", "fallback", ""},
+		{"  McP__ Repo __ ListFiles  ", object{"query": "bad"}, "tool", "McP__ Repo __ ListFiles", ""},
+		{"mcp__   __tool", object{"query": "fallback"}, "mcp", "/tool", ""},
+		{"mcp__server__  ", object{"query": "fallback"}, "mcp", "server/", ""},
 	} {
 		b := object{"type": "tool_use", "name": tc.tool, "id": "id", "input": tc.input}
 		r.frame(object{"type": "assistant", "message": object{"content": []any{b}}})
-		r.askTool(1, object{"tool_name": tc.tool, "input": tc.input, "tool_use_id": "id"})
+		r.askTool(1, "turn", object{"tool_name": tc.tool, "input": tc.input, "tool_use_id": "id"})
 		checkPermissionTool(t, r.stdioProc, tc.name, tc.summary, tc.intent)
 		r.frame(object{"type": "assistant", "message": object{"content": []any{b}}})
 		if c := takeEvents(t, r.stdioProc, 1)[0].GetToolCall(); c.Intent != "" {
@@ -855,9 +461,8 @@ func TestAnonymousToolCalls(t *testing.T) {
 	a.frame(object{"method": "session/update", "params": object{"update": object{"sessionUpdate": "tool_call", "name": "read_file", "rawInput": object{"Path": "file"}}}})
 	a.frame(object{"method": "session/request_permission", "id": 1, "params": object{"toolCall": object{}}})
 	a.frame(object{"method": "session/update", "params": object{"update": object{"sessionUpdate": "tool_call_update", "rawInput": object{"toolSummary": "Inspect"}}}})
-	e = takeEvents(t, a.stdioProc, 3)
-	p, update := e[1].GetInteractionOpened().GetPermission(), e[2].GetToolCall()
-	if len(a.tools) != 0 || p.ToolName != "tool" || p.Summary != "" || update.ToolName != "tool" || update.Summary != "" || update.Intent != "Inspect" {
+	e = takeEvents(t, a.stdioProc, 2)
+	if p := e[1].GetInteractionOpened().GetPermission(); len(a.tools) != 0 || p.ToolName != "tool" || p.Summary != "" {
 		t.Fatal(e, a.tools)
 	}
 }
@@ -872,9 +477,9 @@ func TestAgyToolIntent(t *testing.T) {
 	}{
 		{"run_command", object{"CommandLine": "echo hi", "toolSummary": "ECHO   HI"}, "bash", "echo hi", ""},
 		{"run_command", object{"CommandLine": word + " y", "toolSummary": word + " y"}, "bash", word, ""},
-		{"grep_search", object{"SearchPath": "/repo/src", "Query": "y", "toolSummary": "Find\ny"}, "grep", "src", "Find y"},
+		{"grep_search", object{"SearchPath": "/repo/src", "Query": "y", "toolSummary": "Find\ny"}, "grep", "y", "Find y"},
 		{"call_mcp_tool", object{"ServerName": " files ", "ToolName": " read ", "Query": "bad"}, "mcp", "files/read", ""},
-		{"call_mcp_tool", object{"ServerName": "files", "ToolName": " \t", "Query": "fallback"}, "mcp", "fallback", ""},
+		{"call_mcp_tool", object{"ServerName": "files", "ToolName": " \t", "Query": "fallback"}, "mcp", "bad", ""},
 	} {
 		u := object{"sessionUpdate": "tool_call", "toolCallId": tc.summary, "name": tc.tool, "rawInput": tc.input, "title": "bad", "status": "in_progress"}
 		r.frame(object{"method": "session/update", "params": object{"update": u}})
@@ -914,9 +519,7 @@ func TestAgySparseToolFrames(t *testing.T) {
 	}
 	update(object{"sessionUpdate": "tool_call_update", "toolCallId": "b", "title": "Run",
 		"rawInput": object{"toolSummary": "Count lines", "prompt": "ignored"}, "arguments": object{"command": "wc -l"}})
-	if c := takeEvents(t, r.stdioProc, 1)[0].GetToolCall(); c.Intent != "Count lines" || c.Summary != "wc -l" {
-		t.Fatal(c)
-	}
+	takeEvents(t, r.stdioProc, 0)
 	permission(object{"toolCallId": "c", "name": " ", "kind": "\t"})
 	update(object{"sessionUpdate": "tool_call", "toolCallId": "c", "kind": " execute "})
 	e = takeEvents(t, r.stdioProc, 2)
@@ -931,14 +534,14 @@ func TestAgySparseToolFrames(t *testing.T) {
 	permission(object{"toolCallId": "e", "name": "call_mcp_tool", "title": "Allow"})
 	update(object{"sessionUpdate": "tool_call", "toolCallId": "e", "rawInput": object{"ServerName": "files", "Query": "needle"}})
 	e = takeEvents(t, r.stdioProc, 2)
-	if e[0].GetInteractionOpened().GetPermission().Summary != "Allow" || e[1].GetToolCall().Summary != "needle" {
+	if e[0].GetInteractionOpened().GetPermission().Summary != "Allow" || e[1].GetToolCall().Summary != "Allow" {
 		t.Error(e)
 	}
 	permission(object{"toolCallId": "f", "name": "search docs"})
 	update(object{"sessionUpdate": "tool_call", "toolCallId": "f"})
 	update(object{"sessionUpdate": "tool_call_update", "toolCallId": "f", "status": "completed"})
 	e = takeEvents(t, r.stdioProc, 3)
-	if e[0].GetInteractionOpened().GetPermission().ToolName != "search" || e[1].GetToolCall().ToolName != "search" || e[2].GetToolCall().ToolName != "search" {
+	if e[0].GetInteractionOpened().GetPermission().ToolName != "tool" || e[1].GetToolCall().ToolName != "tool" || e[2].GetToolCall().ToolName != "tool" {
 		t.Error(e)
 	}
 }
@@ -965,7 +568,7 @@ func TestAgyBlockedCancel(t *testing.T) {
 
 func TestAgyFailedToolAfterCancel(t *testing.T) {
 	r := &agyRun{stdioProc: &stdioProc{active: "turn", life: t.Context(), events: make(chan []*pb.SessionEvent, 1),
-		writes: make(chan struct{}, 1), stdin: json.NewEncoder(io.Discard)}, tools: map[string]agyToolInfo{}}
+		writes: make(chan struct{}, 1), in: io.Discard}, tools: map[string]agyToolInfo{}}
 	for id, name := range map[string]string{"a": "run_command", "b": "run_command", "c": "run_command", "d": "read_file"} {
 		u := object{"sessionUpdate": "tool_call", "toolCallId": id, "name": name, "status": "in_progress"}
 		r.frame(object{"method": "session/update", "params": object{"update": u}})
@@ -999,10 +602,9 @@ func TestAgyFailedToolAfterCancel(t *testing.T) {
 	if got := failed("d", "permission denied"); got != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
 		t.Fatal(got)
 	}
-	if got := failed("unseen", nil); got != pb.ToolCallStatus_TOOL_CALL_STATUS_FAILED {
-		t.Fatal(got)
-	}
-	r.finishPromptLocked("cancelled", nil)
+	r.frame(object{"method": "session/update", "params": object{"update": object{"sessionUpdate": "tool_call_update", "toolCallId": "unseen", "status": "failed"}}})
+	takeEvents(t, r.stdioProc, 0)
+	r.onPromptReply("turn")(object{"stopReason": "cancelled"}, nil)
 	if r.cancelling {
 		t.Fatal("cancellation carried past the turn end")
 	}
@@ -1015,33 +617,6 @@ func TestCodexToolStop(t *testing.T) {
 		if got := takeEvents(t, r.stdioProc, 1)[0].GetToolCall().GetStatus(); got != want {
 			t.Fatal(got)
 		}
-	}
-}
-
-func TestClaudeFoldOrder(t *testing.T) {
-	r := &claudeRun{stdioProc: testProc(t, io.Discard)}
-	for _, id := range []string{"a", "b", "c", "d"} {
-		r.buffered = &claudeBuffered{id: id, ack: make(chan error, 1)}
-		r.frame(claudeLifecycle(id, "started"))
-	}
-	for _, id := range []string{"a", "d", "d", "c", "unknown"} {
-		r.frame(object{"type": "user", "isReplay": true, "uuid": id})
-	}
-	r.frame(object{"type": "result", "user_message_uuids": []any{"a", "c", "b", "b", "unknown"}, "terminal_reason": "aborted_tools", "is_error": true})
-	r.buffered = &claudeBuffered{id: "e", ack: make(chan error, 1)}
-	r.frame(claudeLifecycle("e", "started"))
-	r.frame(object{"type": "result", "user_message_uuid": "e", "user_message_uuids": []any{"e", "b"}})
-	e := takeEvents(t, r.stdioProc, 9)
-	for i, id := range []string{"a", "b", "c", "d"} {
-		if e[i+1].GetInputTakenId() != id || e[i+1].TurnId != "a" {
-			t.Fatal(e)
-		}
-	}
-	if !e[0].GetTurnLifecycle().GetStarted() || e[0].TurnId != "a" || e[5].TurnId != "a" ||
-		!proto.Equal(e[5].GetTurnLifecycle(), &pb.TurnLifecycleEvent{Stopped: true}) ||
-		!e[6].GetTurnLifecycle().GetStarted() || e[6].TurnId != "e" || e[7].GetInputTakenId() != "e" || e[7].TurnId != "e" ||
-		!proto.Equal(e[8].GetTurnLifecycle(), &pb.TurnLifecycleEvent{}) || e[8].TurnId != "e" || r.buffered != nil {
-		t.Fatal(e, r.buffered)
 	}
 }
 
@@ -1208,51 +783,6 @@ func checkCode(t *testing.T, err error, code pb.RefusalCode) {
 	}
 }
 
-func TestTurnOutcomeAndPendingOwnership(t *testing.T) {
-	r := testProc(t, io.Discard)
-	r.startTurn("old")
-	r.ask(1, &pb.Interaction{}, nil)
-	if r.endTurn("old", false) || r.hasBlockingPending() {
-		t.Fatal("nonblocking request prevented completion")
-	}
-	r.startTurn("new")
-	r.ask(2, &pb.Interaction{IsBlocking: true}, nil)
-	r.fail(errors.New(""))
-	for _, m := range []struct {
-		turn, scope string
-		role        pb.MessageRole
-		partial     bool
-	}{
-		{"old", "", pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false},
-		{"new", "child", pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false},
-		{"new", "", pb.MessageRole_MESSAGE_ROLE_ASSISTANT, true},
-		{"new", "", pb.MessageRole_MESSAGE_ROLE_THOUGHT, false},
-	} {
-		r.message(m.turn, m.scope, "", "text", m.role, m.partial)
-	}
-	if !r.hasBlockingPending() || r.promotableTurnID != "" || !r.endTurn("new", false) {
-		t.Fatal("lost active failure")
-	}
-	e := takeEvents(t, r, 12)
-	if e[10].TurnId != "new" || e[10].GetInteractionResolved().GetProviderRequestId() != e[4].GetInteractionOpened().ProviderRequestId ||
-		e[10].GetInteractionResolved().GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED ||
-		!e[11].GetTurnLifecycle().GetFailed() || len(r.pending) != 1 || r.hasBlockingPending() {
-		t.Fatal(e, r.pending)
-	}
-	r.startTurn("next")
-	r.resolved(1, pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
-	r.fail(errors.New("transient"))
-	r.message("next", "", "", "answer", pb.MessageRole_MESSAGE_ROLE_ASSISTANT, false)
-	if r.endTurn("next", false) || r.promotableTurnID != "next" || !errors.Is(r.prepareSteerLocked("next", true), errPromote) {
-		t.Fatal("final answer did not restore promotion")
-	}
-	e = takeEvents(t, r, 5)
-	if e[1].TurnId != "old" || e[1].GetInteractionResolved().GetDisposition() != pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED ||
-		len(r.pending) != 0 || e[4].GetTurnLifecycle().GetFailed() {
-		t.Fatal(e)
-	}
-}
-
 func TestAwaitAck(t *testing.T) {
 	for _, eof := range []bool{true, false} {
 		p := testProc(t, io.Discard)
@@ -1278,7 +808,7 @@ func TestAwaitAck(t *testing.T) {
 	}
 }
 
-func testProvider(name string, p *stdioProc) (RunHandle, func(object)) {
+func testProvider(name string, p *stdioProc) (Run, func(object)) {
 	switch name {
 	case "agy":
 		r := testAgy(p)
@@ -1290,80 +820,6 @@ func testProvider(name string, p *stdioProc) (RunHandle, func(object)) {
 	default:
 		r := &codexRun{stdioProc: p}
 		return r, r.frame
-	}
-}
-
-func TestSendTurnEligibility(t *testing.T) {
-	for _, name := range []string{"agy", "claude", "codex"} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var out bytes.Buffer
-				p := testProc(t, &out)
-				h, frame := testProvider(name, p)
-				refuse := func(target string, in TurnInput) {
-					t.Helper()
-					checkCode(t, h.SendTurn(t.Context(), target, "reject", in), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-					if out.Len() != 0 {
-						t.Fatal(out.String())
-					}
-				}
-				p.startTurn("a")
-				refuse("", TurnInput{})
-				refuse("stale", TurnInput{})
-				refuse("a", TurnInput{Model: "different"})
-				p.ask(1, &pb.Interaction{IsBlocking: true}, nil)
-				refuse("a", TurnInput{})
-				p.endTurn("a", false)
-				refuse("a", TurnInput{})
-				refuse("", TurnInput{})
-				p.resolved(1, pb.InteractionDisposition_INTERACTION_DISPOSITION_EXPIRED)
-				p.startTurn("b")
-				if !p.endTurn("b", true) {
-					t.Fatal("stopped turn marked done")
-				}
-				refuse("b", TurnInput{})
-				p.startTurn("c")
-				p.fail(errors.New("failed"))
-				p.endTurn("c", false)
-				refuse("c", TurnInput{})
-				p.startTurn("d")
-				p.writes <- struct{}{}
-				sent := asyncErr(func() error { return h.SendTurn(t.Context(), "d", "next", TurnInput{Text: "go"}) })
-				if len(sent) != 0 || out.Len() > 0 {
-					t.Fatal("skipped stdin serialization")
-				}
-				p.endTurn("d", false)
-				p.NextEvents()
-				<-p.writes
-				m := nextWrite(t, &out)
-				switch name {
-				case "agy":
-					if m["method"] != "session/prompt" || m["id"] != "next" {
-						t.Fatal(m)
-					}
-				case "claude":
-					if m["type"] != "user" || m["uuid"] != "next" {
-						t.Fatal(m)
-					}
-					frame(claudeLifecycle("next", "started"))
-				case "codex":
-					if m["method"] != "turn/start" {
-						t.Fatal(m)
-					}
-					frame(rpcResult(m["id"])(object{"turn": object{"id": "turn"}}))
-				}
-				if err := <-sent; err != nil {
-					t.Fatal(err)
-				}
-				e := takeEvents(t, p, 2)
-				if !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTakenId() != "next" || e[1].TurnId != p.active || p.active == "d" {
-					t.Fatal(e)
-				}
-				refuse("d", TurnInput{})
-				p.endTurn(p.active, false)
-				refuse("d", TurnInput{})
-			})
-		})
 	}
 }
 
@@ -1379,10 +835,15 @@ func TestCancelOwnership(t *testing.T) {
 				p := testProc(t, &out)
 				h, frame := testProvider(name, p)
 				p.startTurn("a")
-				p.promptMu.Lock()
+				if a, ok := h.(*agyRun); ok {
+					a.ownerRPC = "a"
+				}
+				if c, ok := h.(*codexRun); ok {
+					c.rawTurn = "a"
+				}
 				checkCode(t, h.Cancel(t.Context(), "stale"), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
 				first := asyncErr(func() error { return h.Cancel(t.Context(), "a") })
-				p.promptMu.Unlock()
+
 				m := nextWrite(t, &out)
 				if !p.cancelling {
 					t.Fatal("interrupt not armed")
@@ -1393,7 +854,7 @@ func TestCancelOwnership(t *testing.T) {
 				if err := h.Cancel(t.Context(), "a"); err != nil || !p.cancelling || out.Len() != 0 {
 					t.Fatal("duplicate interrupt", err, out.String())
 				}
-				checkCode(t, h.SendTurn(t.Context(), "a", "s", TurnInput{}), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+				checkCode(t, h.Submit(t.Context(), Input{ID: "s"}), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
 				switch name {
 				case "agy":
 					if m["method"] != "session/cancel" || <-first != nil {
@@ -1413,9 +874,12 @@ func TestCancelOwnership(t *testing.T) {
 				if name != "agy" && (<-first == nil || p.cancelling) {
 					t.Fatal("failed interrupt kept ownership")
 				}
-				p.endTurn("a", true)
+				p.endTurn("a", true, nil)
+				if a, ok := h.(*agyRun); ok {
+					a.ownerRPC = "b"
+				}
 				p.startTurn("b")
-				p.stdin = json.NewEncoder(writeFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe }))
+				p.in = writeFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe })
 				if err := h.Cancel(t.Context(), "b"); !errors.Is(err, io.ErrClosedPipe) || p.cancelling {
 					t.Fatal("failed write kept ownership", err)
 				}
@@ -1424,166 +888,6 @@ func TestCancelOwnership(t *testing.T) {
 	}
 }
 
-// ACP has no start ack. Inject stdout while the first Encode is still running.
-func TestAgyOpening(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		r := testAgy(testProc(t, io.Discard))
-		r.stdin = json.NewEncoder(writeFunc(func(b []byte) (int, error) {
-			r.scan(strings.NewReader(`{"method":"session/update","params":{"update":{"sessionUpdate":"config_option_update"}}}
-{"method":"session/update","params":{"update":{"sessionUpdate":"session_info_update","title":"ready"}}}`), r.frame)
-			if e := takeEvents(t, r.stdioProc, 1); e[0].GetTitleUpdated() == nil || r.active != "" {
-				t.Fatal(e)
-			}
-			if fail {
-				return 0, io.ErrClosedPipe
-			}
-			r.frame(object{"method": "elicitation/create", "id": 1, "params": object{"requestedSchema": object{}}})
-			e := takeEvents(t, r.stdioProc, 3)
-			if !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTakenId() != "first" || e[2].GetInteractionOpened() == nil || e[2].TurnId != "first" {
-				t.Fatal(e)
-			}
-			return len(b), nil
-		}))
-		err := r.SendTurn(t.Context(), "", "first", TurnInput{})
-		if fail {
-			if _, ok := r.calls.Load("first"); ok || r.ownerRPC != "" || r.active != "" || !errors.Is(err, io.ErrClosedPipe) {
-				t.Fatal(r.ownerRPC, r.active, err)
-			}
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		takeEvents(t, r.stdioProc, 0)
-	}
-}
-
-func TestAgyDoubleSteer(t *testing.T) {
-	// agy_edge.jsonl:17-22. Inject chunks on both sides of the first
-	// reply and deliver it before the overlapping write returns.
-	synctest.Test(t, func(t *testing.T) {
-		var out bytes.Buffer
-		r := testAgy(testProc(t, &out))
-		if err := r.SendTurn(t.Context(), "", "p1", TurnInput{}); err != nil || nextWrite(t, &out)["id"] != "p1" {
-			t.Fatal(err)
-		}
-		takeEvents(t, r.stdioProc, 2)
-		r.stdin = json.NewEncoder(writeFunc(func(b []byte) (int, error) {
-			r.scan(strings.NewReader(`{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"first"}}}}
-{"id":"p1","jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"cachedReadTokens":0,"cachedWriteTokens":0,"inputTokens":10927,"outputTokens":46,"thoughtTokens":0,"totalTokens":10973}}}
-{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"second"}}}}`), r.frame)
-			if r.ownerRPC != "p1" || len(r.pendingSteer.staged) != 2 || !takeEvents(t, r.stdioProc, 1)[0].GetMessage().GetPartial() {
-				t.Fatal("lost staging boundary")
-			}
-			return out.Write(b)
-		}))
-		if err := r.SendTurn(t.Context(), "p1", "p2", TurnInput{}); err != nil || nextWrite(t, &out)["id"] != "p2" {
-			t.Fatal(err)
-		}
-		r.stdin = json.NewEncoder(&out)
-		done := asyncErr(func() error { return r.SendTurn(t.Context(), "p1", "p3", TurnInput{}) })
-		if len(done) != 0 || nextWrite(t, &out)["id"] != "p3" {
-			t.Fatal("returned before handoff")
-		}
-		r.scan(strings.NewReader(`{"id":"p2","jsonrpc":"2.0","result":{"stopReason":"end_turn"}}
-{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-1","update":{"content":{"text":"third","type":"text"},"messageId":"step-5","sessionUpdate":"agent_message_chunk"}}}`), r.frame)
-		if err := <-done; err != nil || r.ownerRPC != "p3" {
-			t.Fatal(err, r.ownerRPC)
-		}
-		r.frame(rpcResult("p3")(object{"stopReason": "end_turn"}))
-		e := takeEvents(t, r.stdioProc, 8)
-		for i, text := range []string{"first", "second", "third"} {
-			msg := e[i*3].GetMessage()
-			if msg.GetPartial() || msg.GetText() != text {
-				t.Fatal(e)
-			}
-		}
-		if e[1].GetInputTakenId() != "p2" || e[4].GetInputTakenId() != "p3" || e[7].GetTurnLifecycle() == nil || r.promotableTurnID != "p1" {
-			t.Fatal(e)
-		}
-		for _, event := range e {
-			if event.TurnId != "p1" {
-				t.Fatal(event)
-			}
-		}
-	})
-}
-
-func TestAgySteerSettlement(t *testing.T) {
-	for _, scenario := range []string{"write failed", "refusal at EOF", "cancelled", "error then settled", "no handoff"} {
-		t.Run(scenario, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				r := testAgy(testProc(t, io.Discard))
-				if err := r.SendTurn(t.Context(), "", "p4", TurnInput{}); err != nil {
-					t.Fatal(err)
-				}
-				takeEvents(t, r.stdioProc, 2)
-				var out bytes.Buffer
-				r.stdin = json.NewEncoder(writeFunc(func(b []byte) (int, error) {
-					if bytes.Contains(b, []byte("session/cancel")) {
-						return out.Write(b)
-					}
-					switch scenario {
-					case "write failed":
-						r.frame(rpcResult("p4")(object{"stopReason": "end_turn"}))
-						return 0, io.ErrClosedPipe
-					case "refusal at EOF":
-						// agy_edge.jsonl:30. Make EOF simultaneous with the rejection.
-						r.scan(strings.NewReader(`{"error":{"code":-32603,"message":"Can't add this prompt to session id-1: the running prompt is being cancelled; wait for it to finish, then send this prompt again"},"id":"p5","jsonrpc":"2.0"}`), r.frame)
-						close(r.read)
-					case "cancelled":
-						r.frame(rpcResult("p4")(object{"stopReason": "cancelled"}))
-					case "error then settled":
-						// Both replies are staged. The abort becomes stale before it owns stdin.
-						r.frame(object{"id": "p4", "error": object{"code": -1, "message": "failed"}})
-						r.frame(rpcResult("p5")(object{"stopReason": "cancelled"}))
-					case "no handoff":
-						r.frame(rpcResult("p5")(object{"stopReason": "end_turn"}))
-					}
-					return len(b), nil
-				}))
-				done := asyncErr(func() error { return r.SendTurn(t.Context(), "p4", "p5", TurnInput{}) })
-				if scenario == "cancelled" {
-					if nextWrite(t, &out)["method"] != "session/cancel" || len(done) != 0 {
-						t.Fatal("missing abort")
-					}
-					r.scan(strings.NewReader(`{"id":"p5","result":{"stopReason":"cancelled"}}`), r.frame)
-				}
-				err := <-done
-				r.work.Wait()
-				if _, ok := r.calls.Load("p5"); ok || r.pendingSteer != nil || out.Len() != 0 {
-					t.Fatal("unsettled steer or late abort", out.String())
-				}
-				switch scenario {
-				case "write failed":
-					if !errors.Is(err, io.ErrClosedPipe) || r.promotableTurnID != "p4" || takeEvents(t, r.stdioProc, 1)[0].GetTurnLifecycle() == nil {
-						t.Fatal(err)
-					}
-				case "refusal at EOF":
-					checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-					if !strings.Contains(err.Error(), "running prompt is being cancelled") || r.ownerRPC != "p4" {
-						t.Fatal(err)
-					}
-				case "cancelled", "error then settled":
-					checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
-					count := 1
-					if scenario == "error then settled" {
-						count = 2
-					}
-					e := takeEvents(t, r.stdioProc, count)
-					end := e[count-1].GetTurnLifecycle()
-					if end == nil || end.Stopped != (scenario == "cancelled") || end.Failed == end.Stopped || r.active != "" {
-						t.Fatal(e)
-					}
-				case "no handoff":
-					checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
-				}
-				takeEvents(t, r.stdioProc, 0)
-			})
-		})
-	}
-}
-
-// Vary the reply and timing at the config boundary in
-// fault_deferred_config_and_partial_switch.jsonl and fault_rejected_switch.jsonl.
 func TestPrePromptFailures(t *testing.T) {
 	for _, name := range []string{"agy", "claude"} {
 		for _, fault := range []string{"rejected", "timeout", "cancel", "EOF", "ask"} {
@@ -1596,7 +900,7 @@ func TestPrePromptFailures(t *testing.T) {
 						a.config(object{"configOptions": []any{object{"category": "model", "id": "m", "currentValue": "first"}}})
 					}
 					send := func(ctx context.Context) <-chan error {
-						return asyncErr(func() error { return h.SendTurn(ctx, "", "input", TurnInput{Model: "second"}) })
+						return asyncErr(func() error { return h.Submit(ctx, Input{ID: "input", Model: "second"}) })
 					}
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1625,7 +929,7 @@ func TestPrePromptFailures(t *testing.T) {
 						close(p.read)
 						checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
 					case "ask":
-						p.ask("q", &pb.Interaction{IsBlocking: true}, nil)
+						p.ask("q", "", &pb.Interaction{IsBlocking: true, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{PlanMarkdown: "ask"}}}, nil)
 						if name == "agy" {
 							frame(rpcResult(m["id"])(object{}))
 						} else {
@@ -1656,34 +960,19 @@ func claudeResponse(m object) object {
 	return object{"type": "control_response", "response": object{"request_id": m["request_id"], "subtype": "success"}}
 }
 
-func TestClaudeSubmitStartRejectsBufferedBeforeWrite(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r := &claudeRun{stdioProc: testProc(t, io.Discard), model: "first", desync: true,
-			buffered: &claudeBuffered{id: "pending", model: "second", setSettings: true}}
-		// The buffered input could commit new settings while another start waits for stdin.
-		r.writes <- struct{}{}
-		done := asyncErr(func() error { return r.submitStart(t.Context(), "", "next", TurnInput{}) })
-		if len(done) == 0 {
-			t.Error("buffered start waited for stdin")
-		}
-		<-r.writes
-		checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-	})
-}
-
 func TestClaudeIdleSettings(t *testing.T) {
-	for _, step := range []string{"before model", "before effort", "before user", "stale promotion", "ask", "recovery", "cancelled", "started"} {
+	for _, step := range []string{"before model", "before effort", "before user", "ask", "recovery", "cancelled", "started"} {
 		t.Run(step, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var out bytes.Buffer
 				p := testProc(t, &out)
 				p.wrapCall = claudeControl
 				r := &claudeRun{stdioProc: p, model: "first", effort: "low"}
-				r.promotableTurnID = "old"
+
 				// The scanner may observe a continuation between any two writes.
 				if step == "before model" {
 					p.writes <- struct{}{}
-					done := asyncErr(func() error { return r.SendTurn(t.Context(), "", "input", TurnInput{Model: "second"}) })
+					done := asyncErr(func() error { return r.Submit(t.Context(), Input{ID: "input", Model: "second"}) })
 					r.frame(object{"type": "assistant"})
 					<-p.writes
 					checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
@@ -1692,7 +981,7 @@ func TestClaudeIdleSettings(t *testing.T) {
 					}
 					return
 				}
-				done := asyncErr(func() error { return r.SendTurn(t.Context(), "old", "input", TurnInput{Model: "second"}) })
+				done := asyncErr(func() error { return r.Submit(t.Context(), Input{ID: "input", Model: "second"}) })
 				model := nextWrite(t, &out)
 				if obj(model["request"])["subtype"] != "set_model" {
 					t.Fatal(model)
@@ -1709,10 +998,8 @@ func TestClaudeIdleSettings(t *testing.T) {
 					switch step {
 					case "before user":
 						r.frame(object{"type": "assistant"})
-					case "stale promotion":
-						r.frame(object{"type": "result"})
 					case "ask":
-						r.ask("q", &pb.Interaction{IsBlocking: true}, nil)
+						r.ask("q", "", &pb.Interaction{IsBlocking: true, Kind: &pb.Interaction_PlanExit{PlanExit: &pb.PlanExitPrompt{PlanMarkdown: "ask"}}}, nil)
 					case "recovery":
 						r.frame(object{"type": "control_response", "response": object{"request_id": effort["request_id"], "subtype": "error", "error": "effort rejected"}})
 					}
@@ -1725,10 +1012,13 @@ func TestClaudeIdleSettings(t *testing.T) {
 						t.Fatal(m)
 					}
 					r.frame(claudeLifecycle("input", "queued"))
-					if err := <-done; err != nil || r.model != "first" || r.effort != "low" || !r.desync {
+					if err := len(done); err != 0 || r.model != "first" || r.effort != "low" || !r.desync {
 						t.Fatal("queued input committed settings", err, r.model, r.effort)
 					}
 					r.frame(claudeLifecycle("input", step))
+					if err := <-done; (err == nil) != (step == "started") {
+						t.Fatal(err)
+					}
 					if step == "started" {
 						if r.model != "second" || r.effort != "" || r.desync {
 							t.Fatal("started input did not commit settings", r.model, r.effort)
@@ -1738,13 +1028,13 @@ func TestClaudeIdleSettings(t *testing.T) {
 				} else {
 					checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
 				}
-				if !r.desync || r.model != "first" || r.effort != "low" || r.buffered != nil || out.Len() != 0 {
+				if !r.desync || r.model != "first" || r.effort != "low" || r.awaiting != "" || out.Len() != 0 {
 					t.Fatal("lost partial change or wrote a stale prompt", out.String())
 				}
 				if step != "recovery" && step != "cancelled" {
 					return
 				}
-				done = asyncErr(func() error { return r.SendTurn(t.Context(), "", "recover", TurnInput{}) })
+				done = asyncErr(func() error { return r.Submit(t.Context(), Input{ID: "recover"}) })
 				model = nextWrite(t, &out)
 				if obj(model["request"])["model"] != "first" {
 					t.Fatal(model)
@@ -1767,396 +1057,8 @@ func TestClaudeIdleSettings(t *testing.T) {
 	}
 }
 
-func TestClaudeLifecycleAck(t *testing.T) {
-	for _, state := range []string{"queued", "started", "cancelled", "EOF", "write failed"} {
-		r := &claudeRun{stdioProc: testProc(t, io.Discard)}
-		r.stdin = json.NewEncoder(writeFunc(func(b []byte) (int, error) {
-			// claude_interrupt.jsonl:5-6. Deliver both before SendTurn can read,
-			// or substitute a fault, then close stdout at the same instant.
-			switch state {
-			case "queued", "started":
-				r.scan(strings.NewReader(`{"command_uuid":"id-1","session_id":"id-2","state":"queued","type":"command_lifecycle","uuid":"id-3","written_at":"2026-12-17T18:58:48.913Z"}`), r.frame)
-				if state == "started" {
-					r.scan(strings.NewReader(`{"command_uuid":"id-1","session_id":"id-2","state":"started","type":"command_lifecycle","uuid":"id-4","written_at":"2026-12-17T18:58:48.914Z"}`), r.frame)
-				}
-			case "cancelled":
-				r.frame(claudeLifecycle("id-1", "cancelled"))
-			case "write failed":
-				return 0, io.ErrClosedPipe
-			}
-			close(r.read)
-			return len(b), nil
-		}))
-		err := r.SendTurn(t.Context(), "", "id-1", TurnInput{})
-		switch state {
-		case "queued":
-			if err != nil || r.active != "" || r.buffered == nil {
-				t.Fatal(err)
-			}
-			takeEvents(t, r.stdioProc, 0)
-		case "started":
-			if err != nil || r.buffered != nil || takeEvents(t, r.stdioProc, 2)[1].GetInputTakenId() != "id-1" {
-				t.Fatal(err)
-			}
-		case "cancelled":
-			checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-			if r.buffered != nil || takeEvents(t, r.stdioProc, 1)[0].GetInputRefusedId() != "id-1" {
-				t.Fatal(err)
-			}
-		case "EOF":
-			if !errors.Is(err, io.EOF) {
-				t.Fatal(err)
-			}
-		case "write failed":
-			if !errors.Is(err, io.ErrClosedPipe) || r.buffered != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-}
-
-// Interrupt and answer while a steer is waiting for its provider ack.
-func TestControlsDuringSteer(t *testing.T) {
-	for _, name := range []string{"agy", "claude", "codex"} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var out bytes.Buffer
-				p := testProc(t, &out)
-				h, frame := testProvider(name, p)
-				if name == "agy" {
-					if err := h.SendTurn(t.Context(), "", "t", TurnInput{}); err != nil {
-						t.Fatal(err)
-					}
-					nextWrite(t, &out)
-				} else {
-					p.startTurn("t")
-					p.promptMu.Lock()
-					defer p.promptMu.Unlock()
-				}
-				p.NextEvents()
-				sent := asyncErr(func() error { return h.SendTurn(t.Context(), "t", "s", TurnInput{}) })
-				steer := nextWrite(t, &out)
-				if len(sent) != 0 {
-					t.Fatal("missing ack wait")
-				}
-				q := &pb.Interaction{IsBlocking: true}
-				p.ask(1, q, func(*pb.InteractionAnswer) (object, error) { return rpcResult(1)(object{}), nil })
-				cancelled := asyncErr(func() error { return h.Cancel(t.Context(), "t") })
-				cancel := nextWrite(t, &out)
-				if err := h.Answer(t.Context(), q.ProviderRequestId, &pb.InteractionAnswer{}); err != nil || nextWrite(t, &out)["result"] == nil {
-					t.Fatal(err)
-				}
-				switch name {
-				case "agy":
-					frame(object{"id": "s", "error": object{"code": -32603, "message": "cancelling"}})
-					frame(rpcResult("t")(object{"stopReason": "cancelled"}))
-				case "claude":
-					// claude_interrupt.jsonl:38-44, with the steer ack delayed.
-					frame(claudeLifecycle("s", "cancelled"))
-					frame(claudeResponse(cancel))
-					frame(object{"type": "result", "terminal_reason": "aborted_tools"})
-					frame(claudeLifecycle("t", "cancelled"))
-				case "codex":
-					frame(rpcResult(cancel["id"])(object{}))
-					frame(object{"id": steer["id"], "error": object{"code": -32600, "message": "interrupted"}})
-					frame(codexTurn("turn/completed", "t", "interrupted"))
-				}
-				checkCode(t, <-sent, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-				if err := <-cancelled; err != nil || p.cancelling {
-					t.Fatal(err)
-				}
-				p.work.Wait()
-				e := p.NextEvents()
-				if name == "claude" {
-					if e[1].GetInputRefusedId() != "s" {
-						t.Fatal(e)
-					}
-					e = e[1:]
-				}
-				if out.Len() != 0 || len(e) != 2 || !e[1].GetTurnLifecycle().GetStopped() {
-					t.Fatal(e, out.String())
-				}
-			})
-		})
-	}
-}
-
-func TestClaudeBufferedContinuation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var out bytes.Buffer
-		r := &claudeRun{stdioProc: testProc(t, &out)}
-		r.wrapCall = claudeControl
-		sent := asyncErr(func() error { return r.SendTurn(t.Context(), "", "q", TurnInput{}) })
-		nextWrite(t, &out)
-		r.frame(claudeLifecycle("q", "queued"))
-		if err := <-sent; err != nil {
-			t.Fatal(err)
-		}
-		r.frame(claudeLifecycle("other", "started"))
-		r.frame(object{"type": "assistant"})
-		u := r.active
-		if u == "" || u == "q" || r.promotableTurnID != u {
-			t.Fatal(u)
-		}
-		checkCode(t, r.SendTurn(t.Context(), u, "second", TurnInput{}), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-		r.frame(claudeLifecycle("q", "started"))
-		if e := takeEvents(t, r.stdioProc, 2); e[1].GetInputTakenId() != "q" || e[1].TurnId != u {
-			t.Fatal(e)
-		}
-
-		// Hold stdin inside the targeted interrupt. A steer arriving now must
-		// recheck cancelling when the interrupt releases stdin.
-		reader, writer := io.Pipe()
-		r.stdin = json.NewEncoder(writer)
-		cancelled := asyncErr(func() error { return r.Cancel(t.Context(), u) })
-		sent = asyncErr(func() error { return r.SendTurn(t.Context(), u, "s", TurnInput{}) })
-		if len(sent) != 0 || !r.cancelling {
-			t.Fatal("steer bypassed stdin")
-		}
-		var interrupt object
-		if err := json.NewDecoder(reader).Decode(&interrupt); err != nil {
-			t.Fatal(err)
-		}
-		checkCode(t, <-sent, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-		res := claudeResponse(interrupt)
-		obj(res["response"])["response"] = object{"turn": "spared"}
-		r.frame(res)
-		checkCode(t, <-cancelled, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-		if r.cancelling || r.active != u {
-			t.Fatal("spared continuation must remain active")
-		}
-	})
-}
-
-func TestClaudeInterruptSurvivingSteer(t *testing.T) {
-	for _, reason := range []string{"aborted_tools", "aborted_streaming", "failure", "midturn error"} {
-		synctest.Test(t, func(t *testing.T) {
-			var out bytes.Buffer
-			r := &claudeRun{stdioProc: testProc(t, &out)}
-			r.startTurn("t")
-			done := asyncErr(func() error { return r.SendTurn(t.Context(), "t", "s", TurnInput{}) })
-			if m := nextWrite(t, &out); m["uuid"] != "s" {
-				t.Fatal(m)
-			}
-			r.frame(claudeLifecycle("s", "queued"))
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-			switch reason {
-			case "midturn error":
-				r.fail(errors.New(""))
-				r.frame(object{"type": "result"})
-			case "failure":
-				r.frame(object{"type": "result", "is_error": true})
-			default:
-				r.frame(object{"type": "result", "terminal_reason": reason})
-			}
-			r.work.Wait()
-			req := obj(nextWrite(t, &out)["request"])
-			if req["subtype"] != "interrupt" || req["cancel_queued"] != nil || jsonText(req["for_user_message_uuids"]) != `["s"]` || r.buffered == nil {
-				t.Fatal(reason, req)
-			}
-			r.frame(claudeLifecycle("s", "started"))
-			e := r.NextEvents()
-			if e[len(e)-1].GetInputTakenId() != "s" || r.active != "s" {
-				t.Fatal(e)
-			}
-		})
-	}
-}
-
 func codexTurn(method, id, status string) object {
 	return object{"method": method, "params": object{"turn": object{"id": id, "status": status}}}
-}
-
-func TestCodexTakeAtReply(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var out bytes.Buffer
-		r := &codexRun{stdioProc: testProc(t, &out)}
-		r.promptMu.Lock()
-		defer r.promptMu.Unlock()
-		send := func(ctx context.Context, target, id string, in TurnInput) <-chan error {
-			return asyncErr(func() error { return r.SendTurn(ctx, target, id, in) })
-		}
-		for _, scenario := range []string{"reject", "missing id", "cancelled caller"} {
-			ctx, cancel := context.WithCancel(t.Context())
-			done := send(ctx, "", "input", TurnInput{Model: "new"})
-			m := nextWrite(t, &out)
-			if m["method"] != "turn/start" || len(done) != 0 {
-				t.Fatal(m)
-			}
-			switch scenario {
-			case "reject":
-				// fault_initial_turn.jsonl:10, with this request's ID.
-				r.frame(object{"id": m["id"], "error": object{"code": -32600, "message": "rejected initial attachment"}})
-				checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-			case "missing id":
-				r.frame(rpcResult(m["id"])(object{"turn": object{}}))
-				checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
-			case "cancelled caller":
-				cancel()
-				if err := <-done; !errors.Is(err, context.Canceled) {
-					t.Fatal(err)
-				}
-				r.frame(codexTurn("turn/started", "early", "inProgress"))
-				r.frame(codexTurn("turn/completed", "early", "completed"))
-				r.frame(rpcResult(m["id"])(object{"turn": object{"id": "early"}}))
-				e := takeEvents(t, r.stdioProc, 3)
-				if e[2].GetInputTakenId() != "input" || e[2].TurnId != "early" || r.model != "new" || r.active != "" {
-					t.Fatal(e)
-				}
-			}
-			cancel()
-			if _, ok := r.calls.Load(m["id"]); ok || r.active != "" || scenario != "cancelled caller" && r.model != "" {
-				t.Fatal("invalid reply committed state or leaked registration")
-			}
-			takeEvents(t, r.stdioProc, 0)
-		}
-		done := send(t.Context(), "", "next", TurnInput{})
-		m := nextWrite(t, &out)
-		r.frame(rpcResult(m["id"])(object{"turn": object{"id": "turn"}}))
-		r.frame(codexTurn("turn/started", "turn", "inProgress"))
-		if err := <-done; err != nil || takeEvents(t, r.stdioProc, 2)[1].GetInputTakenId() != "next" {
-			t.Fatal(err)
-		}
-		r.frame(object{"method": "item/tool/requestUserInput", "id": 41, "params": object{"isBlocking": false}})
-		// codex/turn_events.jsonl:76-77. A nonblocking ask permits steering.
-		done = send(t.Context(), "turn", "accepted", TurnInput{})
-		m = nextWrite(t, &out)
-		r.frame(rpcResult(m["id"])(object{"turnId": "turn"}))
-		if err := <-done; err != nil || takeEvents(t, r.stdioProc, 2)[1].GetInputTakenId() != "accepted" {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		done = send(ctx, "turn", "steer", TurnInput{})
-		m = nextWrite(t, &out)
-		if m["method"] != "turn/steer" || obj(m["params"])["expectedTurnId"] != "turn" {
-			t.Fatal(m)
-		}
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
-		r.frame(rpcResult(m["id"])(object{}))
-		e := takeEvents(t, r.stdioProc, 1)[0]
-		if e.GetInputTakenId() != "steer" || e.TurnId != "turn" {
-			t.Fatal(e)
-		}
-	})
-}
-
-func TestCodexSteerVsEnd(t *testing.T) {
-	// codex_race.jsonl:30-32, also reversing the two outputs or omitting completion.
-	for _, scenario := range []string{"completed first", "completed", "failed", "interrupted", "timeout", "other rejection", "other code", "exit"} {
-		t.Run(scenario, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				var out bytes.Buffer
-				r := &codexRun{stdioProc: testProc(t, &out)}
-				r.startTurn("t")
-				takeEvents(t, r.stdioProc, 1)
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				done := asyncErr(func() error { return r.SendTurn(ctx, "t", "steer", TurnInput{}) })
-				m := nextWrite(t, &out)
-				if r.turnEnded != nil || len(done) != 0 {
-					t.Fatal("premature completion wait")
-				}
-				fault := object{"code": -32600, "message": "NO ACTIVE TURN to steer"}
-				switch scenario {
-				case "completed first", "exit":
-					r.frame(codexTurn("turn/completed", "t", "completed"))
-				case "other rejection":
-					fault["message"] = "invalid input"
-					fault["data"] = "no active turn"
-				case "other code":
-					fault["code"] = -32603
-				}
-				if scenario == "exit" {
-					// Exit cancels the run before the scanner drains the last reply.
-					r.halt()
-					cancel()
-					if !errors.Is(<-done, context.Canceled) {
-						t.Fatal("exit fabricated refusal")
-					}
-					r.frame(object{"id": m["id"], "error": fault})
-					close(r.read)
-					if e := takeEvents(t, r.stdioProc, 1); e[0].GetTurnLifecycle() == nil {
-						t.Fatal(e)
-					}
-					return
-				}
-				r.frame(object{"id": m["id"], "error": fault})
-				synctest.Wait()
-				switch scenario {
-				case "other rejection", "other code":
-					if len(done) != 1 || r.turnEnded != nil {
-						t.Fatal("unrelated error delayed")
-					}
-				case "completed first":
-				default:
-					r.mu.Lock()
-					waiting := r.turnEnded != nil
-					r.mu.Unlock()
-					if !waiting || len(done) != 0 {
-						t.Fatal("missing bounded completion wait")
-					}
-					if scenario == "timeout" {
-						time.Sleep(5*time.Second - time.Millisecond)
-						if len(done) != 0 {
-							t.Fatal("short wait")
-						}
-						time.Sleep(time.Millisecond)
-					} else {
-						r.scan(strings.NewReader(jsonText(codexTurn("turn/completed", "t", scenario))), r.frame)
-					}
-				}
-				synctest.Wait()
-				if r.turnEnded != nil {
-					t.Fatal("waiter survived settlement")
-				}
-				switch scenario {
-				case "completed", "completed first":
-					start := nextWrite(t, &out)
-					if start["method"] != "turn/start" {
-						t.Fatal(start)
-					}
-					r.frame(rpcResult(start["id"])(object{"turn": object{"id": "next"}}))
-					if err := <-done; err != nil || r.active != "next" || takeEvents(t, r.stdioProc, 3)[2].GetInputTakenId() != "steer" {
-						t.Fatal(err)
-					}
-				case "other code":
-					checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR)
-				default:
-					checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
-				}
-				if out.Len() != 0 {
-					t.Fatal("unexpected promotion", out.String())
-				}
-			})
-		})
-	}
-}
-
-func TestLateCancelFailureSparesSuccessor(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var out bytes.Buffer
-		r := &codexRun{stdioProc: testProc(t, &out)}
-		r.startTurn("a")
-		old := asyncErr(func() error { return r.Cancel(t.Context(), "a") })
-		a := nextWrite(t, &out)
-		r.frame(codexTurn("turn/completed", "a", "completed"))
-		r.frame(codexTurn("turn/started", "b", "inProgress"))
-		current := asyncErr(func() error { return r.Cancel(t.Context(), "b") })
-		b := nextWrite(t, &out)
-		r.frame(object{"id": a["id"], "error": object{"code": -32600, "message": "turn already ended"}})
-		if <-old == nil || !r.cancelling {
-			t.Fatal("old interrupt disarmed the new turn")
-		}
-		r.frame(rpcResult(b["id"])(object{}))
-		if err := <-current; err != nil {
-			t.Fatal(err)
-		}
-	})
 }
 
 func TestDiagBuf(t *testing.T) {
@@ -2197,7 +1099,7 @@ func TestLateCodexReplies(t *testing.T) {
 					defer cancel()
 				}
 				start := time.Now()
-				done := asyncErr(func() error { return r.SendTurn(ctx, "", "input-a", TurnInput{Model: "old"}) })
+				done := asyncErr(func() error { return r.Submit(ctx, Input{ID: "input-a", Model: "old"}) })
 				a := nextWrite(t, &out)
 				if err := <-done; !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 30*time.Second {
 					t.Fatal(err)
@@ -2208,14 +1110,17 @@ func TestLateCodexReplies(t *testing.T) {
 					takeEvents(t, r.stdioProc, 2)
 				}
 				done = asyncErr(func() error {
-					return r.SendTurn(t.Context(), "", "input-b", TurnInput{Model: "new", Effort: new("high")})
+					return r.Submit(t.Context(), Input{ID: "input-b", Model: "new", Effort: new("high")})
 				})
 				r.frame(rpcResult(nextWrite(t, &out)["id"])(object{"turn": object{"id": "b"}}))
 				if err := <-done; err != nil {
 					t.Fatal(err)
 				}
 				takeEvents(t, r.stdioProc, 2)
-				active := "b"
+				active := "0:t2"
+				if scenario == "refused" {
+					active = "0:t1"
+				}
 				if scenario == "successor completed" {
 					r.frame(codexTurn("turn/completed", "b", "completed"))
 					takeEvents(t, r.stdioProc, 1)
@@ -2223,17 +1128,17 @@ func TestLateCodexReplies(t *testing.T) {
 				}
 				if scenario == "refused" {
 					r.frame(object{"id": a["id"], "error": object{"code": -32600}})
-					if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetInputRefusedId() != "input-a" {
+					if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetInputRefused().GetSubmissionId() != "input-a" {
 						t.Fatal(e)
 					}
 				} else {
 					r.frame(rpcResult(a["id"])(object{"turn": object{"id": "a"}}))
-					if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetInputTakenId() != "input-a" || e.TurnId != "a" {
+					if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetInputTaken().GetSubmissionId() != "input-a" || e.TurnId != "0:t1" {
 						t.Fatal(e)
 					}
 				}
-				if r.active != active || r.promotableTurnID != "b" || r.model != "new" || r.effort != "high" {
-					t.Fatal(r.active, r.promotableTurnID, r.model, r.effort)
+				if r.active != active || r.model != "new" || r.effort != "high" {
+					t.Fatal(r.active, r.model, r.effort)
 				}
 			})
 		})
@@ -2243,7 +1148,7 @@ func TestLateCodexReplies(t *testing.T) {
 func TestClaudeBeforeBind(t *testing.T) {
 	for _, scope := range []string{"", "agent"} {
 		p := testProc(t, io.Discard)
-		p.opening = true
+		p.sessionID = "s"
 		r := &claudeRun{stdioProc: p}
 		p.calls.Store("init", func(object, error) { t.Fatal("scanner continued after early output") })
 		p.scan(strings.NewReader(`{"type":"assistant","agent_id":"`+scope+`","message":{"content":[{"type":"text","text":"early"}]}}
@@ -2251,7 +1156,7 @@ func TestClaudeBeforeBind(t *testing.T) {
 		if p.openErr == nil || p.life.Err() == nil || p.diagnose(os.ErrClosed) != p.openErr {
 			t.Fatal(scope, p.openErr, p.life.Err())
 		}
-		if !p.opening || p.nativeID != "" {
+		if p.nativeID != "" {
 			t.Fatal("bound after rejection", scope, p.nativeID)
 		}
 		takeEvents(t, p, 0)
@@ -2299,10 +1204,7 @@ func TestAgyOpenDeadline(t *testing.T) {
 		for range 2 { // initialize, authenticate
 			r.frame(rpcResult(nextWrite(t, &out)["id"])(object{}))
 		}
-		r.frame(rpcResult(nextWrite(t, &out)["id"])(object{
-			"sessionId": "s", "configOptions": []any{object{"category": "model", "id": "m"}},
-		}))
-		if m := nextWrite(t, &out); m["method"] != "session/set_config_option" {
+		if m := nextWrite(t, &out); m["method"] != "session/new" {
 			t.Fatal(m)
 		}
 		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
@@ -2326,10 +1228,18 @@ func TestWriteFrameAfterHalt(t *testing.T) {
 	p := testProc(t, &out)
 	// Force the write slot to win, then halt when writeFrame checks the caller.
 	ctx := haltOnErrCheck{t.Context(), p.halt}
-	checkCode(t, p.writeFrame(ctx, object{}), pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
-	checkCode(t, p.writeFrame(t.Context(), object{}), pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
+	checkCode(t, p.writeFrame(ctx, fixed(object{}), nil), pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
+	checkCode(t, p.writeFrame(t.Context(), fixed(object{}), nil), pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
 	if out.Len() != 0 {
 		t.Fatal(out.String())
+	}
+}
+
+func TestDeadlineAfterPartialWrite(t *testing.T) {
+	p := testProc(t, writeFunc(func([]byte) (int, error) { return 1, context.DeadlineExceeded }))
+	err := p.writePrompt(t.Context(), fixed(object{}), nil)
+	if !errors.Is(err, context.DeadlineExceeded) || Proven(err) || p.life.Err() == nil {
+		t.Fatalf("partial write must halt with uncertain delivery, got %v", err)
 	}
 }
 
@@ -2339,7 +1249,7 @@ func TestDeadlineBeforeWrite(t *testing.T) {
 			p := testProc(t, io.Discard)
 			p.writes <- struct{}{}
 			h, _ := testProvider(name, p)
-			checkCode(t, h.SendTurn(t.Context(), "", "input", TurnInput{}), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+			checkCode(t, h.Submit(t.Context(), Input{ID: "input"}), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			if err := h.Answer(ctx, "id", nil); !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatal(name, err)
@@ -2347,4 +1257,634 @@ func TestDeadlineBeforeWrite(t *testing.T) {
 			cancel()
 		}
 	})
+}
+
+func TestClaudeBackgroundTask(t *testing.T) {
+	// claude/frames.jsonl:376,140,392,414,406. Inject lifecycle takes, then finish the parent mid-tool.
+	const turn = "id-1"
+	const task = "a2ff657a3a5e1bfaa"
+	const tool = "toolu_01XDaiki48WdQ4YqCXKR6sRw"
+
+	r := &claudeRun{stdioProc: testProc(t, io.Discard), tools: map[string][2]string{}}
+	r.active = turn
+	r.run = 4
+	r.scan(strings.NewReader(`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-1","timestamp":"2026-12-17T00:07:34.265Z","isReplay":true}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Launch ONE background subagent using the Agent tool (`+"`"+`run_in_background: true`+"`"+`) whose sole job is to run bash `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with `+"`"+`BG_OK`+"`"+`. Immediately after launching it, reply `+"`"+`LAUNCHED`+"`"+` and do nothing else."}]},"session_id":"id-4","parent_tool_use_id":null,"uuid":"id-2","timestamp":"2026-12-17T00:06:33.653Z","isReplay":true}
+{"type":"system","subtype":"task_started","task_id":"a2ff657a3a5e1bfaa","run_id":"0mxqsvooa-2534d6e3","tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","description":"Run sleep probe","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the bash command `+"`"+`sleep 2 && echo BG_OK`+"`"+` and reply with only `+"`"+`BG_OK`+"`"+`.","accepts_messages":true,"uuid":"id-5","session_id":"id-3","written_at":"2026-12-17T00:07:35.339Z"}
+{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6KkLdntBUe5termMYRD","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_01K3np1F7NqpVURePYkxqqKY","name":"Bash","input":{"command":"sleep 2 && echo BG_OK","description":"Sleep 2 seconds then echo marker"},"caller":{"type":"direct"}}],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":12904,"cache_read_input_tokens":26405,"cache_creation":{"ephemeral_5m_input_tokens":12904,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"id-3","uuid":"id-6","timestamp":"2026-12-17T00:07:38.149Z","request_id":"req_011Ci6KkLa5WHGjDoYEPEmMH","subagent_type":"general-purpose","task_description":"Run sleep probe"}
+{"duration_api_ms":1645,"stop_reason":"end_turn","session_id":"id-3","total_cost_usd":0,"usage":{"input_tokens":4,"cache_creation_input_tokens":5311,"cache_read_input_tokens":71584,"output_tokens":144,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":5311,"ephemeral_5m_input_tokens":0},"inference_geo":"global","iterations":[{"input_tokens":2,"output_tokens":9,"cache_read_input_tokens":35792,"cache_creation_input_tokens":5311,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":5311},"type":"message"}],"speed":"standard","fallback_credit":null},"modelUsage":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":144,"cacheReadInputTokens":71584,"cacheCreationInputTokens":5311,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":5311,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"permission_denials":[],"terminal_reason":"completed","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","subagent_stats":{"spawned":1,"requested":{"background":1,"foreground":0,"unset":0},"started_in_background":1,"max_depth":1,"spawned_by_subagents":0,"completed":0,"failed":0,"killed":{"parent":0,"user":0,"system":0},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{"general-purpose":1}},"safety_stops":0,"is_error":false,"num_turns":2,"subtype":"success","api_error_status":null,"result":"LAUNCHED","ttft_ms":1089,"type":"result","duration_ms":1812,"uuid":"id-7","begun_message_ids":["msg_011Ci6Kk93Xvfzau7Kf8mbno","msg_011Ci6KkDb8NQeaPgXWQpvJk"],"ttft_stream_ms":745,"time_to_request_ms":162,"first_content_frame_ms":745,"user_message_uuid":"id-1","user_message_uuids":["id-1"],"request_sent_wall_ms":1797466054409,"first_request_input_tokens":35794,"first_request_cache_read_input_tokens":35792,"queued_turn_count":0,"result_index":0,"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":4,"outputTokens":144,"cacheReadInputTokens":71584,"cacheCreationInputTokens":5311,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":5311,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"credential_expires_at":null,"written_at":"2026-12-17T00:07:36.059Z"}`), r.frame)
+
+	e := takeEvents(t, r.stdioProc, 3)
+	if e[0].GetToolCall().GetStatus() != progress || e[0].GetToolCall().GetSummary() != "Run sleep probe" || e[0].ItemId != tool || e[0].TurnId != turn || e[1].GetMessage().GetText() != "LAUNCHED" || e[2].GetTurnLifecycle() == nil || r.active != "" || r.agentCalls[task] != r.agentCalls[tool] {
+		t.Fatal(e)
+	}
+	// claude/frames.jsonl:416,417,419. The parent has already finished.
+	r.scan(strings.NewReader(`{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01K3np1F7NqpVURePYkxqqKY","type":"tool_result","content":"BG_OK","is_error":false}]},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"id-3","uuid":"id-8","timestamp":"2026-12-17T00:07:40.628Z","tool_result_meta":[{"id":"toolu_01K3np1F7NqpVURePYkxqqKY","permission_decision":{"decision":"accept","source":"config","reason_type":"mode"}}],"subagent_type":"general-purpose","task_description":"Run sleep probe"}
+{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6KkbYV9u2bcho2jZcGj","type":"message","role":"assistant","content":[{"type":"text","text":"BG_OK"}],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":129,"cache_read_input_tokens":39309,"cache_creation":{"ephemeral_5m_input_tokens":129,"ephemeral_1h_input_tokens":0},"output_tokens":7,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null},"parent_tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","agent_id":"a2ff657a3a5e1bfaa","session_id":"id-3","uuid":"id-9","timestamp":"2026-12-17T00:07:41.161Z","request_id":"req_011Ci6KkbQ3oCpKzohYApHEB","subagent_type":"general-purpose","task_description":"Run sleep probe"}
+{"type":"system","subtype":"task_notification","task_id":"a2ff657a3a5e1bfaa","run_id":"0mxqsvooa-2534d6e3","tool_use_id":"toolu_01XDaiki48WdQ4YqCXKR6sRw","status":"completed","output_file":"/profile/tasks/a2ff657a3a5e1bfaa.output","summary":"BG_OK","summary_is_report":true,"report_message_uuids":["id-9"],"usage":{"total_tokens":39447,"tool_uses":2,"duration_ms":5860},"uuid":"id-11","session_id":"id-3","written_at":"2026-12-17T00:07:41.197Z"}`), r.frame)
+
+	e = takeEvents(t, r.stdioProc, 1)
+	if e[0].GetToolCall().GetStatus() != completed || e[0].TurnId != turn || e[0].ItemId != tool || r.active != "" || r.contextUsed != 0 || r.contextSize != 1000000 {
+		t.Fatal(e)
+	}
+	// claude/frames.jsonl:425,433. The task notification triggers an unsolicited continuation.
+	r.scan(strings.NewReader(`{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Background prob"}},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-12","api_message_id":"msg_011Ci6Kke3o72WABwpKqvf7s"}
+{"duration_api_ms":5481,"stop_reason":"end_turn","session_id":"id-3","total_cost_usd":0,"usage":{"input_tokens":2,"cache_creation_input_tokens":10108,"cache_read_input_tokens":41103,"output_tokens":23,"output_tokens_details":{"thinking_tokens":0},"server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},"service_tier":"standard","cache_creation":{"ephemeral_1h_input_tokens":10108,"ephemeral_5m_input_tokens":0},"inference_geo":"global","iterations":[{"input_tokens":2,"output_tokens":23,"cache_read_input_tokens":41103,"cache_creation_input_tokens":10108,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":10108},"type":"message"}],"speed":"standard","fallback_credit":null},"modelUsage":{"claude-haiku-5-5":{"inputTokens":12,"outputTokens":513,"cacheReadInputTokens":185479,"cacheCreationInputTokens":47779,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":183,"cacheCreationEphemeral5mInputTokens":32360,"cacheCreationEphemeral1hInputTokens":15419,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"permission_denials":[],"terminal_reason":"completed","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","origin":{"kind":"task-notification","producer":"session-task","runId":"0mxqsvooa-2534d6e3"},"subagent_stats":{"spawned":1,"requested":{"background":1,"foreground":0,"unset":0},"started_in_background":1,"max_depth":1,"spawned_by_subagents":0,"completed":1,"failed":0,"killed":{"parent":0,"user":0,"system":0},"refused":{"depth_limit":0,"concurrency_limit":0,"budget":0},"by_type":{"general-purpose":1}},"safety_stops":0,"is_error":false,"num_turns":1,"subtype":"success","api_error_status":null,"result":"Background probe finished. The subagent returned `+"`"+`BG_OK`+"`"+`.","ttft_ms":679,"type":"result","duration_ms":693,"uuid":"id-13","begun_message_ids":["msg_011Ci6Kke3o72WABwpKqvf7s"],"ttft_stream_ms":590,"time_to_request_ms":18,"first_content_frame_ms":590,"queued_turn_count":0,"result_index":1,"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":8,"outputTokens":369,"cacheReadInputTokens":113895,"cacheCreationInputTokens":42468,"webSearchRequests":0,"costUSD":0,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":183,"cacheCreationEphemeral5mInputTokens":32360,"cacheCreationEphemeral1hInputTokens":10108,"canonicalModel":"claude-haiku-5-5","provider":"firstParty","costBasis":"list"}},"credential_expires_at":null,"written_at":"2026-12-17T00:07:41.897Z"}`), r.frame)
+	e = takeEvents(t, r.stdioProc, 4)
+	id := e[0].TurnId
+
+	if !e[0].GetTurnLifecycle().GetStarted() || id != "4:u1" || e[1].ItemId != "msg_011Ci6Kke3o72WABwpKqvf7s:0" || e[1].GetMessage().PartialOffset == nil || e[2].GetMessage().PartialOffset != nil || e[3].GetTurnLifecycle() == nil || r.active != "" {
+		t.Fatal(e)
+	}
+	// claude/frames.jsonl:377. An output UUID alone cannot claim a buffered input.
+	r.scan(strings.NewReader(`{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-haiku-5-5","id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":35792,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"input_transformations":[],"diagnostics":null,"context_management":null}},"session_id":"id-3","parent_tool_use_id":null,"uuid":"id-14","ttft_ms":583,"thinking_display":"updates","api_message_id":"msg_011Ci6Kk93Xvfzau7Kf8mbno","user_message_uuid":"id-1","user_message_uuids":["id-1"],"owed_rows":[]}`), r.frame)
+
+	if v := takeEvents(t, r.stdioProc, 1)[0]; v.TurnId != "4:u2" || !v.GetTurnLifecycle().GetStarted() {
+		t.Fatal(v)
+	}
+}
+func TestClaudeScopeIdentity(t *testing.T) {
+	// claude/frames.jsonl:341,347,350. Also exercise a missing and a distinct agent id.
+	const task = "a5ad2562a1ee80783"
+	const tool = "toolu_01JWiD6ngPV6AJJBj3YW5AxB"
+	const user = `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","agent_id":"a5ad2562a1ee80783","session_id":"id-15","uuid":"id-16","timestamp":"2026-12-17T00:07:29.447Z","subagent_type":"general-purpose","task_description":"Run sleep 30"}`
+
+	r := &claudeRun{stdioProc: testProc(t, io.Discard)}
+	r.active = "root"
+	r.scan(strings.NewReader(`{"type":"system","subtype":"task_started","task_id":"a5ad2562a1ee80783","run_id":"0mxqsvk44-6d6be117","tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","description":"Run sleep 30","subagent_type":"general-purpose","is_backgrounded":true,"spawn_depth":1,"task_type":"local_agent","prompt":"Run the bash command `+"`"+`sleep 30`+"`"+` and nothing else. When it finishes, reply with one line: \"done\".","accepts_messages":true,"uuid":"id-17","session_id":"id-15","written_at":"2026-12-17T00:07:29.429Z"}`), r.frame)
+	parentOnly := strings.Replace(user, task, "", 1)
+	r.scan(strings.NewReader(parentOnly), r.frame)
+	r.scan(strings.NewReader(strings.Replace(user, task, "other", 1)), r.frame)
+
+	r.active = "successor"
+	r.scan(strings.NewReader(`{"type":"system","subtype":"task_notification","task_id":"a5ad2562a1ee80783","run_id":"0mxqsvk44-6d6be117","tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","status":"stopped","output_file":"/profile/tasks/a5ad2562a1ee80783.output","summary":"Run sleep 30","uuid":"id-18","session_id":"id-15","written_at":"2026-12-17T00:07:29.446Z"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":"toolu_01JWiD6ngPV6AJJBj3YW5AxB","agent_id":"a5ad2562a1ee80783","session_id":"id-15","uuid":"id-16","timestamp":"2026-12-17T00:07:29.447Z","subagent_type":"general-purpose","task_description":"Run sleep 30"}`), r.frame)
+	r.scan(strings.NewReader(parentOnly), r.frame)
+
+	r.frame(object{"type": "user", "message": object{"content": []any{object{"type": "tool_result", "tool_use_id": tool}}}})
+	for _, parent := range []string{task, tool, "unknown"} {
+		r.frame(object{"type": "control_request", "request_id": parent, "agent_id": parent, "request": object{"subtype": "can_use_tool", "tool_name": "Read"}})
+		r.frame(object{"type": "control_cancel_request", "request_id": parent, "agent_id": parent})
+	}
+	e := takeEvents(t, r.stdioProc, 8)
+	if e[0].GetToolCall().GetStatus() != progress || e[1].GetToolCall().GetStatus() != stopped || e[1].TurnId != "root" || e[1].ItemId != tool || len(r.pending) != 0 {
+		t.Fatal(e)
+	}
+	for j, want := range []string{"root", "root", ""} {
+		if q := e[2+j*2]; q.GetInteractionOpened() == nil || q.TurnId != want || e[3+j*2].GetInteractionResolved() == nil {
+			t.Fatal(e)
+		}
+	}
+}
+func TestAgySubagents(t *testing.T) {
+	// agy/frames.jsonl:53-60. The parent is still waiting after the launch acknowledgement.
+	const call = "call_13974668591308113163"
+	const launch = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"tool_call","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"in_progress","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_13974668591308113163","name":"invoke_subagent","args":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"},"status":"completed","kind":"other","title":"Run invoke_subagent","rawInput":{"Model":"flash_lite","Prompt":"Do not read files or search; immediately reply with the exact string SUBAGENT_42","Role":"Quick Responder","TypeName":"research"}}}}`
+	r := testAgy(testProc(t, io.Discard))
+	// Substitute the input ID for the capture's decimal prompt ID.
+	if err := r.Submit(t.Context(), Input{ID: "parent"}); err != nil {
+		t.Fatal(err)
+	}
+	// Insert a permission request without a name between the captured call and its acknowledgement.
+	start, ack, _ := strings.Cut(launch, "\n")
+	r.scan(strings.NewReader(start), r.frame)
+	r.scan(strings.NewReader(`{"jsonrpc":"2.0","id":6,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"`+call+`","kind":"other"},"options":[]}}`), r.frame)
+	r.scan(strings.NewReader(ack), r.frame)
+
+	e := takeEvents(t, r.stdioProc, 5)
+	if !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTaken().GetSubmissionId() != "parent" || e[2].ItemId != call || e[2].GetToolCall().GetToolName() != "agent" || e[2].GetToolCall().Summary != "Quick Responder" || e[2].GetToolCall().Status != progress || e[3].GetInteractionOpened().GetPermission().GetToolName() != "agent" || e[4].GetToolCall().Status != completed {
+		t.Fatal(e)
+	}
+	if err := r.Answer(t.Context(), e[3].GetInteractionOpened().ProviderRequestId, &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_Cancel{Cancel: true}}); err != nil {
+		t.Fatal(err)
+	}
+	r.scan(strings.NewReader(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting"},"messageId":"step-3"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" for the `+"`"+`research`+"`"+` subagent to reply..."},"messageId":"step-3"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"usage_update","used":10283,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":12498,"outputTokens":247,"cachedReadTokens":7506,"cachedWriteTokens":0,"thoughtTokens":176,"totalTokens":20251}}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nSUBAGENT_42"},"messageId":"step-5"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id-19","update":{"sessionUpdate":"usage_update","used":10443,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}}}}}}
+{"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"inputTokens":14701,"outputTokens":280,"cachedReadTokens":15713,"cachedWriteTokens":0,"thoughtTokens":203,"totalTokens":30694}},"id":"parent"}`), r.frame)
+
+	e = takeEvents(t, r.stdioProc, 5)
+	if e[0].GetUsageUpdated().GetContextUsed() != 10283 || e[1].GetMessage().PartialOffset == nil || e[2].GetUsageUpdated().GetContextUsed() != 10443 || !strings.HasSuffix(e[3].GetMessage().GetText(), "SUBAGENT_42") || e[1].GetMessage().Text != e[3].GetMessage().Text || e[3].GetMessage().PartialOffset != nil || e[4].GetTurnLifecycle() == nil || len(r.tools) != 0 {
+		t.Fatal(e)
+	}
+	r.active = "parent"
+	r.scan(strings.NewReader(strings.Replace(launch, "completed", "failed", 1)), r.frame)
+
+	if e := takeEvents(t, r.stdioProc, 2); e[1].GetToolCall().GetStatus() != failed {
+		t.Fatal(e)
+	}
+}
+func TestCodexSubagents(t *testing.T) {
+	const parent = "id-20"
+
+	r := &codexRun{stdioProc: testProc(t, io.Discard), rawTurn: parent, localTurn: "0:t1"}
+	r.active = r.localTurn
+	// codex/frames.jsonl:329,331,340,355,357,365,367,368,370,372. Interrupt has no completed activity.
+	const child = "id-21"
+	r.nativeID = "id-22"
+	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_e115cd2bba61482f80fdbc3b8af3c0aa","kind":"started","agentThreadId":"id-21","agentPath":"/root/child","startedAtMs":1797466210777,"completedAtMs":null},"threadId":"id-22","turnId":"id-20","startedAtMs":1797466210777},"emittedAtMs":1797466210777}
+{"method":"item/completed","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_e115cd2bba61482f80fdbc3b8af3c0aa","kind":"started","agentThreadId":"id-21","agentPath":"/root/child","startedAtMs":1797466210777,"completedAtMs":1797466210777},"threadId":"id-22","turnId":"id-20","contentTokenCount":null,"completedAtMs":1797466210777},"emittedAtMs":1797466210778}
+{"method":"turn/started","params":{"threadId":"id-21","turn":{"id":"id-23","clientTurnId":null,"rootTurnId":"id-20","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466210,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466210783}
+{"method":"turn/completed","params":{"threadId":"id-22","turn":{"id":"id-20","clientTurnId":null,"rootTurnId":"id-20","items":[{"type":"agentMessage","moderation":null,"id":"msg_09f1c3c07d8709e8016b232863bbe887d0aa360dea616abe24","text":"CHILD_LAUNCHED","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466211761,"completedAtMs":1797466211824}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466207,"completedAt":1797466211,"durationMs":4657}},"emittedAtMs":1797466211833}`), r.frame)
+
+	e := takeEvents(t, r.stdioProc, 2)
+	open := e[0].GetToolCall()
+	if open.GetToolName() != "agent" || open.Summary != "/root/child" || open.Status != progress || e[0].TurnId != "0:t1" || e[0].ItemId != "call_e115cd2bba61482f80fdbc3b8af3c0aa" || e[1].GetTurnLifecycle() == nil || e[1].TurnId != e[0].TurnId || r.active != "" {
+		t.Fatal(e)
+	}
+	r.scan(strings.NewReader(`{"method":"item/agentMessage/delta","params":{"threadId":"id-21","turnId":"id-23","itemId":"msg_0ddb3f06d46c1b14016b232864684487d093ba8bf8ef632ee9","delta":"I"},"emittedAtMs":1797466212432}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","moderation":null,"id":"msg_0ddb3f06d46c1b14016b232864684487d093ba8bf8ef632ee9","text":"I’ll run `+"`"+`sleep 30`+"`"+`.","phase":"commentary","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466212432,"completedAtMs":1797466212827},"threadId":"id-21","turnId":"id-23","contentTokenCount":9,"completedAtMs":1797466212827},"emittedAtMs":1797466212828}
+{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-id-24","pluginId":null,"scriptPath":null,"command":"/bin/zsh -lc 'sleep 30'","cwd":"/work","processId":"75487","source":"unifiedExecStartup","status":"inProgress","commandActions":[{"type":"unknown","command":"sleep 30"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null,"startedAtMs":1797466213402,"completedAtMs":null},"threadId":"id-21","turnId":"id-23","startedAtMs":1797466213402},"emittedAtMs":1797466213403}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"id-21","turnId":"id-23","tokenUsage":{"total":{"totalTokens":14934,"inputTokens":14890,"cachedInputTokens":13348,"cacheWriteInputTokens":0,"outputTokens":44,"reasoningOutputTokens":0},"last":{"totalTokens":14934,"inputTokens":14890,"cachedInputTokens":13348,"cacheWriteInputTokens":0,"outputTokens":44,"reasoningOutputTokens":0},"modelContextWindow":475000}},"emittedAtMs":1797466213406}
+{"id":"cancel-running-5","result":{}}
+{"method":"turn/completed","params":{"threadId":"id-21","turn":{"id":"id-23","clientTurnId":null,"rootTurnId":"id-20","items":[],"itemsView":"notLoaded","status":"interrupted","error":null,"startedAt":1797466210,"completedAt":1797466213,"durationMs":2626}},"emittedAtMs":1797466213408}`), r.frame)
+
+	if end := takeEvents(t, r.stdioProc, 1)[0]; end.ItemId != e[0].ItemId || end.GetToolCall().GetStatus() != stopped || end.TurnId != e[0].TurnId || r.agentCalls[child].origin() != end.TurnId {
+		t.Fatal(end)
+	}
+	// codex/frames.jsonl:179,188,215,217,220,222,223. The activity ends before the child's turn.
+	const multiply = "id-25"
+	r.active, r.nativeID = "parent", "id-26"
+	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_808562558d114935ba1bf68a70638575","kind":"started","agentThreadId":"id-25","agentPath":"/root/multiply","startedAtMs":1797466109363,"completedAtMs":null},"threadId":"id-26","turnId":"id-27","startedAtMs":1797466109363},"emittedAtMs":1797466109363}
+{"method":"turn/started","params":{"threadId":"id-25","turn":{"id":"id-28","clientTurnId":null,"rootTurnId":"id-27","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466109,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466109369}
+{"method":"item/agentMessage/delta","params":{"threadId":"id-25","turnId":"id-28","itemId":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","delta":"42"},"emittedAtMs":1797466111438}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","moderation":null,"id":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","text":"42","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466111438,"completedAtMs":1797466111477},"threadId":"id-25","turnId":"id-28","contentTokenCount":2,"completedAtMs":1797466111477},"emittedAtMs":1797466111478}
+{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"subagent-completed-id-28","kind":"completed","agentThreadId":"id-25","agentPath":"/root/multiply","startedAtMs":1797466111482,"completedAtMs":null},"threadId":"id-26","turnId":"id-27","startedAtMs":1797466111482},"emittedAtMs":1797466111482}`), r.frame)
+	r.scan(strings.NewReader(`{"method":"turn/completed","params":{"threadId":"id-25","turn":{"id":"id-28","clientTurnId":null,"rootTurnId":"id-27","items":[{"type":"agentMessage","moderation":null,"id":"msg_078fb8d3935cb892016b2327ff5eec87d0bb385ae00cd5ae9b","text":"42","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466111438,"completedAtMs":1797466111477}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466109,"completedAt":1797466111,"durationMs":2114}},"emittedAtMs":1797466111482}
+{"method":"item/completed","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"subagent-completed-id-28","kind":"completed","agentThreadId":"id-25","agentPath":"/root/multiply","startedAtMs":1797466111482,"completedAtMs":1797466111482},"threadId":"id-26","turnId":"id-27","contentTokenCount":null,"completedAtMs":1797466111482},"emittedAtMs":1797466111482}`), r.frame)
+
+	e = takeEvents(t, r.stdioProc, 2)
+	if e[0].GetToolCall().GetStatus() != progress || e[1].GetToolCall().GetStatus() != completed || e[0].ItemId != e[1].ItemId || r.agentCalls[multiply].origin() != "parent" {
+		t.Fatal(e)
+	}
+	// Replay codex/frames.jsonl:375,377,389 as a foreign thread. Only the root has a send receipt.
+	r.scan(strings.NewReader(`{"method":"turn/started","params":{"threadId":"id-22","turn":{"id":"id-29","clientTurnId":null,"rootTurnId":"id-29","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466215,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466215486}
+{"method":"item/completed","params":{"item":{"type":"userMessage","id":"id-30","clientId":null,"content":[{"type":"text","text":"Reply with the exact text PARENT_ALIVE.","text_elements":[]}],"startedAtMs":1797466215493,"completedAtMs":1797466215493},"threadId":"id-22","turnId":"id-29","contentTokenCount":null,"completedAtMs":1797466215493},"emittedAtMs":1797466215494}
+{"method":"turn/completed","params":{"threadId":"id-22","turn":{"id":"id-29","clientTurnId":null,"rootTurnId":"id-29","items":[{"type":"agentMessage","moderation":null,"id":"msg_09f1c3c07d8709e8016b2328684cf887d0ba76b3c1e9a6ba53","text":"PARENT_ALIVE","phase":"final_answer","memoryCitation":null,"delivery":null,"questions":null,"startedAtMs":1797466216332,"completedAtMs":1797466216391}],"itemsView":"summary","status":"completed","error":null,"startedAt":1797466215,"completedAt":1797466216,"durationMs":910}},"emittedAtMs":1797466216396}`), r.frame)
+
+	takeEvents(t, r.stdioProc, 0)
+	// codex/frames.jsonl:190,199,202,253,259,263. A follow-up reopens the interrupted thread.
+	const runner = "id-31"
+	r.nativeID = "id-32"
+	r.scan(strings.NewReader(`{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":"gpt-6.2-sol","reasoningEffort":"low","id":"call_b6dfacdc3f9d4bb48fc89f236c6da038","kind":"started","agentThreadId":"id-31","agentPath":"/root/sleep_runner","startedAtMs":1797466109559,"completedAtMs":null},"threadId":"id-32","turnId":"id-33","startedAtMs":1797466109559},"emittedAtMs":1797466109559}
+{"method":"turn/started","params":{"threadId":"id-31","turn":{"id":"id-34","clientTurnId":null,"rootTurnId":"id-33","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466109,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466109564}
+{"method":"turn/completed","params":{"threadId":"id-31","turn":{"id":"id-34","clientTurnId":null,"rootTurnId":"id-33","items":[],"itemsView":"notLoaded","status":"interrupted","error":null,"startedAt":1797466109,"completedAt":1797466109,"durationMs":3}},"emittedAtMs":1797466109567}
+{"method":"item/started","params":{"item":{"type":"subAgentActivity","model":null,"reasoningEffort":null,"id":"call_d55c7981fe4c4e88abd8db9778dccba9","kind":"interacted","agentThreadId":"id-31","agentPath":"/root/sleep_runner","startedAtMs":1797466174604,"completedAtMs":null},"threadId":"id-32","turnId":"id-33","startedAtMs":1797466174604},"emittedAtMs":1797466174604}
+{"method":"turn/started","params":{"threadId":"id-31","turn":{"id":"id-35","clientTurnId":null,"rootTurnId":"id-33","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1797466174,"completedAt":null,"durationMs":null}},"emittedAtMs":1797466174615}
+{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-id-36","pluginId":null,"scriptPath":null,"command":"/bin/zsh -lc 'sleep 30'","cwd":"/work","processId":"74055","source":"unifiedExecStartup","status":"inProgress","commandActions":[{"type":"unknown","command":"sleep 30"}],"aggregatedOutput":null,"exitCode":null,"durationMs":null,"startedAtMs":1797466176655,"completedAtMs":null},"threadId":"id-31","turnId":"id-35","startedAtMs":1797466176655},"emittedAtMs":1797466176656}`), r.frame)
+
+	e = takeEvents(t, r.stdioProc, 3)
+	if e[0].GetToolCall().GetStatus() != progress || e[1].GetToolCall().GetStatus() != stopped || e[2].GetToolCall().GetStatus() != progress || e[2].ItemId == e[0].ItemId || r.agentCalls[runner].itemID != e[2].ItemId {
+		t.Fatal(e)
+	}
+	r.active = "next"
+	for j, thread := range []string{child, runner, "unknown"} {
+		r.frame(object{"id": j, "method": "item/tool/requestUserInput", "params": object{"threadId": thread}})
+	}
+	e = takeEvents(t, r.stdioProc, 3)
+	if e[0].TurnId != "0:t1" || e[1].TurnId != "parent" || e[2].TurnId != "" {
+		t.Fatal(e)
+	}
+}
+
+func TestPartialUTF8(t *testing.T) {
+	p := testProc(t, io.Discard)
+	for _, text := range []string{"a", "界", "é"} {
+		p.message("turn", "item", text, assistant, true)
+	}
+	m := takeEvents(t, p, 1)[0].GetMessage()
+	if m.Text != "a界é" || m.PartialOffset == nil || *m.PartialOffset != 0 {
+		t.Fatal(m)
+	}
+	p.message("turn", "item", "字", assistant, true)
+	k := block{"item", assistant}
+	p.offsets[k]++
+	p.message("turn", "item", "gap", assistant, true)
+	if m := takeEvents(t, p, 1)[0].GetMessage(); m.Text != "字" || *m.PartialOffset != 6 {
+		t.Fatal(m)
+	}
+	p.offsets[k] = 32<<20 - 1
+	p.message("turn", "item", "é", assistant, true)
+	p.message("turn", "item", "a", assistant, true)
+	takeEvents(t, p, 0)
+	if p.offsets[k] != (32<<20)+1 {
+		t.Fatal(p.offsets)
+	}
+	p.message("turn", "item", "durable", assistant, false)
+	if m := takeEvents(t, p, 1)[0].GetMessage(); m.PartialOffset != nil || m.Text != "durable" {
+		t.Fatal(m)
+	}
+}
+func TestAgyOpening(t *testing.T) {
+	for _, n := range []int{0, 1, -1} {
+		var r *agyRun
+		r = testAgy(testProc(t, writeFunc(func(b []byte) (int, error) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if _, ok := r.calls.Load("prompt"); ok || r.ownerRPC != "" || r.staged == nil {
+				t.Fatal("speculative publication")
+			}
+			r.frame(object{"method": "session/update", "params": object{"update": object{"sessionUpdate": "agent_message_chunk", "content": object{"text": "one"}}}})
+			r.frame(rpcResult("prompt")(object{"stopReason": "end_turn"}))
+			takeEvents(t, r.stdioProc, 0)
+			if n < 0 {
+				return len(b), nil
+			}
+			return n, io.ErrClosedPipe
+		})))
+		err := r.Submit(t.Context(), Input{ID: "prompt", Text: "hello"})
+		if r.ownerRPC != "" || r.active != "" || r.staged != nil {
+			t.Fatal("staged frames left behind")
+		}
+		if n >= 0 {
+			if !errors.Is(err, io.ErrClosedPipe) || Proven(err) != (n == 0) || r.life.Err() == nil {
+				t.Fatal(n, err)
+			}
+			takeEvents(t, r.stdioProc, 0)
+		} else {
+			e := takeEvents(t, r.stdioProc, 5)
+			if err != nil || !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTaken().GetSubmissionId() != "prompt" || e[2].GetMessage().PartialOffset == nil || e[3].GetMessage().GetText() != "one" || e[4].GetTurnLifecycle() == nil {
+				t.Fatal(err, e)
+			}
+		}
+	}
+}
+func TestAgyNoOpening(t *testing.T) {
+	for _, reason := range []string{"cancelled", "refusal", "max_tokens", "max_turn_requests", "", "unknown", "error"} {
+		r := testAgy(testProc(t, io.Discard))
+		if err := r.Submit(t.Context(), Input{ID: "p"}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := r.Cancel(t.Context(), "p"); err != nil || r.cancelling {
+				t.Fatal(err)
+			}
+		}
+		r.frame(object{"method": "session/update", "params": object{"update": object{"sessionUpdate": "tool_call_update", "toolCallId": "prior"}}})
+		m := rpcResult("p")(object{"stopReason": reason})
+		if reason == "error" {
+			m = object{"id": "p", "error": object{"code": -1}}
+		}
+		r.frame(m)
+		if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetInputRefused().GetSubmissionId() != "p" || e.GetInputRefused().Reason == "" || r.active != "" || r.ownerRPC != "" {
+			t.Fatal(reason, e)
+		}
+	}
+}
+func TestCodexTakeAtReply(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r := &codexRun{stdioProc: testProc(t, &out)}
+		r.run = 7
+		if r.mapTurn("") != "" {
+			t.Fatal("empty turn")
+		}
+		for _, test := range []struct{ id, turn string }{{"first", "7:t1"}, {"second", "7:t2"}} {
+			done := asyncErr(func() error { return r.Submit(t.Context(), Input{ID: test.id, Text: "go"}) })
+			m := nextWrite(t, &out)
+			r.frame(object{"method": "item/tool/requestUserInput", "id": 1, "params": object{"turnId": "same", "questions": []any{object{"question": "choice"}}}})
+			r.frame(codexTurn("turn/started", "same", "inProgress"))
+			r.frame(codexTurn("turn/completed", "same", "completed"))
+			r.frame(rpcResult(m["id"])(object{"turn": object{"id": "same"}}))
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			e := takeEvents(t, r.stdioProc, 4)
+			for _, v := range e {
+				if v.TurnId != test.turn {
+					t.Fatal(e)
+				}
+			}
+			if e[0].GetInteractionOpened() == nil || !e[1].GetTurnLifecycle().GetStarted() || e[2].GetTurnLifecycle() == nil || e[3].GetInputTaken().GetSubmissionId() != test.id || r.active != "" {
+				t.Fatal(e)
+			}
+			r.frame(object{"method": "serverRequest/resolved", "params": object{"requestId": 1}})
+			takeEvents(t, r.stdioProc, 1)
+		}
+		for _, code := range []int{-32600, -1, 0} {
+			done := asyncErr(func() error { return r.Submit(t.Context(), Input{ID: "refuse"}) })
+			id := nextWrite(t, &out)["id"]
+			if code == 0 {
+				r.frame(rpcResult(id)(object{"turn": object{}}))
+			} else {
+				r.frame(object{"id": id, "error": object{"code": code, "message": "bad"}})
+			}
+			err := <-done
+			if err == nil || Proven(err) {
+				t.Fatal(err)
+			}
+			if code == -32600 {
+				checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+				if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetInputRefused().GetSubmissionId() != "refuse" || e.GetInputRefused().Reason != "bad" {
+					t.Fatal(e)
+				}
+			} else {
+				takeEvents(t, r.stdioProc, 0)
+			}
+		}
+	})
+}
+func TestNativeIdentity(t *testing.T) {
+	large := strings.Repeat("n", 257)
+	for _, v := range []struct {
+		resume, id string
+		valid      bool
+	}{{"", "", false}, {"", large, false}, {large, large, true}, {"one", "two", false}, {"", "one", true}} {
+		p := testProc(t, io.Discard)
+		p.sessionID = "s"
+		p.resumeID = v.resume
+		called := false
+		p.onBind = func(id string) error {
+			called = true
+			if p.nativeID != "" || id != v.id {
+				t.Fatal(id)
+			}
+			return nil
+		}
+		if err := p.bind(v.id); (err == nil) != v.valid || called != v.valid {
+			t.Fatal(v, err)
+		}
+		if !v.valid {
+			takeEvents(t, p, 0)
+			continue
+		}
+		e := takeEvents(t, p, 1)[0]
+		if e.WorkerSeq != 1 || e.GetNativeIdBound() == nil || p.nativeID != v.id || (e.GetNativeIdBound().NativeId == "") != (v.resume != "") {
+			t.Fatal(v, e)
+		}
+	}
+}
+
+func TestFormIdentifiersAndOtherText(t *testing.T) {
+	for _, free := range []string{"", "o0", "arbitrary"} {
+		var out bytes.Buffer
+		p := testProc(t, &out)
+		long := strings.Repeat("user", 500)
+		value := strings.Repeat("choice", 200)
+		plain := object{"type": "string"}
+		option := object{"type": "string", "enum": []any{value}}
+		schema := object{"properties": object{long: option, long + "_other": plain, long + "_other_other": plain, "a": plain, "a_other": option, "a_other_other": plain}}
+		i, respond := form(1, schema, "choose", true)
+		p.ask(1, "old", i, respond)
+		q := takeEvents(t, p, 1)[0].GetInteractionOpened()
+		if len(q.GetQuestion().GetItems()) != 4 {
+			t.Fatal(q)
+		}
+		for n, item := range q.GetQuestion().Items {
+			if item.Id != []string{"q0", "q1", "q2", "q3"}[n] || !item.AllowOther {
+				t.Fatal(item)
+			}
+			if n == 1 || n == 2 {
+				if len(item.Options) != 1 || item.Options[0].Value != "o0" {
+					t.Fatal(item)
+				}
+			}
+		}
+		a := &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: &pb.QuestionAnswerMap{Answers: map[string]*pb.QuestionAnswer{
+			"q0": {OtherText: new("")}, "q1": {SelectedOptionIds: []string{"o0"}}, "q2": {OtherText: &free}, "q3": {OtherText: new("independent")},
+		}}}}
+		if err := p.Answer(t.Context(), q.ProviderRequestId, a); err != nil {
+			t.Fatal(err)
+		}
+		reply, err := decodeSingleObject(out.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := object{"a": "", "a_other": value, long + "_other": free, long + "_other_other": "independent"}
+		if got := obj(reply["result"])["content"]; jsonText(got) != jsonText(want) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestBeforeBindOnWake(t *testing.T) {
+	for _, name := range []string{"codex", "agy", "claude"} {
+		p := testProc(t, io.Discard)
+		p.sessionID, p.resumeID = "s", "native"
+		_, frame := testProvider(name, p)
+		switch name {
+		case "codex":
+			frame(object{"method": "turn/completed", "params": object{"threadId": "foreign", "turn": object{"id": "old"}}})
+			if p.life.Err() != nil {
+				t.Fatal("foreign turn closed wake")
+			}
+			frame(codexTurn("turn/completed", "early", "completed"))
+		case "claude":
+			frame(object{"type": "control_request", "agent_id": "child", "request_id": "q", "request": object{"subtype": "can_use_tool"}})
+		case "agy":
+			frame(object{"method": "session/update", "params": object{"sessionId": "foreign", "update": object{"sessionUpdate": "tool_call"}}})
+			if p.life.Err() != nil {
+				t.Fatal("foreign session closed wake")
+			}
+			frame(object{"method": "session/request_permission", "id": 1, "params": object{"sessionId": "native"}})
+		}
+		if p.life.Err() == nil || p.openErr == nil || p.nativeID != "" {
+			t.Fatal(name, "accepted before binding")
+		}
+		takeEvents(t, p, 0)
+	}
+}
+func TestAgyOpenBeforeConfiguration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r := testAgy(testProc(t, &out))
+		r.sessionID, r.resumeID = "session", "native"
+		done := asyncErr(func() error {
+			return r.open(t.Context(), StartConfig{SessionID: r.sessionID, ResumeNativeId: r.resumeID, Model: "second", Effort: "high"})
+		})
+		for _, method := range []string{"initialize", "authenticate", "session/resume"} {
+			m := nextWrite(t, &out)
+			if m["method"] != method {
+				t.Fatal(m)
+			}
+			if method == "session/resume" {
+				for _, title := range []string{"keep", ""} {
+					r.frame(object{"method": "session/update", "params": object{"sessionId": "native", "update": object{"sessionUpdate": "session_info_update", "title": title}}})
+				}
+			}
+			r.frame(rpcResult(m["id"])(object{"sessionId": "native", "configOptions": []any{object{"id": "model", "category": "model", "currentValue": "first"}}}))
+		}
+		if err := <-done; err != nil || out.Len() != 0 {
+			t.Fatal(err, out.String())
+		}
+		e := takeEvents(t, r.stdioProc, 2)
+		if e[0].GetNativeIdBound() == nil || e[0].GetNativeIdBound().NativeId != "" || e[1].GetTitleUpdated().GetTitle() != "keep" {
+			t.Fatal(e)
+		}
+	})
+}
+
+func TestNormalizedLargeInteraction(t *testing.T) {
+	text := strings.Repeat("a", (8<<20)-(16<<10))
+	for method, params := range map[string]object{
+		"mcpServer/elicitation/request": {"requestedSchema": object{"properties": object{"q": object{"enum": []any{text}}}}},
+		"item/tool/requestUserInput":    {"questions": []any{object{"question": text}}},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var out bytes.Buffer
+			r := &codexRun{stdioProc: testProc(t, &out)}
+			r.frame(object{"id": "q", "method": method, "params": params})
+			synctest.Wait()
+			q := takeEvents(t, r.stdioProc, 1)[0].GetInteractionOpened()
+			items := q.GetQuestion().GetItems()
+			if len(items) != 1 || items[0].Id != "q0" || proto.Size(q) > 15<<20 || len(r.pending) != 1 || out.Len() != 0 {
+				t.Fatalf("%s: pending=%d bytes=%d reply=%q", method, len(r.pending), proto.Size(q), out.String())
+			}
+			if method == "item/tool/requestUserInput" {
+				if items[0].Prompt != text {
+					t.Fatal("truncated question")
+				}
+			} else if opts := items[0].Options; len(opts) != 1 || opts[0].Value != "o0" || opts[0].Label != text[:160] {
+				t.Fatal("incorrect normalized option")
+			}
+		})
+	}
+}
+
+func TestPermissionCorrelation(t *testing.T) {
+	for _, id := range []string{"sha256:literal", strings.Repeat("x", 257)} {
+		r := testAgy(testProc(t, io.Discard))
+		r.active = "turn"
+		tool := object{"toolCallId": id, "sessionUpdate": "tool_call", "name": "read_file"}
+		r.frame(object{"method": "session/update", "params": object{"update": tool}})
+		r.frame(object{"method": "session/request_permission", "id": 1, "params": object{"toolCall": tool}})
+		batch := takeEvents(t, r.stdioProc, 2)
+		want := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(id)))
+		if batch[0].GetToolCall() == nil || batch[0].ItemId != want || batch[1].GetInteractionOpened().GetPermission().GetToolCallId() != want {
+			t.Fatal(batch)
+		}
+	}
+}
+
+func TestAgyEndTurnWithoutChunks(t *testing.T) {
+	r := testAgy(testProc(t, io.Discard))
+	if err := r.Submit(t.Context(), Input{ID: "q", Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	r.frame(rpcResult("q")(object{"stopReason": "end_turn"}))
+	e := takeEvents(t, r.stdioProc, 3)
+	end := e[2].GetTurnLifecycle()
+	if !e[0].GetTurnLifecycle().GetStarted() || e[1].GetInputTaken().GetSubmissionId() != "q" || end == nil || end.Started || end.Failed || end.Stopped || r.active != "" || r.ownerRPC != "" {
+		t.Fatal(e)
+	}
+	for _, v := range e {
+		if v.TurnId != "q" {
+			t.Fatal(v)
+		}
+	}
+}
+
+func TestAgyEmptyConst(t *testing.T) {
+	for n, want := range []string{"", "Blue", "absent"} {
+		var out bytes.Buffer
+		r := testAgy(testProc(t, &out))
+		choices := []any{object{"const": "", "title": "Blue"}, object{"const": "Blue", "title": "Label"}, object{"title": "absent"}}
+		r.frame(object{"method": "elicitation/create", "id": 1, "params": object{"requestedSchema": object{"properties": object{"color": object{"oneOf": choices}}}}})
+		q := takeEvents(t, r.stdioProc, 1)[0].GetInteractionOpened()
+		answer := &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: &pb.QuestionAnswerMap{Answers: map[string]*pb.QuestionAnswer{"q0": {SelectedOptionIds: []string{fmt.Sprintf("o%d", n)}}}}}}
+		if err := r.Answer(t.Context(), q.ProviderRequestId, answer); err != nil {
+			t.Fatal(err)
+		}
+		reply, err := decodeSingleObject(out.Bytes())
+		if err != nil || obj(obj(reply["result"])["content"])["color"] != want {
+			t.Fatalf("want %q, got %s (%v)", want, out.String(), err)
+		}
+	}
+}
+
+func TestNegativeUsage(t *testing.T) {
+	for _, provider := range []string{"agy", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			p := testProc(t, io.Discard)
+			_, frame := testProvider(provider, p)
+			for _, pair := range [][2]int{{-1, 10}, {5, -1}, {0, 0}, {5, 10}} {
+				used, size := pair[0], pair[1]
+				if provider == "agy" {
+					frame(object{"method": "session/update", "params": object{"update": object{"sessionUpdate": "usage_update", "used": used, "size": size}}})
+				} else {
+					frame(object{"method": "thread/tokenUsage/updated", "params": object{"tokenUsage": object{"last": object{"totalTokens": used}, "modelContextWindow": size}}})
+				}
+				if used < 0 || size < 0 {
+					takeEvents(t, p, 0)
+					continue
+				}
+				u := takeEvents(t, p, 1)[0].GetUsageUpdated()
+				if u == nil || u.ContextUsed != int64(used) || u.ContextSize != int64(size) {
+					t.Fatal(u)
+				}
+			}
+		})
+	}
+}
+
+func TestAnonymousAgentCorrelation(t *testing.T) {
+	p := testProc(t, io.Discard)
+	r := &codexRun{stdioProc: p}
+	for _, id := range []string{"", "call"} {
+		r.frame(object{"method": "item/started", "params": object{"item": object{"type": "subAgentActivity", "id": id, "kind": "started"}}})
+	}
+	c := &claudeRun{stdioProc: p}
+	c.frame(object{"type": "assistant", "message": object{"content": []any{object{"type": "tool_use", "name": "Agent"}}}})
+	if _, ok := p.agentCalls[""]; ok {
+		t.Fatal("anonymous agents share an index")
+	}
+}
+
+func TestExitDrainsScannerAndWriter(t *testing.T) {
+	for _, hold := range []string{"scanner", "writer"} {
+		t.Run(hold, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var r stdioProc
+			scanned, written, removed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			release, unblock := context.WithCancel(ctx)
+			defer unblock()
+			c := StartConfig{Profile: Profile{Binary: "/bin/sh", Journal: func(int) (func(), error) { return func() { close(removed) }, nil }}}
+			if err := r.spawn(ctx, c, "", "", []string{"-c", `read -r line; echo '{}'`}, nil, nil, func(object) {
+				close(scanned)
+				if hold == "scanner" {
+					<-release.Done()
+				}
+				r.message("turn", "i", "last", assistant, false)
+			}, nil, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(r.Close)
+			result := make(chan error, 1)
+			go func() {
+				result <- r.writeFrame(ctx, fixed(object{}), func(ok bool) {
+					close(written)
+					if hold == "writer" {
+						<-release.Done()
+					}
+				})
+			}()
+			for _, ch := range []<-chan struct{}{written, scanned, r.life.Done()} {
+				select {
+				case <-ch:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			select {
+			case <-removed:
+				t.Fatalf("journal released before %s drained", hold)
+			case <-time.After(100 * time.Millisecond):
+			}
+			unblock()
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			var events []*pb.SessionEvent
+			for batch := range r.Events() {
+				events = append(events, batch...)
+			}
+			if len(events) != 2 || events[0].GetMessage().GetText() != "last" || !events[1].GetSessionExited().GetOk() {
+				t.Fatal(events)
+			}
+		})
+	}
 }

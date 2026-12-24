@@ -32,10 +32,10 @@ import (
 	"github.com/NielsdaWheelz/skid2/internal/strictjson"
 	"github.com/NielsdaWheelz/skid2/internal/worker"
 	"github.com/google/uuid"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type profileConfig struct{ Key, Label, Provider, Home, Binary string }
@@ -139,10 +139,7 @@ func serve(ctx context.Context, c settings) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
-	h, err := hub.New(st)
-	if err != nil {
-		return err
-	}
+	h := hub.New(st)
 	var listeners []net.Listener
 	if c.Unix != "" {
 		ln, err := bindSocket(c.Unix, false)
@@ -239,8 +236,20 @@ type uncertainInputError struct {
 	err error
 }
 
-func (e *uncertainInputError) Error() string { return "input_id=" + e.id + ": " + e.err.Error() }
+func (e *uncertainInputError) Error() string { return "submission_id=" + e.id + ": " + e.err.Error() }
 func (e *uncertainInputError) Unwrap() error { return e.err }
+
+func submissionError(id string, err error) error {
+	if ce, ok := errors.AsType[*connect.Error](err); ok {
+		for _, d := range ce.Details() {
+			v, _ := d.Value()
+			if _, ok := v.(*pb.RefusalDetail); ok {
+				return err
+			}
+		}
+	}
+	return &uncertainInputError{id, err}
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -263,11 +272,8 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("usage: skid <command> [flags]")
 	}
 	command, args := f.Arg(0), f.Args()[1:]
-	textFlags := map[string]string{
-		"hub": "db listen tls-domain", "worker": "host", "mcp": "parent", "answer": "option", "events": "before",
-		"start": "host profile cwd model effort title parent input-id", "send": "model effort turn input-id", "input": "input-id",
-	}
-	boolFlags := map[string]string{"ls": "all", "start": "worktree", "send": "queue", "events": "follow", "answer": "approve-plan reject-plan cancel", "close": "children ack clear-inputs"}
+	textFlags := map[string]string{"hub": "db listen tls-domain", "worker": "host", "migrate-v8": "db", "mcp": "parent", "answer": "option", "events": "before", "diff": "path", "wait": "parent", "start": "host profile cwd model effort title parent submission-id", "send": "model effort submission-id"}
+	boolFlags := map[string]string{"ls": "all", "wait": "all", "answer": "approve-plan reject-plan cancel", "close": "children ack", "diff": "files-only", "migrate-v8": "discard-queued"}
 	s, b := map[string]string{}, map[string]*bool{}
 	for _, name := range strings.Fields(textFlags[command]) {
 		f.Func(name, name, func(v string) error { s[name] = v; return nil })
@@ -276,7 +282,7 @@ func run(ctx context.Context, args []string) error {
 		b[name] = f.Bool(name, false, name)
 	}
 	var files []*pb.AttachmentUpload
-	var answer server.AnswerInput
+	var answers *pb.QuestionAnswerMap
 	var cfg settings
 	var after int64
 	var limit uint
@@ -284,7 +290,7 @@ func run(ctx context.Context, args []string) error {
 	var children []string
 	switch command {
 	case "wait":
-		f.DurationVar(&timeout, "timeout", server.DefaultWait, "maximum wait")
+		f.DurationVar(&timeout, "timeout", 55*time.Second, "maximum wait")
 	case "send", "start":
 		var total int64
 		f.Func("attach", "upload file", func(path string) error { return attachFile(path, &files, &total) })
@@ -294,9 +300,12 @@ func run(ctx context.Context, args []string) error {
 		f.Int64Var(&after, "after", 0, "after sequence")
 		f.UintVar(&limit, "limit", 0, "page size")
 	case "answer":
-		f.Func("answers", "question answers json", func(v string) error { return json.Unmarshal([]byte(v), &answer.QuestionAnswers) })
+		f.Func("answers", "question answers json", func(v string) error {
+			answers = new(pb.QuestionAnswerMap)
+			return protojson.Unmarshal([]byte(v), answers)
+		})
 	}
-	idCount := map[string]int{"send": 1, "withdraw": 1, "dismiss": 1, "drain": 1, "input": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
+	idCount := map[string]int{"send": 1, "events": 1, "answer": 2, "rename": 1, "cancel": 1, "close": 1, "diff": 1}[command]
 	var ids [2]string
 	for i := 0; ; {
 		if err := f.Parse(args); err != nil {
@@ -307,7 +316,7 @@ func run(ctx context.Context, args []string) error {
 			args = f.Args()[1:]
 			continue
 		}
-		if i == idCount || command == "input" && f.NArg() == 0 && s["input-id"] != "" {
+		if i == idCount {
 			break
 		}
 		if f.Arg(0) == "" {
@@ -320,6 +329,9 @@ func run(ctx context.Context, args []string) error {
 	id, tail := ids[0], strings.Join(f.Args(), " ")
 	if f.NArg() > 0 && command != "start" && command != "send" && command != "rename" && !(command == "cancel" && f.NArg() == 1) {
 		return fmt.Errorf("unexpected arguments: %v", f.Args())
+	}
+	if command == "migrate-v8" {
+		return store.MigrateV8(s["db"], *b["discard-queued"])
 	}
 	target := cmp.Or(*url, cfg.Hub)
 	cfg.Unix, cfg.DB, cfg.Listen, cfg.TLSDomain = cmp.Or(*socket, cfg.Unix), cmp.Or(s["db"], cfg.DB), cmp.Or(s["listen"], cfg.Listen), cmp.Or(s["tls-domain"], cfg.TLSDomain)
@@ -348,31 +360,16 @@ func run(ctx context.Context, args []string) error {
 	}
 	client, base := endpoint(target)
 	c := rpc.NewSkidServiceClient(client, base)
-	var inputID string
-	if command == "send" || command == "start" && (tail != "" || len(files) > 0) {
-		if raw := s["input-id"]; raw != "" {
-			u, err := uuid.Parse(raw)
-			if err != nil {
-				return err
-			}
-			inputID = u.String()
-		} else {
-			inputID = uuid.NewString()
-		}
-	} else if command == "start" && s["input-id"] != "" {
-		return errors.New("--input-id requires a prompt or attachment")
-	}
 	var r connect.AnyResponse
+	parent := cmp.Or(s["parent"], os.Getenv("SKID_SESSION_ID"))
 	switch command {
 	case "mcp":
-		return server.NewAgent(c, s["parent"]).MCPServer().Run(ctx, &stdioTransport{})
+		return agent(c, parent).Run(ctx, &stdioTransport{})
 	case "wait":
-		agent := server.NewAgent(c, os.Getenv("SKID_SESSION_ID"))
-		result, err := agent.WaitChildren(ctx, children, nil, true, timeout)
-		if err != nil {
-			return err
+		if len(children) == 0 {
+			return errors.New("expected submission ids")
 		}
-		return json.NewEncoder(os.Stdout).Encode(result)
+		r, err = c.Wait(ctx, connect.NewRequest(&pb.WaitRequest{SubmissionIds: children, ParentId: parent, WaitAll: *b["all"], TimeoutMs: timeout.Milliseconds()}))
 	case "worker":
 		var in []profileConfig
 		if cfg.Profiles != nil {
@@ -384,7 +381,7 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		peer := rpc.NewWorkerServiceClient(client, base, connect.WithReadMaxBytes(36<<20))
+		peer := rpc.NewWorkerServiceClient(client, base)
 		if !strings.HasPrefix(target, "unix:///") && !strings.HasPrefix(target, "https://") {
 			return errors.New("worker hub must use https:// or unix:///")
 		}
@@ -393,120 +390,201 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return worker.Run(ctx, peer, cmp.Or(s["host"], cfg.Host), cfg.CacheDir, profiles, driver.ControlEndpoint{Binary: binary, HubURL: target})
-	case "ls":
-		q := &pb.GetSnapshotRequest{IncludeEnded: *b["all"]}
-		if q.IncludeEnded {
-			q.EndedLimit = 200
+	case "ls", "quota":
+		return snapshot(ctx, c, command == "ls", command == "ls" && *b["all"])
+	case "start", "send":
+		if tail == "" && len(files) == 0 {
+			return errors.New("submission requires a prompt or attachment")
 		}
-		r, err = c.GetSnapshot(ctx, connect.NewRequest(q))
-	case "start":
-		q := &pb.StartSessionRequest{HostId: s["host"], ProfileKey: s["profile"], Cwd: s["cwd"], CreateWorktree: *b["worktree"],
-			Model: s["model"], Effort: s["effort"], ManualTitle: s["title"], ParentId: cmp.Or(s["parent"], os.Getenv("SKID_SESSION_ID")), InitialPrompt: tail, Attachments: files, InputId: inputID}
-		r, err = c.StartSession(ctx, connect.NewRequest(q))
-	case "send":
-		if *b["queue"] && s["turn"] != "" {
-			return errors.New("queue cannot target a turn")
-		}
-		q := &pb.SendMessageRequest{SessionId: id, InputId: inputID, Model: s["model"], Text: tail, Attachments: files}
-		if *b["queue"] {
-			q.Dispatch = &pb.SendMessageRequest_Queue{Queue: &emptypb.Empty{}}
-		} else {
-			q.Dispatch = &pb.SendMessageRequest_SteerTurnId{SteerTurnId: s["turn"]}
-		}
-		if effort, ok := s["effort"]; ok {
-			q.Effort = &effort
-		}
-		r, err = c.SendMessage(ctx, connect.NewRequest(q))
-	case "dismiss":
-		r, err = c.DismissInput(ctx, connect.NewRequest(&pb.DismissInputRequest{InputId: id}))
-	case "withdraw":
-		r, err = c.WithdrawInput(ctx, connect.NewRequest(&pb.WithdrawInputRequest{InputId: id}))
-	case "drain":
-		r, err = c.DrainQueue(ctx, connect.NewRequest(&pb.DrainQueueRequest{SessionId: id}))
-	case "input":
-		r, err = c.GetInput(ctx, connect.NewRequest(&pb.GetInputRequest{SessionId: id, InputId: s["input-id"]}))
-	case "events":
-		var before int64
-		if raw, ok := s["before"]; ok {
-			if *b["follow"] {
-				return errors.New("--before cannot be used with --follow")
-			}
-			before, err = strconv.ParseInt(raw, 0, 64)
-			if err != nil {
-				return err
-			}
-		}
-		if !*b["follow"] {
-			if limit > 1<<32-1 {
-				return errors.New("limit exceeds uint32")
-			}
-			r, err = c.GetEvents(ctx, connect.NewRequest(&pb.GetEventsRequest{SessionId: id, AfterSeq: after, BeforeSeq: before, Limit: uint32(limit)}))
-			break
-		}
-		stream, err := c.SubscribeEvents(ctx, connect.NewRequest(&pb.SubscribeEventsRequest{SessionId: id, AfterSeq: after}))
+		uid, err := uuid.Parse(cmp.Or(s["submission-id"], uuid.NewString()))
 		if err != nil {
 			return err
 		}
-		defer func() { _ = stream.Close() }()
-		for err == nil && stream.Receive() {
-			err = printMessage(stream.Msg(), *asJSON)
+		q := &pb.SubmitRequest{SubmissionId: uid.String(), Prompt: tail, Attachments: files, Model: s["model"], Target: &pb.SubmitRequest_Session{Session: id}}
+		if e, ok := s["effort"]; ok {
+			q.Effort = &e
 		}
-		return cmp.Or(err, stream.Err())
+		if command == "start" {
+			q.Target = &pb.SubmitRequest_New{New: &pb.NewSession{HostId: s["host"], ProfileKey: s["profile"], Cwd: s["cwd"], ManualTitle: s["title"], ParentId: parent}}
+		}
+		r, err = c.Submit(ctx, connect.NewRequest(q))
+		if err != nil {
+			return submissionError(q.SubmissionId, err)
+		}
+	case "events":
+		before, parseErr := strconv.ParseInt(cmp.Or(s["before"], "0"), 10, 64)
+		if parseErr != nil || limit > math.MaxUint32 {
+			return errors.New("invalid history bounds")
+		}
+		r, err = c.History(ctx, connect.NewRequest(&pb.HistoryRequest{SessionId: id, AfterSeq: after, BeforeSeq: before, Limit: uint32(limit)}))
 	case "answer":
-		if *b["approve-plan"] && *b["reject-plan"] {
-			return errors.New("choose one plan decision")
+		modes := 0
+		for _, selected := range []bool{*b["cancel"], s["option"] != "", answers != nil, *b["approve-plan"], *b["reject-plan"]} {
+			if selected {
+				modes++
+			}
 		}
-		if *b["approve-plan"] || *b["reject-plan"] {
-			answer.ApprovePlan = b["approve-plan"]
+		if modes != 1 {
+			return errors.New("expected exactly one answer mode")
 		}
-		answer.SessionID, answer.ProviderRequestID = id, ids[1]
-		answer.PermissionOptionID, answer.Cancel = s["option"], *b["cancel"]
-		r, err = answer.Send(ctx, c.AnswerInteraction)
+		a := new(pb.InteractionAnswer)
+		switch {
+		case *b["cancel"]:
+			a.Kind = &pb.InteractionAnswer_Cancel{Cancel: true}
+		case s["option"] != "":
+			a.Kind = &pb.InteractionAnswer_PermissionOptionId{PermissionOptionId: s["option"]}
+		case answers != nil:
+			a.Kind = &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: answers}
+		default:
+			a.Kind = &pb.InteractionAnswer_ApprovePlan{ApprovePlan: *b["approve-plan"]}
+		}
+		r, err = c.Answer(ctx, connect.NewRequest(&pb.AnswerRequest{SessionId: id, RequestId: ids[1], Answer: a}))
 	case "rename":
-		r, err = c.RenameSession(ctx, connect.NewRequest(&pb.RenameSessionRequest{SessionId: id, ManualTitle: tail}))
+		r, err = c.Rename(ctx, connect.NewRequest(&pb.RenameRequest{SessionId: id, ManualTitle: tail}))
 	case "cancel":
-		r, err = c.CancelTurn(ctx, connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: tail}))
+		r, err = c.Cancel(ctx, connect.NewRequest(&pb.CancelRequest{SessionId: id, TurnId: tail}))
 	case "close":
-		q := &pb.CloseSessionRequest{SessionId: id, IncludeChildren: *b["children"], ClearDescendantInputs: *b["clear-inputs"]}
+		q := &pb.CloseRequest{SessionId: id, IncludeChildren: *b["children"]}
 		if *b["ack"] {
-			q.AckThroughSeq = math.MaxInt64
+			q.AckThrough = math.MaxInt64
 		}
-		r, err = c.CloseSession(ctx, connect.NewRequest(q))
+		r, err = c.Close(ctx, connect.NewRequest(q))
 	case "diff":
-		r, err = c.GetDiff(ctx, connect.NewRequest(&pb.GetDiffRequest{SessionId: id}))
-	case "quota":
-		r, err = c.GetQuota(ctx, connect.NewRequest(&pb.GetQuotaRequest{}))
+		r, err = c.Diff(ctx, connect.NewRequest(&pb.DiffRequest{SessionId: id, Path: s["path"], FilesOnly: *b["files-only"]}))
 	default:
 		return fmt.Errorf("unknown command %q", command)
 	}
 	if err != nil {
-		if inputID != "" && !hub.IsProvenRefusal(err) {
-			return &uncertainInputError{inputID, err}
-		}
 		return err
-	}
-	if inputID != "" || command == "start" && *asJSON {
-		if *asJSON {
-			out := map[string]any{"input_id": inputID}
-			switch msg := r.Any().(type) {
-			case *pb.StartSessionResponse:
-				data, err := protojson.Marshal(msg.Session)
-				if err != nil {
-					return err
-				}
-				out["session"], out["state"] = json.RawMessage(data), msg.InputState.String()
-			case *pb.SendMessageResponse:
-				out["state"] = msg.State.String()
-			}
-			return json.NewEncoder(os.Stdout).Encode(out)
-		}
-		fmt.Println("input_id:", inputID)
 	}
 	return printMessage(r.Any().(proto.Message), *asJSON)
 }
 
+func snapshot(ctx context.Context, c rpc.SkidServiceClient, list, all bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	q := new(pb.WatchRequest)
+	if all {
+		q.EndedLimit = 200
+	}
+	stream, err := c.Watch(ctx, connect.NewRequest(q))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stream.Close() }()
+	out := map[string][]json.RawMessage{"accounts": {}}
+	if list {
+		out = map[string][]json.RawMessage{"hosts": {}, "sessions": {}}
+	}
+	for stream.Receive() {
+		m := stream.Msg()
+		if m.GetSnapshotReady() != nil {
+			cancel()
+			return json.NewEncoder(os.Stdout).Encode(out)
+		}
+		for k, v := range map[string]proto.Message{"accounts": m.GetUsageUpdated(), "hosts": m.GetHostUpdated(), "sessions": m.GetSessionUpsert()} {
+			if _, ok := out[k]; ok && v.ProtoReflect().IsValid() {
+				b, err := protojson.Marshal(v)
+				if err != nil {
+					return err
+				}
+				out[k] = append(out[k], b)
+			}
+		}
+	}
+	return cmp.Or(stream.Err(), io.ErrUnexpectedEOF)
+}
+
+func agent(c rpc.SkidServiceClient, parent string) *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "skid", Version: "8"}, nil)
+	lookup := func(ctx context.Context, id string) (*pb.Session, error) {
+		r, err := c.Lookup(ctx, connect.NewRequest(&pb.LookupRequest{Key: &pb.LookupRequest_SessionId{SessionId: id}}))
+		if err != nil {
+			return nil, err
+		}
+		return r.Msg.Session, nil
+	}
+	child := func(ctx context.Context, id string) error {
+		for parent != "" && id != "" {
+			row, err := lookup(ctx, id)
+			if err != nil {
+				return err
+			}
+			if row.ParentId == parent {
+				return nil
+			}
+			id = row.ParentId
+		}
+		if parent != "" {
+			return errors.New("expected a descendant")
+		}
+		return nil
+	}
+	type delegate struct {
+		Prompt  string  `json:"prompt"`
+		Profile string  `json:"profile,omitempty"`
+		Host    string  `json:"host,omitempty"`
+		Cwd     string  `json:"cwd,omitempty"`
+		Session string  `json:"session_id,omitempty"`
+		Model   string  `json:"model,omitempty"`
+		Effort  *string `json:"effort,omitempty"`
+		Title   string  `json:"title,omitempty"`
+	}
+	mcp.AddTool(s, &mcp.Tool{Name: "delegate", Description: "start a child or submit to an idle child"}, func(ctx context.Context, _ *mcp.CallToolRequest, in delegate) (*mcp.CallToolResult, any, error) {
+		q := &pb.SubmitRequest{SubmissionId: uuid.NewString(), Prompt: in.Prompt, Model: in.Model, Effort: in.Effort}
+		if in.Session != "" {
+			if err := child(ctx, in.Session); err != nil {
+				return nil, nil, err
+			}
+			q.Target = &pb.SubmitRequest_Session{Session: in.Session}
+		} else {
+			if parent != "" {
+				row, err := lookup(ctx, parent)
+				if err != nil {
+					return nil, nil, err
+				}
+				in.Host, in.Cwd = cmp.Or(in.Host, row.HostId), cmp.Or(in.Cwd, row.Cwd)
+			}
+			q.Target = &pb.SubmitRequest_New{New: &pb.NewSession{ParentId: parent, HostId: in.Host, Cwd: in.Cwd, ProfileKey: in.Profile, ManualTitle: in.Title}}
+		}
+		r, err := c.Submit(ctx, connect.NewRequest(q))
+		if err != nil {
+			return nil, nil, submissionError(q.SubmissionId, err)
+		}
+		return nil, map[string]string{"session_id": r.Msg.Session.SessionId, "submission_id": r.Msg.SubmissionId}, nil
+	})
+	type wait struct {
+		IDs     []string `json:"submission_ids"`
+		All     bool     `json:"wait_all,omitempty"`
+		Seconds *int64   `json:"wait_s,omitempty"`
+	}
+	mcp.AddTool(s, &mcp.Tool{Name: "wait", Description: "wait for submissions or a blocking question"}, func(ctx context.Context, _ *mcp.CallToolRequest, in wait) (*mcp.CallToolResult, any, error) {
+		if in.Seconds == nil {
+			in.Seconds = new(int64(55))
+		}
+		r, err := c.Wait(ctx, connect.NewRequest(&pb.WaitRequest{SubmissionIds: in.IDs, WaitAll: in.All, TimeoutMs: *in.Seconds * 1000, ParentId: parent}))
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err := protojson.Marshal(r.Msg)
+		return nil, json.RawMessage(data), err
+	})
+	type closeInput struct {
+		ID       string `json:"session_id"`
+		Children bool   `json:"include_children,omitempty"`
+	}
+	mcp.AddTool(s, &mcp.Tool{Name: "close", Description: "close a child session"}, func(ctx context.Context, _ *mcp.CallToolRequest, in closeInput) (*mcp.CallToolResult, any, error) {
+		if err := child(ctx, in.ID); err != nil {
+			return nil, nil, err
+		}
+		_, err := c.Close(ctx, connect.NewRequest(&pb.CloseRequest{SessionId: in.ID, IncludeChildren: in.Children}))
+		return nil, struct{}{}, err
+	})
+	return s
+}
+
 func printMessage(m proto.Message, asJSON bool) error {
-	diff, _ := m.(*pb.GetDiffResponse)
+	diff, _ := m.(*pb.DiffResponse)
 	text := diff.GetDiff().GetUnifiedDiff()
 	if asJSON {
 		data, err := protojson.Marshal(m)

@@ -59,6 +59,29 @@ type stack struct {
 	url, cache string
 }
 
+// Probe publishes model availability and usage together in v8. A real
+// reconnect requests the second reading without waiting for the five-minute sweep.
+func signoutProxy(t *testing.T, next http.Handler, home string) http.Handler {
+	first, drop := context.WithCancel(t.Context())
+	t.Cleanup(drop)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sign-out" && r.Method == http.MethodPost {
+			if err := os.WriteFile(filepath.Join(home, "signout"), nil, 0600); err != nil {
+				t.Error(err)
+			}
+			drop()
+			return
+		}
+		if r.URL.Path == rpc.WorkerServiceOpenProcedure && first.Err() == nil {
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			defer context.AfterFunc(first, cancel)()
+			r = r.WithContext(ctx)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func newStack(t *testing.T, profiles []driver.Profile, hook func(http.Handler) http.Handler) *stack {
 	s := serveStack(t, profiles, hook, server.Config{})
 	s.waitProfiles(t, "host", len(profiles))
@@ -69,9 +92,7 @@ func openHub(t *testing.T) *hub.Hub {
 	db, err := store.Open(filepath.Join(t.TempDir(), "hub.sqlite"))
 	check(t, err)
 	t.Cleanup(func() { check(t, db.Close()) })
-	h, err := hub.New(db)
-	check(t, err)
-	return h
+	return hub.New(db)
 }
 
 func serveStack(t *testing.T, profiles []driver.Profile, hook func(http.Handler) http.Handler, cfg server.Config, extra ...net.Listener) *stack {
@@ -123,7 +144,7 @@ func (s *stack) addWorker(t *testing.T, host string, profiles []driver.Profile) 
 	tr := &http.Transport{Protocols: new(http.Protocols)}
 	tr.Protocols.SetUnencryptedHTTP2(true)
 	t.Cleanup(tr.CloseIdleConnections)
-	client := rpc.NewWorkerServiceClient(&http.Client{Transport: tr}, s.url, connect.WithReadMaxBytes(36<<20))
+	client := rpc.NewWorkerServiceClient(&http.Client{Transport: tr}, s.url)
 	done := make(chan error, 1)
 	binary, err := os.Executable()
 	check(t, err)
@@ -148,48 +169,117 @@ func (s *stack) waitProfiles(t *testing.T, host string, count int) {
 	})
 }
 
-func snapshot(t *testing.T, c rpc.SkidServiceClient) *pb.GetSnapshotResponse {
+type state struct {
+	Hosts    []*pb.HostInfo
+	Sessions []*pb.Session
+	Accounts []*pb.UsageAccount
+}
+
+func snapshot(t *testing.T, c rpc.SkidServiceClient) state {
 	t.Helper()
-	r, err := c.GetSnapshot(t.Context(), connect.NewRequest(&pb.GetSnapshotRequest{IncludeEnded: true, EndedLimit: 200}))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w, err := c.Watch(ctx, connect.NewRequest(&pb.WatchRequest{EndedLimit: 200}))
 	check(t, err)
-	return r.Msg
+	defer func() { _ = w.Close() }()
+	var x state
+	for w.Receive() {
+		m := w.Msg()
+		switch {
+		case m.GetHostUpdated() != nil:
+			x.Hosts = append(x.Hosts, m.GetHostUpdated())
+		case m.GetUsageUpdated() != nil:
+			x.Accounts = append(x.Accounts, m.GetUsageUpdated())
+		case m.GetSessionUpsert() != nil:
+			x.Sessions = append(x.Sessions, m.GetSessionUpsert())
+		case m.GetSnapshotReady() != nil:
+			cancel()
+			slices.SortFunc(x.Accounts, func(a, b *pb.UsageAccount) int { return strings.Compare(a.ProfileKey, b.ProfileKey) })
+			return x
+		}
+	}
+	t.Fatal("incomplete snapshot", w.Err())
+	return state{}
 }
 
 func session(t *testing.T, c rpc.SkidServiceClient, id string) *pb.Session {
 	t.Helper()
-	for _, s := range snapshot(t, c).Sessions {
-		if s.SessionId == id {
-			return s
-		}
-	}
-	return nil
+	r, err := c.Lookup(t.Context(), connect.NewRequest(&pb.LookupRequest{Key: &pb.LookupRequest_SessionId{SessionId: id}}))
+	check(t, err)
+	return r.Msg.Session
 }
-
 func events(t *testing.T, c rpc.SkidServiceClient, id string) []*pb.SessionEvent {
 	t.Helper()
-	r, err := c.GetEvents(t.Context(), connect.NewRequest(&pb.GetEventsRequest{SessionId: id, Limit: 500}))
+	r, err := c.History(t.Context(), connect.NewRequest(&pb.HistoryRequest{SessionId: id, Limit: 500}))
 	check(t, err)
 	return r.Msg.Events
 }
-
-func getInput(t *testing.T, s *stack, id, inputID string) *pb.GetInputResponse {
+func pendingQuestions(t *testing.T, s *stack, id string) []*pb.Interaction {
 	t.Helper()
-	r, err := s.GetInput(t.Context(), connect.NewRequest(&pb.GetInputRequest{SessionId: id, InputId: inputID}))
-	check(t, err)
-	return r.Msg
-}
-
-func takenTurn(t *testing.T, s *stack, id, inputID string) string {
-	t.Helper()
-	var in *pb.GetInputResponse
-	eventually(t, func() bool {
-		in = getInput(t, s, id, inputID)
-		return in.State == pb.InputState_INPUT_STATE_TAKEN
-	})
-	if in.TurnId == "" || in.InputId != inputID || in.SessionId != id {
-		t.Fatal(in)
+	var pending []*pb.Interaction
+	for _, e := range events(t, s, id) {
+		if i := e.GetInteractionOpened(); i != nil {
+			pending = append(pending, i)
+		}
+		if x := e.GetInteractionResolved(); x != nil {
+			pending = slices.DeleteFunc(pending, func(i *pb.Interaction) bool { return x.ProviderRequestId == i.ProviderRequestId })
+		}
 	}
-	return in.TurnId
+	return pending
+}
+func outcome(t *testing.T, c rpc.SkidServiceClient, sub string) *pb.Outcome {
+	t.Helper()
+	r, err := c.Wait(t.Context(), connect.NewRequest(&pb.WaitRequest{SubmissionIds: []string{sub}}))
+	check(t, err)
+	return r.Msg.Outcomes[0]
+}
+func takenTurn(t *testing.T, c rpc.SkidServiceClient, id, sub string) string {
+	t.Helper()
+	var turn string
+	eventually(t, func() bool {
+		for _, e := range events(t, c, id) {
+			if e.GetMessage().GetInputId() == sub {
+				turn = e.TurnId
+				return true
+			}
+		}
+		if o := outcome(t, c, sub); o.SubmissionState == pb.SubmissionState_SUBMISSION_STATE_REFUSED {
+			t.Fatal(o)
+		}
+		return false
+	})
+	if o := outcome(t, c, sub); o.SubmissionState != pb.SubmissionState_SUBMISSION_STATE_TAKEN || o.SessionId != id || turn == "" {
+		t.Fatal(o, turn)
+	}
+	return turn
+}
+func birth(profile, cwd, prompt, model, effort string) *pb.SubmitRequest {
+	return &pb.SubmitRequest{SubmissionId: uuid.NewString(), Prompt: prompt, Model: model, Effort: &effort, Target: &pb.SubmitRequest_New{New: &pb.NewSession{HostId: "host", ProfileKey: profile, Cwd: cwd}}}
+}
+func followup(id, text string) *pb.SubmitRequest {
+	return &pb.SubmitRequest{SubmissionId: uuid.NewString(), Prompt: text, Target: &pb.SubmitRequest_Session{Session: id}}
+}
+func submit(t *testing.T, c rpc.SkidServiceClient, q *pb.SubmitRequest) string {
+	t.Helper()
+	r, err := c.Submit(t.Context(), connect.NewRequest(q))
+	check(t, err)
+	if r.Msg.SubmissionId != q.SubmissionId || r.Msg.SubmissionState != pb.SubmissionState_SUBMISSION_STATE_UNCONFIRMED || r.Msg.Session.UnconfirmedSubmissionId != q.SubmissionId || r.Msg.Session.Lifecycle != pb.Lifecycle_LIFECYCLE_ACTIVE {
+		t.Fatal(r.Msg)
+	}
+	return r.Msg.Session.SessionId
+}
+func closeSession(t *testing.T, c rpc.SkidServiceClient, id string) {
+	t.Helper()
+	_, err := c.Close(t.Context(), connect.NewRequest(&pb.CloseRequest{SessionId: id}))
+	check(t, err)
+	eventually(t, func() bool { return session(t, c, id).Lifecycle == pb.Lifecycle_LIFECYCLE_ENDED })
+}
+func sendTurn(t *testing.T, s *stack, id, text, model string, effort *string) string {
+	t.Helper()
+	q := followup(id, text)
+	q.Model, q.Effort = model, effort
+	submit(t, s, q)
+	return takenTurn(t, s, id, q.SubmissionId)
 }
 
 type replayConfig struct {
@@ -205,7 +295,7 @@ type spawn struct {
 	Env  map[string]string `json:"env"`
 }
 
-const scrubbed = "SKID_SESSION_TOKEN OPENAI_API_KEY CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY " +
+const scrubbed = "SKID_SESSION_TOKEN OPENAI_API_KEY OPENAI_BASE_URL OPENAI_ORG_ID OPENAI_PROJECT_ID CODEX_ACCESS_TOKEN CODEX_API_KEY ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_FOUNDRY_API_KEY GEMINI_API_KEY GOOGLE_API_KEY " +
 	"AGY_ADC_AUTH GOOGLE_APPLICATION_CREDENTIALS GOOGLE_GENAI_USE_VERTEXAI GOOGLE_GENAI_USE_ENTERPRISE GOOGLE_GEMINI_BASE_URL " +
 	"ANTHROPIC_PROFILE ANTHROPIC_FEDERATION_RULE_ID CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX " +
 	"CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_GOOGLE_CLOUD ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS"

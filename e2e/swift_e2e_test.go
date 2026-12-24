@@ -21,12 +21,11 @@ import (
 	"testing"
 	"time"
 
-	"connectrpc.com/connect"
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
 	"github.com/NielsdaWheelz/skid2/internal/server"
-	"github.com/google/uuid"
+
 	"google.golang.org/protobuf/proto"
 )
 
@@ -135,37 +134,23 @@ func swiftStack(t *testing.T, opts url.Values) object {
 		profile(t, "codex", "session_full", "fault_swift"),
 		profile(t, "claude", "fault_swift", "resume"), agy,
 	}, func(next http.Handler) http.Handler { return swiftProxy(t, next, observe, agy.Home) }, cfg, extra...)
-	if models == "" {
-		s.waitProfiles(t, "host", 3)
-	} else {
-		// The Agy sign-out probe is held until Swift observes the zero balance.
-		eventually(t, func() bool { return len(snapshot(t, s).Hosts) == 1 })
-	}
-	inputID := uuid.NewString()
-	seed, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
-		HostId: "host", ProfileKey: "codex", Cwd: dir, Model: "gpt-6.2-sol", Effort: "low", InitialPrompt: "run echo hello and reply ok", InputId: inputID,
-	}))
-	check(t, err)
-	id := seed.Msg.Session.SessionId
-	completedTurn(t, s, id, takenTurn(t, s, id, inputID))
+	s.waitProfiles(t, "host", 3)
+	q := birth("codex", dir, "run echo hello and reply ok", "gpt-6.2-sol", "low")
+	id := submit(t, s, q)
+	completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId))
 	result["hub_url"], result["session_id"] = s.url, id
 	return result
 }
 
 func swiftProxy(t *testing.T, next http.Handler, observe context.CancelFunc, home string) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/", next)
-	mux.HandleFunc("POST /sign-out", func(http.ResponseWriter, *http.Request) {
-		if err := os.WriteFile(filepath.Join(home, "signout"), nil, 0600); err != nil {
-			t.Error(err)
-		}
-	})
+	mux.Handle("/", signoutProxy(t, next, home))
 	dropped, drop := context.WithCancel(t.Context())
 	t.Cleanup(drop)
 	resume := make(chan struct{})
 	mux.HandleFunc("POST /drop", func(http.ResponseWriter, *http.Request) { drop() })
 	mux.HandleFunc("POST /resume", func(http.ResponseWriter, *http.Request) { close(resume) })
-	mux.HandleFunc(rpc.SkidServiceSubscribeEventsProcedure, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(rpc.SkidServiceWatchProcedure, func(w http.ResponseWriter, r *http.Request) {
 		if dropped.Err() != nil {
 			select {
 			case <-resume:
@@ -206,7 +191,7 @@ func swiftProxy(t *testing.T, next http.Handler, observe context.CancelFunc, hom
 		case <-t.Context().Done():
 		}
 	})
-	mux.HandleFunc(rpc.SkidServiceGetEventsProcedure, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc(rpc.SkidServiceHistoryProcedure, func(w http.ResponseWriter, r *http.Request) {
 		if !hold.Swap(false) {
 			next.ServeHTTP(w, r)
 			return
@@ -237,7 +222,7 @@ func swiftProxy(t *testing.T, next http.Handler, observe context.CancelFunc, hom
 }
 
 func rawFaults(t *testing.T, cancelled context.Context) http.Handler {
-	msg, err := proto.Marshal(&pb.SubscribeEventsResponse{Update: &pb.SubscribeEventsResponse_Event{Event: &pb.SessionEvent{
+	msg, err := proto.Marshal(&pb.WatchResponse{Update: &pb.WatchResponse_Event{Event: &pb.SessionEvent{
 		Payload: &pb.SessionEvent_Message{Message: &pb.MessageEvent{Text: "seed"}},
 	}}})
 	check(t, err)

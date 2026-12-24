@@ -18,7 +18,6 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
 	"github.com/google/uuid"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func TestProviderSignOut(t *testing.T) {
@@ -41,21 +40,17 @@ func TestSubscriptionAccounts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			// A profile can switch accounts after a successful catalog probe.
 			probe := configuredProfile(t, name, "fault_api_key", "fault_api_key", "")
-			if _, err := driver.ListModels(t.Context(), probe); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+			if err := driver.Probe(t.Context(), probe).ModelsErr; driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
 				t.Fatalf("probe: %v", err)
 			}
 			s := newStack(t, []driver.Profile{profile(t, name, "fault_api_key")}, nil)
-			launch, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
-				HostId: "host", ProfileKey: name, Cwd: t.TempDir(), InitialPrompt: "must not run", InputId: uuid.NewString(),
-			}))
-			check(t, err)
-			id := launch.Msg.Session.SessionId
+			q := birth(name, t.TempDir(), "must not run", "", "")
+			id := submit(t, s, q)
 			reason := failedStart(t, s, id)
-			in := getInput(t, s, id, "")
-			if !strings.Contains(reason, "requires") || in.State != pb.InputState_INPUT_STATE_REFUSED || in.RefusalReason != reason {
-				t.Fatal(reason, in)
+			if !strings.Contains(reason, "requires") || refused(t, s, q) != reason {
+				t.Fatal(reason)
 			}
-			for _, e := range events(t, s, "") {
+			for _, e := range events(t, s, id) {
 				if e.GetNativeIdBound() != nil || e.GetMessage() != nil {
 					t.Fatal(e)
 				}
@@ -76,87 +71,74 @@ func TestCodexPaginationAndLegacyQuota(t *testing.T) {
 			t.Fatal(models)
 		}
 	}
-	eventually(t, func() bool {
-		q := snapshot(t, s).Usage.Accounts
-		return len(q) == 2 && q[0].ProfileKey == legacy.Key && q[1].ProfileKey == named.Key &&
-			q[0].Reading.GetWeek().GetUsedMilliPercent() == 37_000 && q[0].Reading.Week.ResetsAtUnixMs == 15000 &&
-			q[1].Reading.GetWeek().GetUsedMilliPercent() == 6_000 && q[1].Reading.Week.ResetsAtUnixMs == 30000 && q[1].Reading.FiveHour == nil
-	})
+	for i, p := range []driver.Profile{legacy, named} {
+		q := driver.Probe(t.Context(), p)
+		check(t, q.UsageErr)
+		if q.Usage.Week.GetUsedMilliPercent() != []int32{37000, 6000}[i] || q.Usage.Week.GetResetsAtUnixMs() != []int64{15000, 30000}[i] || i == 1 && q.Usage.FiveHour != nil {
+			t.Fatal(q.Usage)
+		}
+	}
 }
 
+func refused(t *testing.T, s *stack, q *pb.SubmitRequest) string {
+	t.Helper()
+	var o *pb.Outcome
+	eventually(t, func() bool {
+		o = outcome(t, s, q.SubmissionId)
+		return o.SubmissionState != pb.SubmissionState_SUBMISSION_STATE_UNCONFIRMED
+	})
+	if o.SubmissionState != pb.SubmissionState_SUBMISSION_STATE_REFUSED || o.Answer == "" {
+		t.Fatal(o)
+	}
+	return o.Answer
+}
 func failedStart(t *testing.T, s *stack, id string) string {
 	t.Helper()
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_FAILED })
-	return session(t, s, id).EndReason
+	eventually(t, func() bool { return session(t, s, id).Lifecycle == pb.Lifecycle_LIFECYCLE_FAILED })
+	h := events(t, s, id)
+	return h[len(h)-1].GetSessionExited().GetReason()
 }
-
-func startFault(t *testing.T, p driver.Profile, model, effort string) (*stack, string) {
+func busy(t *testing.T, s *stack, id, text string) {
 	t.Helper()
-	s := newStack(t, []driver.Profile{p}, nil)
-	cwd, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	r, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: cwd, Model: model, Effort: effort}))
-	check(t, err)
-	id := r.Msg.Session.SessionId
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_IDLE })
-	if !slices.ContainsFunc(spawns(t, p), func(x spawn) bool {
-		return x.CWD == cwd && x.Env["SKID_SESSION_ID"] == id && x.Env["SKID_HUB_URL"] == s.url
-	}) {
-		t.Fatal("wrong session or working directory", id, cwd)
+	q := followup(id, text)
+	_, err := s.Submit(t.Context(), connect.NewRequest(q))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument || outcome(t, s, q.SubmissionId).SubmissionState != pb.SubmissionState_SUBMISSION_STATE_NOT_FOUND {
+		t.Fatal("busy", err)
 	}
-	return s, id
 }
-
-func steer(id, turn, text string) *pb.SendMessageRequest {
-	return &pb.SendMessageRequest{SessionId: id, InputId: uuid.NewString(), Text: text, Dispatch: &pb.SendMessageRequest_SteerTurnId{SteerTurnId: turn}}
-}
-
-func sendTurn(t *testing.T, s *stack, id, text, model string, effort *string) string {
+func release(t *testing.T, p driver.Profile, file string) {
 	t.Helper()
-	q := steer(id, "", text)
-	q.Model, q.Effort = model, effort
-	return submitTurn(t, s, q)
+	check(t, os.WriteFile(filepath.Join(p.Home, file), nil, 0600))
 }
-
-func submitTurn(t *testing.T, s *stack, q *pb.SendMessageRequest) string {
+func cancelTurn(t *testing.T, s *stack, id, turn string) {
 	t.Helper()
-	_, err := s.SendMessage(t.Context(), connect.NewRequest(q))
+	_, err := s.Cancel(t.Context(), connect.NewRequest(&pb.CancelRequest{SessionId: id, TurnId: turn}))
 	check(t, err)
-	return takenTurn(t, s, q.SessionId, q.InputId)
 }
-
-func queue(t *testing.T, s *stack, id, text string) string {
+func idle(t *testing.T, s *stack, p driver.Profile, model, effort string) string {
 	t.Helper()
-	q := &pb.SendMessageRequest{SessionId: id, InputId: uuid.NewString(), Text: text, Dispatch: &pb.SendMessageRequest_Queue{Queue: &emptypb.Empty{}}}
-	r, err := s.SendMessage(t.Context(), connect.NewRequest(q))
-	check(t, err)
-	if r.Msg.State != pb.InputState_INPUT_STATE_QUEUED {
-		t.Fatal(r.Msg)
+	// Force a real failure staging an attachment after a successful bind.
+	file := filepath.Join(s.cache, "skid", "attach")
+	release(t, driver.Profile{Home: filepath.Dir(file)}, "attach")
+	q := birth(p.Key, t.TempDir(), "unwritten", model, effort)
+	q.Attachments = []*pb.AttachmentUpload{{Filename: "a.txt", MimeType: "text/plain", Data: []byte("one")}}
+	id := submit(t, s, q)
+	if reason := refused(t, s, q); !strings.Contains(reason, "attach") || session(t, s, id).NativeId == "" {
+		t.Fatal(reason)
 	}
-	return q.InputId
-}
-
-func withdrawParked(t *testing.T, s *stack, id, inputID, text string) {
-	t.Helper()
-	if in := getInput(t, s, id, inputID); in.State != pb.InputState_INPUT_STATE_QUEUED {
-		t.Fatal(in)
-	}
-	r, err := s.WithdrawInput(t.Context(), connect.NewRequest(&pb.WithdrawInputRequest{InputId: inputID}))
-	check(t, err)
-	if r.Msg.Payload.Text != text || getInput(t, s, id, inputID).State != pb.InputState_INPUT_STATE_WITHDRAWN {
-		t.Fatal(r.Msg)
-	}
+	check(t, os.Remove(file))
+	return id
 }
 
 func completedTurn(t *testing.T, s *stack, id, turn string) []*pb.SessionEvent {
 	t.Helper()
 	// A wake may reuse a provider turn id.
-	incarnation := session(t, s, id).Incarnation
+	incarnation := session(t, s, id).Run
 	var history []*pb.SessionEvent
 	eventually(t, func() bool {
 		history = events(t, s, id)
 		return slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
-			return e.Incarnation == incarnation && e.TurnId == turn && e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started
+			return e.Run == incarnation && e.TurnId == turn && e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started
 		})
 	})
 	return history
@@ -183,26 +165,27 @@ func TestProviderInteractions(t *testing.T) {
 	for name, mode := range map[string]string{"codex": "", "claude": "pipe_pressure", "agy": ""} {
 		t.Run(name, func(t *testing.T) {
 			p := configuredProfile(t, name, "", "", mode, "interactions")
-			s, id := startFault(t, p, "", "")
+			s := newStack(t, []driver.Profile{p}, nil)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			live, err := s.SubscribeEvents(ctx, connect.NewRequest(&pb.SubscribeEventsRequest{SessionId: id, Snapshot: &pb.GetSnapshotRequest{}}))
+			live, err := s.Watch(ctx, connect.NewRequest(&pb.WatchRequest{}))
 			check(t, err)
-			if !live.Receive() || live.Msg().GetSnapshot() == nil {
-				t.Fatal("missing initial snapshot", live.Err())
+			for live.Receive() && live.Msg().GetSnapshotReady() == nil {
 			}
-			q := steer(id, "", "review")
+			if live.Msg().GetSnapshotReady() == nil {
+				t.Fatal("missing snapshot", live.Err())
+			}
+			q := birth(name, t.TempDir(), "review", "", "")
 			q.Attachments = []*pb.AttachmentUpload{
 				{Filename: "picture.png", MimeType: "image/png", Data: []byte("image")},
 				{Filename: "notes.txt", MimeType: "text/plain", Data: []byte("notes")},
 			}
-			_, err = s.SendMessage(t.Context(), connect.NewRequest(q))
-			check(t, err)
+			id := submit(t, s, q)
 			pending := func(count int) []*pb.Interaction {
 				t.Helper()
 				var pending []*pb.Interaction
 				eventually(t, func() bool {
-					pending = session(t, s, id).PendingInteractions
+					pending = pendingQuestions(t, s, id)
 					return len(pending) == count
 				})
 				for _, i := range pending {
@@ -217,7 +200,7 @@ func TestProviderInteractions(t *testing.T) {
 			decision := map[bool]pb.InteractionDisposition{true: pb.InteractionDisposition_INTERACTION_DISPOSITION_ACCEPTED, false: pb.InteractionDisposition_INTERACTION_DISPOSITION_DECLINED}
 			answer := func(i *pb.Interaction, a *pb.InteractionAnswer, want pb.InteractionDisposition) {
 				t.Helper()
-				_, err := s.AnswerInteraction(ctx, connect.NewRequest(&pb.AnswerInteractionRequest{SessionId: id, ProviderRequestId: i.ProviderRequestId, Answer: a}))
+				_, err := s.Answer(ctx, connect.NewRequest(&pb.AnswerRequest{SessionId: id, RequestId: i.ProviderRequestId, Answer: a}))
 				check(t, err)
 				expected[i.ProviderRequestId] = want
 			}
@@ -249,23 +232,23 @@ func TestProviderInteractions(t *testing.T) {
 					t.Fatal(i)
 				}
 				for _, item := range q.Items {
-					if values[item.Id] == nil || item.Id == "q" && (i.IsBlocking || !item.Secret || !item.AllowOther || item.Prompt != "which?" || len(item.Options) != 1 || item.Options[0].Description != "desc") {
+					if values[item.Id] == nil || item.Prompt == "which?" && (i.IsBlocking || !item.Secret || !item.AllowOther || item.Prompt != "which?" || len(item.Options) != 1 || item.Options[0].Description != "desc") {
 						t.Fatal(item)
 					}
 				}
 				answer(i, &pb.InteractionAnswer{Kind: &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: &pb.QuestionAnswerMap{Answers: values}}}, pb.InteractionDisposition_INTERACTION_DISPOSITION_ANSWERED)
 			}
-			first := takenTurn(t, s, id, q.InputId)
+			first := takenTurn(t, s, id, q.SubmissionId)
 			turn := first
 			switch name {
 			case "codex":
-				permit("perms", "network", "policy", "decline", deny, 4)
-				permit("perms", "network", "grant", "session", always, 4)
-				permit("bash", "git status", "exec", "1", always, 3)
-				permit("bash", "fetch", "net", "2", always, 4)
-				permit("edit", "notes.txt", "edit", "accept", once, 4)
-				question(map[string]*pb.QuestionAnswer{"q": {Values: []string{"x"}}})
-				question(map[string]*pb.QuestionAnswer{"port": {Values: []string{"7"}}})
+				permit("perms", "network", "policy", "p3", deny, 4)
+				permit("perms", "network", "grant", "p2", always, 4)
+				permit("bash", "git status", "exec", "p1", always, 3)
+				permit("bash", "fetch", "net", "p2", always, 4)
+				permit("edit", "notes.txt", "edit", "p0", once, 4)
+				question(map[string]*pb.QuestionAnswer{"q0": {SelectedOptionIds: []string{"o0"}}})
+				question(map[string]*pb.QuestionAnswer{"q0": {OtherText: new("7")}})
 				i := next()
 				if i.GetQuestion().GetMessage() != "https://example.test" {
 					t.Fatal(i)
@@ -283,12 +266,12 @@ func TestProviderInteractions(t *testing.T) {
 					t.Fatal(expected)
 				}
 				check(t, os.WriteFile(filepath.Join(p.Home, "withdraw"), nil, 0600))
-				permit("edit", "", "string", "accept", once, 4)
+				permit("edit", "", "string", "p0", once, 4)
 			case "claude":
-				permit("bash", "echo hi", "cmd", "allow_once", once, 3)
-				permit("read", "notes.txt", "file", "allow_always", always, 3)
-				permit("bash", "pwd", "long", "reject_once", deny, 3)
-				question(map[string]*pb.QuestionAnswer{"choose": {Values: []string{"one", "other"}}})
+				permit("bash", "echo hi", "cmd", "p0", once, 3)
+				permit("read", "notes.txt", "file", "p1", always, 3)
+				permit("bash", "pwd", "long", "p2", deny, 3)
+				question(map[string]*pb.QuestionAnswer{"q0": {SelectedOptionIds: []string{"o0"}, OtherText: new("other")}})
 				for _, approve := range []bool{true, false} {
 					i := next()
 					if i.GetPlanExit().GetPlanMarkdown() != "draft" {
@@ -299,26 +282,9 @@ func TestProviderInteractions(t *testing.T) {
 				expected[next().ProviderRequestId] = pb.InteractionDisposition_INTERACTION_DISPOSITION_CANCELLED
 				check(t, os.WriteFile(filepath.Join(p.Home, "withdraw"), nil, 0600))
 			case "agy":
-				permit("bash", "echo hi", "cmd", "yes", once, 3)
-				queued := queue(t, s, id, "queued")
-				question(map[string]*pb.QuestionAnswer{"color": {Values: []string{"ochre"}}, "sizes": {}, "enabled": {Values: []string{"true"}}, "count": {Values: []string{"7"}}, "scale": {Values: []string{"1.5"}}})
-				completedTurn(t, s, id, first)
-				turn = takenTurn(t, s, id, queued)
-				if turn == first {
-					t.Fatal("queued prompt folded into first turn")
-				}
-			}
-			history := completedTurn(t, s, id, turn)
-			if row := session(t, s, id); len(row.PendingInteractions) != 0 || row.Title != "reviewed" {
-				t.Fatal(row)
-			}
-			for role, text := range map[pb.MessageRole]string{pb.MessageRole_MESSAGE_ROLE_THOUGHT: "hmm", pb.MessageRole_MESSAGE_ROLE_ASSISTANT: "ok"} {
-				if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
-					m := e.GetMessage()
-					return e.TurnId == first && m.GetRole() == role && !m.Partial && m.Text == text
-				}) {
-					t.Fatal("missing committed message", role, text)
-				}
+				permit("bash", "echo hi", "cmd", "p0", once, 3)
+				busy(t, s, id, "queued")
+				question(map[string]*pb.QuestionAnswer{"q0": {OtherText: new("ochre")}, "q4": {}, "q2": {OtherText: new("true")}, "q1": {OtherText: new("7")}, "q3": {OtherText: new("1.5")}})
 			}
 			var partial []string
 			for live.Receive() {
@@ -326,16 +292,38 @@ func TestProviderInteractions(t *testing.T) {
 				if e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started {
 					break
 				}
-				if m := e.GetMessage(); m.GetPartial() {
-					if e.Seq != 0 || e.WorkerSeq != 0 || e.ScopeId != "" || e.TurnId != first {
+				if m := e.GetMessage(); m != nil && m.PartialOffset != nil {
+					if e.Seq != 0 || e.WorkerSeq != 0 || e.ItemId == "" || e.TurnId != first || *m.PartialOffset != 0 {
 						t.Fatal(e)
 					}
 					partial = append(partial, m.Text)
+					if m.Text == "hmm" || m.Text == "ok" {
+						release(t, p, m.Text)
+					}
 				}
 			}
 			check(t, live.Err())
 			if !slices.Equal(partial, []string{"hmm", "ok"}) {
-				t.Fatal("partials", partial)
+				t.Fatal(partial)
+			}
+			completedTurn(t, s, id, first)
+			if name == "agy" {
+				turn = sendTurn(t, s, id, "queued", "", nil)
+				if turn == first {
+					t.Fatal(turn)
+				}
+			}
+			history := completedTurn(t, s, id, turn)
+			if row := session(t, s, id); len(pendingQuestions(t, s, id)) != 0 || row.Title != "reviewed" {
+				t.Fatal(row)
+			}
+			for role, text := range map[pb.MessageRole]string{pb.MessageRole_MESSAGE_ROLE_THOUGHT: "hmm", pb.MessageRole_MESSAGE_ROLE_ASSISTANT: "ok"} {
+				if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
+					m := e.GetMessage()
+					return e.TurnId == first && m.GetRole() == role && m.PartialOffset == nil && m.Text == text
+				}) {
+					t.Fatal("missing committed message", role, text)
+				}
 			}
 			type tool struct {
 				id, name, summary string
@@ -359,7 +347,7 @@ func TestProviderInteractions(t *testing.T) {
 			const done, active = pb.ToolCallStatus_TOOL_CALL_STATUS_COMPLETED, pb.ToolCallStatus_TOOL_CALL_STATUS_IN_PROGRESS
 			wantTools := map[string][]tool{
 				"codex": {{"edit", "edit", "a.go, b.go", active}, {"edit", "edit", "input", done}, {"mcp", "mcp", "q", active}},
-				"agy":   {{"cmd", "bash", "echo hi", done}, {"cmd", "tool", "", done}},
+				"agy":   {{"cmd", "bash", "echo hi", done}},
 			}
 			if !slices.Equal(tools, wantTools[name]) {
 				t.Fatal(tools)
@@ -373,18 +361,17 @@ func TestProviderInteractions(t *testing.T) {
 				t.Fatal("missing attachment metadata")
 			}
 			dir := filepath.Join(s.cache, "skid", "attach", id+"-0")
-			for file, want := range map[string]string{q.InputId + "-0-picture.png": "image", q.InputId + "-1-notes.txt": "notes"} {
+			for file, want := range map[string]string{q.SubmissionId + "-0-picture.png": "image", q.SubmissionId + "-1-notes.txt": "notes"} {
 				data, err := os.ReadFile(filepath.Join(dir, file))
 				check(t, err)
 				if string(data) != want {
 					t.Fatal(file)
 				}
 			}
-			_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
-			check(t, err)
+			closeSession(t, s, id)
 			eventually(t, func() bool {
 				_, err := os.Stat(dir)
-				return errors.Is(err, os.ErrNotExist) && session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED
+				return errors.Is(err, os.ErrNotExist) && session(t, s, id).Lifecycle == pb.Lifecycle_LIFECYCLE_ENDED
 			})
 		})
 	}
@@ -394,99 +381,100 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 	replayEnv(t)
 	for name, scenario := range map[string]string{"codex": "fault_switch_and_filter", "claude": "fault_rejected_switch", "agy": "fault_deferred_config_and_partial_switch"} {
 		t.Run(name, func(t *testing.T) {
-			s, id := startFault(t, profile(t, name, scenario), "first", "low")
-			refuse := func(turn, model string, effort *string, code connect.Code) {
-				t.Helper()
-				q := steer(id, turn, "reject")
-				q.Model, q.Effort = model, effort
-				r, err := s.SendMessage(t.Context(), connect.NewRequest(q))
-				if turn != "" {
-					if connect.CodeOf(err) != code {
-						t.Fatalf("switch %q: %v", model, err)
-					}
-				} else {
-					check(t, err)
-					if r.Msg.State != pb.InputState_INPUT_STATE_DISPATCHED {
-						t.Fatal(r.Msg)
-					}
-					want := pb.InputState_INPUT_STATE_REFUSED
-					if code == connect.CodeFailedPrecondition {
-						want = pb.InputState_INPUT_STATE_UNKNOWN
-					}
-					eventually(t, func() bool { return getInput(t, s, id, q.InputId).State != pb.InputState_INPUT_STATE_DISPATCHED })
-					if in := getInput(t, s, id, q.InputId); in.State != want || in.RefusalReason == "" {
-						t.Fatal(in)
-					}
-				}
-				if row := session(t, s, id); row.Model != "first" || row.Effort != "low" {
-					t.Fatal(row)
-				}
-			}
-			var first string
-			if name == "codex" {
-				refuse("", "missing", nil, connect.CodeFailedPrecondition)
-				first = sendTurn(t, s, id, "recover", "", nil)
-			} else {
-				refuse("", "missing", nil, connect.CodeInvalidArgument)
-				refuse("", "second", new("high"), connect.CodeInvalidArgument)
-				// A rejected config must leave idle queue dispatch eligible.
-				q := &pb.SendMessageRequest{SessionId: id, InputId: uuid.NewString(), Text: "recover", Dispatch: &pb.SendMessageRequest_Queue{Queue: &emptypb.Empty{}}}
-				first = submitTurn(t, s, q)
-			}
-			eventually(t, func() bool { return session(t, s, id).ActiveTurnId == first })
-			refuse(first, "second", nil, connect.CodeInvalidArgument)
-			refuse(first, "", new(""), connect.CodeInvalidArgument)
-			var queued string
-			switch name {
-			case "codex":
-				if submitTurn(t, s, steer(id, first, "follow")) != first {
-					t.Fatal("steer changed turn")
-				}
-			case "agy":
-				queued = queue(t, s, id, "follow")
-			}
-			_, err := s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: first}))
+			p := profile(t, name, scenario)
+			stack := newStack(t, []driver.Profile{p}, nil)
+			exe, err := os.Executable()
 			check(t, err)
-			history := completedTurn(t, s, id, first)
-			cancellation(t, history, first)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			r, err := driver.Open(ctx, driver.StartConfig{Profile: p, CWD: t.TempDir(), SessionID: uuid.Must(uuid.NewV7()).String(), Control: driver.ControlEndpoint{Binary: exe, HubURL: stack.url}, Model: "first", Effort: "low"})
+			check(t, err)
+			defer r.Close()
+			var sent string
+			submit := func(text, model string, effort *string) error {
+				sent = uuid.NewString()
+				return r.Submit(ctx, driver.Input{ID: sent, Text: text, Model: model, Effort: effort})
+			}
+			wait := func(start, stop, missingStatus bool) string {
+				var failedTurn string
+				for {
+					select {
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					case batch, ok := <-r.Events():
+						if !ok {
+							t.Fatal("early exit")
+						}
+						for _, e := range batch {
+							if e.GetMessage().GetText() == "foreign" || e.GetTitleUpdated().GetTitle() == "foreign" {
+								t.Fatal(e)
+							}
+							if fault := e.GetError(); fault != nil {
+								if !missingStatus || failedTurn != "" || e.TurnId == "" || fault.Code != pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR || fault.Message != "codex turn ended with status unknown" {
+									t.Fatal(e)
+								}
+								failedTurn = e.TurnId
+							}
+							if x := e.GetTurnLifecycle(); x != nil && x.Started == start {
+								if x.Stopped != stop || x.Failed != missingStatus || missingStatus && failedTurn != e.TurnId {
+									t.Fatal(e)
+								}
+								return e.TurnId
+							}
+						}
+					}
+				}
+			}
 			if name == "agy" {
-				withdrawParked(t, s, id, queued, "follow")
+				check(t, submit("recover", "", nil))
+				wait(false, false, false)
 			}
+			if err := submit("reject", "missing", nil); err == nil || driver.Proven(err) != (name != "codex") {
+				t.Fatal(err)
+			}
+			if name != "codex" {
+				if err := submit("reject", "second", new("high")); !driver.Proven(err) {
+					t.Fatal(err)
+				}
+			}
+			check(t, submit("recover", "", nil))
+			if name == "agy" {
+				// Only foreign frames precede cancellation, so the prompt stays unopened.
+				check(t, r.Cancel(ctx, sent))
+				cancelled := false
+				for !cancelled {
+					select {
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					case batch, ok := <-r.Events():
+						if !ok {
+							t.Fatal("exit before cancellation")
+						}
+						for _, e := range batch {
+							if e.GetInputTaken() != nil || e.GetTurnLifecycle() != nil || e.GetMessage() != nil || e.GetTitleUpdated().GetTitle() == "foreign" {
+								t.Fatal(e)
+							}
+							if x := e.GetInputRefused(); x != nil && x.SubmissionId == sent && x.Reason == "cancelled" {
+								cancelled = true
+							}
+						}
+					}
+				}
+			} else {
+				turn := wait(true, false, false)
+				check(t, r.Cancel(ctx, turn))
+				if wait(false, true, false) != turn {
+					t.Fatal(turn)
+				}
+			}
+			// The captured Codex completions for "two" and "three" omit status.
+			check(t, submit("switch", "second", new("high")))
+			wait(false, false, name == "codex")
+			check(t, submit("clear", "", new("")))
+			wait(false, false, name == "codex")
 			if name == "codex" {
-				var scoped []*pb.SessionEvent
-				for _, e := range history {
-					if e.ScopeId == "" {
-						continue
-					}
-					if e.ScopeId != "foreign" || e.TurnId != first || e.WorkerSeq == 0 {
-						t.Fatal(e)
-					}
-					scoped = append(scoped, e)
-				}
-				if len(scoped) != 2 || scoped[0].GetScopeLifecycle().GetStatus() != pb.ScopeStatus_SCOPE_STATUS_RUNNING ||
-					scoped[1].GetMessage().GetText() != "foreign" || scoped[1].GetMessage().Partial {
-					t.Fatal(scoped)
-				}
-			}
-			for _, step := range []struct{ text, model, effort string }{{"switch", "second", "high"}, {"clear", "", ""}} {
-				turn := sendTurn(t, s, id, step.text, step.model, &step.effort)
-				if name == "codex" && step.text == "clear" {
-					// The stale reply races a natural end. The same input starts a successor.
-					next := submitTurn(t, s, steer(id, turn, "stale steer"))
-					if next == turn {
-						t.Fatal("stale steer folded into completed turn")
-					}
-					turn = next
-				}
-				history := completedTurn(t, s, id, turn)
-				if row := session(t, s, id); row.Model != "second" || row.Effort != step.effort {
-					t.Fatal(row)
-				}
-				for _, e := range history {
-					if (e.ScopeId == "" && e.GetMessage().GetText() == "foreign") || e.GetTitleUpdated().GetTitle() == "foreign" || e.GetError() != nil {
-						t.Fatal(e)
-					}
-				}
+				check(t, submit("stale steer", "", nil))
+				wait(false, false, false)
 			}
 		})
 	}
@@ -495,35 +483,36 @@ func TestProviderSwitchAndCancel(t *testing.T) {
 func TestCodexMalformedAndFailedResume(t *testing.T) {
 	replayEnv(t)
 	p := profile(t, "codex", "fault_malformed", "fault_resume_error")
-	s, id := startFault(t, p, "", "")
-	sendTurn(t, s, id, "go", "", nil)
+	s := newStack(t, []driver.Profile{p}, nil)
+	q := birth(p.Key, t.TempDir(), "go", "", "")
+	id := submit(t, s, q)
+	takenTurn(t, s, id, q.SubmissionId)
 	check(t, os.WriteFile(filepath.Join(p.Home, "corrupt"), nil, 0600))
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_FAILED })
+	eventually(t, func() bool { return session(t, s, id).Lifecycle == pb.Lifecycle_LIFECYCLE_FAILED })
 	if !slices.ContainsFunc(events(t, s, id), func(e *pb.SessionEvent) bool {
 		return e.GetError().GetCode() == pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR && strings.Contains(e.GetError().Message, "invalid character")
 	}) {
 		t.Fatal("no malformed frame error")
 	}
-	wake, err := s.SendMessage(t.Context(), connect.NewRequest(steer(id, "", "wake")))
-	check(t, err)
-	if reason := failedStart(t, s, id); wake.Msg.State != pb.InputState_INPUT_STATE_QUEUED || !strings.Contains(reason, "-32600") {
-		t.Fatal(wake, reason)
+	wake := followup(id, "wake")
+	submit(t, s, wake)
+	if reason := failedStart(t, s, id); !strings.Contains(reason, "-32600") || refused(t, s, wake) != reason {
+		t.Fatal(reason)
 	}
 }
 
 func TestCodexWakeBeforeFirstTurn(t *testing.T) {
 	replayEnv(t)
 	p := profile(t, "codex", "fault_idle", "session_full")
-	s, id := startFault(t, p, "gpt-6.2-sol", "low")
+	s := newStack(t, []driver.Profile{p}, nil)
+	id := idle(t, s, p, "gpt-6.2-sol", "low")
 	if native := session(t, s, id).NativeId; native != "empty" {
 		t.Fatal(native)
 	}
-	_, err := s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
-	check(t, err)
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
+	closeSession(t, s, id)
 	// session_full requires thread/start and returns a different thread.
 	completedTurn(t, s, id, sendTurn(t, s, id, "run echo hello and reply ok", "", nil))
-	if row := session(t, s, id); row.NativeId != "id-3" || row.Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+	if row := session(t, s, id); row.NativeId != "id-3" || row.Lifecycle != pb.Lifecycle_LIFECYCLE_ACTIVE || row.ActiveTurnId != "" {
 		t.Fatal(row)
 	}
 }
@@ -531,11 +520,10 @@ func TestCodexWakeBeforeFirstTurn(t *testing.T) {
 func TestClaudeWakeBeforeFirstTurn(t *testing.T) {
 	replayEnv(t)
 	p := profile(t, "claude", "fault_idle", "resume")
-	s, id := startFault(t, p, "", "")
+	s := newStack(t, []driver.Profile{p}, nil)
+	id := idle(t, s, p, "", "")
 	native := session(t, s, id).NativeId
-	_, err := s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
-	check(t, err)
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
+	closeSession(t, s, id)
 	history := completedTurn(t, s, id, sendTurn(t, s, id, "reply with one word ok", "", nil))
 	var identities []string
 	for _, run := range spawns(t, p) {
@@ -553,7 +541,7 @@ func TestClaudeWakeBeforeFirstTurn(t *testing.T) {
 			users++
 		}
 	}
-	if users != 1 || session(t, s, id).Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+	if users != 1 || session(t, s, id).ActiveTurnId != "" {
 		t.Fatal(history)
 	}
 }
@@ -561,56 +549,34 @@ func TestClaudeWakeBeforeFirstTurn(t *testing.T) {
 func TestClaudeUsageAndResumeIdentity(t *testing.T) {
 	replayEnv(t)
 	p := profile(t, "claude", "fault_synthetic_and_filter", "fault_resume_mismatch")
-	s, id := startFault(t, p, "", "")
-	for _, turn := range []struct {
+	s := newStack(t, []driver.Profile{p}, nil)
+	q := birth("claude", t.TempDir(), "go", "", "")
+	id := submit(t, s, q)
+	for i, turn := range []struct {
 		model      string
 		used, size int64
 	}{{"", 24, 1000000}, {"", 30, 1000000}, {"next", 50, 200000}} {
-		tid := sendTurn(t, s, id, "go", turn.model, nil)
-		history := completedTurn(t, s, id, tid)
-		var readings [][2]int64
-		var scoped []string
-		for _, e := range history {
-			if e.ScopeId != "" {
-				if e.WorkerSeq == 0 || e.GetMessage().GetPartial() {
-					t.Fatal(e)
-				}
-				switch {
-				case e.GetMessage().GetText() == "foreign":
-					scoped = append(scoped, e.ScopeId+":message")
-				case e.GetToolCall() != nil && e.ItemId == "foreign":
-					scoped = append(scoped, e.ScopeId+":tool")
-				default:
-					t.Fatal(e)
-				}
-				continue
-			}
-			if e.GetMessage().GetText() == "foreign" || e.GetToolCall() != nil {
+		if i != 0 {
+			q = followup(id, "go")
+			q.Model = turn.model
+			submit(t, s, q)
+		}
+		tid := takenTurn(t, s, id, q.SubmissionId)
+		for _, e := range completedTurn(t, s, id, tid) {
+			if e.GetMessage().GetText() == "foreign" || e.GetToolCall() != nil || e.GetUsageUpdated() != nil {
 				t.Fatal(e)
 			}
-			if u := e.GetUsageUpdated(); u != nil && e.TurnId == tid {
-				readings = append(readings, [2]int64{u.ContextUsed, u.ContextSize})
-			}
 		}
-		if !slices.Equal(scoped, []string{"parent:message", "parent:tool", "child:message", "child:tool"}) {
-			t.Fatal(scoped)
-		}
-		want := [][2]int64{{turn.used, turn.size}}
-		if turn.used == 30 {
-			want = append(want, want[0])
-		}
-		if !slices.Equal(readings, want) {
-			t.Fatalf("usage %v, want %v", readings, want)
+		if row := session(t, s, id); row.ContextUsed != turn.used || row.ContextSize != turn.size {
+			t.Fatal(row)
 		}
 	}
-	_, err := s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
-	check(t, err)
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
+	closeSession(t, s, id)
 	sendTurn(t, s, id, "wake", "", nil)
 	check(t, os.WriteFile(filepath.Join(p.Home, "mismatch"), nil, 0600))
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_FAILED })
+	eventually(t, func() bool { return session(t, s, id).Lifecycle == pb.Lifecycle_LIFECYCLE_FAILED })
 	if !slices.ContainsFunc(events(t, s, id), func(e *pb.SessionEvent) bool {
-		return e.Incarnation > 0 && strings.Contains(e.GetError().GetMessage(), "stranger")
+		return e.Run > 0 && strings.Contains(e.GetError().GetMessage(), "stranger")
 	}) {
 		t.Fatal("no resume identity error")
 	}
@@ -622,29 +588,21 @@ func TestAgySignInAndRefusal(t *testing.T) {
 	s := newStack(t, []driver.Profile{p}, nil)
 	cwd, err := filepath.EvalSymlinks(t.TempDir())
 	check(t, err)
-	start := connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: cwd})
 	for range 3 {
-		launch, err := s.StartSession(t.Context(), start)
-		check(t, err)
-		if reason := failedStart(t, s, launch.Msg.Session.SessionId); !strings.Contains(strings.ReplaceAll(reason, "-", " "), "sign in") {
+		q := birth(p.Key, cwd, "go", "", "")
+		id := submit(t, s, q)
+		if reason := failedStart(t, s, id); !strings.Contains(strings.ReplaceAll(reason, "-", " "), "sign in") || refused(t, s, q) != reason {
 			t.Fatal(reason)
 		}
 	}
-	r, err := s.StartSession(t.Context(), start)
-	check(t, err)
-	id := r.Msg.Session.SessionId
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_IDLE })
-	turn := sendTurn(t, s, id, "go", "", nil)
-	discard := queue(t, s, id, "discard")
-	check(t, os.WriteFile(filepath.Join(p.Home, "refuse"), nil, 0600))
-	history := completedTurn(t, s, id, turn)
-	if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
-		return e.TurnId == turn && strings.Contains(e.GetError().GetMessage(), "refusal")
-	}) {
-		t.Fatal(history)
+	q := birth(p.Key, cwd, "go", "", "")
+	id := submit(t, s, q)
+	busy(t, s, id, "discard")
+	release(t, p, "refuse")
+	if reason := refused(t, s, q); !strings.Contains(reason, "refusal") || len(events(t, s, id)) != 0 {
+		t.Fatal(reason)
 	}
-	withdrawParked(t, s, id, discard, "discard")
-	history = completedTurn(t, s, id, sendTurn(t, s, id, "fresh", "", nil))
+	history := completedTurn(t, s, id, sendTurn(t, s, id, "fresh", "", nil))
 	var titles []string
 	for _, e := range history {
 		if v := e.GetTitleUpdated(); v != nil {
@@ -654,9 +612,7 @@ func TestAgySignInAndRefusal(t *testing.T) {
 	if !slices.Equal(titles, []string{"prior", ""}) || session(t, s, id).Title != "" {
 		t.Fatal(titles)
 	}
-	_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
-	check(t, err)
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
+	closeSession(t, s, id)
 	completedTurn(t, s, id, sendTurn(t, s, id, "reply with one word ok", "", nil))
 	if row := session(t, s, id); row.Title != "Run Echo Hello Command" || row.NativeId != "stock" {
 		t.Fatal(row)
@@ -682,11 +638,9 @@ func TestRecordedProviders(t *testing.T) {
 			if !slices.ContainsFunc(models, func(m *pb.ModelInfo) bool { return m.Id == tc.model && slices.Contains(m.Efforts, "low") }) {
 				t.Fatal(models)
 			}
-			eventually(t, func() bool {
-				q := snapshot(t, s).Usage.Accounts
-				return len(q) == 1 && q[0].Reading != nil
-			})
-			q := snapshot(t, s).Usage.Accounts[0].Reading
+			probe := driver.Probe(t.Context(), p)
+			check(t, probe.UsageErr)
+			q := probe.Usage
 			if q.ReadAtUnixMs <= 0 || q.Week.GetUsedMilliPercent() != tc.week || q.Week.ResetsAtUnixMs <= 0 ||
 				q.FiveHour.GetUsedMilliPercent() != tc.five || (q.FiveHour == nil) != (tc.five == 0) ||
 				q.Fable.GetUsedMilliPercent() != tc.fable || (q.Fable == nil) != (tc.fable == 0) {
@@ -697,26 +651,13 @@ func TestRecordedProviders(t *testing.T) {
 			if tc.name == "agy" {
 				prompt = "only run echo hello in this empty directory and reply ok. no memory, file reads or other tools."
 			}
-			inputID := uuid.NewString()
-			start, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{InputId: inputID, HostId: "host", ProfileKey: p.Key, Cwd: repo, CreateWorktree: true, Model: tc.model, Effort: tc.effort, InitialPrompt: prompt}))
-			check(t, err)
-			if start.Msg.InputState != pb.InputState_INPUT_STATE_QUEUED || start.Msg.Session.Phase != pb.SessionPhase_SESSION_PHASE_STARTING || !start.Msg.Session.CreateWorktree {
-				t.Fatal(start.Msg)
-			}
-			id := start.Msg.Session.SessionId
-			turn := takenTurn(t, s, id, inputID)
+			request := birth(p.Key, repo, prompt, tc.model, tc.effort)
+			id := submit(t, s, request)
+			turn := takenTurn(t, s, id, request.SubmissionId)
 			history := completedTurn(t, s, id, turn)
 			row := session(t, s, id)
-			worktree := filepath.Join(repo, ".skid-worktrees", id)
-			if row.NativeId == "" || row.WorktreePath != worktree || row.ContextUsed != tc.used || row.ContextSize != tc.size || row.Phase != pb.SessionPhase_SESSION_PHASE_IDLE {
+			if row.NativeId == "" || row.Cwd != repo || row.ContextUsed != tc.used || row.ContextSize != tc.size || row.Lifecycle != pb.Lifecycle_LIFECYCLE_ACTIVE || row.ActiveTurnId != "" {
 				t.Fatal(row)
-			}
-			if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
-				return e.WorkerSeq == 1 && e.GetWorktreeBound().GetWorktreePath() == worktree
-			}) || !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
-				return e.WorkerSeq == 2 && e.GetNativeIdBound().GetNativeId() == row.NativeId
-			}) {
-				t.Fatal(history)
 			}
 			if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
 				tool := e.GetToolCall()
@@ -724,38 +665,30 @@ func TestRecordedProviders(t *testing.T) {
 			}) {
 				t.Fatal("missing completed echo", history)
 			}
-			if tc.name != "codex" {
-				model := ""
-				if tc.name == "claude" {
-					model = "haiku"
-				}
-				next := sendTurn(t, s, id, follow, model, new(""))
-				_, err = s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: next}))
-				check(t, err)
-				if tc.name == "agy" {
-					cancellation(t, completedTurn(t, s, id, next), next)
-				}
+			if tc.name == "claude" {
+				next := sendTurn(t, s, id, follow, "haiku", new(""))
+				cancelTurn(t, s, id, next)
+			} else if tc.name == "agy" {
+				cancelPending(t, s, p, id, follow)
 			}
-			_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
-			check(t, err)
-			eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
-			exit := session(t, s, id).Incarnation
+			closeSession(t, s, id)
+			exit := session(t, s, id).Run
 			wake := sendTurn(t, s, id, follow, "", nil)
 			history = completedTurn(t, s, id, wake)
 			resumed := session(t, s, id)
-			if exit == 0 || resumed.Incarnation != exit || resumed.NativeId != row.NativeId || resumed.WorktreePath != worktree || resumed.ActiveTurnId != "" {
+			if exit == 0 || resumed.Run != exit || resumed.NativeId != row.NativeId || resumed.Cwd != repo || resumed.ActiveTurnId != "" {
 				t.Fatal(resumed)
 			}
-			var seq int64
+			seq := map[int64]int64{}
 			for _, e := range history {
-				if e.GetError() != nil || e.GetMessage().GetPartial() {
+				if e.GetError() != nil || e.GetMessage() != nil && e.GetMessage().PartialOffset != nil || e.GetUsageUpdated() != nil || e.GetNativeIdBound() != nil {
 					t.Fatal(e)
 				}
 				if e.WorkerSeq > 0 {
-					if e.WorkerSeq <= seq {
+					if e.WorkerSeq <= seq[e.Run] {
 						t.Fatal(e)
 					}
-					seq = e.WorkerSeq
+					seq[e.Run] = e.WorkerSeq
 				}
 			}
 			if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool { return e.Seq == exit && e.GetSessionExited() != nil }) {
@@ -763,7 +696,7 @@ func TestRecordedProviders(t *testing.T) {
 			}
 			for inc, tid := range map[int64]string{0: turn, exit: wake} {
 				if !slices.ContainsFunc(history, func(e *pb.SessionEvent) bool {
-					return e.Incarnation == inc && e.TurnId == tid && e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_ASSISTANT && e.GetMessage().Text == "ok"
+					return e.Run == inc && e.TurnId == tid && e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_ASSISTANT && e.GetMessage().Text == "ok"
 				}) {
 					t.Fatal("missing reply", tid)
 				}
@@ -773,7 +706,7 @@ func TestRecordedProviders(t *testing.T) {
 				if run.Env["SKID_SESSION_ID"] == "" {
 					continue
 				}
-				if run.Env["SKID_SESSION_ID"] != id || run.Env["SKID_HUB_URL"] != s.url || run.CWD != worktree {
+				if run.Env["SKID_SESSION_ID"] != id || run.Env["SKID_HUB_URL"] != s.url || run.CWD != repo {
 					t.Fatal(run)
 				}
 				launches = append(launches, run.Argv)
@@ -801,39 +734,46 @@ func TestFailedOnStart(t *testing.T) {
 	s := newStack(t, []driver.Profile{p}, nil)
 	journal := filepath.Join(s.cache, "skid", "pgids")
 	check(t, os.Remove(journal))
-	launch, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: t.TempDir()}))
-	check(t, err)
-	if reason := failedStart(t, s, launch.Msg.Session.SessionId); !strings.Contains(reason, journal) {
+	id := submit(t, s, birth(p.Key, t.TempDir(), "go", "", ""))
+	if reason := failedStart(t, s, id); !strings.Contains(reason, journal) {
 		t.Fatal(reason)
 	}
 }
-
 func TestPipePressure(t *testing.T) {
 	replayEnv(t)
 	p := configuredProfile(t, "agy", "", "", "pipe_pressure", "fault_pipe_pressure")
-	s, id := startFault(t, p, "", "")
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	first := sendTurn(t, s, id, "first", "", nil)
-	eventually(t, func() bool { return session(t, s, id).ActiveTurnId == first })
-	inputID := uuid.NewString()
-	r, err := s.SendMessage(ctx, connect.NewRequest(&pb.SendMessageRequest{SessionId: id, InputId: inputID, Dispatch: &pb.SendMessageRequest_Queue{Queue: &emptypb.Empty{}}, Attachments: []*pb.AttachmentUpload{{Filename: "large.png", MimeType: "image/png", Data: make([]byte, 256<<10)}}}))
-	check(t, err)
-	if r.Msg.State != pb.InputState_INPUT_STATE_QUEUED || session(t, s, id).ActiveTurnId != first {
-		t.Fatal("follow-up was not queued")
-	}
-	check(t, os.WriteFile(filepath.Join(p.Home, "queued"), nil, 0600))
-	for _, e := range completedTurn(t, s, id, takenTurn(t, s, id, inputID)) {
+	s := newStack(t, []driver.Profile{p}, nil)
+	q := birth(p.Key, t.TempDir(), "first", "", "")
+	id := submit(t, s, q)
+	busy(t, s, id, "queued")
+	release(t, p, "queued")
+	completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId))
+	q = followup(id, "")
+	q.Attachments = []*pb.AttachmentUpload{{Filename: "large.png", MimeType: "image/png", Data: make([]byte, 256<<10)}}
+	submit(t, s, q)
+	for _, e := range completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId)) {
 		if e.GetError() != nil {
 			t.Fatal(e)
 		}
+	}
+}
+func cancelPending(t *testing.T, s *stack, p driver.Profile, id, text string) {
+	t.Helper()
+	q := followup(id, text)
+	q.Effort = new("")
+	submit(t, s, q)
+	eventually(t, func() bool { _, err := os.Stat(filepath.Join(p.Home, "preopening")); return err == nil })
+	cancelTurn(t, s, id, q.SubmissionId)
+	if why := refused(t, s, q); why != "cancelled" {
+		t.Fatal(why)
 	}
 }
 
 func TestDescendantLock(t *testing.T) {
 	replayEnv(t)
 	p := configuredProfile(t, "claude", "", "", "descendant_lock", "fault_descendant_lock")
-	s, id := startFault(t, p, "", "")
+	s := newStack(t, []driver.Profile{p}, nil)
+	id := idle(t, s, p, "", "")
 	f, err := os.Open(filepath.Join(p.Home, "descendant.lock"))
 	check(t, err)
 	defer func() { _ = f.Close() }()
@@ -841,61 +781,54 @@ func TestDescendantLock(t *testing.T) {
 	if !errors.Is(lock(), syscall.EWOULDBLOCK) {
 		t.Fatal("lock not held before close")
 	}
-	_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
-	check(t, err)
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
+	closeSession(t, s, id)
 	eventually(t, func() bool { return lock() == nil })
-	if session(t, s, id).EndReason != "signal "+syscall.SIGKILL.String() {
+	h := events(t, s, id)
+	if h[len(h)-1].GetSessionExited().Reason != "signal "+syscall.SIGKILL.String() {
 		t.Fatal(session(t, s, id))
 	}
 }
 
 func TestAgyPromptHandoff(t *testing.T) {
 	replayEnv(t)
-	s, id := startFault(t, profile(t, "agy", "steer"), "gemini-4-carbon", "low")
+	p := profile(t, "agy", "steer")
+	s := newStack(t, []driver.Profile{p}, nil)
+	var id string
 	for i, pair := range [][2]string{
 		{"No memory or MCP. Use run_command with WaitMsBeforeAsync 10000 to run `sleep 4 && echo first`, then reply exactly the word first. No other tools.", "Change of plan: reply with ONLY the single word second. No tools."},
 		{"No memory or MCP. Use run_command with WaitMsBeforeAsync 30000 to run `sleep 20`. No other tools.", "Instead run `sleep 20 && echo steered` with WaitMsBeforeAsync 30000."},
 	} {
-		turn := sendTurn(t, s, id, pair[0], "", nil)
-		if submitTurn(t, s, steer(id, turn, pair[1])) != turn {
-			t.Fatal("handoff changed turn")
-		}
-		if i == 1 {
-			_, err := s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: turn}))
-			check(t, err)
-			cancellation(t, completedTurn(t, s, id, turn), turn)
-		} else if !slices.ContainsFunc(completedTurn(t, s, id, turn), func(e *pb.SessionEvent) bool {
-			return e.TurnId == turn && e.GetMessage().GetText() == "second"
-		}) {
-			t.Fatal("missing steered reply")
+		if i == 0 {
+			q := birth("agy", t.TempDir(), pair[0], "gemini-4-carbon", "low")
+			id = submit(t, s, q)
+			completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId))
+			turn := sendTurn(t, s, id, pair[1], "", nil)
+			if !slices.ContainsFunc(completedTurn(t, s, id, turn), func(e *pb.SessionEvent) bool { return e.TurnId == turn && e.GetMessage().GetText() == "second" }) {
+				t.Fatal("missing reply")
+			}
+		} else {
+			completedTurn(t, s, id, sendTurn(t, s, id, pair[0], "", nil))
+			cancelPending(t, s, p, id, pair[1])
 		}
 	}
 }
 
 func TestClaudeBufferedSteer(t *testing.T) {
 	replayEnv(t)
-	s, id := startFault(t, profile(t, "claude", "interrupt"), "sonnet", "low")
-	turn := sendTurn(t, s, id, "Use Bash to run exactly `sleep 30` in the foreground. No other tools.", "", nil)
-	q := steer(id, turn, "Reply exact word mango. No tools.")
-	r, err := s.SendMessage(t.Context(), connect.NewRequest(q))
-	check(t, err)
-	if r.Msg.State != pb.InputState_INPUT_STATE_DISPATCHED {
-		t.Fatal(r.Msg)
-	}
-	_, err = s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: turn}))
-	check(t, err)
-	history := completedTurn(t, s, id, turn)
-	cancellation(t, history, turn)
-	if in := getInput(t, s, id, q.InputId); in.State != pb.InputState_INPUT_STATE_REFUSED || slices.ContainsFunc(history, func(e *pb.SessionEvent) bool { return e.GetMessage().GetInputId() == q.InputId }) {
-		t.Fatal("cancelled steer", in)
-	}
+	p := profile(t, "claude", "interrupt")
+	s := newStack(t, []driver.Profile{p}, nil)
+	q := birth("claude", t.TempDir(), "Use Bash to run exactly `sleep 30` in the foreground. No other tools.", "sonnet", "low")
+	id := submit(t, s, q)
+	turn := takenTurn(t, s, id, q.SubmissionId)
+	busy(t, s, id, "Reply exact word mango. No tools.")
+	release(t, p, "busy")
+	cancelTurn(t, s, id, turn)
+	cancellation(t, completedTurn(t, s, id, turn), turn)
 	turn = sendTurn(t, s, id, "Write the numbers 1 through 40 separated by spaces on one line. No tools.", "", nil)
-	next := submitTurn(t, s, steer(id, turn, "Now reply with ONLY the single word apple. No tools."))
-	if next == turn || !slices.ContainsFunc(completedTurn(t, s, id, next), func(e *pb.SessionEvent) bool {
-		return e.TurnId == next && e.GetMessage().GetText() == "apple"
-	}) {
-		t.Fatal("finishing steer did not start a new turn")
+	completedTurn(t, s, id, turn)
+	next := sendTurn(t, s, id, "Now reply with ONLY the single word apple. No tools.", "", nil)
+	if next == turn || !slices.ContainsFunc(completedTurn(t, s, id, next), func(e *pb.SessionEvent) bool { return e.TurnId == next && e.GetMessage().GetText() == "apple" }) {
+		t.Fatal("missing successor")
 	}
 }
 
@@ -914,13 +847,23 @@ func TestRecordedTurnEvents(t *testing.T) {
 	}
 	for name, model := range map[string]string{"codex": "gpt-6.2-sol", "claude": "sonnet", "agy": "gemini-4-carbon"} {
 		t.Run(name, func(t *testing.T) {
-			s, id := startFault(t, profile(t, name, "turn_events"), model, "low")
-			send := func(text string) string { return sendTurn(t, s, id, text, "", nil) }
-			interject := func(turn string) {
-				t.Helper()
-				if submitTurn(t, s, steer(id, turn, "Reply second instead.")) != turn {
-					t.Fatal("steer changed turn")
+			p := profile(t, name, "turn_events")
+			s := newStack(t, []driver.Profile{p}, nil)
+			var id string
+			send := func(text string) string {
+				if id != "" {
+					return sendTurn(t, s, id, text, "", nil)
 				}
+				q := birth(name, t.TempDir(), text, model, "low")
+				id = submit(t, s, q)
+				return takenTurn(t, s, id, q.SubmissionId)
+			}
+			interject := func(turn string) {
+				if session(t, s, id).ActiveTurnId != turn {
+					t.Fatal(turn)
+				}
+				busy(t, s, id, "Reply second instead.")
+				release(t, p, "busy")
 			}
 			running := func(text string) string {
 				t.Helper()
@@ -944,7 +887,7 @@ func TestRecordedTurnEvents(t *testing.T) {
 						continue
 					}
 					if c := e.GetToolCall(); c != nil {
-						if e.ItemId == "" || e.ScopeId != "" {
+						if e.ItemId == "" || e.Run != 0 {
 							t.Fatal(e)
 						}
 						if slots[e.ItemId] == 0 {
@@ -963,21 +906,21 @@ func TestRecordedTurnEvents(t *testing.T) {
 			cancel := func(text string) string {
 				t.Helper()
 				turn := running(text)
-				_, err := s.CancelTurn(t.Context(), connect.NewRequest(&pb.CancelTurnRequest{SessionId: id, TurnId: turn}))
+				_, err := s.Cancel(t.Context(), connect.NewRequest(&pb.CancelRequest{SessionId: id, TurnId: turn}))
 				check(t, err)
 				return turn
 			}
 			switch name {
 			case "codex":
 				first := send("Run exactly these three separate shell commands, one at a time: `cat sample.txt`, `rg needle .`, `ls`. Then reply ok. No other tools.")
-				finish(first, false, tool{1, "read", "sample.txt", "", active}, tool{1, "read", "sample.txt", "", done},
-					tool{2, "grep", "rg needle .", "", active}, tool{2, "grep", "rg needle .", "", done},
-					tool{3, "grep", "ls", "", active}, tool{3, "grep", "ls", "", done})
+				finish(first, false, tool{1, "bash", "/bin/zsh -lc 'cat sample.txt'", "", active}, tool{1, "bash", "/bin/zsh -lc 'cat sample.txt'", "", done},
+					tool{2, "bash", "/bin/zsh -lc 'rg needle .'", "", active}, tool{2, "bash", "/bin/zsh -lc 'rg needle .'", "", done},
+					tool{3, "bash", "/bin/zsh -lc ls", "", active}, tool{3, "bash", "/bin/zsh -lc ls", "", done})
 				turn := running("Run exactly `sleep 2` in the shell and wait, then reply first. No other tools.")
 				interject(turn)
-				finish(turn, false, tool{1, "bash", "sleep 2", "", active}, tool{1, "bash", "sleep 2", "", done})
+				finish(turn, false, tool{1, "bash", "/bin/zsh -lc 'sleep 2'", "", active}, tool{1, "bash", "/bin/zsh -lc 'sleep 2'", "", done})
 				// No item/completed for this command on 0.177.3.
-				finish(cancel(interrupt), true, tool{1, "bash", "sleep 30", "", active})
+				finish(cancel(interrupt), true, tool{1, "bash", "/bin/zsh -lc 'sleep 30'", "", active})
 			case "claude":
 				turn := running("Use Bash to run exactly `sleep 2 && echo first` in the foreground, then reply first. No other tools.")
 				interject(turn)
@@ -993,6 +936,142 @@ func TestRecordedTurnEvents(t *testing.T) {
 				// 1.5.31 reported a failed tool but a cancelled prompt.
 				turn := cancel("No memory or MCP. Use run_command with WaitMsBeforeAsync 30000. " + interrupt)
 				finish(turn, true, tool{1, "bash", "sleep 30", "Sleep for 30 seconds", active}, tool{1, "bash", "sleep 30", "", stopped})
+			}
+		})
+	}
+}
+
+func TestRecordedBusyAndLateFrames(t *testing.T) {
+	replayEnv(t)
+	t.Run("stale_steer", func(t *testing.T) {
+		p := profile(t, "codex", "stale_steer")
+		s := newStack(t, []driver.Profile{p}, nil)
+		q := birth(p.Key, t.TempDir(), "Reply ok. No tools.", "gpt-6.2-sol", "low")
+		id := submit(t, s, q)
+		completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId))
+		closeSession(t, s, id)
+		if o := outcome(t, s, q.SubmissionId); o.TurnOutcome != pb.TurnOutcome_TURN_OUTCOME_DONE || strings.ToLower(o.Answer) != "ok" {
+			t.Fatal(o)
+		}
+	})
+	for _, scenario := range []string{"edge", "permission"} {
+		t.Run(scenario, func(t *testing.T) {
+			p := profile(t, "agy", scenario)
+			s := newStack(t, []driver.Profile{p}, nil)
+			text := "No memory or MCP. Use run_command to run `echo hi`."
+			if scenario == "edge" {
+				text = "No memory or MCP. Use run_command with WaitMsBeforeAsync 10000 to run `sleep 3 && echo first`, then reply exactly the word first. No other tools."
+			}
+			q := birth("agy", t.TempDir(), text, "gemini-4-carbon", "low")
+			id := submit(t, s, q)
+			turn := takenTurn(t, s, id, q.SubmissionId)
+			if scenario == "permission" {
+				eventually(t, func() bool { return session(t, s, id).Waiting })
+				if o := outcome(t, s, q.SubmissionId); o.TurnOutcome != pb.TurnOutcome_TURN_OUTCOME_NEEDS_INPUT {
+					t.Fatal(o)
+				}
+				busy(t, s, id, "Actually reply hello instead.")
+				release(t, p, "busy")
+				cancelTurn(t, s, id, turn)
+			} else {
+				completedTurn(t, s, id, turn)
+				completedTurn(t, s, id, sendTurn(t, s, id, "Actually reply second instead. No tools.", "", nil))
+				turn = sendTurn(t, s, id, "Correction: reply ONLY the single word third. No tools.", "", nil)
+				history := completedTurn(t, s, id, turn)
+				var answer string
+				for _, e := range history {
+					if e.TurnId == turn {
+						if e.GetToolCall() != nil {
+							t.Fatal("old tool crossed turn boundary", e)
+						}
+						if m := e.GetMessage(); m.GetRole() == pb.MessageRole_MESSAGE_ROLE_ASSISTANT {
+							answer = m.Text
+						}
+					}
+				}
+				if answer != "third" {
+					t.Fatal(history)
+				}
+				turn = sendTurn(t, s, id, "No memory or MCP. Use run_command with WaitMsBeforeAsync 30000 to run `sleep 20`. No other tools.", "", nil)
+				cancelTurn(t, s, id, turn)
+				busy(t, s, id, "Reply word aftercancel. No tools.")
+				release(t, p, "busy")
+			}
+			cancellation(t, completedTurn(t, s, id, turn), turn)
+			if session(t, s, id).Waiting || len(pendingQuestions(t, s, id)) != 0 {
+				t.Fatal("aborted prompt left a question")
+			}
+		})
+	}
+}
+
+// Exercise the Swift client's recordings against the real wire on Linux too.
+func TestSwiftProviderFrames(t *testing.T) {
+	replayEnv(t)
+	for _, name := range []string{"agy", "claude", "codex"} {
+		t.Run(name, func(t *testing.T) {
+			p := profile(t, name, "fault_swift")
+			s := newStack(t, []driver.Profile{p}, nil)
+			text := "run echo hello and reply ok"
+			if name == "agy" {
+				text = "review"
+			}
+			q := birth(name, t.TempDir(), text, "", "")
+			id := submit(t, s, q)
+			turn := takenTurn(t, s, id, q.SubmissionId)
+			answer := func(a *pb.InteractionAnswer) {
+				t.Helper()
+				var i *pb.Interaction
+				eventually(t, func() bool {
+					if pending := pendingQuestions(t, s, id); len(pending) == 1 {
+						i = pending[0]
+						return true
+					}
+					return false
+				})
+				if !i.IsBlocking || outcome(t, s, q.SubmissionId).TurnOutcome != pb.TurnOutcome_TURN_OUTCOME_NEEDS_INPUT {
+					t.Fatal(i)
+				}
+				_, err := s.Answer(t.Context(), connect.NewRequest(&pb.AnswerRequest{SessionId: id, RequestId: i.ProviderRequestId, Answer: a}))
+				check(t, err)
+			}
+			choice := "p0"
+			if name == "codex" {
+				choice = "p3"
+			}
+			answer(&pb.InteractionAnswer{Kind: &pb.InteractionAnswer_PermissionOptionId{PermissionOptionId: choice}})
+			if name != "codex" {
+				values := map[string]*pb.QuestionAnswer{"q0": {SelectedOptionIds: []string{"o0"}, OtherText: new("other")}}
+				if name == "agy" {
+					values = map[string]*pb.QuestionAnswer{"q0": {OtherText: new("ochre")}, "q1": {OtherText: new("7")}, "q2": {OtherText: new("true")}, "q3": {OtherText: new("1.5")}}
+				}
+				answer(&pb.InteractionAnswer{Kind: &pb.InteractionAnswer_QuestionAnswers{QuestionAnswers: &pb.QuestionAnswerMap{Answers: values}}})
+				if name == "claude" {
+					answer(&pb.InteractionAnswer{Kind: &pb.InteractionAnswer_ApprovePlan{ApprovePlan: true}})
+				}
+			}
+			history := completedTurn(t, s, id, turn)
+			if name == "agy" {
+				var boundaries []string
+				for _, e := range history {
+					if m := e.GetMessage(); m != nil && m.InputId == "" {
+						boundaries = append(boundaries, m.Text)
+					}
+					if i := e.GetInteractionOpened(); i != nil {
+						boundaries = append(boundaries, "ask")
+					}
+				}
+				if !slices.Equal(boundaries, []string{"hmm", "ask", "ok", "ask"}) {
+					t.Fatal(boundaries)
+				}
+			}
+			o := outcome(t, s, q.SubmissionId)
+			if name == "codex" {
+				if o.TurnOutcome != pb.TurnOutcome_TURN_OUTCOME_FAILED || o.Answer != "permission declined" {
+					t.Fatal(o)
+				}
+			} else if o.TurnOutcome != pb.TurnOutcome_TURN_OUTCOME_DONE {
+				t.Fatal(o)
 			}
 		})
 	}

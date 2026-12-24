@@ -3,9 +3,9 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -25,8 +25,7 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	rpc "github.com/NielsdaWheelz/skid2/gen/skid/v1/skidv1connect"
 	"github.com/NielsdaWheelz/skid2/internal/driver"
-	"github.com/NielsdaWheelz/skid2/internal/hub"
-	"github.com/NielsdaWheelz/skid2/internal/server"
+
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -53,11 +52,6 @@ func gitRepo(t *testing.T) string {
 	return dir
 }
 
-type submission struct {
-	InputID string `json:"input_id"`
-	State   string `json:"state"`
-}
-
 func decodeReply(t *testing.T, data []byte, out any) {
 	t.Helper()
 	if msg, ok := out.(proto.Message); ok {
@@ -65,14 +59,6 @@ func decodeReply(t *testing.T, data []byte, out any) {
 	} else {
 		check(t, json.Unmarshal(data, out))
 	}
-}
-
-type waitReply struct {
-	Done []struct {
-		ID string `json:"session_id"`
-		OK bool
-	}
-	NeedsInput []string `json:"needs_input"`
 }
 
 func TestUnixDaemonsAndCLI(t *testing.T) {
@@ -89,7 +75,7 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 	stale.SetUnlinkOnClose(false)
 	check(t, stale.Close())
 
-	p := profile(t, "claude", "fault_cli", "fault_mcp", "fault_mcp", "fault_idle", "fault_idle", "fault_idle", "fault_idle", "fault_crash")
+	p := profile(t, "claude", "fault_cli", "fault_mcp", "resume", "resume", "fault_crash")
 	cfg := filepath.Join(dir, "config.json")
 	data, err := json.Marshal(map[string]any{
 		"unix": socket, "db": filepath.Join(dir, "db", "hub.sqlite"), "cache_dir": filepath.Join(dir, "cache"), "host_id": "lab",
@@ -140,215 +126,159 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 		}
 		decodeReply(t, out, msg)
 	}
-	var list pb.GetSnapshotResponse
+
+	var list struct{ Hosts, Sessions []json.RawMessage }
 	run(&list, "ls")
 	worker := daemon("worker")
 	online := func() bool {
-		run(&list, "ls")
-		return len(list.Hosts) == 1 && list.Hosts[0].Online && list.Hosts[0].HostId == "lab" && len(list.Hosts[0].Profiles[0].Models) > 0
+		run(&list, "ls", "--json")
+		if len(list.Hosts) != 1 {
+			return false
+		}
+		h := new(pb.HostInfo)
+		decodeReply(t, list.Hosts[0], h)
+		return h.Online && h.HostId == "lab" && len(h.Profiles) == 1 && len(h.Profiles[0].Models) > 0
 	}
 	eventually(t, online)
-	var quota pb.GetQuotaResponse
-	eventually(t, func() bool {
-		run(&quota, "quota")
-		return len(quota.Accounts) == 1 && quota.Accounts[0].ProfileKey == p.Key && quota.Accounts[0].Label == "claude" && quota.Accounts[0].Reading != nil
-	})
-
-	start := []string{"start", "--host", "lab", "--profile", p.Key, "--cwd", "~/repo", "--effort", "low"}
-	var root struct {
-		submission
-		Session json.RawMessage
+	var usage struct{ Accounts []json.RawMessage }
+	run(&usage, "quota")
+	if len(usage.Accounts) != 1 {
+		t.Fatal(usage)
 	}
-	birth := uuid.NewString()
-	run(&root, append(start, "--input-id", strings.ToUpper(birth), "open")...)
-	var session pb.Session
-	check(t, protojson.Unmarshal(root.Session, &session))
-	id := session.SessionId
-	if id == "" || session.Cwd != filepath.Join(dir, "repo") || root.InputID != birth || root.State != "INPUT_STATE_QUEUED" || session.Phase != pb.SessionPhase_SESSION_PHASE_STARTING {
-		t.Fatal(&session, root.submission)
+	account := new(pb.UsageAccount)
+	decodeReply(t, usage.Accounts[0], account)
+	if account.ProfileKey != p.Key || account.Reading == nil {
+		t.Fatal(account)
 	}
-	var input pb.GetInputResponse
-	eventually(t, func() bool {
-		run(&input, "input", "--input-id", birth)
-		run(&list, "ls")
-		return input.SessionId == id && input.State == pb.InputState_INPUT_STATE_TAKEN && list.Sessions[0].Phase == pb.SessionPhase_SESSION_PHASE_IDLE
-	})
-	for _, send := range []struct {
-		flags []string
-		want  string
-		phase pb.SessionPhase
-	}{
-		{nil, "low", pb.SessionPhase_SESSION_PHASE_IDLE},
-		{[]string{"--effort="}, "", pb.SessionPhase_SESSION_PHASE_IDLE},
-		{[]string{"--effort", "high"}, "high", pb.SessionPhase_SESSION_PHASE_AWAITING_INTERACTION},
-	} {
-		var sent submission
-		run(&sent, append(append([]string{"send", id}, send.flags...), "hello")...)
-		if uuid.Validate(sent.InputID) != nil || sent.State == "" {
-			t.Fatal(sent)
-		}
-		eventually(t, func() bool {
-			run(&input, "input", "--input-id", sent.InputID, id)
-			run(&list, "ls")
-			return input.State == pb.InputState_INPUT_STATE_TAKEN && input.TurnId != "" && len(list.Sessions) == 1 && list.Sessions[0].Effort == send.want && list.Sessions[0].Phase == send.phase
-		})
+	start := []string{"start", "--host", "lab", "--profile", p.Key, "--cwd", filepath.Join(dir, "repo"), "--effort", "low"}
+	var root pb.SubmitResponse
+	initial := uuid.NewString()
+	run(&root, append(start, "--submission-id", strings.ToUpper(initial), "open")...)
+	id := root.Session.SessionId
+	if id == "" || root.Session.Cwd != filepath.Join(dir, "repo") || root.SubmissionId != initial || root.Session.UnconfirmedSubmissionId != initial {
+		t.Fatal(&root)
 	}
-	turn := input.TurnId
-	var diff pb.GetDiffResponse
-	run(&diff, "diff", id)
-	if !strings.Contains(diff.Diff.UnifiedDiff, "+changed") {
-		t.Fatal(&diff)
-	}
-	q := list.Sessions[0].PendingInteractions[0].ProviderRequestId
-	for want, args := range map[string][]string{
-		"--before cannot be used with --follow":        {"events", id, "--follow", "--before", "0"},
-		"invalid_argument: provide exactly one answer": {"answer", id, q, "--reject-plan", "--cancel"},
-	} {
-		if out, err := command(args...).CombinedOutput(); err == nil || strings.TrimSpace(string(out)) != want {
-			t.Fatalf("%v: %v %s", args, err, out)
+	wait := func(sub string, want pb.TurnOutcome) {
+		t.Helper()
+		var result pb.WaitResponse
+		run(&result, "wait", "--all", sub, "--timeout", "5s")
+		if len(result.Outcomes) != 1 || result.Outcomes[0].TurnOutcome != want || result.Outcomes[0].SubmissionId != sub || result.Outcomes[0].SubmissionState != pb.SubmissionState_SUBMISSION_STATE_TAKEN {
+			t.Fatal(&result)
 		}
 	}
-	var page pb.GetEventsResponse
-	run(&page, "events", id)
-	last := len(page.Events) - 1
-	before, prev := page.Events[last].Seq, page.Events[last-1]
-	run(&page, "events", id, "--before", strconv.FormatInt(before, 10), "--limit", "1")
-	if len(page.Events) != 1 || !proto.Equal(prev, page.Events[0]) || !page.HasMore {
-		t.Fatal(&page)
+	wait(initial, pb.TurnOutcome_TURN_OUTCOME_DONE)
+	read := func(id string) *pb.Session {
+		run(&list, "ls", "--all")
+		for _, b := range list.Sessions {
+			v := new(pb.Session)
+			decodeReply(t, b, v)
+			if v.SessionId == id {
+				return v
+			}
+		}
+		t.Fatal("missing session", id)
+		return nil
+	}
+	run(new(pb.RenameResponse), "rename", id, "cli test")
+	if read(id).Title != "cli test" {
+		t.Fatal(read(id))
+	}
+	for _, filesOnly := range []bool{false, true} {
+		args := []string{"diff", id}
+		if filesOnly {
+			args = append(args, "--files-only")
+		} else {
+			args = append(args, "--path", "file")
+		}
+		var d pb.DiffResponse
+		run(&d, args...)
+		if d.Diff.RepoRoot != repo || len(d.Diff.Files) != 1 || d.Diff.Files[0].Path != "file" || strings.Contains(d.Diff.UnifiedDiff, "+changed") == filesOnly {
+			t.Fatal(&d)
+		}
+	}
+	interrupt := func(session, sub string) {
+		wait(sub, pb.TurnOutcome_TURN_OUTCOME_NEEDS_INPUT)
+		var history pb.HistoryResponse
+		run(&history, "events", session, "--limit", "100")
+		req := history.Events[len(history.Events)-1].GetInteractionOpened()
+		if !read(session).Waiting || req.GetPlanExit().GetPlanMarkdown() != "go" {
+			t.Fatal(&history)
+		}
+		if out, err := command("answer", session, req.ProviderRequestId, "--reject-plan", "--cancel").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("exactly one")) || !read(session).Waiting {
+			t.Fatalf("conflicting modes changed the pending interaction: %v %s", err, out)
+		}
+		run(new(pb.AnswerResponse), "answer", session, req.ProviderRequestId, "--reject-plan")
+		if session == id {
+			if out, err := command("send", id, "interject").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("busy")) {
+				t.Fatal(err, string(out))
+			}
+			release(t, p, "busy")
+		}
+		run(new(pb.CancelResponse), "cancel", session)
+		wait(sub, pb.TurnOutcome_TURN_OUTCOME_STOPPED)
+	}
+	for i, effort := range []string{"low", "", "high"} {
+		args := []string{"send", id}
+		if i != 0 {
+			args = append(args, "--effort="+effort)
+		}
+		var reply pb.SubmitResponse
+		run(&reply, append(args, "hello")...)
+		if i == 2 {
+			interrupt(id, reply.SubmissionId)
+		} else {
+			wait(reply.SubmissionId, pb.TurnOutcome_TURN_OUTCOME_DONE)
+		}
+		if read(id).Effort != effort {
+			t.Fatal(read(id))
+		}
+	}
+	var next pb.SubmitResponse
+	run(&next, "send", id, "next")
+	wait(next.SubmissionId, pb.TurnOutcome_TURN_OUTCOME_DONE)
+	escape := filepath.Join(dir, "escape")
+	check(t, os.WriteFile(escape, []byte("attachment"), 0600))
+	var child pb.SubmitResponse
+	run(&child, append(start, "--parent", id, "--attach", escape, "--attach", filepath.Join(repo, "file"), "hello")...)
+	interrupt(child.Session.SessionId, child.SubmissionId)
+	if read(child.Session.SessionId).ParentId != id {
+		t.Fatal(&child)
 	}
 	const handshake = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"pipe","version":"1"}}}
 {"jsonrpc":"2.0","method":"notifications/initialized"}
 {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
 `
-	piped := command("mcp", "--unix", socket)
-	piped.Stdin = strings.NewReader(handshake + `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}
-`)
-	if out, err := piped.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("spawn_session")) || !bytes.Contains(out, []byte(id)) {
-		t.Fatalf("stdio EOF flush: %v %s", err, out)
-	}
-
-	// Closing children must leave the blocked parent's history untouched.
-	var blocked pb.GetEventsResponse
-	run(&blocked, "events", id)
-	unix := server.UnixTransport(socket)
-	defer unix.CloseIdleConnections()
-	attach := filepath.Join(dir, "cache", "skid", "attach")
-	exerciseMCP(t, &mcp.CommandTransport{Command: command("mcp", "--unix", socket)}, repo, id, attach, "")
-	exerciseMCP(t, &mcp.StreamableClientTransport{Endpoint: "http://localhost/mcp", HTTPClient: &http.Client{Transport: unix}}, repo, id, attach, "")
-
-	// EOF must drain the delegate receipt. A fresh parent connection can close and wait for it.
-	eventually(t, func() bool { run(&list, "ls"); return len(list.Sessions) == 1 })
 	scoped := []string{"mcp", "--unix", socket, "--parent", id}
-	piped = command(scoped...)
-	piped.Stdin = strings.NewReader(handshake + `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delegate","arguments":{"profile":"claude","prompt":""}}}
+	piped := command(scoped...)
+	piped.Stdin = strings.NewReader(handshake + `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delegate","arguments":{"profile":"claude","prompt":"reply with one word ok"}}}
 `)
 	receipt, err := piped.CombinedOutput()
 	check(t, err)
-	run(&list, "ls")
-	child := slices.IndexFunc(list.Sessions, func(s *pb.Session) bool { return s.ParentId == id })
-	if child < 0 || !bytes.Contains(receipt, []byte(list.Sessions[child].SessionId)) || !bytes.Contains(receipt, []byte("claude")) {
+	var recovered object
+	for _, line := range bytes.Split(bytes.TrimSpace(receipt), []byte("\n")) {
+		var msg struct {
+			ID     int
+			Result struct{ Content []struct{ Text string } }
+		}
+		check(t, json.Unmarshal(line, &msg))
+		if msg.ID == 3 && len(msg.Result.Content) == 1 {
+			decodeReply(t, []byte(msg.Result.Content[0].Text), &recovered)
+		}
+	}
+	delegated, _ := recovered["session_id"].(string)
+	sub, _ := recovered["submission_id"].(string)
+	if uuid.Validate(delegated) != nil || uuid.Validate(sub) != nil || read(delegated).ParentId != id {
 		t.Fatalf("lost piped delegate: %s", receipt)
 	}
-	waitIdle := func(childID string) {
-		t.Helper()
-		eventually(t, func() bool {
-			run(&list, "ls")
-			return slices.ContainsFunc(list.Sessions, func(row *pb.Session) bool {
-				return row.SessionId == childID && row.Phase == pb.SessionPhase_SESSION_PHASE_IDLE
-			})
-		})
-	}
-	delegated := list.Sessions[child].SessionId
-	waitIdle(delegated)
-	exerciseMCP(t, &mcp.CommandTransport{Command: command(scoped...)}, repo, id, attach, delegated)
-
-	var children []string
-	for _, inherited := range []string{id, "overridden"} {
-		args := append([]string{"--json"}, start...)
-		if inherited != id {
-			args = append(args, "--parent", id)
-		}
-		cmd := command(args...)
-		cmd.Env = append(cmd.Env, "SKID_SESSION_ID="+inherited)
-		out, err := cmd.Output()
-		check(t, err)
-		var child struct{ Session json.RawMessage }
-		check(t, json.Unmarshal(out, &child))
-		var row pb.Session
-		check(t, protojson.Unmarshal(child.Session, &row))
-		waitIdle(row.SessionId)
-		if row.ParentId != id {
-			t.Fatal(&child)
-		}
-		children = append(children, row.SessionId)
-		run(new(pb.CloseSessionResponse), "close", row.SessionId)
-	}
-	wait := command("wait", children[0], "--timeout", "5s", children[1])
-	wait.Env = append(wait.Env, "SKID_SESSION_ID="+id)
-	out, err := wait.Output()
-	check(t, err)
-	var result waitReply
-	check(t, json.Unmarshal(out, &result))
-	var done []string
-	for _, d := range result.Done {
-		done = append(done, d.ID)
-	}
-	slices.Sort(done)
-	slices.Sort(children)
-	if !slices.Equal(done, children) {
-		t.Fatal(string(out))
-	}
-	eventually(t, func() bool { run(&list, "ls"); return len(list.Sessions) == 1 && list.Sessions[0].SessionId == id })
-	run(&page, "events", id)
-	if !proto.Equal(&blocked, &page) {
-		t.Fatal("child close changed parent history", &page)
-	}
-	var queued submission
-	next := uuid.NewString()
-	run(&queued, "send", id, "--queue", "--input-id", next, "next")
-	if queued.InputID != next || queued.State != "INPUT_STATE_QUEUED" {
-		t.Fatal(queued)
-	}
-	run(&queued, "send", id, "--queue", "discard")
-	var draft pb.WithdrawInputResponse
-	run(&draft, "withdraw", queued.InputID)
-	run(&input, "input", id)
-	if draft.Payload.Text != "discard" || input.InputId != queued.InputID || input.State != pb.InputState_INPUT_STATE_WITHDRAWN {
-		t.Fatal(&draft, &input)
-	}
-	run(new(pb.AnswerInteractionResponse), "answer", id, q, "--reject-plan")
-	var interjection submission
-	run(&interjection, "send", id, "--turn", turn, "interject")
+	exerciseMCP(t, &mcp.CommandTransport{Command: command(scoped...)}, id, delegated, sub)
+	eventually(t, func() bool { return read(delegated).Lifecycle == pb.Lifecycle_LIFECYCLE_ENDED })
+	run(new(pb.CloseResponse), "close", id, "--children", "--ack")
 	eventually(t, func() bool {
-		run(&input, "input", "--input-id", interjection.InputID)
-		return input.State == pb.InputState_INPUT_STATE_TAKEN && input.TurnId == turn
+		return read(id).Lifecycle == pb.Lifecycle_LIFECYCLE_ENDED && read(child.Session.SessionId).Lifecycle == pb.Lifecycle_LIFECYCLE_ENDED
 	})
-	run(new(pb.CancelTurnResponse), "cancel", id, turn)
-	eventually(t, func() bool { run(&list, "ls"); return list.Sessions[0].Phase == pb.SessionPhase_SESSION_PHASE_IDLE })
-	var drained pb.DrainQueueResponse
-	run(&drained, "drain", id)
-	if drained.InputId != next {
-		t.Fatal(&drained)
-	}
-	eventually(t, func() bool {
-		run(&input, "input", "--input-id", next)
-		return input.State == pb.InputState_INPUT_STATE_TAKEN && input.TurnId != turn
-	})
-	run(new(pb.CloseSessionResponse), "close", id)
-	eventually(t, func() bool { run(&list, "ls"); return len(list.Sessions) == 0 })
-	run(&list, "ls", "--all")
-	if len(list.Sessions) != 7 {
-		t.Fatal(&list)
-	}
-
-	// Kill the real worker while initialize is still unanswered. A live group
-	// in the journal proves OnStart ran before the handshake completed.
-	var interrupted submission
-	run(&interrupted, append(start, "--title", "dormant", "pending")...)
-	if interrupted.State != "INPUT_STATE_QUEUED" {
-		t.Fatal(interrupted)
-	}
-	journals := filepath.Join(dir, "cache", "skid", "pgids")
+	var crash pb.SubmitResponse
+	run(&crash, append(start, "lost")...)
+	journal := filepath.Join(dir, "cache", "skid", "pgids")
 	var pid int
 	defer func() {
 		if pid > 1 {
@@ -356,66 +286,39 @@ func TestUnixDaemonsAndCLI(t *testing.T) {
 		}
 	}()
 	eventually(t, func() bool {
-		run(&list, "ls")
-		if len(list.Sessions) != 1 || list.Sessions[0].Phase != pb.SessionPhase_SESSION_PHASE_STARTING {
+		f, err := os.ReadDir(journal)
+		if err != nil || len(f) != 1 {
 			return false
 		}
-		data, _ := os.ReadFile(filepath.Join(journals, list.Sessions[0].SessionId+"-0"))
-		pid, _ = strconv.Atoi(string(data))
-		_, err := os.Stat(filepath.Join(p.Home, "claim-7"))
-		return pid > 1 && err == nil
+		if _, err := os.Stat(filepath.Join(p.Home, "claim-4")); err != nil {
+			return false
+		}
+		data, err := os.ReadFile(filepath.Join(journal, f[0].Name()))
+		fields := strings.Fields(string(data))
+		if err != nil || len(fields) != 2 {
+			return false
+		}
+		pid, err = strconv.Atoi(fields[1])
+		return err == nil && pid > 1 && fields[1] == f[0].Name() && syscall.Kill(pid, 0) == nil
 	})
-	failedID := list.Sessions[0].SessionId
-	lost := interrupted.InputID
-	check(t, uuid.Validate(lost))
-	run(&input, "input", "--input-id", lost)
-	if input.SessionId != failedID || input.State != pb.InputState_INPUT_STATE_QUEUED {
-		t.Fatal(&input)
-	}
 	check(t, worker.Process.Kill())
-	if worker.Wait() == nil {
+	if err := worker.Wait(); err == nil {
 		t.Fatal("worker survived kill")
 	}
-	check(t, syscall.Kill(-pid, 0))
 	daemon("worker")
 	eventually(t, online)
-	eventually(t, func() bool {
-		if errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH) {
-			return true
-		}
-		stat, _ := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-		return strings.HasPrefix(strings.TrimSpace(string(stat)), "Z")
-	})
+	eventually(t, func() bool { return read(crash.Session.SessionId).Lifecycle == pb.Lifecycle_LIFECYCLE_FAILED })
+	eventually(t, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) })
 	pid = 0
-	files, err := os.ReadDir(journals)
+	eventually(t, func() bool { files, err := os.ReadDir(journal); return err == nil && len(files) == 0 })
+	gen, err := os.ReadFile(filepath.Join(dir, "cache", "skid", "boot.gen"))
 	check(t, err)
-	if len(files) != 0 || len(list.Sessions) != 0 {
-		t.Fatal("restart left stale runs", files, &list)
-	}
-	run(&list, "ls", "--all")
-	if !slices.ContainsFunc(list.Sessions, func(row *pb.Session) bool {
-		return row.SessionId == failedID && row.Title == "dormant" && row.Phase == pb.SessionPhase_SESSION_PHASE_FAILED
-	}) {
-		t.Fatal("lost failed start", &list)
-	}
-	run(&input, "input", "--input-id", lost)
-	if input.SessionId != failedID || input.State != pb.InputState_INPUT_STATE_REFUSED || input.RefusalReason != "worker disconnected" {
-		t.Fatal(&input)
-	}
-	out, err = command("wait", failedID, "--timeout", "0s", "--hub", "unix://"+socket).Output()
-	check(t, err)
-	check(t, json.Unmarshal(out, &result))
-	if len(result.Done) != 1 || result.Done[0].ID != failedID || result.Done[0].OK {
-		t.Fatal("wait for failed root", string(out))
-	}
-	for _, spawn := range spawns(t, p) {
-		if spawn.Env["SKID_SESSION_ID"] != "" && (spawn.CWD != repo || spawn.Env["SKID_HUB_URL"] != "unix://"+socket) {
-			t.Fatal(spawn)
-		}
+	if string(gen) != "2" {
+		t.Fatal(string(gen))
 	}
 }
 
-func exerciseMCP(t *testing.T, transport mcp.Transport, dir, parent, attach, delegated string) {
+func exerciseMCP(t *testing.T, transport mcp.Transport, parent, recovered, receipt string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
@@ -427,22 +330,10 @@ func exerciseMCP(t *testing.T, transport mcp.Transport, dir, parent, attach, del
 	var names []string
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
-		if tool.Name == "spawn_session" && fmt.Sprint(tool.InputSchema.(map[string]any)["required"]) != "[host_id profile_key cwd]" {
-			t.Fatal(tool)
-		}
-		if tool.Name == "close" || tool.Name == "close_session" {
-			props := tool.InputSchema.(map[string]any)["properties"].(map[string]any)
-			if _, ok := props["ack_through_seq"]; ok {
-				t.Fatalf("%s unexpectedly exposed ack_through_seq: %v", tool.Name, props)
-			}
-		}
+
 	}
 	slices.Sort(names)
-	want := "answer_interaction cancel_turn close close_session delegate drain_queue get_diff get_events get_input get_quota list_sessions send_message spawn_session wait withdraw_input"
-	if delegated != "" {
-		want = "close delegate drain_queue get_input wait withdraw_input"
-	}
-	if strings.Join(names, " ") != want {
+	if strings.Join(names, " ") != "close delegate wait" {
 		t.Fatal(names)
 	}
 	call := func(name string, args map[string]any, out any) {
@@ -458,427 +349,291 @@ func exerciseMCP(t *testing.T, transport mcp.Transport, dir, parent, attach, del
 		}
 		decodeReply(t, data, out)
 	}
-	waitClosed := func(id string) {
+
+	refused, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "delegate", Arguments: object{"prompt": "hello", "profile": "missing"}})
+	check(t, err)
+	if !refused.IsError || len(refused.Content) != 1 || strings.Contains(refused.Content[0].(*mcp.TextContent).Text, "submission_id=") {
+		t.Fatalf("proven refusal reported as uncertain: %v", refused.Content)
+	}
+	finish := func(id, sub string) {
 		t.Helper()
-		var result waitReply
-		call("wait", map[string]any{"session_ids": []string{id, id}, "wait_s": 5}, &result)
-		if len(result.Done) != 1 || result.Done[0].ID != id {
-			t.Fatal(result)
+		var reply pb.WaitResponse
+		call("wait", object{"submission_ids": []string{sub}, "wait_all": true, "wait_s": 5}, &reply)
+		if len(reply.Outcomes) != 1 || reply.Outcomes[0].SessionId != id || reply.Outcomes[0].SubmissionId != sub || reply.Outcomes[0].TurnOutcome != pb.TurnOutcome_TURN_OUTCOME_DONE || reply.Outcomes[0].Answer != "ok" {
+			t.Fatal(&reply)
 		}
+		call("close", object{"session_id": id}, new(object))
 	}
-	if delegated != "" {
-		var closed pb.CloseSessionResponse
-		call("close", map[string]any{"session_id": delegated}, &closed)
-		if !slices.Equal(closed.ClosingSessionIds, []string{delegated}) {
-			t.Fatal(&closed)
-		}
-		waitClosed(delegated)
-		return
+	finish(recovered, receipt)
+	var child object
+	call("delegate", object{"profile": "claude", "prompt": "reply with one word ok"}, &child)
+	id, sub := child["session_id"].(string), child["submission_id"].(string)
+	if uuid.Validate(id) != nil || uuid.Validate(sub) != nil {
+		t.Fatal(child)
 	}
-	var start pb.StartSessionResponse
-	spawn := map[string]any{"host_id": "lab", "profile_key": "claude", "cwd": dir, "parent_id": parent}
-	call("spawn_session", spawn, &start)
-	id := start.Session.SessionId
-	if id == "" || start.Session.ParentId != parent {
-		t.Fatal(&start)
-	}
-	waitIdle := func(id string) {
-		t.Helper()
-		eventually(t, func() bool {
-			var list pb.GetSnapshotResponse
-			call("list_sessions", nil, &list)
-			return slices.ContainsFunc(list.Sessions, func(row *pb.Session) bool {
-				return row.SessionId == id && row.Phase == pb.SessionPhase_SESSION_PHASE_IDLE
-			})
-		})
-	}
-	waitIdle(id)
-	var sent submission
-	call("send_message", map[string]any{"session_id": id, "text": "hello", "attachments": []map[string]any{
-		{"filename": "../../escape?", "data": "AP8="}, {"filename": "..", "data": "YWJj"},
-	}}, &sent)
-	if uuid.Validate(sent.InputID) != nil || sent.State == "" {
-		t.Fatal(sent)
-	}
-	var pending *pb.Interaction
-	var input pb.GetInputResponse
-	eventually(t, func() bool {
-		call("get_input", map[string]any{"session_id": id, "input_id": sent.InputID}, &input)
-		if input.State != pb.InputState_INPUT_STATE_TAKEN || input.TurnId == "" {
-			return false
-		}
-		var list pb.GetSnapshotResponse
-		call("list_sessions", nil, &list)
-		for _, s := range list.Sessions {
-			if s.SessionId == id && len(s.PendingInteractions) == 1 && s.ActiveTurnId == input.TurnId {
-				pending = s.PendingInteractions[0]
-				return true
-			}
-		}
-		return false
-	})
-	for name, want := range map[string][]byte{sent.InputID + "-0-escape": {0, 255}, sent.InputID + "-1-file": []byte("abc")} {
-		got, err := os.ReadFile(filepath.Join(attach, id+"-0", name))
-		if err != nil || !bytes.Equal(got, want) {
-			t.Fatal(name, got, err)
-		}
-	}
-	var quota pb.GetQuotaResponse
-	call("get_quota", nil, &quota)
-	if len(quota.Accounts) != 1 || quota.Accounts[0].Label != "claude" {
-		t.Fatal(&quota)
-	}
-	var diff pb.GetDiffResponse
-	call("get_diff", map[string]any{"session_id": id, "files_only": true}, &diff)
-	if diff.Diff.Branch != "trunk" || len(diff.Diff.Files) != 1 || diff.Diff.Files[0].Path != "file" || diff.Diff.UnifiedDiff != "" {
-		t.Fatal(&diff)
-	}
-	call("answer_interaction", map[string]any{"session_id": id, "provider_request_id": pending.ProviderRequestId, "approve_plan": false}, new(pb.AnswerInteractionResponse))
-	call("cancel_turn", map[string]any{"session_id": id, "turn_id": input.TurnId}, new(pb.CancelTurnResponse))
-	var page pb.GetEventsResponse
-	eventually(t, func() bool {
-		call("get_events", map[string]any{"session_id": id}, &page)
-		return slices.ContainsFunc(page.Events, func(e *pb.SessionEvent) bool {
-			return e.TurnId == input.TurnId && e.GetTurnLifecycle() != nil && !e.GetTurnLifecycle().Started
-		})
-	})
-	if !slices.ContainsFunc(page.Events, func(e *pb.SessionEvent) bool {
-		m := e.GetMessage()
-		return m.GetText() == "hello" && len(m.Attachments) == 2 && m.Attachments[0].Filename == "../../escape?" && m.Attachments[0].SizeBytes == 2
-	}) {
-		t.Fatal(&page)
-	}
-	first := page.Events[0]
-	call("get_events", map[string]any{"session_id": id, "limit": 1}, &page)
-	if len(page.Events) != 1 || !proto.Equal(page.Events[0], first) || !page.HasMore {
-		t.Fatal(&page)
-	}
-	closing := []string{id}
-	if _, ok := transport.(*mcp.StreamableClientTransport); ok {
-		var poll waitReply
-		call("wait", map[string]any{"wait_s": 0}, &poll)
-		if !slices.Equal(poll.NeedsInput, []string{parent}) {
-			t.Fatal(poll)
-		}
-		spawn["parent_id"] = id
-		call("spawn_session", spawn, &start)
-		if start.Session.ParentId != id {
-			t.Fatal("stale MCP parent", &start)
-		}
-		waitIdle(start.Session.SessionId)
-		closing = append(closing, start.Session.SessionId)
-	}
-	var closed pb.CloseSessionResponse
-	call("close_session", map[string]any{"session_id": id, "include_children": true}, &closed)
-	slices.Sort(closing)
-	slices.Sort(closed.ClosingSessionIds)
-	if !slices.Equal(closed.ClosingSessionIds, closing) {
-		t.Fatal(&closed)
-	}
-	if start.Session.SessionId != id {
-		waitClosed(start.Session.SessionId)
-		return
-	}
-	var list pb.GetSnapshotResponse
-	eventually(t, func() bool {
-		call("list_sessions", map[string]any{"include_ended": false}, &list)
-		return len(list.Sessions) == 1 && list.Sessions[0].SessionId == parent
-	})
-	for _, limit := range []int{0, 1} {
-		call("list_sessions", map[string]any{"include_ended": true, "ended_limit": limit}, &list)
-		if len(list.Sessions) != 1+limit {
-			t.Fatal("ended limit", limit, &list)
-		}
-	}
-}
-
-func TestUnpublishedWorktreeCleanup(t *testing.T) {
-	replayEnv(t)
-	for _, stage := range []string{"failed open", "mid checkout"} {
-		t.Run(stage, func(t *testing.T) {
-			dir := gitRepo(t)
-			p := profile(t, "agy", "fault_signin_split_open")
-			s := newStack(t, []driver.Profile{p}, nil)
-			marker := filepath.Join(dir, "held")
-			if stage == "mid checkout" {
-				git(t, dir, "config", "filter.hold.smudge", "touch '"+marker+"'; sleep 30; cat")
-			}
-			launch, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: dir, CreateWorktree: true}))
-			check(t, err)
-			id := launch.Msg.Session.SessionId
-			if stage == "mid checkout" {
-				eventually(t, func() bool { _, err := os.Stat(marker); return err == nil })
-				run := snapshot(t, s).Sessions[0]
-				if run.Phase != pb.SessionPhase_SESSION_PHASE_STARTING {
-					t.Fatal(run)
-				}
-				_, err := os.Stat(filepath.Join(dir, ".skid-worktrees", run.SessionId))
-				check(t, err)
-				_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: run.SessionId}))
-				check(t, err)
-			}
-			if stage == "failed open" {
-				if reason := failedStart(t, s, id); !strings.Contains(reason, "sign-in") {
-					t.Fatal(reason)
-				}
-			} else {
-				eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
-			}
-			eventually(t, func() bool {
-				trees, err := os.ReadDir(filepath.Join(dir, ".skid-worktrees"))
-				return err == nil && len(trees) == 0 && !strings.Contains(git(t, dir, "worktree", "list", "--porcelain"), ".skid-worktrees")
-			})
-		})
-	}
-}
-
-func TestStopReceiptWaitsForExitReport(t *testing.T) {
-	replayEnv(t)
-	// Delay just the reply. The hub has committed the exit and can already wake.
-	release := make(chan struct{}, 1)
-	defer close(release)
-	stopped := make(chan string, 1)
-	hook := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case rpc.WorkerServiceReportCommandResultProcedure, rpc.WorkerServiceReportEventsProcedure:
-				body, err := io.ReadAll(r.Body)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				if r.URL.Path == rpc.WorkerServiceReportCommandResultProcedure {
-					var q pb.ReportCommandResultRequest
-					if err := proto.Unmarshal(body, &q); err != nil {
-						t.Error(err)
-					}
-					if strings.HasPrefix(q.CommandId, "stop:") {
-						stopped <- q.CommandId
-					}
-					break
-				}
-				var q pb.ReportEventsRequest
-				if err := proto.Unmarshal(body, &q); err != nil {
-					t.Error(err)
-				}
-				for _, e := range q.Events {
-					if e.GetSessionExited() == nil || e.Incarnation != 0 {
-						continue
-					}
-					r.Header.Set("Accept-Encoding", "identity")
-					rec := httptest.NewRecorder()
-					next.ServeHTTP(rec, r)
-					<-release
-					var response pb.ReportEventsResponse
-					if err := proto.Unmarshal(rec.Body.Bytes(), &response); err != nil || rec.Code != 200 {
-						t.Error(err, rec.Code)
-					}
-					response.FencedSessionIds = append(response.FencedSessionIds, e.SessionId)
-					data, err := proto.Marshal(&response)
-					if err != nil {
-						t.Error(err)
-					}
-					w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
-					_, _ = w.Write(data)
-					return
-				}
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-	p := profile(t, "claude", "fault_idle", "fault_wake")
-	s := newStack(t, []driver.Profile{p}, hook)
-	r, err := s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: t.TempDir()}))
+	bad, err := c.CallTool(ctx, &mcp.CallToolParams{Name: "close", Arguments: object{"session_id": parent}})
 	check(t, err)
-	id := r.Msg.Session.SessionId
-	eventually(t, func() bool { return session(t, s, id).NativeId != "" })
-	_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
-	check(t, err)
-	eventually(t, func() bool { return session(t, s, id).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
-	inc := session(t, s, id).Incarnation
-	completedTurn(t, s, id, sendTurn(t, s, id, "wake", "", nil))
-	if len(stopped) != 0 {
-		t.Fatal("stop receipt before exit acknowledgement")
+	if !bad.IsError {
+		t.Fatal("closed own parent")
 	}
-	release <- struct{}{}
-	eventually(t, func() bool { return len(stopped) > 0 })
-	if cmd := <-stopped; cmd != "stop:"+id+":0" {
-		t.Fatal(cmd)
-	}
-	turn := sendTurn(t, s, id, "still here", "", nil)
-	eventually(t, func() bool { return session(t, s, id).ActiveTurnId == turn })
-	journal := filepath.Join(s.cache, "skid", "pgids", id+"-")
-	if _, err := os.Stat(journal + "0"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("old journal retained", err)
-	}
-	_, err = os.Stat(journal + strconv.FormatInt(inc, 10))
-	check(t, err)
-}
-
-func TestUnlimitedTreeAndClosingAncestor(t *testing.T) {
-	replayEnv(t)
-	p := profile(t, "claude", "fault_idle", "fault_idle", "fault_wake_high", "fault_wake_clear", "fault_idle")
-	initial, drop := context.WithCancel(t.Context())
-	defer drop()
-	resume := make(chan struct{})
-	var closing atomic.Bool
-	hold, release := context.WithCancel(t.Context())
-	defer release()
-	s := newStack(t, []driver.Profile{p}, func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if closing.Load() && r.URL.Path == rpc.WorkerServiceReportEventsProcedure {
-				<-hold.Done()
-			}
-			if r.URL.Path == rpc.WorkerServiceOpenCommandStreamProcedure {
-				if initial.Err() == nil {
-					r = r.WithContext(initial)
-				} else {
-					select {
-					case <-resume:
-					case <-t.Context().Done():
-						return
-					case <-time.After(15 * time.Second):
-						t.Error("reconnect not released")
-						return
-					}
-				}
-			}
-			next.ServeHTTP(w, r)
-		})
-	})
-	dir := t.TempDir()
-	start := func(parent string) (string, error) {
-		q := connect.NewRequest(&pb.StartSessionRequest{HostId: "host", ProfileKey: p.Key, Cwd: dir, ParentId: parent})
-		r, err := s.StartSession(t.Context(), q)
-		if err != nil {
-			return "", err
-		}
-		if r.Msg.Session.ParentId != parent {
-			t.Fatal("wrong parent", r.Msg)
-		}
-		return r.Msg.Session.SessionId, nil
-	}
-	closeTree := func(root string, count int) {
-		r, err := s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: root, IncludeChildren: true}))
-		check(t, err)
-		if len(r.Msg.ClosingSessionIds) != count {
-			t.Fatal(r.Msg)
-		}
-	}
-	root, err := start("")
-	check(t, err)
-	dormant, err := start(root)
-	check(t, err)
-	eventually(t, func() bool { return session(t, s, root).NativeId != "" && session(t, s, dormant).NativeId != "" })
-	closeTree(root, 2)
-	eventually(t, func() bool {
-		return session(t, s, root).Phase == pb.SessionPhase_SESSION_PHASE_ENDED && session(t, s, dormant).Phase == pb.SessionPhase_SESSION_PHASE_ENDED
-	})
-	var turn string
-	for _, effort := range []string{"high", ""} {
-		completedTurn(t, s, root, sendTurn(t, s, root, "wake", "", &effort))
-		if row := session(t, s, root); row.Effort != effort {
-			t.Fatal(row)
-		}
-		turn = sendTurn(t, s, root, "still here", "", nil)
-		eventually(t, func() bool { return session(t, s, root).ActiveTurnId == turn })
-		if effort != "" {
-			closeTree(root, 1)
-			eventually(t, func() bool { return session(t, s, root).Phase == pb.SessionPhase_SESSION_PHASE_ENDED })
-		}
-	}
-	started := session(t, s, root).ActiveTurnStartedAtUnixMs
-	drop()
-	eventually(t, func() bool { return !snapshot(t, s).Hosts[0].Online })
-	close(resume)
-	eventually(t, func() bool { return snapshot(t, s).Hosts[0].Online })
-	if restored := session(t, s, root); restored.ActiveTurnId != turn || restored.ActiveTurnStartedAtUnixMs != started {
-		t.Fatal("reconnect lost active turn", restored)
-	}
-	parent := root
-	for range 5 {
-		parent, err = start(parent)
-		check(t, err)
-	}
-	for range 13 {
-		_, err = start(root)
-		check(t, err)
-	}
-	// Hold exits so the root is still closing when the dormant child tries to wake.
-	closing.Store(true)
-	closeTree(root, 19)
-	if _, err = start(parent); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatal("start under closing ancestor", err)
-	}
-	if _, err = s.SendMessage(t.Context(), connect.NewRequest(steer(dormant, "", "wake"))); connect.CodeOf(err) != connect.CodeFailedPrecondition {
-		t.Fatal("wake under closing ancestor", err)
-	}
-	release()
-	eventually(t, func() bool {
-		for _, sess := range snapshot(t, s).Sessions {
-			if sess.Phase != pb.SessionPhase_SESSION_PHASE_ENDED {
-				return false
-			}
-		}
-		return true
-	})
-}
-
-func TestQuotaFailover(t *testing.T) {
-	replayEnv(t)
-	first, second := configuredProfile(t, "agy", "", "fault_signed_out_probe", ""), profile(t, "agy")
-	first.Label, second.Label = "primary", "secondary"
-	// Serve starts polling on first registration. Start that same poller only
-	// once both real workers are in the candidate set for its first sweep.
-	h := openHub(t)
-	mux := http.NewServeMux()
-	mux.Handle(rpc.NewWorkerServiceHandler(h))
-	mux.Handle(rpc.NewSkidServiceHandler(hub.Admin{Hub: h}))
-	s := frontStack(t, mux)
-	s.addWorker(t, "host", []driver.Profile{first})
-	s.addWorker(t, "secondary", []driver.Profile{second})
-	s.waitProfiles(t, "host", 1)
-	s.waitProfiles(t, "secondary", 1)
-	go h.RunQuota(t.Context())
-	eventually(t, func() bool {
-		q := snapshot(t, s).Usage.Accounts
-		return len(q) == 1 && q[0].ProfileKey == first.Key && q[0].Label == "primary" && q[0].Reading != nil && len(spawns(t, first)) >= 3
-	})
-	runs := spawns(t, first)
-	if runs[0].Argv[0] != "models" || runs[1].Argv[0] != "usage" || runs[2].Argv[0] != "models" {
-		t.Fatal("missing quota sign-out re-probe", runs)
-	}
+	finish(id, sub)
 }
 
 func TestFailedInitialTurnCleanup(t *testing.T) {
 	replayEnv(t)
 	p := profile(t, "codex", "fault_initial_turn")
 	s := newStack(t, []driver.Profile{p}, nil)
-	cwd, err := filepath.EvalSymlinks(t.TempDir())
-	check(t, err)
-	inputID := uuid.NewString()
-	_, err = s.StartSession(t.Context(), connect.NewRequest(&pb.StartSessionRequest{
-		InputId: inputID, HostId: "host", ProfileKey: p.Key, Cwd: cwd, Attachments: []*pb.AttachmentUpload{{Filename: "file", Data: []byte("attachment")}},
-	}))
-	check(t, err)
-	id := snapshot(t, s).Sessions[0].SessionId
-	eventually(t, func() bool { return getInput(t, s, "", inputID).State == pb.InputState_INPUT_STATE_REFUSED })
-	if in := getInput(t, s, "", inputID); in.State != pb.InputState_INPUT_STATE_REFUSED || in.SessionId != id || in.TurnId != "" || !strings.Contains(in.RefusalReason, "rejected initial attachment") {
-		t.Fatal(in)
+	q := birth("codex", t.TempDir(), "", "", "")
+	q.Attachments = []*pb.AttachmentUpload{{Filename: "file", Data: []byte("attachment")}}
+	id := submit(t, s, q)
+	if reason := refused(t, s, q); !strings.Contains(reason, "rejected initial attachment") {
+		t.Fatal(reason)
 	}
-	if row := session(t, s, id); row.Phase != pb.SessionPhase_SESSION_PHASE_IDLE || row.NativeId == "" {
+	if row := session(t, s, id); row.NativeId == "" || row.ActiveTurnId != "" || row.UnconfirmedSubmissionId != "" || len(events(t, s, id)) != 0 {
 		t.Fatal(row)
 	}
-	r, err := s.GetInput(t.Context(), connect.NewRequest(&pb.GetInputRequest{InputId: inputID, IncludePayload: true}))
+	dir := filepath.Join(s.cache, "skid", "attach", id+"-0")
+	b, err := os.ReadFile(filepath.Join(dir, q.SubmissionId+"-0-file"))
 	check(t, err)
-	if string(r.Msg.Payload.Attachments[0].Data) != "attachment" {
-		t.Fatal(r.Msg)
+	if string(b) != "attachment" {
+		t.Fatal(string(b))
 	}
-	_, err = s.CloseSession(t.Context(), connect.NewRequest(&pb.CloseSessionRequest{SessionId: id}))
+	closeSession(t, s, id)
+	eventually(t, func() bool { _, err := os.Stat(dir); return errors.Is(err, os.ErrNotExist) })
+}
+
+func TestQuotaFailover(t *testing.T) {
+	replayEnv(t)
+	first, second := configuredProfile(t, "agy", "", "fault_signed_out_probe", ""), configuredProfile(t, "agy", "", "fault_zero_quota", "")
+	s := newStack(t, []driver.Profile{first}, nil)
+	s.addWorker(t, "secondary", []driver.Profile{second})
+	s.waitProfiles(t, "secondary", 1)
+	snap := snapshot(t, s)
+	if len(snap.Accounts) != 1 || snap.Accounts[0].ProfileKey != first.Key || snap.Accounts[0].Reading.GetWeek().GetUsedMilliPercent() != 100000 {
+		t.Fatal(snap)
+	}
+	for _, h := range snap.Hosts {
+		if (h.HostId == "host") != (h.Profiles[0].UnavailableReason != "") {
+			t.Fatal(h)
+		}
+	}
+}
+
+func TestStopReceiptWaitsForExitReport(t *testing.T) {
+	replayEnv(t)
+	p := profile(t, "claude", "resume", "fault_wake")
+	hold, release := context.WithCancel(t.Context())
+	defer release()
+	var blocked atomic.Bool
+	s := newStack(t, []driver.Profile{p}, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == rpc.WorkerServiceReportProcedure {
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(data))
+				var q pb.ReportRequest
+				if err := proto.Unmarshal(data, &q); err != nil {
+					t.Error(err)
+					return
+				}
+				if slices.ContainsFunc(q.Events, func(e *pb.SessionEvent) bool { return e.GetSessionExited() != nil && e.Run == 0 }) {
+					rec := httptest.NewRecorder()
+					next.ServeHTTP(rec, r)
+					blocked.Store(true)
+					<-hold.Done()
+					for k, v := range rec.Header() {
+						w.Header()[k] = v
+					}
+					w.WriteHeader(rec.Code)
+					_, _ = w.Write(rec.Body.Bytes())
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	q := birth("claude", t.TempDir(), "reply with one word ok", "", "")
+	id := submit(t, s, q)
+	completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId))
+	closeSession(t, s, id)
+	eventually(t, blocked.Load)
+	// Process death frees the writer while the old exit reply is still in flight.
+	q = followup(id, "wake")
+	submit(t, s, q)
+	completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId))
+	release()
+	sendTurn(t, s, id, "still here", "", nil)
+	closeSession(t, s, id)
+}
+
+func TestUnlimitedTreeAndClosingAncestor(t *testing.T) {
+	replayEnv(t)
+	p := profile(t, "claude", "resume", "resume", "resume", "fault_wake_high", "fault_wake_clear")
+	var closing atomic.Bool
+	hold, release := context.WithCancel(t.Context())
+	defer release()
+	s := newStack(t, []driver.Profile{p}, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if closing.Load() && r.URL.Path == rpc.WorkerServiceReportProcedure {
+				<-hold.Done()
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	var ids []string
+	var parent string
+	for range 3 {
+		q := birth("claude", t.TempDir(), "reply with one word ok", "", "low")
+		q.GetNew().ParentId = parent
+		id := submit(t, s, q)
+		ids = append(ids, id)
+		completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId))
+		parent = id
+	}
+	for _, effort := range []string{"high", ""} {
+		closeSession(t, s, parent)
+		turn := sendTurn(t, s, parent, "wake", "", &effort)
+		completedTurn(t, s, parent, turn)
+		if row := session(t, s, parent); row.Effort != effort {
+			t.Fatal(row)
+		}
+		sendTurn(t, s, parent, "still here", "", nil)
+	}
+	closing.Store(true)
+	_, err := s.Close(t.Context(), connect.NewRequest(&pb.CloseRequest{SessionId: ids[0], IncludeChildren: true}))
 	check(t, err)
+	for _, id := range ids {
+		if row := session(t, s, id); row.Lifecycle != pb.Lifecycle_LIFECYCLE_CLOSING {
+			t.Fatal(row)
+		}
+		q := birth("claude", t.TempDir(), "blocked", "", "")
+		q.GetNew().ParentId = id
+		if _, err := s.Submit(t.Context(), connect.NewRequest(q)); err == nil {
+			t.Fatal("child admitted while closing")
+		}
+	}
+	release()
+	for _, id := range ids {
+		eventually(t, func() bool { return session(t, s, id).Lifecycle == pb.Lifecycle_LIFECYCLE_ENDED })
+	}
+}
+
+// A stalled hub must prevent the prompt, but must never delay shutdown.
+func TestCloseDuringBind(t *testing.T) {
+	replayEnv(t)
+	p := profile(t, "claude", "fault_idle")
+	hold, unblock := context.WithCancel(t.Context())
+	defer unblock()
+	var reports atomic.Int32
+	s := newStack(t, []driver.Profile{p}, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == rpc.WorkerServiceReportProcedure && reports.Add(1) == 1 {
+				<-hold.Done()
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	q := birth(p.Key, t.TempDir(), "must not enter stdin", "", "")
+	id := submit(t, s, q)
+	eventually(t, func() bool { return reports.Load() == 1 })
+	if row := session(t, s, id); row.NativeId != "" || row.UnconfirmedSubmissionId != q.SubmissionId {
+		t.Fatal(row)
+	}
+	_, err := s.Close(t.Context(), connect.NewRequest(&pb.CloseRequest{SessionId: id}))
+	check(t, err)
+	eventually(t, func() bool { _, err := os.Stat(filepath.Join(p.Home, "done-0")); return err == nil })
+	if row := session(t, s, id); row.Lifecycle != pb.Lifecycle_LIFECYCLE_CLOSING || reports.Load() != 1 {
+		t.Fatal(row)
+	}
+	unblock()
+	eventually(t, func() bool { return session(t, s, id).Lifecycle == pb.Lifecycle_LIFECYCLE_ENDED })
+	if h := events(t, s, id); len(h) != 1 || h[0].GetSessionExited() == nil || !h[0].GetSessionExited().Ok {
+		t.Fatal(h)
+	}
+	if got := refused(t, s, q); got != "stopped" {
+		t.Fatal(got)
+	}
+}
+
+func TestReconnectKeepsLiveRun(t *testing.T) {
+	replayEnv(t)
+	p := profile(t, "claude", "fault_wake")
+	first, drop := context.WithCancel(t.Context())
+	defer drop()
+	inventory := make(chan *pb.OpenRequest, 2)
+	s := newStack(t, []driver.Profile{p}, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == rpc.WorkerServiceOpenProcedure {
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				q := new(pb.OpenRequest)
+				if len(data) < 5 || data[0] != 0 || int(binary.BigEndian.Uint32(data[1:])) != len(data)-5 {
+					t.Errorf("bad Open envelope: %x", data[:min(len(data), 5)])
+					return
+				}
+				if err := proto.Unmarshal(data[5:], q); err != nil {
+					t.Error(err)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(data))
+				if first.Err() == nil {
+					ctx, cancel := context.WithCancel(r.Context())
+					defer cancel()
+					defer context.AfterFunc(first, cancel)()
+					r = r.WithContext(ctx)
+				}
+				select {
+				case inventory <- q:
+				case <-t.Context().Done():
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	initial := <-inventory
+	q := birth(p.Key, t.TempDir(), "wake", "", "")
+	id := submit(t, s, q)
+	completedTurn(t, s, id, takenTurn(t, s, id, q.SubmissionId))
+	drop()
+	select {
+	case next := <-inventory:
+		if next.BootGen != initial.BootGen || len(next.LiveRuns) != 1 || next.LiveRuns[0].SessionId != id || next.LiveRuns[0].Run != 0 {
+			t.Fatal(next)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("worker never reconnected")
+	}
+	s.waitProfiles(t, "host", 1)
+	turn := sendTurn(t, s, id, "still here", "", nil)
 	eventually(t, func() bool {
-		_, err := os.Stat(filepath.Join(s.cache, "skid", "attach", id+"-0"))
-		return errors.Is(err, os.ErrNotExist)
+		return slices.ContainsFunc(events(t, s, id), func(e *pb.SessionEvent) bool {
+			return e.TurnId == turn && e.GetMessage().GetRole() == pb.MessageRole_MESSAGE_ROLE_ASSISTANT && e.GetMessage().Text == "still here"
+		})
+	})
+	closeSession(t, s, id)
+}
+
+func TestQuotaSignOutOnReprobe(t *testing.T) {
+	replayEnv(t)
+	p := configuredProfile(t, "agy", "fault_delayed_signout", "fault_zero_quota", "")
+	s := newStack(t, []driver.Profile{p}, func(next http.Handler) http.Handler { return signoutProxy(t, next, p.Home) })
+	if snap := snapshot(t, s); len(snap.Accounts) != 1 || snap.Accounts[0].Reading.GetWeek().GetUsedMilliPercent() != 100000 {
+		t.Fatal(snap)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), "POST", s.url+"/sign-out", nil)
+	check(t, err)
+	res, err := http.DefaultClient.Do(req)
+	check(t, err)
+	check(t, res.Body.Close())
+	eventually(t, func() bool {
+		snap := snapshot(t, s)
+		return len(snap.Hosts) == 1 && snap.Hosts[0].Online && strings.Contains(snap.Hosts[0].Profiles[0].UnavailableReason, "sign-in") && len(snap.Accounts) == 1 && snap.Accounts[0].Reading == nil
 	})
 }

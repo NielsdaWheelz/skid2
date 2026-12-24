@@ -42,19 +42,25 @@ sqlite3 -bail :memory: < internal/store/schema.sql > /dev/null
 # Seed valid rows before trying invalid updates.
 sqlite3 -bail "$tmp/schema.db" > /dev/null <<'SQL'
 .read internal/store/schema.sql
-WITH ids(id) AS (VALUES ('a'), ('b'))
-INSERT INTO sessions(id, host_id, provider, profile_key, native_id, cwd, lifecycle, created_at_ms, updated_at_ms)
-SELECT id, 'host', 'codex', 'profile', id, '/', 'closing', 1, 1 FROM ids;
-INSERT INTO events(session_id, worker_seq, kind, event_json, ts_ms) VALUES ('a', 1, 'message', '{}', 1);
-INSERT INTO pending_interactions(session_id, provider_request_id, payload_json, created_at_ms)
-VALUES ('a', 'q', '{}', 1);
-INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,created_at_ms,updated_at_ms,create_worktree)
-VALUES ('z','host','codex','profile','/','starting',1,1,1);
-INSERT INTO inputs(input_id,session_id,text,state,incarnation,dispatch_seq,attachments_blob)
-VALUES ('d','a','sent','dispatched',0,1,X''), ('q','a','next','queued',NULL,NULL,X''),
-       ('w','a','saved','withdrawn',NULL,NULL,X'01'), ('birth','z','hello','queued',NULL,NULL,X'');
-UPDATE sessions SET lifecycle='active' WHERE id='b';
+BEGIN;
+INSERT INTO sessions(id,host_id,provider,profile_key,native_id,cwd,lifecycle,created_ms,updated_ms,launch_submission_id)
+VALUES ('a','host','codex','profile','a','/','closing',1,1,'birth'),
+       ('b','host','codex','profile','b','/','active',1,1,NULL);
+INSERT INTO turns(session_id,turn_id,answer_after_seq) VALUES ('a','turn',0);
+INSERT INTO submissions(id,session_id,run,turn_id,prompt_blob,refusal)
+VALUES ('birth','a',0,'turn',NULL,NULL), ('next','b',0,NULL,X'01',NULL),('no','a',0,NULL,X'02','reason');
+INSERT INTO events(session_id,run,worker_seq,kind,body_blob)
+VALUES ('a',0,1,'interaction_opened',X''), ('a',1,1,'message',X''), ('a',1,NULL,'message',X''), ('a',1,NULL,'message',X'');
+INSERT INTO pending_interactions VALUES ('a','q',1,1);
+COMMIT;
 SQL
+test "$(sqlite3 "$tmp/schema.db" 'PRAGMA user_version')" = 8
+test "$(sqlite3 "$tmp/schema.db" "SELECT group_concat(name,',') FROM
+ (SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND strict=1 ORDER BY name)")" = events,memory_export,pending_interactions,sessions,submissions,turns
+test "$(sqlite3 "$tmp/schema.db" "SELECT group_concat(name,',') FROM
+ (SELECT name FROM pragma_table_list WHERE wr=1 ORDER BY name)")" = pending_interactions,sessions,submissions,turns
+test "$(sqlite3 "$tmp/schema.db" "SELECT count(*) FROM sqlite_schema WHERE type IN ('trigger','view') OR (type='table' AND name NOT LIKE 'sqlite_%')")" = 6
+test -z "$(sqlite3 "$tmp/schema.db" 'PRAGMA foreign_key_check')"
 
 reject() {
     if error=$(sqlite3 -bail "$tmp/schema.db" "PRAGMA foreign_keys=ON; $3" 2>&1); then
@@ -67,40 +73,32 @@ reject() {
     esac
 }
 reject 'duplicate closing writer' UNIQUE "UPDATE sessions SET native_id='a' WHERE id='b'"
-reject 'end_reason on non-terminal session' CHECK "UPDATE sessions SET end_reason='done' WHERE id='a'"
 reject 'unknown parent' 'FOREIGN KEY' "UPDATE sessions SET parent_id='missing' WHERE id='a'"
-reject 'self parent' CHECK "UPDATE sessions SET parent_id=id WHERE id='a'"
-reject 'duplicate worker_seq' UNIQUE "INSERT INTO events(session_id,worker_seq,kind,event_json,ts_ms) VALUES ('a',1,'message','{}',2)"
-reject 'invalid interaction json' CHECK "UPDATE pending_interactions SET payload_json='oops'"
-reject 'empty scope id' CHECK "INSERT INTO active_scopes VALUES ('a','',1)"
-reject 'unknown scope session' 'FOREIGN KEY' "INSERT INTO active_scopes VALUES ('missing','s',1)"
-reject 'unknown scope opening' 'FOREIGN KEY' "INSERT INTO active_scopes VALUES ('a','s',2)"
-reject 'duplicate input_id' UNIQUE "UPDATE inputs SET input_id='d' WHERE input_id='q'"
-reject 'empty input_id' CHECK "UPDATE inputs SET input_id='' WHERE input_id='q'"
-reject 'queued with incarnation' CHECK "UPDATE inputs SET incarnation=0,dispatch_seq=2 WHERE input_id='q'"
-reject 'queued with dispatch_seq' CHECK "UPDATE inputs SET dispatch_seq=2 WHERE input_id='q'"
-reject 'dispatched without dispatch_seq' CHECK "UPDATE inputs SET dispatch_seq=NULL WHERE input_id='d'"
-reject 'duplicate dispatch_seq' UNIQUE "UPDATE inputs SET state='unknown',incarnation=0,dispatch_seq=1 WHERE input_id='q'"
-reject 'queued without blob' CHECK "UPDATE inputs SET attachments_blob=NULL WHERE input_id='q'"
-reject 'taken with blob' CHECK "UPDATE inputs SET state='taken' WHERE input_id='d'"
-reject 'refusal on live input' CHECK "UPDATE inputs SET refusal_reason='no' WHERE input_id='d'"
-reject 'invalid worktree flag' CHECK "UPDATE sessions SET create_worktree=2 WHERE id='a'"
-insert="INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,active_turn,active_turn_started_ms,created_at_ms,updated_at_ms)"
-reject 'active birth without binding' I1 "$insert VALUES ('c','h','codex','p','/','active','',0,1,1)"
-reject 'starting with turn' I1 "$insert VALUES ('c','h','codex','p','/','starting','turn',0,1,1)"
-reject 'activation without binding' I1 "UPDATE sessions SET lifecycle='active' WHERE id='z'"
-reject 'lost active binding' I1 "UPDATE sessions SET native_id='' WHERE id='b'"
-reject 'turn while starting' I1 "UPDATE sessions SET active_turn='turn' WHERE id='z'"
-reject 'clock while starting' I1 "UPDATE sessions SET active_turn_started_ms=1 WHERE id='z'"
-reject 'interaction while starting' I1 "INSERT INTO pending_interactions(session_id,provider_request_id,payload_json,created_at_ms) VALUES ('z','q','{}',1)"
-reject 'second birth input' I1 "INSERT INTO inputs(input_id,session_id,text,state,attachments_blob) VALUES ('new','z','two','queued',X'')"
-reject 'dispatch insert while starting' I1 "INSERT INTO inputs(input_id,session_id,text,state,incarnation,dispatch_seq) VALUES ('new','z','two','dispatched',0,1)"
-reject 'dispatch update while starting' I1 "UPDATE inputs SET state='dispatched',incarnation=0,dispatch_seq=1 WHERE input_id='birth'"
-restart="UPDATE sessions SET lifecycle='starting' WHERE id='a'"
-reject 'starting with interaction' I1 "BEGIN; DELETE FROM inputs WHERE input_id='d'; $restart"
-reject 'starting with dispatch' I1 "BEGIN; DELETE FROM pending_interactions; $restart"
-reject 'unbound starting with two queued' I1 "BEGIN; DELETE FROM pending_interactions; UPDATE inputs SET state='queued',incarnation=NULL,dispatch_seq=NULL WHERE input_id='d'; UPDATE sessions SET native_id='' WHERE id='a'; $restart"
-reject 'two dispatched on one session' UNIQUE "UPDATE inputs SET state='dispatched',incarnation=0,dispatch_seq=2 WHERE input_id='q'"
+reject 'missing launch at commit' 'FOREIGN KEY' "BEGIN; UPDATE sessions SET launch_submission_id='missing'; COMMIT"
+reject 'empty launch key' CHECK "UPDATE sessions SET launch_key='' WHERE id='b'"
+reject 'empty native identity' CHECK "UPDATE sessions SET native_id='' WHERE id='a'"
+reject 'retired lifecycle' CHECK "UPDATE sessions SET lifecycle='starting'"
+reject 'future ack' CHECK "UPDATE sessions SET ack_seq=1"
+reject 'duplicate worker sequence' UNIQUE "INSERT INTO events(session_id,run,worker_seq,kind,body_blob) VALUES ('a',0,1,'message',X'')"
+reject 'nonpositive worker sequence' CHECK "UPDATE events SET worker_seq=0"
+reject 'negative run' CHECK "UPDATE events SET run=-1"
+reject 'retired event' CHECK "UPDATE events SET kind='scope_lifecycle'"
+reject 'missing opening' 'FOREIGN KEY' "UPDATE pending_interactions SET opening_seq=99"
+reject 'invalid blocking flag' CHECK "UPDATE pending_interactions SET is_blocking=2"
+reject 'empty request' CHECK "UPDATE pending_interactions SET request_id=''"
+reject 'invalid outcome' CHECK "UPDATE turns SET outcome='pending'"
+reject 'missing error' 'FOREIGN KEY' "UPDATE turns SET error_seq=99"
+reject 'missing answer cutoff' 'NOT NULL' "INSERT INTO turns(session_id,turn_id) VALUES ('b','test')"
+reject 'negative answer cutoff' CHECK "UPDATE turns SET answer_after_seq=-1"
+reject 'empty turn' CHECK "INSERT INTO turns(session_id,turn_id,answer_after_seq) VALUES ('b','',0)"
+reject 'duplicate submission' UNIQUE "UPDATE submissions SET id='birth' WHERE id='next'"
+reject 'cross-session turn' 'FOREIGN KEY' "UPDATE submissions SET turn_id='turn',prompt_blob=NULL WHERE id='next'"
+reject 'taken with prompt' CHECK "UPDATE submissions SET prompt_blob=X'' WHERE id='birth'"
+reject 'taken and refused' CHECK "UPDATE submissions SET refusal='no' WHERE id='birth'"
+reject 'refusal without prompt' CHECK "UPDATE submissions SET prompt_blob=NULL WHERE id='no'"
+reject 'unconfirmed without prompt' CHECK "UPDATE submissions SET prompt_blob=NULL WHERE id='next'"
+reject 'second export' CHECK "INSERT INTO memory_export VALUES (2,0)"
+reject 'invalid cursor' CHECK "UPDATE memory_export SET through_seq=-1"
 
 python3 - <<'PY'
 from pathlib import Path
