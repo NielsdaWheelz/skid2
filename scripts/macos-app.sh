@@ -1,26 +1,48 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+
 signing_hash() {
-    security find-identity -v -p codesigning |
-        awk '$3 == "\"SkidDev\"" && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ { print $2; exit }'
+    valid=$(security find-identity -v -p codesigning)
+    printf '%s\n' "$valid" | awk '$3 == "\"SkidDev\"" && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ { print $2; exit }'
 }
+
+require_identity() {
+    identity=$(signing_hash)
+    if [ -z "$identity" ]; then
+        echo "no valid SkidDev identity. ${1:-run scripts/macos-app.sh --setup-cert}" >&2
+        exit 1
+    fi
+}
+
+sign_and_verify() {
+    codesign --force --sign "$identity" "$1"
+    codesign --verify --strict "$1"
+    details=$(codesign -dvv "$1" 2>&1) || { echo "$details" >&2; exit 1; }
+    printf '%s\n' "$details" | grep -qx 'Authority=SkidDev' || {
+        echo "expected Authority=SkidDev for $1" >&2
+        exit 1
+    }
+}
+
+configure_and_verify_cert() {
+    require_identity "check expiry and Code Signing trust in Keychain Access"
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -l SkidDev "$keychain"
+    cp /usr/bin/true "$dir/probe"
+    sign_and_verify "$dir/probe"
+}
+
 case "$#:${1-}" in
     0:) config=release ;;
     1:--debug) config=debug ;;
     1:--setup-cert)
-        identities=$(security find-identity -p codesigning)
-        if echo "$identities" | grep -q '"SkidDev"'; then
-            if [ -n "$(signing_hash)" ]; then
-                echo "SkidDev certificate already installed"
-                exit 0
-            fi
-            echo "SkidDev already exists but is invalid for signing. Check its expiry and Code Signing trust in Keychain Access." >&2
-            exit 1
-        fi
+        keychain="$HOME/Library/Keychains/login.keychain-db"
         dir=$(mktemp -d)
-        trap 'rm -rf "$dir"' EXIT INT TERM
-        cat > "$dir/cert.conf" <<'CONF'
+        trap 'rm -rf "$dir"' 0
+        trap 'exit 1' HUP INT TERM
+        identities=$(security find-identity -p codesigning)
+        if ! printf '%s\n' "$identities" | grep -q '"SkidDev"'; then
+            cat > "$dir/cert.conf" <<'CONF'
 [req]
 distinguished_name = dn
 [dn]
@@ -29,18 +51,19 @@ basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature
 extendedKeyUsage = critical,codeSigning
 CONF
-        /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 -subj /CN=SkidDev \
-            -config "$dir/cert.conf" -extensions signing -keyout "$dir/key.pem" -out "$dir/cert.pem"
-        /usr/bin/openssl pkcs12 -export -inkey "$dir/key.pem" -in "$dir/cert.pem" -name SkidDev \
-            -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -out "$dir/identity.p12" -passout pass:skid
-        keychain="$HOME/Library/Keychains/login.keychain-db"
-        security import "$dir/identity.p12" -f pkcs12 -k "$keychain" -P skid -T /usr/bin/codesign
-        security add-trusted-cert -p codeSign -k "$keychain" "$dir/cert.pem"
-        echo "installed SkidDev signing certificate"
+            /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 -subj /CN=SkidDev \
+                -config "$dir/cert.conf" -extensions signing -keyout "$dir/key.pem" -out "$dir/cert.pem"
+            /usr/bin/openssl pkcs12 -export -inkey "$dir/key.pem" -in "$dir/cert.pem" -name SkidDev \
+                -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -out "$dir/identity.p12" -passout pass:skid
+            security import "$dir/identity.p12" -f pkcs12 -k "$keychain" -P skid -T /usr/bin/codesign
+            security add-trusted-cert -p codeSign -k "$keychain" "$dir/cert.pem"
+        fi
+        configure_and_verify_cert
         exit 0 ;;
     *) echo "usage: $0 [--debug | --setup-cert]" >&2; exit 2 ;;
 esac
 
+require_identity
 swift build --package-path macos -c "$config" --product SkidApp --only-use-versions-from-resolved-file
 bin_dir=$(swift build --package-path macos -c "$config" --show-bin-path --only-use-versions-from-resolved-file)
 app=macos/.build/Skid.app
@@ -66,9 +89,4 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-identity=$(signing_hash)
-if [ -z "$identity" ]; then
-    identity=-
-    echo "note: ad-hoc signed; run scripts/macos-app.sh --setup-cert once so macOS notification permissions persist across rebuilds" >&2
-fi
-codesign --force --sign "$identity" "$app"
+sign_and_verify "$app"
