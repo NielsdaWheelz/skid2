@@ -84,7 +84,8 @@ func TestLiveSwiftE2E(t *testing.T) {
 			for _, name := range []string{"liveAppKit()", "motionOwnershipZeroCaptureDiscreteWheelAndDisconnect()",
 				"fourQuadrantResizeDiffAuxAndJumpToPlan()", "savedPositionsPlacementTiersTailAnchorsAndStaleNearTop()",
 				"heavy500EventPathADohertyBudget()", "liveStore()", "swiftWire()", "streamingAndOlderPageRace()",
-				"claudePermissionUsageAndWake()", "openingWatchdog(_:) with 8 test cases", "endStreamReleasesTransport(_:) with 3 test cases"} {
+				"claudePermissionUsageAndWake()", "cancellationSoak(_:) with 2 test cases",
+				"openingWatchdog(_:) with 8 test cases", "endStreamReleasesTransport(_:) with 3 test cases"} {
 				if !strings.Contains(log, "Test "+name+" passed") {
 					t.Errorf("missing successful Swift test: %s", name)
 				}

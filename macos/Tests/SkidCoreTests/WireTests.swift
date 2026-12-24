@@ -165,3 +165,26 @@ func sendEffortPresence() throws {
         #expect(decoded.hasEffort == (effort != nil))
     }
 }
+
+@Test(.enabled(if: factoryURL != nil), .timeLimit(.minutes(1)), arguments: [false, true])
+func cancellationSoak(_ nextIsUnary: Bool) async throws {
+    let stack = try await LiveStack.make()
+    let client = SkidClient(baseURL: stack.hub_url)
+    for _ in 0..<20 {
+        var frames = client.subscribeEvents(.with { $0.snapshot = .init() }).makeAsyncIterator()
+        let first = try #require(try await frames.next())
+        try #require(first.snapshot.sessions.first?.sessionID == stack.session_id)
+        let consumer = Task { while try await frames.next() != nil {} }
+        consumer.cancel()
+        try await consumer.value
+        if nextIsUnary {
+            let fresh = try await client.getSnapshot(.init())
+            #expect(fresh.sessions.first?.sessionID == stack.session_id)
+        } else {
+            await #expect(throws: SkidError.refusal(.invalidArgument, "negative sequence")) {
+                var rejected = client.subscribeEvents(.with { $0.afterSeq = -1 }).makeAsyncIterator()
+                return try await rejected.next()
+            }
+        }
+    }
+}

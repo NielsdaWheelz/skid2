@@ -273,6 +273,24 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
     }
 }
 
+@Test func humanPendingInputKeepsGrandchildAndAncestorsReachable() {
+    var child = session("leaf", .ended, parent: "middle")
+    child.pendingInputs = [.with { $0.inputID = "lost"; $0.state = .withdrawn }]
+    var sessions = ["root": session("root", .ended), "middle": session("middle", .failed, parent: "root"), "leaf": child]
+    let list = buildSessionList(sessions: sessions)
+    #expect(list.rollups["root"]?.membership == .stub && list.rollups["root"]?.liveManaged == 0)
+    #expect(list.rollups["middle"]?.membership == .stub && list.rollups["leaf"]?.membership == .live)
+    #expect(list.rows.contains(.session(id: "leaf", depth: 2, matches: [])))
+    sessions["leaf"]?.clientLaunchKey = "managed"
+    #expect(buildSessionList(sessions: sessions).rollups["root"]?.membership == .settled)
+    for phase in [Skid_V1_SessionPhase.starting, .closing, .failed, .ended, .idle] {
+        var s = session("s", phase)
+        #expect(!s.canCompose)
+        s.nativeID = "resume"
+        #expect(s.canCompose == (phase != .closing))
+    }
+}
+
 @Test func treeFoldsFilteringAndWaiting() {
     let sessions = [
         "a": session("a", .awaitingInteraction, asks: true, created: 2),
@@ -471,8 +489,6 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
     let uncertain = "no receipt from h. the ask still stands."
     for code in Skid_V1_RefusalCode.allCases + [.UNRECOGNIZED(101)] {
         let error = SkidError.refusal(code, "reason")
-        let send = common.contains(code) || code == .spawnFailed ? "reason" : nil
-        #expect(isProvenSendRefusal(error) == send)
         let answer = common.contains(code) || code == .interactionNotPending ? "reason" : uncertain
         #expect(classifyAnswerError(error, hostID: "h") == answer)
     }
@@ -480,7 +496,6 @@ private func liveSet(_ list: SessionListProjection) -> Set<String> {
                               SkidError.rpc(code: "500", message: ""), SkidError.rpc(code: "503", message: ""),
                               SkidError.http(status: 403, message: ""), SkidError.protocolError("eof"), URLError(.timedOut)]
     for error in failures {
-        #expect(isProvenSendRefusal(error) == nil)
         #expect(classifyAnswerError(error, hostID: "h") == uncertain)
     }
 }

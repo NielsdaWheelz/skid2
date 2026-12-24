@@ -24,26 +24,10 @@ public enum SkidStoreEvent: Sendable {
     case sessionsChanged(oldSelected: Skid_V1_Session?, isSnapshot: Bool)
     case hostsOrQuotasChanged(hostUpdated: Skid_V1_HostInfo?)
     case selectedDocumentChanged
-    case inputsChanged
+    case userMessage(sessionID: String, inputID: String)
     case selectedPartialsChanged
     case connectionChanged
     case notice(SkidNotice)
-}
-
-// I6: only a refusal has a visible terminal receipt. A local timeout ranks below
-// hub custody, while a hub UNKNOWN must survive even a late DISPATCHED reply.
-public struct InputChip: Sendable {
-    public enum State: Int, Sendable { case optimistic, localUnknown, queued, dispatched, unknown, refused }
-    public let sessionID: String
-    public let state: State
-    public fileprivate(set) var preview: String
-    // I6: a dismissed UNKNOWN must stay hidden on refresh, yet a late REFUSED needs its preview.
-    public fileprivate(set) var dismissed = false
-
-    public static func preview(_ text: String) -> String {
-        let words = text.drop(while: \.isWhitespace).prefix(80).split(whereSeparator: \.isWhitespace)
-        return words.isEmpty ? "[attachment]" : words.joined(separator: " ")
-    }
 }
 
 public enum InitialPlacement: Equatable, Sendable {
@@ -74,6 +58,7 @@ public struct SelectedDocument {
     public let sessionID: String
     public let initialPlacement: InitialPlacement
     public internal(set) var events: [Skid_V1_SessionEvent] = []
+    public internal(set) var startingPromptText: String?
     public internal(set) var hasOlder: Bool?
     var activeLoad: ActiveLoad?
     public internal(set) var syncedActiveTurnID: String = ""
@@ -81,6 +66,7 @@ public struct SelectedDocument {
 
 @MainActor @Observable public final class SkidStore {
     public let client: SkidClient
+    private let drafts: DraftStore?
     private let pageSize: UInt32
     private let reconnectDelay: Duration
     private let onEvent: @MainActor (SkidStoreEvent) -> Void
@@ -88,9 +74,7 @@ public struct SelectedDocument {
     public private(set) var connection: ConnectionState = .connecting
     public private(set) var hosts: [RawUTF8: Skid_V1_HostInfo] = [:]
     public private(set) var sessions: [String: Skid_V1_Session] = [:]
-    public private(set) var inputs: [String: InputChip] = [:]
-    // I6: after removal, a late UNKNOWN must differ from an unseen one.
-    @ObservationIgnored private var terminalInputs: Set<String> = []
+    @ObservationIgnored private var snapshotOmittedDraftIDs: Set<String> = []
     public private(set) var accounts: [Skid_V1_UsageAccount] = []
     public internal(set) var selectedDocument: SelectedDocument?
     public private(set) var visitID = 0
@@ -100,9 +84,10 @@ public struct SelectedDocument {
     @ObservationIgnored private var partialClearSeqs: [(seq: Seq, role: Skid_V1_MessageRole?)] = []
     public private(set) var feed = TurnFeed()
 
-    public init(client: SkidClient, pageSize: UInt32 = 500, reconnectDelay: Duration = .milliseconds(500),
+    public init(client: SkidClient, drafts: DraftStore? = nil, pageSize: UInt32 = 500, reconnectDelay: Duration = .milliseconds(500),
                 onEvent: @escaping @MainActor (SkidStoreEvent) -> Void) {
         self.client = client
+        self.drafts = drafts
         self.pageSize = pageSize
         self.reconnectDelay = reconnectDelay
         self.onEvent = onEvent
@@ -184,77 +169,43 @@ public struct SelectedDocument {
         }
     }
 
-    public func beginInput(sessionID: String, text: String) -> String {
-        let id = UUID().uuidString.lowercased()
-        inputs[id] = InputChip(sessionID: sessionID, state: .optimistic, preview: InputChip.preview(text))
-        return id
+    public func insertIfAbsent(_ session: Skid_V1_Session) {
+        guard sessions[session.sessionID] == nil else { return }
+        let old = selectedSession
+        sessions[session.sessionID] = session
+        onEvent(.sessionsChanged(oldSelected: old, isSnapshot: false))
     }
 
-    public func sendFailed(_ id: String, error: Error) -> String? {
-        if let reason = isProvenSendRefusal(error) {
-            terminalInputs.insert(id)
-            inputs[id] = nil
-            return reason
+    // Follow parent links through both the live window and the fallback rows.
+    private func draftRows(from fallback: [String: Skid_V1_Session], refreshing: Set<String> = []) -> [String: Skid_V1_Session] {
+        var rows: [String: Skid_V1_Session] = [:], seen = Set<String>()
+        func include(_ id: String) {
+            guard !id.isEmpty, seen.insert(id).inserted else { return }
+            if sessions[id] == nil || refreshing.contains(id) { rows[id] = fallback[id] }
+            if let row = rows[id] ?? sessions[id] { include(row.parentID) }
         }
-        if let input = inputs[id], input.state == .optimistic {
-            inputs[id] = InputChip(sessionID: input.sessionID, state: .localUnknown, preview: input.preview)
-        }
-        return nil
+        for id in drafts?.referencedSessionIDs ?? [] { include(id) }
+        return rows
     }
 
-    public func dismissInput(_ id: String) {
-        if terminalInputs.contains(id) { inputs[id] = nil }
-        else { inputs[id]?.dismissed = true }
+    public func hydrateDraftSessions() async throws {
+        guard !snapshotOmittedDraftIDs.isEmpty || (drafts?.referencedSessionIDs.contains { sessions[$0] == nil } == true) else { return }
+        let generation = partialGeneration
+        let full = try await client.getSnapshot(.with { $0.includeEnded = true; $0.endedLimit = .max })
+        guard generation == partialGeneration else { return }
+        let fallback = Dictionary(uniqueKeysWithValues: full.sessions.map { ($0.sessionID, $0) })
+        let rows = draftRows(from: fallback, refreshing: snapshotOmittedDraftIDs)
+        guard !rows.isEmpty else { return }
+        let old = selectedSession
+        sessions.merge(rows) { _, fresh in fresh }
+        snapshotOmittedDraftIDs.subtract(rows.keys)
+        if let id = selectedSessionID, rows[id] != nil { updateStartingPrompt(previous: old) }
+        onEvent(.sessionsChanged(oldSelected: old, isSnapshot: false))
     }
 
-    public func recordInput(_ id: String, sessionID: String, state: Skid_V1_InputState, preview: String? = nil) {
-        guard !terminalInputs.contains(id) else { return }
-        let next: InputChip.State
-        switch state {
-        case .queued: next = .queued
-        case .dispatched: next = .dispatched
-        case .unknown: next = .unknown
-        case .refused:
-            terminalInputs.insert(id)
-            next = .refused
-        case .taken, .withdrawn:
-            terminalInputs.insert(id)
-            inputs[id] = nil
-            return
-        default: return
-        }
-        let old = inputs[id]
-        if let old, next.rawValue <= old.state.rawValue {
-            if next == old.state, let preview { inputs[id]?.preview = preview }
-            return
-        }
-        inputs[id] = InputChip(sessionID: sessionID, state: next, preview: preview ?? old?.preview ?? String(id.prefix(8)))
-    }
-
-    private func applyPending(_ session: Skid_V1_Session) {
-        for item in session.pendingInputs {
-            recordInput(item.inputID, sessionID: session.sessionID, state: item.state, preview: item.preview)
-        }
-    }
-
-    private func reconcileInput(_ id: String, _ input: InputChip) {
-        if sessions[input.sessionID]?.pendingInputs.contains(where: { $0.inputID == id }) == true { return }
-        Task { [weak self, client] in
-            // I6: even NOT_FOUND can race admission. Never infer refusal from a failed read.
-            guard let reply = try? await client.getInput(.with {
-                $0.sessionID = input.sessionID
-                $0.inputID = id
-            }), let self else { return }
-            recordInput(id, sessionID: reply.sessionID, state: reply.state)
-            onEvent(.inputsChanged)
-        }
-    }
-
-    @discardableResult
-    private func recordTaken(_ event: Skid_V1_SessionEvent) -> Bool {
-        guard event.scopeID.isEmpty, event.message.role == .user, !event.message.inputID.isEmpty else { return false }
-        recordInput(event.message.inputID, sessionID: event.sessionID, state: .taken)
-        return true
+    private func observeMessage(_ event: Skid_V1_SessionEvent) {
+        guard event.scopeID.isEmpty, event.message.role == .user, !event.message.partial, !event.message.inputID.isEmpty else { return }
+        onEvent(.userMessage(sessionID: event.sessionID, inputID: event.message.inputID))
     }
 
     @discardableResult
@@ -265,9 +216,12 @@ public struct SelectedDocument {
             let hadSelection = selectedDocument != nil
             streamSeq = snap.latestSeq
             hosts = Dictionary(uniqueKeysWithValues: snap.hosts.map { (RawUTF8($0.hostID), $0) })
+            let previous = sessions
+            let incoming = Set(snap.sessions.map(\.sessionID))
             sessions = Dictionary(uniqueKeysWithValues: snap.sessions.map { ($0.sessionID, $0) })
-            for session in snap.sessions { applyPending(session) }
-            for (id, input) in inputs where input.state != .refused { reconcileInput(id, input) }
+            let carried = draftRows(from: previous)
+            sessions.merge(carried) { live, _ in live }
+            snapshotOmittedDraftIDs = (drafts?.referencedSessionIDs ?? []).subtracting(incoming).union(carried.keys)
             accounts = snap.usage.accounts
             connection = .connected
             partialGeneration &+= 1
@@ -275,6 +229,7 @@ public struct SelectedDocument {
             if selectedSession == nil {
                 if hadSelection { clearSelection(to: nil, initialPlacement: .tail) }
             } else {
+                updateStartingPrompt(previous: oldSelected, reload: true)
                 startSync(forVisit: visitID)
             }
             onEvent(.hostsOrQuotasChanged(hostUpdated: nil))
@@ -288,10 +243,11 @@ public struct SelectedDocument {
             accounts = usage.accounts
             onEvent(.hostsOrQuotasChanged(hostUpdated: nil))
         case .sessionUpsert(let session):
+            snapshotOmittedDraftIDs.remove(session.sessionID)
             guard !sameSession(sessions[session.sessionID], session) else { return nil }
             let oldSelected = selectedSession
             sessions[session.sessionID] = session
-            applyPending(session)
+            if session.sessionID == selectedSessionID { updateStartingPrompt(previous: oldSelected) }
             var refolded = false
             if session.sessionID == selectedSessionID && !isSyncing {
                 selectedDocument?.syncedActiveTurnID = session.activeTurnID
@@ -360,7 +316,7 @@ public struct SelectedDocument {
             return
         }
         streamSeq = event.seq
-        if !selected || isSyncing, recordTaken(event) { onEvent(.inputsChanged) }
+        if !selected || isSyncing { observeMessage(event) }
         let session = sessions[event.sessionID]
         let activeBefore = session?.activeTurnID
         var staleTurnEnd = false, completedTurn = false
@@ -410,9 +366,42 @@ public struct SelectedDocument {
         partialClearSeqs = []
     }
 
-    public func selectSession(_ id: String?, initialPlacement: InitialPlacement = .tail) {
+    private func updateStartingPrompt(previous: Skid_V1_Session?, reload: Bool = false) {
+        guard let s = selectedSession, s.isHumanOwned, s.isStartingBirth else {
+            selectedDocument?.startingPromptText = nil
+            return
+        }
+        let inputID = s.pendingInputs.first { $0.state == .queued }?.inputID
+        if let previous {
+            if !previous.isStartingBirth || previous.incarnation != s.incarnation ||
+                previous.pendingInputs.first(where: { $0.state == .queued })?.inputID != inputID {
+                selectedDocument?.startingPromptText = nil
+            } else if !reload { return }
+        }
+        guard selectedDocument?.startingPromptText == nil, let inputID else { return }
+        if let buffer = drafts?.outbox[inputID]?.draft.buffer {
+            selectedDocument?.startingPromptText = buffer.startingPromptText
+            return
+        }
+        let visit = visitID
+        Task {
+            guard let reply = try? await client.getInput(.with {
+                $0.inputID = inputID; $0.sessionID = s.sessionID; $0.includePayload = true
+            }), reply.hasPayload, reply.inputID == inputID, visit == visitID,
+               let current = selectedSession, current.isStartingBirth, current.incarnation == s.incarnation,
+               current.pendingInputs.first(where: { $0.state == .queued })?.inputID == inputID else { return }
+            selectedDocument?.startingPromptText = ComposerBuffer(text: reply.payload.text, attachments: reply.payload.attachments).startingPromptText
+            onEvent(.selectedDocumentChanged)
+        }
+    }
+
+    public func selectSession(_ id: String?, initialPlacement: InitialPlacement = .tail, startingPromptText: String? = nil) {
         guard selectedSessionID != id else { return }
         clearSelection(to: id, initialPlacement: initialPlacement)
+        if selectedSession?.isStartingBirth == true {
+            selectedDocument?.startingPromptText = startingPromptText
+            updateStartingPrompt(previous: nil)
+        }
         if id != nil && connection == .connected { startSync(forVisit: visitID) }
         onEvent(.selectedDocumentChanged)
     }
@@ -486,7 +475,6 @@ public struct SelectedDocument {
                   case .sync(_, let pendingLive) = doc.activeLoad else { return }
             doc.activeLoad = nil
             let fetched = chunks.reversed().flatMap { $0 }
-            for event in fetched { recordTaken(event) }
             let gapActiveStart = doc.syncedActiveTurnID
             if isGap {
                 doc.events.append(contentsOf: fetched)
@@ -522,6 +510,7 @@ public struct SelectedDocument {
                     applyPartialClear(event: ev, activeBefore: activeBefore)
                 }
             }
+            for event in fetched { observeMessage(event) }
             onEvent(.selectedDocumentChanged)
         }
         selectedDocument?.activeLoad = .sync(task: task, pendingLive: [])
@@ -585,13 +574,13 @@ public struct SelectedDocument {
         let upper = doc.events[lower...].firstIndex { $0.seq > last.seq } ?? doc.events.endIndex
         let old = doc.events[lower..<upper]
         guard !old.elementsEqual(page) else { return false }
-        for event in page { recordTaken(event) }
         let prior = lower > 0 ? doc.events[lower - 1].incarnation : first.incarnation
         let changed = page.contains { $0.incarnation != prior } ||
             !old.lazy.filter(\.affectsRootFeed).elementsEqual(page.lazy.filter(\.affectsRootFeed))
         doc.events.replaceSubrange(lower..<upper, with: page)
         selectedDocument = doc
         if changed { refold() }
+        for event in page { observeMessage(event) }
         return true
     }
 

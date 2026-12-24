@@ -129,7 +129,8 @@ private func livePartials(_ partials: [Skid_V1_MessageRole: String]) -> (thought
 
 public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: String], pendingIDs: Set<RawUTF8>,
                               openLedgers: Set<Seq>, includeClosedLedgers: Bool,
-                              nowMs: Int64, blockWidth: CGFloat, isWakeable: Bool) -> [ProjectedFragment] {
+                              nowMs: Int64, blockWidth: CGFloat, isWakeable: Bool,
+                              startingPromptText: String? = nil) -> [ProjectedFragment] {
     let (thoughtPartial, answerPartial, hasPartials) = livePartials(partials)
     var result: [ProjectedFragment] = []
     var turnID: Seq?
@@ -328,6 +329,7 @@ public func projectTranscript(feed: TurnFeed, partials: [Skid_V1_MessageRole: St
         gap = 28
         liveTail([])
     }
+    if let prompt = startingPromptText, !prompt.isEmpty { emit(.partial(.user), prompt, box: .user) }
     return result
 }
 

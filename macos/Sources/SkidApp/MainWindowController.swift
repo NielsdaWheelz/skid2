@@ -131,7 +131,10 @@ final class MainWindowController: NSWindow {
             let key = event.characters(byApplyingModifiers: [])
             if event.keys == .command {
                 if key == "\r" && !controller.canRunCommand(.answer) { return true }
-                if key == "." && !controller.canRunCommand(.stop) { return true }
+                if key == "." {
+                    if controller.canRunCommand(.stop) { controller.run(.stop) }
+                    return true
+                }
                 if event.keyCode == 125 && editing && !controller.canRunCommand(.tail) {
                     (firstResponder as? NSTextView)?.moveToEndOfDocument(nil)
                     return true

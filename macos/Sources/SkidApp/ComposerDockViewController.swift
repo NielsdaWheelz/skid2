@@ -44,7 +44,7 @@ extension AppController {
             await previous?.value
             let budget = AttachmentLimits.remainingBytes(in: self[buffer: id].attachments)
             let result = await readAttachment(read, budget: budget)
-            guard self[buffer: id].attachments.contains(where: { $0.id == token }) else { return }
+            guard self.store === store, self[buffer: id].attachments.contains(where: { $0.id == token }) else { return }
             _ = self[buffer: id].finishAttachment(id: token, upload: try? result.get())
             if store.selectedSessionID == id, case .failure(let error) = result { statusNotice = .error(error.localizedDescription) }
             render()
@@ -151,7 +151,7 @@ final class PasteDropTextView: NSTextView, NSTextViewDelegate {
         guard let model, isEditable else { return }
         model.activeBuffer.edit(text: string)
         if let store = model.store, let id = store.selectedSessionID {
-            model.sessionDrafts[id]?.recallCursor = nil
+            if model.sessionDrafts[id]?.recallCursor != nil { model.sessionDrafts[id]?.recallCursor = nil }
             model.mainWindow.renderColumn(store, model.layout)
         } else { model.render() }
     }
@@ -329,6 +329,7 @@ private extension Panel {
         clock.alignment = .center
     }
 
+    private var startups: [String: (incarnation: Int64, since: ContinuousClock.Instant)] = [:]
     private var clockTimer: Timer?
     func stopClock() {
         clockTimer?.invalidate()
@@ -337,7 +338,12 @@ private extension Panel {
     }
 
     private func updateTurnClock() {
-        guard let since = card?.draft.interaction.createdAtUnixMs ?? model.selectedSession?.activeTurnStartedAtUnixMs, since > 0 else {
+        let seconds: Int
+        if let s = model.selectedSession, s.phase == .starting, let startup = startups[s.sessionID] {
+            seconds = Int(startup.since.duration(to: .now).components.seconds)
+        } else if let since = card?.draft.interaction.createdAtUnixMs ?? model.selectedSession?.activeTurnStartedAtUnixMs, since > 0 {
+            seconds = Int(Date().timeIntervalSince1970 - Double(since) / 1000)
+        } else {
             stopClock()
             return
         }
@@ -346,7 +352,6 @@ private extension Panel {
                 MainActor.assumeIsolated { self?.updateTurnClock() }
             }
         }
-        let seconds = Int(Date().timeIntervalSince1970 - Double(since) / 1000)
         clock.stringValue = (model.selectedSession?.isWaiting == true ? "waiting " : "") + formatElapsed(seconds: seconds)
     }
 
@@ -360,13 +365,24 @@ private extension Panel {
     func render(_ store: SkidStore, _ layout: PageShellLayout) -> CGFloat {
         let session = store.selectedSession, buffer = model.activeBuffer, t = view.t, w = layout.blockW
         let ask = model.activeCard, canSend = model.canSendNow
-        let failed = session?.isTerminal == true && session?.canCompose == false
+        let recovery = session?.isTerminal == true && session?.nativeID.isEmpty == true
         let editable = session?.canCompose != false
-        let showStop = session?.isOpen == true && session?.activeTurnID.isEmpty == false
+        startups = startups.filter { id, start in
+            guard let current = store.sessions[id] else { return false }
+            return current.phase == .starting && current.incarnation == start.incarnation
+        }
+        if let s = session, s.phase == .starting, startups[s.sessionID] == nil {
+            let age = s.nativeID.isEmpty && s.createdAtUnixMs > 0
+                ? max(0, Int64(Date().timeIntervalSince1970 * 1000) - s.createdAtUnixMs) : 0
+            startups[s.sessionID] = (s.incarnation, .now - .milliseconds(age))
+        }
+        let showStop = session?.isOpen == true && (session?.phase == .starting || session?.activeTurnID.isEmpty == false)
         let pitch = 40 + t.bw + t.snap, keys = (showStop ? 3 : 2) * pitch
-        let timer: CGFloat = showStop && ask == nil && (session?.activeTurnStartedAtUnixMs ?? 0) > 0 ? 62 : 0
+        let timer: CGFloat = showStop && ask == nil && (session?.phase == .starting || (session?.activeTurnStartedAtUnixMs ?? 0) > 0) ? 62 : 0
         let width = w - keys - timer - 28, textH = editor.update(buffer, editable: editable, width: width)
-        let chips: CGFloat = buffer.attachments.isEmpty ? 0 : 28, composeH = failed ? 44 : 22 + textH + chips
+        let chips: CGFloat = buffer.attachments.isEmpty ? 0 : 28
+        let rows = max(1, session?.pendingInputs.count ?? 0)
+        let composeH: CGFloat = editable ? 22 + textH + chips : recovery ? 32 + 32 * CGFloat(min(5, rows)) : 44
         var top: CGFloat = 0
         if card?.draft !== ask {
             card?.removeFromSuperview()
@@ -380,14 +396,21 @@ private extension Panel {
             top = card.render(model, store, clock, layout.H - 120 - composeH - tray) + t.bw
         }
         top += tray
-        let h = top + composeH
+        frame.isHidden = session?.isHumanOwned == false && session?.nativeID.isEmpty == false
+        let h = frame.isHidden ? 0 : top + composeH
         view.put(frame, 0, 0, w, h).needsDisplay = true
         frame.put(controls, 0, 0, w, h)
         view.put(line, 0, h + 8, w, 16)
         status()
-        input.isHidden = failed
-        if failed {
-            controls.box(0, top, w, 44, t.paper, border: t.bad).label("session failed before starting", 14, 0, w - 28, 44, 14, 400, t.bad)
+        input.isHidden = !editable
+        if !editable, let session {
+            if recovery { recoveryBar(session, width: w, height: composeH) }
+            else if session.isStartingBirth {
+                controls.label("starting…", 14, 0, w - 144, 44, 14, 550)
+                controls.put(clock, w - 116, 14, 62, 16).textColor = t.mid
+                controls.button("", w - pitch - t.bw, t.bw, pitch, t.keyH, glyph: .stop,
+                                enabled: model.cancellation != nil, help: "stop startup") { [model] _ in model.cancelTurn() }
+            } else if session.phase == .closing { controls.label("closing…", 14, top, w - 28, 44) }
             return h + 32
         }
         if card != nil { controls.box(0, top, w, t.bw, t.ink) }
@@ -404,13 +427,11 @@ private extension Panel {
                 label.sizeToFit()
                 let bytes = chip.label(size, label.frame.maxX + 6, 0, 0, 22, 12, 400, t.mid)
                 bytes.sizeToFit()
-                if editable {
-                    chip.button("", bytes.frame.maxX + 4, 1, 14, 20, glyph: .cross, help: "remove attachment") { [model] _ in
-                        model.activeBuffer.removeAttachment(id: file.id)
-                        model.render()
-                    }
+                chip.button("", bytes.frame.maxX + 4, 1, 14, 20, glyph: .cross, help: "remove attachment") { [model] _ in
+                    model.activeBuffer.removeAttachment(id: file.id)
+                    model.render()
                 }
-                chip.frame.size.width = bytes.frame.maxX + (editable ? 24 : 8)
+                chip.frame.size.width = bytes.frame.maxX + 24
                 x = chip.frame.maxX + 6
             }
             doc.frame.size.width = x
@@ -418,27 +439,52 @@ private extension Panel {
         frame.put(input, 14, h - t.bw - t.p11 - textH, width, textH)
         if buffer.text.isEmpty { controls.label(placeholder(store), 14, input.frame.minY, width, 22, 14, 400, t.mid) }
         let y = h - 44
-        func key(_ n: CGFloat, _ glyph: Glyph, _ title: String, _ enabled: Bool, filled: Bool = false, _ action: @escaping () -> Void) {
+        func key(_ n: CGFloat, _ glyph: Glyph, _ title: String, _ enabled: Bool = true, filled: Bool = false, _ action: @escaping () -> Void) {
             let x = w - t.bw - n * pitch
             controls.button("", x, y, pitch, t.keyH, color: filled ? t.paper : nil, fill: filled ? t.ink : nil,
                             glyph: glyph, enabled: enabled, help: title) { _ in action() }
             controls.box(x, y, t.bw, t.keyH, t.ink)
         }
         if timer > 0 { controls.put(clock, w - keys - timer, y + 14, timer, 16).textColor = t.mid }
-        if showStop { key(3, .stop, "stop the turn", model.cancellableTurn != nil, model.cancelTurn) }
-        key(2, .plus, "attach files", editable, model.chooseAttachments)
+        if showStop { key(3, .stop, "stop the turn", model.cancellation != nil, model.cancelTurn) }
+        key(2, .plus, "attach files") { [model] in model.chooseAttachments() }
         key(1, .send, "send", canSend, filled: canSend) { [model] in model.send() }
         if composeH > 44 { controls.box(w - keys - timer - t.bw, y, keys + timer, t.bw, t.ink) }
         return h + 32
     }
 
+    private func recoveryBar(_ session: Skid_V1_Session, width w: CGFloat, height h: CGFloat) {
+        let reason = session.endReason.isEmpty ? "stopped before starting" : session.endReason
+        controls.label(reason, 14, 0, w - 28, 32, 13, 550).toolTip = reason
+        guard session.isHumanOwned else { return }
+        let pending = session.pendingInputs
+        let scroll = controls.put(Scroll(), 2, 30, w - 4, h - 32)
+        scroll.scrollerStyle = .overlay
+        let rows = Panel(frame: NSRect(x: 0, y: 0, width: w - 4, height: CGFloat(max(1, pending.count)) * 32))
+        scroll.documentView = rows
+        for index in 0..<max(1, pending.count) {
+            let input = pending.isEmpty ? nil : pending[index]
+            let y = CGFloat(index) * 32
+            let enabled = model.store?.connection == .connected
+            if pending.count <= 1 {
+                rows.button("Retry", w - 240, y, 60, 30, weight: 550, enabled: enabled) { [model] _ in
+                    model.recoverBirth(.retry, input: input)
+                }
+            }
+            if let input {
+                rows.label(input.preview, 12, y, w - (pending.count <= 1 ? 258 : 198), 30, 12).toolTip = input.preview
+            }
+            rows.button("Edit & Retry", w - 180, y, 96, 30, enabled: enabled) { [model] _ in model.recoverBirth(.edit, input: input) }
+            rows.button("Discard", w - 84, y, 70, 30, enabled: enabled) { [model] _ in model.recoverBirth(.discard, input: input) }
+        }
+    }
+
     private func inputTray(_ store: SkidStore, width: CGFloat) -> CGFloat {
         let session = store.selectedSession, sid = store.selectedSessionID
-        // I4: the snapshot alone supplies FIFO order. Unary replies can precede it.
-        let pending = session?.pendingInputs.map(\.inputID) ?? []
-        let inputs = store.inputs.filter { $0.value.sessionID == (sid ?? "") && !$0.value.dismissed }
-        let restores = model.restores.filter { $0.value.payload.sessionID == sid }
-        guard !inputs.isEmpty || !restores.isEmpty else { return 0 }
+        guard session?.canCompose != false else { return 0 }
+        let pending = session?.pendingInputs ?? []
+        let local = model.draftStore.outbox.filter { $0.value.draft.sessionID == sid && $0.value.startedSessionID == nil }
+        guard !pending.isEmpty || !local.isEmpty else { return 0 }
         let doc = controls.horizontal(14, 8, width - 28, 24), t = view.t
         var x: CGFloat = 0
         if let session, session.phase == .idle || (session.isTerminal && isWakeCandidate(session, hosts: store.hosts)),
@@ -461,33 +507,29 @@ private extension Panel {
             box.frame.size.width = end + (remove == nil ? 0 : 20)
             x = box.frame.maxX + 6
         }
-        let unlisted = inputs.keys.filter { !pending.contains($0) }.sorted()
-        for id in unlisted + pending {
-            guard let input = inputs[id] else { continue }
-            let preview = input.preview
-            switch input.state {
-            case .queued:
-                chip("next", preview, t.ink, edit: { [model] in model.withdraw(id, discard: false) },
-                     remove: { [model] in model.withdraw(id, discard: true) })
-            case .optimistic, .dispatched:
-                let steering = input.state == .dispatched && session?.phase == .working
-                chip(steering ? "interjecting…" : "sending…", preview, t.mid)
-            case .localUnknown, .unknown, .refused:
-                let refused = input.state == .refused
-                chip(refused ? "not sent" : "uncertain · may have arrived", preview, refused ? t.bad : .systemOrange,
-                     remove: { [model] in
-                         if input.state == .localUnknown {
-                             store.dismissInput(id)
-                             model.render()
-                         } else {
-                             model.withdraw(id, discard: true)
-                         }
-                     })
-            }
+        for (id, entry) in local.sorted(by: { $0.key < $1.key }) where !pending.contains(where: { $0.inputID == id }) {
+            let (badge, color): (String, NSColor) = if model.inFlightInputs.contains(id) { ("sending…", t.mid) }
+                else if entry.localError != nil { ("not sent · restore", t.bad) }
+                else { ("uncertain · may have arrived", .systemOrange) }
+            chip(badge, entry.draft.buffer.preview, color,
+                 edit: { [model] in model.editLocal(id) }, remove: { [model] in model.editLocal(id, discard: true) })
         }
-        for (id, restore) in restores.sorted(by: { $0.key < $1.key }) {
-            chip(restore.label, InputChip.preview(restore.payload.buffer.text), t.bad,
-                 edit: { [model] in model.restore(id) }, remove: { [model] in model.restores[id] = nil; model.render() })
+        for input in pending {
+            switch input.state {
+            case .dispatched:
+                chip(session?.phase == .working ? "interjecting…" : "sending…", input.preview, t.mid)
+            case .queued, .withdrawn, .refused, .unknown:
+                let badge = switch input.state {
+                case .queued: "next"
+                case .withdrawn: "withdrawn · restore"
+                case .refused: "not sent"
+                default: "uncertain · may have arrived"
+                }
+                let color = input.state == .unknown ? NSColor.systemOrange : input.state == .refused ? t.bad : t.ink
+                chip(badge, input.preview, color, edit: { [model] in model.editInput(input) },
+                     remove: { [model] in model.editInput(input, discard: true) })
+            default: break
+            }
         }
         doc.frame.size.width = x
         return 34
@@ -498,7 +540,7 @@ private extension Panel {
         line.subviews = []
         if case .armedClose = model.overlay {
             let children = model.selectedSession.map { (model.sessionList.rollups[$0.sessionID]?.liveManaged ?? 0) > 0 } == true
-            let warning = [model.selectedSession?.hasActiveTurn == true ? "interrupts the active turn" : "", children ? "closes live children" : ""]
+            let warning = [model.selectedSession?.hasActiveTurn == true ? "interrupts the active turn" : "", children ? "closes live children" : model.unsettleChildren ? "clears child drafts" : ""]
                 .filter { !$0.isEmpty }.joined(separator: " and ")
             let bar = line.box(0, 0, w, 16, t.ink)
             bar.label("close?  " + warning, 14, 0, w - 198, 16, 12, 550, t.paper).toolTip = warning
@@ -541,7 +583,7 @@ private extension Panel {
             return model.staged?.hasUserChanges == true ? "queues with staged settings · ↩" : "interject · ⌥↩ queues"
         }
         if session.isTerminal && isWakeCandidate(session, hosts: store.hosts) {
-            return session.pendingInputs.contains(where: { $0.state == .queued }) ? "send next or withdraw to wake" : "wake it with a message"
+            return !session.pendingInputs.contains(where: { $0.state == .queued }) ? "wake it with a message" : "send next or withdraw to wake"
         }
         return "what next?"
     }
