@@ -58,10 +58,11 @@ func TestReadQuotaShutdown(t *testing.T) {
 func TestProfileRefresh(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := profileSlot{driver.Profile{Key: "test", Home: t.TempDir()}, make(chan struct{}, 1)}
-		w := &worker{profiles: map[string]profileSlot{p.Key: p}, info: []*pb.ProfileInfo{profileInfo(p.Profile)}}
+		w := &worker{profiles: map[string]profileSlot{p.Key: p}}
+		w.info = []*pb.ProfileInfo{w.checkProfileInfo(t.Context(), p.Profile)}
 		signedOut := &driver.RefusalError{Code: pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED}
 		calls, last := 0, time.Now()
-		intervals := []time.Duration{0, time.Hour, 30 * time.Second, 0, 5 * time.Minute, 30 * time.Second, time.Hour + 5*time.Minute}
+		intervals := []time.Duration{0, time.Hour + preflightTimeout + 30*time.Second, 30 * time.Second, 0, 5 * time.Minute, 30 * time.Second, time.Hour + 5*time.Minute}
 		w.probe = func(ctx context.Context, p driver.Profile) ([]*pb.ModelInfo, error) {
 			if d, ok := ctx.Deadline(); !ok || time.Until(d) != 10*time.Second {
 				t.Errorf("missing probe timeout: %v", d)
@@ -91,7 +92,16 @@ func TestProfileRefresh(t *testing.T) {
 			return q.Profiles[0]
 		}
 		first := advance(0, 1)
-		advance(time.Hour+30*time.Second, 1)
+		// The first caller times out, but its probe still blocks the hourly refresh.
+		key := fmt.Sprintf("profile-settings:%d:%s", p.Provider, p.Home)
+		_, _ = w.runProbe(t.Context(), key, func() (string, error) {
+			time.Sleep(time.Hour + preflightTimeout + time.Second)
+			return "", nil
+		})
+		if info := advance(time.Hour, 1); info != first || len(info.Models) != 1 {
+			t.Fatal("preflight timeout discarded the catalog", info)
+		}
+		advance(2*30*time.Second, 1)
 		p.wake <- struct{}{}
 		if p := advance(0, 2); p.UnavailableReason != "signed out" || len(p.Models) != 0 || first.Models[0].Id != "live" {
 			t.Fatal("sign-out should clear only the new snapshot", p)
@@ -109,6 +119,22 @@ func TestProfileRefresh(t *testing.T) {
 		check(t, os.Mkdir(p.Home, 0700))
 		if p := advance(5*time.Minute, 5); p.UnavailableReason != "" || calls != len(intervals) {
 			t.Fatal("profile did not recover", p)
+		}
+	})
+}
+
+func TestProfileRefreshTimeoutKeepsInitialReason(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := workerAt(t, nil)
+		p := w.profiles["test"]
+		key := fmt.Sprintf("profile-settings:%d:%s", p.Provider, p.Home)
+		w.probes[key] = &probe{done: make(chan struct{})}
+		w.info[0].UnavailableReason = "signed out"
+		go w.refreshProfile(t.Context(), 0, w.info[0], nil)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if q := w.registration(); q.Profiles[0].UnavailableReason != "signed out" || q.CatalogRevision != 0 {
+			t.Fatal(q)
 		}
 	})
 }
@@ -182,7 +208,7 @@ func TestDiffAndWorktree(t *testing.T) {
 	git := func(args ...string) { testGit(t, dir, args...) }
 	diff := func(path string) *pb.DiffPayload {
 		t.Helper()
-		d, err := readDiff(ctx, sub, path, false)
+		d, err := (&worker{}).readDiff(ctx, sub, path, false)
 		check(t, err)
 		return d
 	}
@@ -232,7 +258,7 @@ func TestDiffAndWorktree(t *testing.T) {
 		t.Fatal(d)
 	}
 	for _, path := range []string{"../escape", "/absolute", "a\x00b"} {
-		if _, err := readDiff(ctx, sub, path, false); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
+		if _, err := (&worker{}).readDiff(ctx, sub, path, false); driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT {
 			t.Fatalf("path %q: %v", path, err)
 		}
 	}
@@ -248,17 +274,17 @@ func TestDiffAndWorktree(t *testing.T) {
 	if d := diff(""); !d.Truncated || len(d.UnifiedDiff) != 512<<10 {
 		t.Fatalf("truncation=%v len=%d", d.Truncated, len(d.UnifiedDiff))
 	}
-	if d, err := readDiff(ctx, dir, "", true); err != nil || d.Truncated || d.Branch != "trunk" || len(d.Files) == 0 || d.UnifiedDiff != "" {
+	if d, err := (&worker{}).readDiff(ctx, dir, "", true); err != nil || d.Truncated || d.Branch != "trunk" || len(d.Files) == 0 || d.UnifiedDiff != "" {
 		t.Fatal(d, err)
 	}
 	for i := range 2001 {
 		write(fmt.Sprintf(".skid-worktrees/session/file-%04d", i), "")
 	}
-	if d, err := readDiff(ctx, worktree, "", true); err != nil || !d.Truncated || len(d.Files) != 2000 || d.UnifiedDiff != "" {
+	if d, err := (&worker{}).readDiff(ctx, worktree, "", true); err != nil || !d.Truncated || len(d.Files) != 2000 || d.UnifiedDiff != "" {
 		t.Fatalf("files=%d truncated=%v error=%v", len(d.GetFiles()), d.GetTruncated(), err)
 	}
 	check(t, os.Remove(sub))
-	if _, err := readDiff(ctx, sub, "", false); !errors.Is(err, os.ErrNotExist) {
+	if _, err := (&worker{}).readDiff(ctx, sub, "", false); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("deleted cwd: %v", err)
 	}
 }
@@ -310,13 +336,15 @@ func (record capture) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func workerAt(t *testing.T, record capture) *worker {
 	p := driver.Profile{Key: "test", Home: t.TempDir()}
-	return &worker{
+	w := &worker{
 		client: skidv1connect.NewWorkerServiceClient(&http.Client{Transport: record}, "http://worker"),
-		host:   "host", root: t.TempDir(), info: []*pb.ProfileInfo{profileInfo(p)},
+		host:   "host", root: t.TempDir(),
 		profiles: map[string]profileSlot{p.Key: {Profile: p}},
 		runs:     map[string]*session{},
 		draining: map[*session]struct{}{},
 	}
+	w.info = []*pb.ProfileInfo{w.checkProfileInfo(t.Context(), p)}
+	return w
 }
 
 type receipts chan *pb.ReportCommandResultRequest
@@ -355,7 +383,7 @@ func TestCatalogPublication(t *testing.T) {
 		})
 		p := driver.Profile{Key: "slow", Home: t.TempDir()}
 		w.profiles[p.Key] = profileSlot{Profile: p}
-		w.info = append(w.info, profileInfo(p))
+		w.info = append(w.info, w.checkProfileInfo(ctx, p))
 		var slow context.Context
 		probing, release := make(chan string, 4), make(chan struct{})
 		w.probe = func(ctx context.Context, p driver.Profile) ([]*pb.ModelInfo, error) {
@@ -468,7 +496,7 @@ func TestWorkerCWD(t *testing.T) {
 	w := &worker{profiles: map[string]profileSlot{"test": {Profile: driver.Profile{Home: dir}}}}
 	file := filepath.Join(dir, "file")
 	check(t, os.WriteFile(file, nil, 0600))
-	if profileInfo(driver.Profile{Home: file}).UnavailableReason == "" {
+	if w.checkProfileInfo(t.Context(), driver.Profile{Home: file}).UnavailableReason == "" {
 		t.Fatal("file advertised as profile directory")
 	}
 	for _, cwd := range []string{filepath.Join(dir, "missing"), file} {
@@ -480,6 +508,22 @@ func TestWorkerCWD(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+func TestUnreadableHome(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read mode 000 directories")
+	}
+	w, _ := barrierWorker(t)
+	w.homeDir = t.TempDir()
+	check(t, os.Chmod(w.homeDir, 0))
+	if err := driver.CheckProfileSettings(driver.Profile{Home: w.homeDir}); !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
+	}
+	_, _, err := w.runSession(t.Context(), &session{ctx: t.Context()}, startCommand("plain"), nil)
+	if driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_PERMISSION_DENIED {
+		t.Fatal(err)
 	}
 }
 
@@ -643,8 +687,10 @@ func TestUnpublishedWorktreeCleanup(t *testing.T) {
 				if stage == "before publish" && !strings.Contains(r.ErrorMessage, "close failure") {
 					t.Fatal("lost cleanup error", r)
 				}
-				if _, err := os.Stat(tree); !errors.Is(err, os.ErrNotExist) || strings.Contains(testGit(t, dir, "worktree", "list", "--porcelain"), tree) {
-					t.Fatal("worktree survived receipt", r, err)
+				if r.CommandId == "stop:s:0" {
+					if _, err := os.Stat(tree); !errors.Is(err, os.ErrNotExist) || strings.Contains(testGit(t, dir, "worktree", "list", "--porcelain"), tree) {
+						t.Fatal("worktree survived stop receipt", r, err)
+					}
 				}
 			}
 			w.wg.Wait()
@@ -879,7 +925,7 @@ func TestStartRefusalRetryAndWireBound(t *testing.T) {
 }
 
 func TestBeforeOpen(t *testing.T) {
-	for _, stage := range []string{"waiting", "cancelled", "profile", "mkdir", "worktree", "signed out", "EOF"} {
+	for _, stage := range []string{"waiting", "cancelled", "profile", "mkdir", "worktree", "signed out", "cancel during open", "cancel with stderr", "EOF"} {
 		t.Run(stage, func(t *testing.T) {
 			w, _ := barrierWorker(t)
 			cmd := startCommand("input:initial")
@@ -910,15 +956,31 @@ func TestBeforeOpen(t *testing.T) {
 			case "signed out":
 				want = pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED
 				w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) {
+					cancel()
 					return nil, &driver.RefusalError{Code: want, Message: "signed out"}
 				}
+			case "cancel during open":
+				want = pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED
+				w.open = func(ctx context.Context, _ driver.StartConfig) (driver.RunHandle, error) {
+					cancel()
+					return nil, ctx.Err()
+				}
+			case "cancel with stderr":
+				want = pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED
+				w.open = func(ctx context.Context, _ driver.StartConfig) (driver.RunHandle, error) {
+					cancel()
+					return nil, fmt.Errorf("initialize: %w (output: provider stderr)", ctx.Err())
+				}
 			case "EOF":
-				want = pb.RefusalCode_REFUSAL_CODE_PROVIDER_ERROR
+				want = pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED
 				w.open = func(context.Context, driver.StartConfig) (driver.RunHandle, error) { return nil, io.EOF }
 			}
 			_, id, err := w.runSession(t.Context(), r, cmd, wait)
 			if id != cmd.CommandId || err == nil || driver.ErrorCode(err) != want || r.loopDone != nil {
 				t.Fatal(id, err)
+			}
+			if stage == "cancel with stderr" && !strings.Contains(err.Error(), "provider stderr") {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -936,7 +998,8 @@ read -r initialized
 read -r account
 echo '{"id":"2","result":{"account":{"email":"user@example.invalid","planType":"promax","type":"chatgpt","workspaceName":null},"requiresOpenaiAuth":true,"userId":"redacted","workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"id-2"}}}'
 read -r thread
-case "$thread" in
+case "$SKID_SESSION_ID:$thread" in
+  early:*) printf '%s\n' '{"method":"turn/completed","params":{"turn":{"id":"t","status":"completed"}}}' '{"id":"3","result":{"thread":{"id":"thread"}}}' ;;
   *thread/resume*) echo '{"id":"3","error":{"code":-32600,"message":"thread has no turns"}}' ;;
   *) echo '{"id":"3","result":{"thread":{"id":"thread"}}}'
      read -r prompt
@@ -944,6 +1007,15 @@ case "$thread" in
 esac
 `), 0700))
 	return driver.Profile{Key: "test", Provider: pb.Provider_PROVIDER_CODEX, Home: dir, Binary: binary}
+}
+
+func TestCodexCompletionBeforeBind(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	h, err := driver.Open(ctx, driver.StartConfig{Profile: codexProfile(t), SessionID: "early"})
+	if h != nil || err == nil || !strings.Contains(err.Error(), "turn/completed before thread binding") {
+		t.Fatalf("buffered bind after premature completion: %v, %v", h, err)
+	}
 }
 
 func TestCodexOpenRefusal(t *testing.T) {
@@ -1012,4 +1084,62 @@ func TestExecuteStagedInput(t *testing.T) {
 	}
 	_, err = os.Stat(filepath.Join(dir, "attachment-0-upload.txt"))
 	check(t, err)
+}
+
+func TestProbePreflightSingleFlightAndShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &worker{}
+		release := make(chan struct{})
+		calls := 0
+		run := func() <-chan error {
+			ch := make(chan error, 1)
+			go func() {
+				_, err := w.runProbe(t.Context(), "dir:/wedged", func() (string, error) {
+					calls++
+					<-release
+					return "/wedged", nil
+				})
+				ch <- err
+			}()
+			return ch
+		}
+		a, b := run(), run()
+		time.Sleep(preflightTimeout)
+		synctest.Wait()
+		for _, ch := range []<-chan error{a, b} {
+			if err := <-ch; driver.ErrorCode(err) != pb.RefusalCode_REFUSAL_CODE_SPAWN_FAILED || !strings.Contains(err.Error(), "timed out after 2s") {
+				t.Fatalf("unexpected preflight error: %v", err)
+			}
+		}
+		if calls != 1 {
+			t.Fatalf("expected single-flight deduplication (1 call), got %d", calls)
+		}
+		// Worker shutdown (w.wg.Wait) must not block on the wedged plain probe goroutine.
+		w.wg.Wait()
+		close(release)
+		synctest.Wait()
+	})
+}
+
+func TestReadQuotaSettingsUnauthenticatedWakesCatalog(t *testing.T) {
+	home := t.TempDir()
+	check(t, os.MkdirAll(filepath.Join(home, ".gemini", "antigravity-cli"), 0700))
+	check(t, os.WriteFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), []byte(`{"useG1Credits":true}`), 0600))
+	w, results := barrierWorker(t)
+	wake := make(chan struct{}, 1)
+	w.profiles["agy"] = profileSlot{
+		Profile: driver.Profile{Key: "agy", Provider: pb.Provider_PROVIDER_AGY, Home: home},
+		wake:    wake,
+	}
+	w.command(t.Context(), &pb.WorkerCommand{CommandId: "quota", Kind: &pb.WorkerCommand_ReadQuotaProfileKey{ReadQuotaProfileKey: "agy"}})
+	w.wg.Wait()
+	r := <-results
+	if r.ErrorCode != pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED {
+		t.Fatalf("expected UNAUTHENTICATED, got %v", r)
+	}
+	select {
+	case <-wake:
+	default:
+		t.Fatal("expected catalog wake signal on UNAUTHENTICATED settings preflight")
+	}
 }

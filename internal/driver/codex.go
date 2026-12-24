@@ -25,6 +25,7 @@ type codexRun struct {
 	lastCompleted, model, effort string
 	turnEnded                    chan struct{}
 	scopes                       map[string]struct{}
+	completed                    map[string]struct{}
 }
 
 func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
@@ -36,7 +37,7 @@ func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
 	init := object{"clientInfo": object{"name": "skid", "version": "1"}, "capabilities": object{"experimentalApi": true, "optOutNotificationMethods": optOut}}
 	_, err := r.call(ctx, "initialize", init)
 	if err == nil {
-		err = r.writeFrame(ctx, object{"method": "initialized"})
+		err = wrapStep("initialized", r.writeFrame(ctx, object{"method": "initialized"}))
 	}
 	if err == nil {
 		var login object
@@ -47,7 +48,7 @@ func codexStart(ctx context.Context, c StartConfig) (*codexRun, error) {
 	}
 	if err != nil {
 		r.stop()
-		return nil, err
+		return nil, r.diagnose(err)
 	}
 	return r, nil
 }
@@ -71,20 +72,22 @@ func codexOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 	_, err = r.call(ctx, method, params, func(result object) error { return r.bind(str(obj(result["thread"])["id"])) })
 	if err != nil {
 		r.stop()
-		return nil, err
+		return nil, r.diagnose(err)
 	}
 	return r, nil
 }
 
 // Once written, keep the take callback through cancellation. Only the
 // scanner knows whether the provider accepted input before EOF.
-func (r *codexRun) turnRPC(ctx context.Context, method string, in TurnInput, prepare func(object) error, taken func(object) error) error {
+func (r *codexRun) turnRPC(ctx context.Context, method, inputID string, in TurnInput, prepare func(object) error, taken func(object) error) error {
+	rpcCtx, cancel := context.WithTimeout(ctx, promptAckTimeout)
+	defer cancel()
 	blocks := inputBlocks(in, func(a StagedAttachment) object {
 		return object{"type": "localImage", "path": a.HostPath}
 	})
 	id := strconv.FormatUint(r.counter.Add(1), 10)
 	done := make(chan error, 1)
-	err := r.writeFrame(ctx, nil, func() (object, error) {
+	err := r.writePrompt(rpcCtx, func() (object, error) {
 		params := object{"threadId": r.nativeID, "input": blocks}
 		if err := prepare(params); err != nil {
 			return nil, err
@@ -95,20 +98,34 @@ func (r *codexRun) turnRPC(ctx context.Context, method string, in TurnInput, pre
 			} else if num(result["code"]) == -32600 {
 				err = &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, cmp.Or(str(result["message"]), err.Error())}
 			}
-			done <- err
+			if done != nil {
+				done <- err
+			} else if ErrorCode(err) == pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT && inputID != "" {
+				r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_InputRefusedId{InputRefusedId: inputID}})
+			}
 		})
 		return rpcCall(id, method, params), nil
 	})
 	if err != nil {
 		r.calls.Delete(id)
-		return err
+		return wrapStep(method, err)
 	}
-	return r.awaitAck(ctx, done)
+	err = r.awaitAck(rpcCtx, done)
+	if errors.Is(err, context.DeadlineExceeded) {
+		r.mu.Lock()
+		select {
+		case err = <-done:
+		default:
+			done = nil
+		}
+		r.mu.Unlock()
+	}
+	return wrapStep(method, err)
 }
 
 func (r *codexRun) submitStart(ctx context.Context, inputID string, in TurnInput) error {
 	var model, effort string
-	return r.turnRPC(ctx, "turn/start", in, func(params object) error {
+	return r.turnRPC(ctx, "turn/start", inputID, in, func(params object) error {
 		if r.active != "" || r.hasBlockingPending() {
 			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "codex session is not idle"}
 		}
@@ -121,11 +138,14 @@ func (r *codexRun) submitStart(ctx context.Context, inputID string, in TurnInput
 		if id == "" {
 			return errors.New("turn/start returned no turn id")
 		}
-		if id != r.lastCompleted && r.active != id {
+		_, finished := r.completed[id]
+		if !finished && r.active != id {
 			r.startTurn(id)
 		}
 		r.inputTaken(inputID, id)
-		r.model, r.effort = model, effort
+		if !finished || (r.active == "" && id == r.lastCompleted) {
+			r.model, r.effort = model, effort
+		}
 		return nil
 	})
 }
@@ -134,7 +154,7 @@ func (r *codexRun) SendTurn(ctx context.Context, expectedTurnID, inputID string,
 	if expectedTurnID == "" {
 		return r.submitStart(ctx, inputID, in)
 	}
-	err := r.turnRPC(ctx, "turn/steer", in, func(params object) error {
+	err := r.turnRPC(ctx, "turn/steer", inputID, in, func(params object) error {
 		params["expectedTurnId"] = expectedTurnID
 		return r.prepareSteerLocked(expectedTurnID, in.settingsChanged(r.model, r.effort))
 	}, func(result object) error {
@@ -223,6 +243,16 @@ func (r *codexRun) frame(m object) {
 			return
 		}
 	}
+	if r.opening {
+		switch method {
+		case "turn/started", "turn/completed", "item/started", "item/completed",
+			"item/agentMessage/delta", "item/plan/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
+			"mcpServer/elicitation/request", "item/tool/requestUserInput",
+			"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval":
+			r.rejectBeforeBind("codex emitted " + method + " before thread binding")
+			return
+		}
+	}
 	switch method {
 	case "turn/started":
 		if id := str(obj(p["turn"])["id"]); r.active != id {
@@ -234,6 +264,12 @@ func (r *codexRun) frame(m object) {
 			r.fail(errors.New(cmp.Or(str(obj(t["error"])["message"]), "codex turn failed")))
 		}
 		r.lastCompleted = str(t["id"])
+		if r.lastCompleted != "" {
+			if r.completed == nil {
+				r.completed = make(map[string]struct{})
+			}
+			r.completed[r.lastCompleted] = struct{}{}
+		}
 		r.endTurn(r.lastCompleted, t["status"] == "interrupted")
 		if r.turnEnded != nil {
 			close(r.turnEnded)

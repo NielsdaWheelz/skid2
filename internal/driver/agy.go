@@ -63,7 +63,6 @@ type agyRun struct {
 	text          strings.Builder
 	role          pb.MessageRole
 	item          string
-	opening       bool
 	earlyTitle    *string
 	model, effort string
 }
@@ -106,12 +105,14 @@ func agySettings(p Profile) error {
 }
 
 func agyOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
-	if err := agySettings(c.Profile); err != nil {
-		return nil, err
+	if !settingsChecked(ctx) {
+		if err := agySettings(c.Profile); err != nil {
+			return nil, err
+		}
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	r := &agyRun{stdioProc: new(stdioProc), opening: true, model: c.Model, effort: c.Effort,
+	r := &agyRun{stdioProc: new(stdioProc), model: c.Model, effort: c.Effort,
 		tools: make(map[string]agyToolInfo), options: map[string]*agyOption{
 			"model":         {configReady: make(chan struct{})},
 			"thought_level": {configReady: make(chan struct{})},
@@ -125,9 +126,13 @@ func agyOpen(ctx context.Context, c StartConfig) (RunHandle, error) {
 		&loginSniffer{ctx, cancel, "\n"}, &loginSniffer{ctx, cancel, "\n"}); err != nil {
 		return nil, err
 	}
-	if err := r.open(ctx, c); err != nil || context.Cause(ctx) != nil {
+	if err := r.open(ctx, c); err != nil || ctx.Err() != nil {
 		r.stop()
-		return nil, cmp.Or(context.Cause(ctx), err)
+		cause := context.Cause(ctx)
+		if cause == ctx.Err() {
+			cause = nil
+		}
+		return nil, r.diagnose(cmp.Or(cause, err, ctx.Err()))
 	}
 	return r, nil
 }
@@ -159,7 +164,7 @@ func (r *agyRun) open(ctx context.Context, c StartConfig) error {
 		if r.earlyTitle != nil {
 			r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: *r.earlyTitle}}})
 		}
-		r.opening, r.earlyTitle = false, nil
+		r.earlyTitle = nil
 		r.config(reply)
 		return nil
 	})
@@ -184,7 +189,7 @@ func (r *agyRun) setConfig(ctx context.Context, model, effort string) error {
 		select {
 		case <-o.configReady:
 		case <-ctx.Done():
-			return prePromptErr(ctx.Err())
+			return ctx.Err()
 		case <-r.life.Done():
 			return &RefusalError{pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING, "agy session closed during setup"}
 		case <-time.After(time.Second):
@@ -197,15 +202,23 @@ func (r *agyRun) setConfig(ctx context.Context, model, effort string) error {
 			continue
 		}
 		params := object{"sessionId": r.nativeID, "configId": id, "value": value}
-		if _, err := r.call(ctx, "session/set_config_option", params, func(reply object) error {
-			o.applied = value
+		setApplied := func(v string) {
+			o.applied = v
 			if category == "model" {
 				r.options["thought_level"].applied = ""
 			}
+		}
+		before := func() error { setApplied(""); return nil }
+		if _, err := r.callPrepared(ctx, before, "session/set_config_option", params, func(reply object) error {
+			setApplied(value)
 			r.config(reply)
 			return nil
 		}); err != nil {
-			return prePromptErr(err)
+			// An option update may have arrived while we waited for the reply.
+			r.mu.Lock()
+			setApplied("")
+			r.mu.Unlock()
+			return err
 		}
 	}
 	return nil
@@ -252,10 +265,16 @@ func (r *agyRun) frame(m object) {
 	}
 	switch str(m["method"]) {
 	case "elicitation/create":
+		if r.rejectBeforeBind("agy emitted elicitation/create before session binding") {
+			return
+		}
 		r.commitOpening()
 		i, respond := form(m["id"], obj(params["requestedSchema"]), str(params["message"]), true)
 		r.ask(m["id"], i, respond)
 	case "session/request_permission":
+		if r.rejectBeforeBind("agy emitted session/request_permission before session binding") {
+			return
+		}
 		r.commitOpening()
 		tool := obj(params["toolCall"])
 		id := str(tool["toolCallId"])
@@ -294,6 +313,9 @@ func (r *agyRun) frame(m object) {
 				r.emit(&pb.SessionEvent{Payload: &pb.SessionEvent_TitleUpdated{TitleUpdated: &pb.TitleUpdatedEvent{Title: title}}})
 			}
 		case "agent_message_chunk", "agent_thought_chunk":
+			if r.rejectBeforeBind("agy emitted " + kind + " before session binding") {
+				return
+			}
 			r.commitOpening()
 			text := str(obj(u["content"])["text"])
 			if text == "" || r.active == "" {
@@ -310,6 +332,9 @@ func (r *agyRun) frame(m object) {
 			r.text.WriteString(text)
 			r.message(r.active, "", r.item, text, role, true)
 		case "tool_call", "tool_call_update":
+			if r.rejectBeforeBind("agy emitted " + kind + " before session binding") {
+				return
+			}
 			r.commitOpening()
 			id := str(u["toolCallId"])
 			var prior agyToolInfo
@@ -404,6 +429,8 @@ func (r *agyRun) commitOpening() {
 }
 
 func (r *agyRun) startTurnLocked(ctx context.Context, inputID string, in TurnInput) error {
+	turnCtx, cancel := context.WithTimeout(ctx, promptAckTimeout)
+	defer cancel()
 	r.mu.Lock()
 	busy := r.active != "" || r.pendingSteer != nil || r.hasBlockingPending()
 	r.mu.Unlock()
@@ -411,11 +438,11 @@ func (r *agyRun) startTurnLocked(ctx context.Context, inputID string, in TurnInp
 		return &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy session is not idle"}
 	}
 	model, effort := resolveModelEffort(r.model, r.effort, in.Model, in.Effort)
-	if err := r.setConfig(ctx, model, effort); err != nil {
-		return err
+	if err := r.setConfig(turnCtx, model, effort); err != nil {
+		return r.prePromptErr(err)
 	}
 	frame := r.prompt(inputID, in)
-	err := r.writeFrame(ctx, nil, func() (object, error) {
+	err := r.writePrompt(turnCtx, func() (object, error) {
 		if r.hasBlockingPending() {
 			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "pending blocking interaction"}
 		}
@@ -428,7 +455,7 @@ func (r *agyRun) startTurnLocked(ctx context.Context, inputID string, in TurnInp
 	if err != nil {
 		r.ownerRPC = ""
 		r.calls.Delete(inputID)
-		return err
+		return wrapStep("session/prompt", err)
 	}
 	r.model, r.effort = model, effort
 	r.commitOpening()
@@ -443,7 +470,8 @@ func (r *agyRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, i
 	}
 	frame := r.prompt(inputID, in)
 	var steer *agySteer
-	writeErr := r.writeFrame(ctx, nil, func() (object, error) {
+	writeCtx, cancelWrite := context.WithTimeout(ctx, promptAckTimeout)
+	writeErr := r.writePrompt(writeCtx, func() (object, error) {
 		if r.pendingSteer != nil {
 			return nil, &RefusalError{pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT, "agy steer pending"}
 		}
@@ -455,11 +483,12 @@ func (r *agyRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, i
 		r.calls.Store(inputID, r.onPromptReply(inputID))
 		return frame, nil
 	})
+	cancelWrite()
 	if errors.Is(writeErr, errPromote) {
 		return r.startTurnLocked(ctx, inputID, in)
 	}
 	if steer == nil {
-		return writeErr
+		return wrapStep("session/prompt", writeErr)
 	}
 	r.mu.Lock()
 	if r.pendingSteer == steer {
@@ -474,11 +503,11 @@ func (r *agyRun) SendTurn(ctx context.Context, expectedTurnID, inputID string, i
 		}
 		if writeErr != nil {
 			r.mu.Unlock()
-			return writeErr
+			return wrapStep("session/prompt", writeErr)
 		}
 	}
 	r.mu.Unlock()
-	return r.awaitAck(ctx, steer.done)
+	return wrapStep("session/prompt", r.awaitAck(ctx, steer.done))
 }
 
 func (r *agyRun) onPromptReply(rpcID string) func(object, error) {
@@ -575,15 +604,18 @@ func (r *agyRun) Close(ctx context.Context) error {
 }
 
 func agyOutput(ctx context.Context, p Profile, args ...string) ([]byte, error) {
-	if err := agySettings(p); err != nil {
-		return nil, err
+	if !settingsChecked(ctx) {
+		if err := agySettings(p); err != nil {
+			return nil, err
+		}
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	cmd := command(ctx, p.probeConfig(), "agy", agyHomeEnv, args, []string{"AGY_CLI_DISABLE_AUTO_UPDATE=true", "BROWSER=/usr/bin/false"}, nil)
 	var out bytes.Buffer
+	var diag diagBuf
 	cmd.Stdout = io.MultiWriter(&loginSniffer{ctx, cancel, "\n"}, &out)
-	cmd.Stderr = &loginSniffer{ctx, cancel, "\n"}
+	cmd.Stderr = io.MultiWriter(&diag, &loginSniffer{ctx, cancel, "\n"})
 	err := cmd.Run()
 	if cmd.Process != nil {
 		_ = cmd.Cancel()
@@ -591,7 +623,11 @@ func agyOutput(ctx context.Context, p Profile, args ...string) ([]byte, error) {
 	if errors.Is(err, exec.ErrWaitDelay) {
 		err = nil
 	}
-	return out.Bytes(), cmp.Or(context.Cause(ctx), err)
+	err = cmp.Or(context.Cause(ctx), err)
+	if err != nil && diag.String() == "" {
+		_, _ = diag.Write(bytes.TrimSpace(out.Bytes()))
+	}
+	return out.Bytes(), diagAnnotate(err, "", diag.String())
 }
 
 func agyModels(ctx context.Context, p Profile) ([]*pb.ModelInfo, error) {

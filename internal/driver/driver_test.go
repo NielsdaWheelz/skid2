@@ -113,7 +113,7 @@ func TestToolPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := new(stdioProc)
-	cfg := StartConfig{CWD: link + "/repo", HomeDir: link}
+	cfg := StartConfig{SessionID: "test", CWD: link + "/repo", HomeDir: link}
 	if err := r.spawn(t.Context(), cfg, "/bin/cat", "", nil, nil, nil, nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -1586,7 +1586,7 @@ func TestAgySteerSettlement(t *testing.T) {
 // fault_deferred_config_and_partial_switch.jsonl and fault_rejected_switch.jsonl.
 func TestPrePromptFailures(t *testing.T) {
 	for _, name := range []string{"agy", "claude"} {
-		for _, fault := range []string{"rejected", "cancel", "EOF", "ask"} {
+		for _, fault := range []string{"rejected", "timeout", "cancel", "EOF", "ask"} {
 			t.Run(name+"/"+fault, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					var out bytes.Buffer
@@ -1606,14 +1606,24 @@ func TestPrePromptFailures(t *testing.T) {
 						t.Fatal("config ack skipped")
 					}
 					switch fault {
+					case "timeout":
+						if name == "agy" {
+							p.scan(strings.NewReader(`{"method":"session/update","params":{"update":{"sessionUpdate":"config_option_update","configOptions":[`+
+								`{"category":"model","id":"m","currentValue":"second"},{"category":"thought_level","id":"t","currentValue":"high"}]}}}`), frame)
+						}
+						checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+						if r, ok := h.(*claudeRun); ok && !r.desync {
+							t.Fatal("timed-out model change left settings in sync")
+						}
+						if r, ok := h.(*agyRun); ok && (r.options["model"].applied != "" || r.options["thought_level"].applied != "") {
+							t.Fatal("unsolicited update masked a timed-out model change")
+						}
 					case "cancel":
 						cancel()
 						checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
 					case "EOF":
 						close(p.read)
-						if err := <-done; err != io.EOF {
-							t.Fatal(err)
-						}
+						checkCode(t, <-done, pb.RefusalCode_REFUSAL_CODE_SESSION_ENDED)
 					case "ask":
 						p.ask("q", &pb.Interaction{IsBlocking: true}, nil)
 						if name == "agy" {
@@ -1794,7 +1804,7 @@ func TestClaudeLifecycleAck(t *testing.T) {
 				t.Fatal(err)
 			}
 		case "EOF":
-			if err != io.EOF {
+			if !errors.Is(err, io.EOF) {
 				t.Fatal(err)
 			}
 		case "write failed":
@@ -2065,7 +2075,7 @@ func TestCodexSteerVsEnd(t *testing.T) {
 					// Exit cancels the run before the scanner drains the last reply.
 					r.halt()
 					cancel()
-					if <-done != context.Canceled {
+					if !errors.Is(<-done, context.Canceled) {
 						t.Fatal("exit fabricated refusal")
 					}
 					r.frame(object{"id": m["id"], "error": fault})
@@ -2145,6 +2155,196 @@ func TestLateCancelFailureSparesSuccessor(t *testing.T) {
 		r.frame(rpcResult(b["id"])(object{}))
 		if err := <-current; err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestDiagBuf(t *testing.T) {
+	var b diagBuf
+	head := strings.Repeat("H", diagHeadBytes-1)
+	tail := strings.Repeat("T", diagTailBytes-2)
+	full := head + "界" + tail
+	_, _ = b.Write([]byte(full[:diagHeadBytes]))
+	_, _ = b.Write([]byte(full[diagHeadBytes:]))
+	if got := b.String(); got != full {
+		t.Fatalf("split rune or false truncation at capacity: %q", got)
+	}
+	_, _ = b.Write([]byte("!"))
+	if got := b.String(); got != head+"\n...\n"+tail+"!" {
+		t.Fatalf("bad truncation across rune: %q", got)
+	}
+}
+
+func TestScanMalformedFrame(t *testing.T) {
+	p := testProc(t, io.Discard)
+	p.scan(strings.NewReader("startup\n{bad\n{}\n"), func(object) { t.Fatal("scanned past malformed frame") })
+	if p.life.Err() == nil || p.diag.String() != "startup\n{bad" {
+		t.Fatal(p.life.Err(), p.diag.String())
+	}
+}
+
+func TestLateCodexReplies(t *testing.T) {
+	for _, scenario := range []string{"refused", "successor active", "successor completed"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var out bytes.Buffer
+				r := &codexRun{stdioProc: testProc(t, &out)}
+				ctx := t.Context()
+				if scenario == "refused" {
+					// A simultaneous parent deadline must still abandon the waiter.
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, promptAckTimeout)
+					defer cancel()
+				}
+				start := time.Now()
+				done := asyncErr(func() error { return r.SendTurn(ctx, "", "input-a", TurnInput{Model: "old"}) })
+				a := nextWrite(t, &out)
+				if err := <-done; !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 30*time.Second {
+					t.Fatal(err)
+				}
+				if scenario != "refused" {
+					r.frame(codexTurn("turn/started", "a", "inProgress"))
+					r.frame(codexTurn("turn/completed", "a", "completed"))
+					takeEvents(t, r.stdioProc, 2)
+				}
+				done = asyncErr(func() error {
+					return r.SendTurn(t.Context(), "", "input-b", TurnInput{Model: "new", Effort: new("high")})
+				})
+				r.frame(rpcResult(nextWrite(t, &out)["id"])(object{"turn": object{"id": "b"}}))
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				takeEvents(t, r.stdioProc, 2)
+				active := "b"
+				if scenario == "successor completed" {
+					r.frame(codexTurn("turn/completed", "b", "completed"))
+					takeEvents(t, r.stdioProc, 1)
+					active = ""
+				}
+				if scenario == "refused" {
+					r.frame(object{"id": a["id"], "error": object{"code": -32600}})
+					if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetInputRefusedId() != "input-a" {
+						t.Fatal(e)
+					}
+				} else {
+					r.frame(rpcResult(a["id"])(object{"turn": object{"id": "a"}}))
+					if e := takeEvents(t, r.stdioProc, 1)[0]; e.GetInputTakenId() != "input-a" || e.TurnId != "a" {
+						t.Fatal(e)
+					}
+				}
+				if r.active != active || r.promotableTurnID != "b" || r.model != "new" || r.effort != "high" {
+					t.Fatal(r.active, r.promotableTurnID, r.model, r.effort)
+				}
+			})
+		})
+	}
+}
+
+func TestClaudeBeforeBind(t *testing.T) {
+	for _, scope := range []string{"", "agent"} {
+		p := testProc(t, io.Discard)
+		p.opening = true
+		r := &claudeRun{stdioProc: p}
+		p.calls.Store("init", func(object, error) { t.Fatal("scanner continued after early output") })
+		p.scan(strings.NewReader(`{"type":"assistant","agent_id":"`+scope+`","message":{"content":[{"type":"text","text":"early"}]}}
+{"type":"control_response","response":{"request_id":"init","subtype":"success"}}`), r.frame)
+		if p.openErr == nil || p.life.Err() == nil || p.diagnose(os.ErrClosed) != p.openErr {
+			t.Fatal(scope, p.openErr, p.life.Err())
+		}
+		if !p.opening || p.nativeID != "" {
+			t.Fatal("bound after rejection", scope, p.nativeID)
+		}
+		takeEvents(t, p, 0)
+	}
+}
+
+func TestAgyOpenDrainsLoginPrompt(t *testing.T) {
+	home := t.TempDir()
+	p := Profile{Home: home, Binary: filepath.Join(home, "agy")}
+	// Only stop closes stdin. Emit the sign-in prompt after the failed RPC.
+	if err := os.WriteFile(p.Binary, []byte(`#!/bin/sh
+trap '' TERM
+read -r init
+echo '{"id":"1","error":{"code":-32603}}'
+read -r end
+echo 'Error: Please sign in' >&2
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := agyOpen(ctx, StartConfig{Profile: p, CWD: home})
+	checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED)
+	if !strings.Contains(err.Error(), "Error: Please sign in") {
+		t.Fatal(err)
+	}
+}
+
+func TestAgyOutputLoginPrompt(t *testing.T) {
+	const prompt = "Error: Please sign in"
+	_, err := agyOutput(t.Context(), Profile{Home: t.TempDir(), Binary: "/bin/echo"}, prompt)
+	checkCode(t, err, pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED)
+	if !strings.Contains(err.Error(), prompt) {
+		t.Fatal(err)
+	}
+}
+
+func TestAgyOpenDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r := testAgy(testProc(t, &out))
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		done := asyncErr(func() error { return r.open(ctx, StartConfig{Model: "next"}) })
+		for range 2 { // initialize, authenticate
+			r.frame(rpcResult(nextWrite(t, &out)["id"])(object{}))
+		}
+		r.frame(rpcResult(nextWrite(t, &out)["id"])(object{
+			"sessionId": "s", "configOptions": []any{object{"category": "model", "id": "m"}},
+		}))
+		if m := nextWrite(t, &out); m["method"] != "session/set_config_option" {
+			t.Fatal(m)
+		}
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("open deadline became a prompt refusal: %v", err)
+		}
+	})
+}
+
+type haltOnErrCheck struct {
+	context.Context
+	halt context.CancelFunc
+}
+
+func (c haltOnErrCheck) Err() error {
+	c.halt()
+	return c.Context.Err()
+}
+
+func TestWriteFrameAfterHalt(t *testing.T) {
+	var out bytes.Buffer
+	p := testProc(t, &out)
+	// Force the write slot to win, then halt when writeFrame checks the caller.
+	ctx := haltOnErrCheck{t.Context(), p.halt}
+	checkCode(t, p.writeFrame(ctx, object{}), pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
+	checkCode(t, p.writeFrame(t.Context(), object{}), pb.RefusalCode_REFUSAL_CODE_SESSION_CLOSING)
+	if out.Len() != 0 {
+		t.Fatal(out.String())
+	}
+}
+
+func TestDeadlineBeforeWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, name := range []string{"agy", "claude", "codex"} {
+			p := testProc(t, io.Discard)
+			p.writes <- struct{}{}
+			h, _ := testProvider(name, p)
+			checkCode(t, h.SendTurn(t.Context(), "", "input", TurnInput{}), pb.RefusalCode_REFUSAL_CODE_INVALID_ARGUMENT)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			if err := h.Answer(ctx, "id", nil); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(name, err)
+			}
+			cancel()
 		}
 	})
 }
