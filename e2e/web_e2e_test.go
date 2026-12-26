@@ -263,7 +263,7 @@ user_pref("ui.primaryPointerCapabilities", 1);`
 			text := log.String()
 			t.Log(text)
 			check(t, err)
-			for _, name := range strings.Fields("buildReloadHaltAndVolatileGuard transcriptPagingReconnectAndWireSoak interactionDepthMountGuardAndFocus draftCustodySessionStorageCrashAndWake xssInertnessRaggedTableBudgetAndCopy scrollTouchFreezeJumpPillAndLayouts") {
+			for _, name := range strings.Fields("buildReloadHaltAndVolatileGuard transcriptPagingReconnectAndWireSoak interactionDepthMountGuardAndFocus draftCustodySessionStorageCrashAndWake xssInertnessRaggedTableBudgetAndCopy scrollTouchFreezeJumpPillAndLayouts themeWorkAndMarkdown filePasteAndDrop renameBreadcrumbsAndArmedClose") {
 				if !strings.Contains(text, "PASS "+name+"\n") {
 					t.Error("missing pass", name)
 				}

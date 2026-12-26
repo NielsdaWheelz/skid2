@@ -136,13 +136,13 @@ client = list(Path('web/src').glob('*.ts')) + [
 ]
 production = loc(p for p in go if not p.name.endswith('_test.go'))
 tests = loc(p for p in go if p.name.endswith('_test.go'))
-budget('production go loc', production, 7001, 7010)
+budget('production go loc', production, 7003, 7010)
 budget('generator go loc', loc([Path('web/gen.go')]), 80, 135)
 budget('build script line delta', sum(len(Path('scripts', f).read_text().splitlines())
        for f in ('check', 'gen-proto')) - 123, 25, 65)
-budget('client loc', loc(client), 1750, 2300)
-budget('new go test loc', tests - (9063 - 296), 180, 350)
-budget('typescript test loc', loc(Path('web/test').glob('*.ts')), 450, 850)
+budget('client loc', loc(client), 2050, 2480)
+budget('new go test loc', tests - (9063 - 296), 180, 355)
+budget('typescript test loc', loc(Path('web/test').glob('*.ts')), 880, 1260)
 print('test go loc:', tests)
 print('recorder go loc:', loc([Path('testdata/record.go')]))
 PY

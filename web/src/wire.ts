@@ -5,6 +5,20 @@ export const flag = (v?: boolean) => v ?? false
 export const i64 = (v?: WireInt64): bigint => BigInt((v as unknown as string) ?? "0")
 export const w64 = (n: bigint): WireInt64 => String(n) as unknown as WireInt64
 
+export function normalizeTitle(raw: string) {
+  const encoder = new TextEncoder()
+  let out = "", space = "", bytes = 0
+  for (const c of raw) {
+    if (/[\p{White_Space}\u0085]/u.test(c)) { if (out) space = " "; continue }
+    if (/[\p{Cc}\p{Bidi_Control}]/u.test(c)) continue
+    bytes += space.length + encoder.encode(c).length
+    if (bytes > 160) break
+    out += space + c
+    space = ""
+  }
+  return out.replace(/[ \u200d]+$/u, "")
+}
+
 export function bytesToBase64(data: Uint8Array) {
   const chunks: string[] = []
   for (let i = 0; i < data.length; i += 32768)

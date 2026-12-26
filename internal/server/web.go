@@ -32,6 +32,8 @@ func newWebHandler() (*webHandler, error) {
 		"manifest.webmanifest": "application/manifest+json; charset=utf-8",
 		"icon.svg":             "image/svg+xml",
 		"icon.png":             "image/png",
+		"figtree.ttf":          "font/ttf",
+		"figtree-italic.ttf":   "font/ttf",
 	} {
 		body, err := embeddedStatic.ReadFile("static/" + name)
 		if err != nil {

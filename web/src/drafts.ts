@@ -29,10 +29,14 @@ export interface OutboxEntry {
   payload: { target: Target, prompt: string, attachments: Upload[], model: string, effort?: string }
 }
 
-export function combined(files: Upload[], more: Upload[]) {
-  const all = files.concat(more)
-  if (all.length > 8 || all.reduce((sum, f) => sum + f.data.byteLength, 0) > 12 * 1024 ** 2)
+export function checkSize(files: Upload[], more: (File | Upload)[]) {
+  if (files.length + more.length > 8 || [...files, ...more].reduce((sum, f) =>
+    sum + ("data" in f ? f.data.byteLength : f.size), 0) > 12 * 1024 ** 2)
     throw Error("Maximum 8 files and 12 MiB total")
+}
+export function combined(files: Upload[], more: Upload[]) {
+  checkSize(files, more)
+  const all = files.concat(more)
   if (all.some(f => /[/\\]/.test(f.filename))) throw Error("Invalid filename")
   return all
 }

@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#faf9f6" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <title>skid</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.png">
@@ -34,9 +34,13 @@
     <div id="offline" role="status">Disconnected · reconnecting</div>
     <div id="outbox" popover="auto"></div>
     <div class="heading">
-      <h1 id="title">New session</h1>
+      <div id="crumbs" hidden></div>
+      <h1><button id="title" disabled>New session</button></h1>
+      <input id="titleInput" hidden aria-label="Session title">
       <button id="stop" hidden>Stop</button>
       <button id="back" hidden>Back</button>
+      <button id="close" hidden>Close</button>
+      <div id="closeNote" data-chrome role="status" hidden></div>
     </div>
     <div id="reading">
       <div id="transcript" tabindex="0">
@@ -72,16 +76,10 @@
   <aside id="inspector">
     <header><strong>Session</strong><button class="compact dismiss">Done</button></header>
     <div id="metadata"></div>
-    <div><button id="rename">Rename</button> <button id="close">Close</button></div>
+    <button id="rename">Rename</button>
     <header><strong>Changes</strong><button id="refresh">Refresh</button></header>
     <div id="files"></div>
   </aside>
-  <dialog id="confirm">
-    <h2></h2>
-    <input id="name" aria-label="New title">
-    <p></p>
-    <footer><button id="dismiss">Cancel</button><button id="proceed" class="primary"></button></footer>
-  </dialog>
   <dialog id="update">
     <p>hub updated — reload to continue (unsent attached files will be cleared)</p>
     <button id="reload" class="primary">Reload now</button>

@@ -1,9 +1,9 @@
 import type { InteractionAnswer, QuestionAnswer, Session } from "./gen/skid"
-import { Wire, i64, str, w64 } from "./wire"
-import { Drafts, NEW, combined, type SessionDraft } from "./drafts"
+import { Wire, normalizeTitle, i64, str, w64 } from "./wire"
+import { Drafts, NEW, checkSize, combined, type SessionDraft } from "./drafts"
 import { Store, canSend, currentPrompt } from "./store"
 import { accounts, finishedLabel, needsYou, projection, tree, type Branch } from "./fold"
-import { Transcript, copySelection, readingPane } from "./transcript"
+import { Transcript, chrome, copySelection, readingPane } from "./transcript"
 import { Diff } from "./diff"
 import { element, renderMarkdown } from "./markdown"
 
@@ -26,6 +26,7 @@ function action(label: string, run: () => void) {
 }
 
 const wire = new Wire(str(document.documentElement.dataset.build), () => {
+  disarmClose()
   if (drafts.hasVolatileFiles) dialog("update").showModal()
   else location.reload()
 })
@@ -98,6 +99,7 @@ function sidebar() {
   for (const [k, c] of drafts.composers) if (c.draft.text || c.files.length) pending.add(k)
   const { roots, needYouCount } = tree(store.state.sessions, pending)
   document.title = needYouCount ? "(" + needYouCount + ") skid" : "skid"
+  $("need").dataset.active = String(needYouCount > 0)
   $("need").textContent = needYouCount + " need you"
   $("unsent").textContent = drafts.entries.length + [...drafts.composers.values()]
     .filter(c => c.draft.text || c.files.length).length + " unsent"
@@ -215,7 +217,7 @@ function usage() {
   }
   if (!document.hidden && footer.clientWidth && all.length) tick = window.setTimeout(usage, next)
 }
-document.addEventListener("visibilitychange", usage)
+document.addEventListener("visibilitychange", () => { usage(); transcript.visibility() })
 
 function choices(id: string, items: [string, string][], current?: string) {
   const select = $(id) as HTMLSelectElement
@@ -272,17 +274,37 @@ for (const k of ["hostId", "profileKey", "cwd", "manualTitle", "parentId", "mode
   }
 }
 $("attach").onclick = () => input("picker").click()
-input("picker").onchange = async () => {
-  const c = drafts.get(key()), files = [...input("picker").files!]
+input("picker").onchange = () => {
+  void stageFiles([...input("picker").files!])
   input("picker").value = ""
+}
+async function stageFiles(files: File[], items?: DataTransferItemList) {
+  const c = drafts.get(key())
   try {
-    if (files.reduce((n, f) => n + f.size, 0) > 12 * 1024 ** 2 || files.length > 8) throw Error("Maximum 8 files and 12 MiB total")
+    if (items && [...items].some(item => item.webkitGetAsEntry?.()?.isDirectory)) throw Error("Choose regular files")
+    checkSize(c.files, files)
     const more = await Promise.all(files.map(async f => ({
-      id: crypto.randomUUID(), filename: f.name, mimeType: f.type, data: new Uint8Array(await f.arrayBuffer()),
+      id: crypto.randomUUID(), mimeType: f.type, data: new Uint8Array(await f.arrayBuffer()),
+      filename: normalizeTitle(f.name.replace(/[/\\]/g, "")) || (f.type.startsWith("image/") ? "image.png" : "attachment"),
     })))
     c.files = combined(c.files, more)
     render()
   } catch (e) { error(e) }
+}
+function onDrag(e: DragEvent) {
+  const data = e.dataTransfer
+  if (!data || !Array.from(data.types).includes("Files")) return
+  e.preventDefault()
+  const allowed = !patch && !wire.halted && !document.querySelector("dialog[open]")
+  data.dropEffect = allowed ? "copy" : "none"
+  if (allowed && e.type === "drop") void stageFiles([...data.files], data.items)
+}
+for (const t of ["dragenter", "dragover", "drop"] as const) window.addEventListener(t, onDrag)
+text.onpaste = e => {
+  const data = e.clipboardData
+  if (!data?.files.length || data.getData("text/plain")) return
+  e.preventDefault()
+  if (!patch && !wire.halted) void stageFiles([...data.files], data.items)
 }
 $("send").onclick = () => {
   const { cwd, parentId, manualTitle } = drafts.get(key()).draft
@@ -362,36 +384,103 @@ function interaction() {
   for (const b of dock.querySelectorAll("button")) b.disabled = answering || !store.connected || wire.halted
 }
 
-function confirmAction(rename: boolean) {
-  const s = store.selected
-  if (!s || !store.connected || wire.halted) return
-  const sessions = store.state.sessions
-  const subtree = new Set([s.sessionId])
-  let max = 0n
-  for (const id of subtree) {
-    const seq = i64(sessions.get(id!)?.attentionSeq)
-    if (seq > max) max = seq
-    for (const child of sessions.values()) if (child.parentId === id) subtree.add(child.sessionId)
-  }
-  const modal = dialog("confirm")
-  modal.querySelector("h2")!.textContent = title(s)
-  input("name").hidden = !rename
-  input("name").value = str(s.title)
-  modal.querySelector("p")!.textContent = rename ? "" :
-    "Close stops this session even if newly woken." + (subtree.size > 1 ? " This includes child sessions." : "")
-  $("proceed").textContent = rename ? "Rename" : "Confirm close"
-  $("proceed").onclick = () => {
-    modal.close()
-    if (!store.connected || s.sessionId !== store.selectedId) return
-    const request = rename ? wire.call("Rename", { sessionId: s.sessionId, manualTitle: input("name").value }) :
-      wire.call("Close", { sessionId: s.sessionId, includeChildren: subtree.size > 1, ackThrough: w64(max) })
-    request.catch(error)
-  }
-  modal.showModal()
+const titleInput = input("titleInput"), close = button("close")
+let renaming: { sessionId: string, original: string } | null = null
+let armedClose: { sessionId: string, childCount: number, ackThrough: bigint, timer: number } | null = null
+
+function disarmClose() {
+  clearTimeout(armedClose?.timer)
+  armedClose = null
+  close.textContent = "Close"
+  delete close.dataset.armed
+  $("closeNote").hidden = true
 }
-$("dismiss").onclick = () => dialog("confirm").close()
-$("rename").onclick = () => confirmAction(true)
-$("close").onclick = () => confirmAction(false)
+function closeScope(sessionId: string) {
+  const sessions = store.state.sessions, subtree = new Set([sessionId])
+  let ackThrough = 0n
+  for (const id of subtree) {
+    const seq = i64(sessions.get(id)?.attentionSeq)
+    if (seq > ackThrough) ackThrough = seq
+    for (const child of sessions.values()) if (child.parentId === id) subtree.add(child.sessionId!)
+  }
+  return { sessionId, childCount: subtree.size - 1, ackThrough }
+}
+function heading() {
+  const s = store.selected, disabled = !s || !!patch || !store.connected || wire.halted
+  if (armedClose && (disabled || armedClose.sessionId !== s?.sessionId ||
+      closeScope(armedClose.sessionId).childCount !== armedClose.childCount)) disarmClose()
+  if (patch || renaming?.sessionId !== s?.sessionId) renaming = null
+  button("title").disabled = button("rename").disabled = close.disabled = disabled
+  close.hidden = !s || !!patch
+  $("title").hidden = !!renaming
+  titleInput.hidden = !renaming
+  $("title").textContent = patch || (s ? title(s) : store.selectedId || "New session")
+  const crumbs = $("crumbs"), seen = new Set([s?.sessionId]), nodes: HTMLElement[] = []
+  for (let id = s?.parentId; !patch && id && !seen.has(id);) {
+    const parent = store.state.sessions.get(id)
+    if (!parent) break
+    seen.add(id)
+    const crumb = action(title(parent), () => navigate(parent.sessionId!))
+    crumb.className = "crumb"
+    crumb.dataset.id = id
+    if (nodes.length) nodes.push(chrome(element("span", "/")))
+    nodes.push(crumb)
+    id = parent.parentId
+  }
+  crumbs.hidden = !nodes.length
+  if (crumbs.childElementCount !== nodes.length || nodes.some((n, i) => !n.isEqualNode(crumbs.children[i])))
+    crumbs.replaceChildren(...nodes)
+}
+$("title").onclick = $("rename").onclick = () => {
+  const s = store.selected
+  if (!s || patch || !store.connected || wire.halted) return
+  disarmClose()
+  delete document.body.dataset.drawer
+  renaming = { sessionId: s.sessionId!, original: str(s.title) }
+  titleInput.defaultValue = titleInput.value = renaming.original
+  titleInput.placeholder = title(s)
+  heading()
+  titleInput.focus()
+  titleInput.select()
+}
+function settleRename() {
+  if (!renaming) return
+  const r = renaming
+  renaming = null
+  heading()
+  if (!store.connected || wire.halted || titleInput.value === r.original) return
+  const next = normalizeTitle(titleInput.value)
+  if (next !== r.original) wire.call("Rename", { sessionId: r.sessionId, manualTitle: next }).catch(error)
+}
+titleInput.onblur = e => {
+  if (!renaming || (!e.relatedTarget && (!document.hasFocus() || document.hidden))) return
+  settleRename()
+}
+close.onclick = () => {
+  const id = store.selected?.sessionId
+  if (!id || patch || !store.connected || wire.halted) return disarmClose()
+  const scope = closeScope(id)
+  if (armedClose) {
+    const { sessionId, childCount, ackThrough } = armedClose
+    disarmClose()
+    if (id === sessionId && childCount === scope.childCount)
+      wire.call("Close", { sessionId, includeChildren: childCount > 0, ackThrough: w64(ackThrough) }).catch(error)
+    return
+  }
+  renaming = null
+  delete document.body.dataset.drawer
+  armedClose = { ...scope, timer: window.setTimeout(disarmClose, 4000) }
+  heading()
+  close.dataset.armed = "true"
+  close.textContent = "Confirm"
+  $("closeNote").textContent = "close? stops session" + (scope.childCount ? " and all descendants (" + scope.childCount + "+)" : "") +
+    " even if newly woken · confirm or Esc"
+  $("closeNote").hidden = false
+}
+document.addEventListener("pointerdown", e => {
+  if (renaming && !titleInput.contains(e.target as Node)) settleRename()
+  if (armedClose && !close.contains(e.target as Node)) disarmClose()
+})
 $("stop").onclick = () => {
   const s = store.selected
   if (!s || !store.connected || s.lifecycle !== "LIFECYCLE_ACTIVE") return
@@ -401,8 +490,30 @@ $("stop").onclick = () => {
 }
 
 document.addEventListener("keydown", e => {
-  if (e.isComposing || e.repeat || document.querySelector("dialog[open], :popover-open")) return
-  const mod = e.metaKey || e.ctrlKey
+  const mod = e.metaKey || e.ctrlKey, closing = mod && e.shiftKey && e.code === "Period"
+  const confirmKey = e.target === close && (e.key === "Enter" || e.key === " ")
+  if (e.repeat && confirmKey) return e.preventDefault()
+  if (e.isComposing || document.querySelector("dialog[open], :popover-open")) return
+  if (e.key === "Escape") {
+    e.preventDefault()
+    e.stopPropagation()
+    if (renaming) { renaming = null; heading(); $("title").focus() }
+    else if (armedClose) disarmClose()
+    else if (document.body.dataset.drawer) delete document.body.dataset.drawer
+    else if (patch) history.back()
+    return
+  }
+  if (armedClose && !closing && !confirmKey && !["Control", "Meta", "Shift", "Alt"].includes(e.key)) disarmClose()
+  if (e.repeat) return
+  if (e.target === titleInput && renaming) {
+    if (e.key === "Tab") return settleRename()
+    if (e.key === "Enter") {
+      e.preventDefault()
+      if (!store.connected) return error("Disconnected")
+      settleRename()
+      return $("title").focus()
+    }
+  }
   if (mod && e.key.toLowerCase() === "a" && !(e.target instanceof Element && e.target.closest("input,textarea,select"))) {
     getSelection()?.selectAllChildren(readingPane())
   } else if (mod && e.key === "Enter") {
@@ -412,9 +523,6 @@ document.addEventListener("keydown", e => {
   else if (mod && e.key === "k") {
     document.body.dataset.drawer = "sidebar"
     input("filter").focus()
-  } else if (e.key === "Escape") {
-    if (document.body.dataset.drawer) delete document.body.dataset.drawer
-    else if (patch) history.back()
   } else return
   e.preventDefault()
 })
@@ -423,11 +531,11 @@ function render() {
   const s = store.selected
   if (store.connected && document.body.dataset.connected !== "true") void diff.show(store.selectedId, patch)
   document.body.dataset.connected = String(store.connected)
-  $("title").textContent = patch || (s ? title(s) : store.selectedId || "New session")
+  heading()
   $("metadata").textContent = s ? [String(s.lifecycle).replace("LIFECYCLE_", "").toLowerCase(),
     s.hostId, s.profileKey, s.cwd, s.model, s.effort,
     i64(s.contextSize) ? i64(s.contextUsed) + " / " + i64(s.contextSize) + " tokens" : ""].filter(Boolean).join("\n") : ""
-  for (const id of ["close", "rename", "refresh", "stop", "older"])
+  for (const id of ["refresh", "stop", "older"])
     button(id).disabled = !s || !store.connected || wire.halted || id === "older" && store.paging
   $("stop").hidden = !s || s.lifecycle !== "LIFECYCLE_ACTIVE" || !!s.nativeId && !s.activeTurnId && !s.unconfirmedSubmissionId
   sidebar()

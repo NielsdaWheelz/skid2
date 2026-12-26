@@ -553,7 +553,8 @@ func TestWebBoundary(t *testing.T) {
 	for route, media := range map[string]string{
 		"/": "text/html; charset=utf-8", "/app.css": "text/css; charset=utf-8", "/app.js": "text/javascript; charset=utf-8",
 		"/manifest.webmanifest": "application/manifest+json; charset=utf-8", "/icon.svg": "image/svg+xml",
-		"/icon.png": "image/png",
+		"/icon.png":    "image/png",
+		"/figtree.ttf": "font/ttf", "/figtree-italic.ttf": "font/ttf",
 	} {
 		for _, method := range []string{"GET", "HEAD"} {
 			res := admit(method, route, http.Header{"Sec-Fetch-Site": {"same-origin"}, "Origin": {origin}}, 200)
@@ -657,6 +658,10 @@ func TestWebBoundary(t *testing.T) {
 	}
 	for _, site := range []string{"", "cross-site", "same-site"} {
 		deny("GET", "/app.js", http.Header{"Sec-Fetch-Site": {site}})
+		for _, route := range []string{"/figtree.ttf", "/figtree-italic.ttf"} {
+			deny("GET", route, http.Header{"Sec-Fetch-Site": {site}})
+			deny("HEAD", route, http.Header{"Sec-Fetch-Site": {site}})
+		}
 		deny("GET", "/", http.Header{"Sec-Fetch-Site": {site}, "Sec-Fetch-Mode": {"navigate"}, "Sec-Fetch-Dest": {"iframe"}})
 	}
 	deny("GET", "/", http.Header{"Origin": {"https://evil.test"}})
