@@ -15,6 +15,8 @@ import (
 	pb "github.com/NielsdaWheelz/skid2/gen/skid/v1"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func ok(t *testing.T, err error) {
@@ -42,6 +44,87 @@ func write(t *testing.T, s *Store, f func(*Tx)) {
 }
 
 const seed = `INSERT INTO sessions(id,host_id,provider,profile_key,cwd,lifecycle,created_ms,updated_ms) VALUES('a','h','codex','p','/','active',1,1),('b','h','codex','p','/','active',2,2)`
+
+func TestFileURI(t *testing.T) {
+	dir, cwd := t.TempDir(), t.TempDir()
+	path := filepath.Join(dir, "hub.sqlite")
+	s := database(t, path)
+	write(t, s, func(tx *Tx) { tx.exec(seed) })
+	ok(t, s.Close())
+	ok(t, os.Chmod(cwd, 0500))
+	t.Cleanup(func() { ok(t, os.Chmod(cwd, 0700)) })
+	t.Chdir(cwd)
+	for _, uri := range []string{"file:" + path + "?mode=rw", "file://localhost" + path + "?cache=private&mode=rwc"} {
+		write(t, database(t, uri), func(tx *Tx) {
+			other, err := sql.Open("sqlite", "file:"+path)
+			ok(t, err)
+			defer func() { ok(t, other.Close()) }()
+			_, err = other.ExecContext(t.Context(), "BEGIN IMMEDIATE")
+			if e, ok := errors.AsType[*sqlite.Error](err); !ok || e.Code() != sqlite3.SQLITE_BUSY {
+				t.Fatalf("%s: second writer before first SQL: want SQLITE_BUSY, got %v", uri, err)
+			}
+			equal(t, scalar[int](tx, "PRAGMA foreign_keys"), 1)
+			equal(t, scalar[int](tx, "PRAGMA busy_timeout"), 5000)
+			equal(t, scalar[string](tx, "PRAGMA journal_mode"), "wal")
+			equal(t, scalar[int](tx, "SELECT count(*) FROM sessions"), 2)
+		})
+	}
+	for _, target := range []string{"/missing.sqlite?mode=rw", "/absent/hub.sqlite?mode=rwc"} {
+		_, err := Open("file:" + dir + target)
+		if e, ok := errors.AsType[*sqlite.Error](err); !ok || e.Code() != sqlite3.SQLITE_CANTOPEN {
+			t.Fatalf("%s: want SQLITE_CANTOPEN, got %v", target, err)
+		}
+	}
+	for _, path := range []string{"file:", dir + "/absent", dir + "/missing.sqlite"} {
+		_, err := os.Stat(path)
+		equal(t, errors.Is(err, os.ErrNotExist), true)
+	}
+}
+
+func TestMemoryURI(t *testing.T) {
+	const sharedURI = "file:/shared?mode=memory&cache=shared"
+	a, b := database(t, sharedURI), database(t, sharedURI)
+	write(t, a, func(tx *Tx) { tx.exec(seed) })
+	write(t, b, func(tx *Tx) { equal(t, scalar[int](tx, "SELECT count(*) FROM sessions"), 2) })
+	for _, uri := range []string{":memory:", "file::memory:", "file:/mem?mode=memory"} {
+		for range 2 {
+			write(t, database(t, uri), func(tx *Tx) {
+				equal(t, scalar[int](tx, "PRAGMA user_version"), 8)
+				equal(t, scalar[string](tx, "PRAGMA journal_mode"), "memory")
+				tx.exec(seed)
+			})
+		}
+	}
+}
+
+func TestInvalidURI(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, uri := range []string{
+		"", ":memory:?mode=rw", "file:rel.sqlite", "file:rel.sqlite?mode=memory", "file://other/tmp/x.sqlite?mode=memory",
+		"file://user@localhost/tmp/x.sqlite?mode=rw", "file:/tmp/x.sqlite#frag", "file:/tmp/x.sqlite?mode=ro",
+		"file:/tmp/x.sqlite?mode=rw&_fk=0", "file:/tmp/x.sqlite?_pragma=foreign_keys(0)",
+		"file:/tmp/x.sqlite?mode=rw&mode=memory", "file:/tmp/x.sqlite?mode=rw&mode%00=memory",
+		"file:/tmp/x.sqlite%00.backup?mode=rw", "file:/tmp/x.sqlite%0a?mode=rw", "file:/tmp/x\x7f",
+		"file:/", "file:/tmp/x?cache=shared&cache=private", "file:/tmp/x?mode=rw%00", "file:/tmp/x?cache=bad",
+		"file:/tmp/x?mode=rw;cache=shared", "file:/tmp/x?mode=%xx", "file:/tmp/x\x00",
+	} {
+		if _, err := Open(uri); !errors.Is(err, ErrInvalid) {
+			t.Errorf("Open(%q): %v", uri, err)
+		}
+	}
+}
+
+func TestMigrateLiteralFilePath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	equal(t, errors.Is(MigrateV8("", false), ErrInvalid), true)
+	const path = "file:sub/v7.sqlite"
+	ok(t, os.Mkdir("file:sub", 0700))
+	ok(t, os.Rename(legacy(t, 7, ""), path))
+	ok(t, MigrateV8(path, false))
+	abs, err := filepath.Abs(path)
+	ok(t, err)
+	write(t, database(t, abs), func(tx *Tx) { equal(t, tx.Session("root").Cwd, "/work") })
+}
 
 func TestSchemaAndIndexes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hub")

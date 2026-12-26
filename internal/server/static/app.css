@@ -1,0 +1,2 @@
+:root { color-scheme: light dark; background: light-dark(#faf9f6, #111110); }
+body { margin: 0; display: grid; min-height: 100dvh; place-items: center; }

@@ -42,25 +42,60 @@ var (
 type Store struct{ db *sql.DB }
 type Tx struct{ *sql.Tx }
 
-func connectDB(path string) (*sql.DB, error) {
-	if path != ":memory:" {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return nil, err
-		}
-		path = (&url.URL{Scheme: "file", Path: abs}).String()
+func mandatoryPragmas() url.Values {
+	return url.Values{"_pragma": {"foreign_keys(1)", "busy_timeout(5000)"}, "_txlock": {"immediate"}}
+}
+
+func openPath(path string, mkdir bool) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
+	if err == nil && mkdir {
+		err = os.MkdirAll(filepath.Dir(abs), 0700)
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate")
-	if err == nil && path == ":memory:" {
+	if err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite", (&url.URL{Scheme: "file", Path: abs, RawQuery: mandatoryPragmas().Encode()}).String())
+}
+
+func connectDB(path string) (*sql.DB, error) {
+	base, raw, hasQuery := strings.Cut(path, "?")
+	if path == "" || base == ":memory:" && hasQuery {
+		return nil, ErrInvalid
+	}
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		return openPath(path, true)
+	}
+	control := func(r rune) bool { return r < 0x20 || r == 0x7f }
+	params, err := url.ParseQuery(raw)
+	if err != nil || strings.Contains(path, "#") || strings.ContainsFunc(path, control) {
+		return nil, ErrInvalid
+	}
+	// Only exact decoded keys and values survive. Never pass caller escapes to SQLite.
+	clean := mandatoryPragmas()
+	allowed := map[string][]string{"mode": {"rw", "rwc", "memory"}, "cache": {"private", "shared"}}
+	for k, vals := range params {
+		if len(vals) != 1 || !slices.Contains(allowed[k], vals[0]) {
+			return nil, ErrInvalid
+		}
+		clean.Set(k, vals[0])
+	}
+	dsn := url.URL{Scheme: "file", Opaque: ":memory:", RawQuery: clean.Encode()}
+	if base != ":memory:" && base != "file::memory:" {
+		u, err := url.Parse(base)
+		if err != nil || u.Scheme != "file" || u.Opaque != "" || u.User != nil || u.Fragment != "" ||
+			u.Host != "" && u.Host != "localhost" || !strings.HasPrefix(u.Path, "/") || u.Path == "/" || strings.ContainsFunc(u.Path, control) {
+			return nil, ErrInvalid
+		}
+		dsn.Opaque, dsn.Path = "", u.Path
+	}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err == nil && (dsn.Opaque == ":memory:" || clean.Get("mode") == "memory") {
 		db.SetMaxOpenConns(1)
 	}
 	return db, err
 }
 
 func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
-	}
 	db, err := connectDB(path)
 	if err != nil {
 		return nil, err

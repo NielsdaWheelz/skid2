@@ -1,0 +1,8 @@
+{
+  "name": "skid",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#111110",
+  "background_color": "#111110",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

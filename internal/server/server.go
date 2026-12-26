@@ -9,10 +9,12 @@ import (
 	"errors"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,6 +31,7 @@ type Config struct {
 	AllowedLogins   []string
 	TailscaleSocket string
 	TLSDomain       string
+	TLSCertPath     string `json:"-"`
 }
 
 func UnixTransport(path string) *http.Transport {
@@ -96,12 +99,17 @@ func Serve(ctx context.Context, h *hub.Hub, cfg Config, jarvis net.Listener, lis
 	var tlsConfig *tls.Config
 	var reload func() error
 	var ticks <-chan time.Time
-	if domain := strings.TrimSuffix(strings.TrimSpace(cfg.TLSDomain), "."); domain != "" {
-		tlsConfig, reload = tailscaleTLS(domain, filepath.Join("/etc/tailscale-certs", domain+".pem"))
+	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cfg.TLSDomain), "."))
+	if domain != "" {
+		tlsConfig, reload = tailscaleTLS(domain, cmp.Or(cfg.TLSCertPath, filepath.Join("/etc/tailscale-certs", domain+".pem")))
 		if err := reload(); err != nil {
 			return err
 		}
 		ticks = time.Tick(time.Minute)
+	}
+	handler, err := newHandler(h, cfg.AllowedLogins, domain, DefaultWhoIs(cfg.TailscaleSocket))
+	if err != nil {
+		return err
 	}
 	go h.RunQuota(ctx)
 	p := new(http.Protocols)
@@ -114,7 +122,7 @@ func Serve(ctx context.Context, h *hub.Hub, cfg Config, jarvis net.Listener, lis
 			HTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second, WriteByteTimeout: 15 * time.Second},
 		}
 	}
-	admin := newServer(newHandler(h, cfg.AllowedLogins, DefaultWhoIs(cfg.TailscaleSocket)))
+	admin := newServer(handler)
 	servers := []*http.Server{admin}
 	for _, ln := range listeners {
 		if tlsConfig != nil && ln.Addr().Network() != "unix" {
@@ -124,7 +132,7 @@ func Serve(ctx context.Context, h *hub.Hub, cfg Config, jarvis net.Listener, lis
 	}
 	if jarvis != nil {
 		_, handler := rpc.NewSkidServiceHandler(hub.Client{Hub: h, Jarvis: true}, connect.WithReadMaxBytes(16<<20))
-		restricted := newServer(noBrowser(handler))
+		restricted := newServer(unixOnly(handler))
 		servers = append(servers, restricted)
 		go func() { stop(restricted.Serve(jarvis)) }()
 	}
@@ -147,34 +155,122 @@ func Serve(ctx context.Context, h *hub.Hub, cfg Config, jarvis net.Listener, lis
 	return context.Cause(ctx)
 }
 
-func newHandler(h *hub.Hub, allowed []string, whoIs func(context.Context, string) (string, error)) http.Handler {
+func newHandler(h *hub.Hub, allowed []string, domain string, whoIs func(context.Context, string) (string, error)) (http.Handler, error) {
+	web, err := newWebHandler()
+	if err != nil {
+		return nil, err
+	}
 	mux, errs := http.NewServeMux(), connect.NewErrorWriter()
-	admin := hub.Client{Hub: h}
-	mux.Handle(rpc.NewSkidServiceHandler(admin, connect.WithReadMaxBytes(16<<20)))
+	skidPath, skidHandler := rpc.NewSkidServiceHandler(hub.Client{Hub: h}, connect.WithReadMaxBytes(20<<20))
+	mux.Handle(skidPath, skidHandler)
 	mux.Handle(rpc.NewWorkerServiceHandler(h, connect.WithReadMaxBytes(36<<20)))
-	return noBrowser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
-		if local, _ := ctx.Value(http.LocalAddrContextKey).(net.Addr); local == nil || local.Network() != "unix" {
-			login, err := whoIs(ctx, r.RemoteAddr)
-			if err != nil {
-				_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_INTERNAL, "tailnet identity unavailable"))
-				return
-			}
-			if login == "" || !slices.Contains(allowed, login) {
-				_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "unknown tailnet peer"))
-				return
+	unix := unixOnly(mux)
+
+	// Resolve the browser target before peer lookup. Never send browser paths through ServeMux redirects.
+	browserTarget := func(r *http.Request, local net.Addr) http.Handler {
+		if r.TLS == nil || domain == "" || local == nil || path.Clean(r.URL.Path) != r.URL.Path {
+			return nil
+		}
+		_, port, err := net.SplitHostPort(local.String())
+		authority := domain
+		if port != "443" {
+			authority = net.JoinHostPort(domain, port)
+		}
+		h := r.Header
+		if err != nil || port == "" || r.Host != authority || len(h.Values("Access-Control-Request-Method")) != 0 ||
+			len(h.Values("Origin")) != 0 && h.Get("Origin") != "https://"+authority {
+			return nil
+		}
+		for k, vals := range h {
+			if len(vals) > 1 && (k == "Origin" || isFetchHeader(k)) {
+				return nil
 			}
 		}
-		mux.ServeHTTP(w, r)
-	}))
+		site := h.Get("Sec-Fetch-Site")
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, skidPath):
+			mt, ok := parseSingleMediaType(h)
+			if len(h.Values("Origin")) == 1 && site == "same-origin" && len(h.Values("Connect-Protocol-Version")) == 1 &&
+				h.Get("Connect-Protocol-Version") == "1" && ok && isBrowserConnectMedia(mt) {
+				return skidHandler
+			}
+		case (r.Method == http.MethodGet || r.Method == http.MethodHead) && web.has(r.URL.Path):
+			if len(h.Values("Sec-Fetch-Site")) == 0 || site == "same-origin" || site == "none" ||
+				r.URL.Path == "/" && (site == "cross-site" || site == "same-site") &&
+					h.Get("Sec-Fetch-Mode") == "navigate" && h.Get("Sec-Fetch-Dest") == "document" {
+				return web
+			}
+		}
+		return nil
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+		if local != nil && local.Network() == "unix" {
+			unix.ServeHTTP(w, r)
+			return
+		}
+		var target http.Handler = mux
+		if mt, ok := parseSingleMediaType(r.Header); !ok || !isNativeRPCMedia(mt) || !nativePost(r) {
+			target = browserTarget(r, local)
+			if target == nil {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			setBrowserHeaders(w.Header(), web.buildID)
+		}
+		switch login, err := whoIs(r.Context(), r.RemoteAddr); {
+		case err != nil:
+			_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_INTERNAL, "tailnet identity unavailable"))
+		case login == "" || !slices.Contains(allowed, login):
+			_ = errs.Write(w, r, hub.RefusalError(pb.RefusalCode_REFUSAL_CODE_UNAUTHENTICATED, "unknown tailnet peer"))
+		default:
+			target.ServeHTTP(w, r)
+		}
+	}), nil
 }
 
-func noBrowser(next http.Handler) http.Handler {
+func isFetchHeader(k string) bool { return strings.HasPrefix(strings.ToLower(k), "sec-fetch-") }
+
+func hasBrowserMeta(h http.Header) bool {
+	for k := range h {
+		if isFetchHeader(k) {
+			return true
+		}
+	}
+	return len(h.Values("Origin")) > 0 || len(h.Values("Access-Control-Request-Method")) > 0
+}
+
+func parseSingleMediaType(h http.Header) (string, bool) {
+	mt, _, err := mime.ParseMediaType(h.Get("Content-Type"))
+	return mt, err == nil && len(h.Values("Content-Type")) == 1
+}
+
+func isBrowserConnectMedia(mt string) bool {
+	return mt == "application/json" || mt == "application/connect+json" || mt == "application/proto" || mt == "application/connect+proto"
+}
+
+func isNativeRPCMedia(mt string) bool {
+	return isBrowserConnectMedia(mt) || slices.Contains([]string{"application/grpc", "application/grpc+proto", "application/grpc+json",
+		"application/grpc-web", "application/grpc-web+proto", "application/grpc-web+json"}, mt)
+}
+
+func nativePost(r *http.Request) bool {
+	return r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/skid.v1.") && path.Clean(r.URL.Path) == r.URL.Path && !hasBrowserMeta(r.Header)
+}
+
+func unixOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(r.Header.Values("Origin")) != 0 || len(r.Header.Values("Sec-Fetch-Site")) != 0 {
-			http.Error(w, "browser origin forbidden", http.StatusForbidden)
+		if !nativePost(r) {
+			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func setBrowserHeaders(h http.Header, buildID string) {
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Skid-Build", buildID)
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
 }

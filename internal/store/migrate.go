@@ -20,10 +20,17 @@ import (
 // MigrateV8 converts a stopped hub alongside its cold backup. Keep the
 // writable file handle for SQLite WAL recovery, but prohibit SQL writes.
 func MigrateV8(path string, discardQueued bool) error {
+	if path == "" {
+		return ErrInvalid
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
 	if _, err := os.Stat(path); err != nil {
 		return err
 	}
-	db, err := connectDB(path)
+	db, err := openPath(path, false)
 	if err != nil {
 		return err
 	}
