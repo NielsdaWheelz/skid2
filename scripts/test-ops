@@ -50,83 +50,6 @@ class Ops(unittest.TestCase):
             rest = rest.split(part, 1)[1]
 
 
-class Signing(Ops):
-    identity = '0123456789ABCDEF0123456789ABCDEF01234567'
-
-    def setUp(self):
-        super().setUp()
-        self.env['HASH'] = self.identity
-        self.installed = self.root / 'installed'
-        (self.repo / 'macos/Sources/SkidApp/Fonts').mkdir(parents=True)
-        self.stub('security', '''
-case $1 in
-    find-identity)
-        if [ "${INVALID-}" = yes ] && [ "$2" = -v ]; then exit 0; fi
-        if [ -f "$ROOT/installed" ]; then
-            printf '1) %s "SkidDev"\n' "$HASH"
-        fi ;;
-    import) test -s "$2"; touch "$ROOT/installed" ;;
-    add-trusted-cert) test -s "$6" ;;
-    set-key-partition-list) test "$*" = "set-key-partition-list -S apple-tool:,apple:,codesign: -s -l SkidDev $HOME/Library/Keychains/login.keychain-db" ;;
-    *) exit 1 ;;
-esac
-''')
-        self.stub('swift', 'touch "$ROOT/SkidApp"; echo "$ROOT"')
-        self.stub('codesign', '''
-case $1 in
-    --force) test "$2" = --sign && test "$3" = "$HASH" && test -e "$4" ;;
-    --verify) test "$2" = --strict && test -e "$3" && test "${FAIL-}" != verify ;;
-    -dvv) echo "Authority=${AUTH-SkidDev}" >&2; test "${FAIL-}" != display ;;
-    *) exit 1 ;;
-esac
-''')
-
-    def setup_cert(self, new):
-        if not new:
-            self.installed.touch()
-        self.script('macos-app.sh', '--setup-cert')
-        self.assertEqual('security import ' in self.calls, new)
-        self.ordered('security set-key-partition-list ', 'codesign --force --sign ' + self.identity,
-                     'codesign --verify --strict ', 'codesign -dvv ')
-        if new:
-            self.installed.unlink()
-        self.env['AUTH'] = 'SkidDev impostor'
-        self.script('macos-app.sh', '--setup-cert', success=False)
-
-    def test_existing_identity(self):
-        self.setup_cert(False)
-
-    def test_imported_identity(self):
-        self.setup_cert(True)
-
-    def test_invalid_identity(self):
-        self.installed.touch()
-        self.env['INVALID'] = 'yes'
-        out = self.script('macos-app.sh', '--setup-cert', success=False)
-        for detail in ['keychain access', 'expir', 'code signing', 'trust']:
-            self.assertIn(detail, out.lower())
-        self.assertNotIn('--setup-cert', out)
-        self.assertNotIn('security import ', self.calls)
-        self.assertNotIn('codesign ', self.calls)
-
-    def test_no_identity(self):
-        out = self.script('macos-app.sh', success=False)
-        self.assertIn('scripts/macos-app.sh --setup-cert', out)
-        self.assertNotIn('codesign ', self.calls)
-
-    def test_app(self):
-        self.installed.touch()
-        self.script('macos-app.sh', '--debug')
-        app = 'macos/.build/Skid.app'
-        self.ordered(f'codesign --force --sign {self.identity} {app}',
-                     f'codesign --verify --strict {app}', f'codesign -dvv {app}')
-        for settings in [dict(AUTH='Other'), dict(FAIL='verify'), dict(FAIL='display')]:
-            with self.subTest(**settings):
-                self.env.pop('AUTH', None)
-                self.env.update(settings)
-                self.script('macos-app.sh', success=False)
-
-
 class Deploy(Ops):
     args = ('--hub-host', 'hub', '--worker', 'desktop:local:linux:/home/me/a folder',
             '--worker', 'pro:mac:darwin:/Users/me/src')
@@ -211,7 +134,6 @@ esac
 ''')
         self.stub('uname', '''if [ "$PWD" = "$ROOT" ]; then OS=Linux; fi
 case $1 in -s) echo "${OS-Darwin}" ;; -m) echo "${ARCH-arm64}" ;; *) exit 1 ;; esac''')
-        self.stub('pgrep', 'test "${APP-}" = running')
         self.stub('go', '''
 test "$1 $2 $4" = "build -o ./cmd/skid"
 test "$CGO_ENABLED" = 0
@@ -262,7 +184,7 @@ time.sleep = sleep
                      'mac:dev.niels.skid2.worker.plist']:
             self.assertIn(name + suffix, out)
         self.ordered('mac:dev.niels.skid2.worker.plist' + suffix, 'darwin --json --hub https://hub ls',
-                     'pgrep -x SkidApp', 'systemctl --user stop skid2-worker.service',
+                     'systemctl --user stop skid2-worker.service',
                      'launchctl bootout gui/', 'systemctl stop skid-hub.service',
                      "WHERE lifecycle NOT IN ('ended','failed')", '.backup /var/lib/skid/hub.sqlite.pre-',
                      f'sudo mv -f /usr/local/bin/skid2{suffix} /usr/local/bin/skid2',
@@ -403,7 +325,6 @@ time.sleep = sleep
         self.deploy()
         self.ordered('linux --json --hub https://hub ls', 'linux --json --hub https://hub start ',
                      'linux --hub https://hub close --ack id-desktop')
-        self.assertNotIn('pgrep', self.calls)
 
     def test_preflight(self):
         for worker in ['other:mac:linux:/src', 'desktop:other:linux:/src']:
@@ -424,7 +345,6 @@ time.sleep = sleep
     def test_before_stop(self):
         for settings, message in [(dict(CORRUPT='mac:.local/bin/skid2'), 'SHA-256'),
                                   (dict(CORRUPT='mac:dev.niels.skid2.worker.plist'), 'SHA-256'),
-                                  (dict(APP='running'), 'quit Skid.app'),
                                   (dict(ARCH='x86_64'), 'unsupported'),
                                   (dict(FAIL='sqlite'), 'sqlite3'),
                                   (dict(LIVE='1'), 'zero live sessions'),

@@ -4,12 +4,15 @@ cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-sh -n scripts/deploy
-sh -n scripts/macos-app.sh
+for tool in bun firefox certutil; do
+    command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
+done
+for script in scripts/check scripts/deploy scripts/gen-proto; do
+    sh -n "$script"
+done
 python3 -c 'import plistlib; plistlib.load(open("deploy/dev.niels.skid2.worker.plist","rb"))'
 python3 scripts/test-ops
 
-CGO_ENABLED=0 go build ./...
 for d in cmd internal e2e; do
     if [ -d "$d" ]; then
         unformatted=$(gofmt -l "$d")
@@ -21,22 +24,36 @@ for d in cmd internal e2e; do
     fi
 done
 test -z "$(gofmt -l testdata/record.go)" || { echo 'unformatted testdata/record.go' >&2; exit 1; }
-go test -race ./...
-golangci-lint run
+test -z "$(gofmt -l web/gen.go)" || { echo 'unformatted web/gen.go' >&2; exit 1; }
 buf lint
 scripts/gen-proto "$tmp"
 diff -ru gen "$tmp/gen"
-echo 'protobuf lint and generated files ok'
+diff -ru web/src/gen/skid.ts "$tmp/web/src/gen/skid.ts"
+diff -ru internal/server/static/app.js "$tmp/internal/server/static/app.js"
 
-if [ "$(uname -s)" = Darwin ]; then
-    for tool in protoc-gen-swift swift; do
-        command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 1; }
-    done
-    buf generate --template macos/buf.gen.yaml --output "$tmp"
-    diff -ru macos/Sources/SkidCore/Gen "$tmp/macos/Sources/SkidCore/Gen"
-    swift build --package-path macos --product SkidApp --only-use-versions-from-resolved-file
-    SKID_SWIFT_WIRE=1 go test -race -count=1 -run TestLiveSwiftE2E ./e2e
-fi
+# Regenerate from source alone. Neither stale binding can be compiled and
+# dependencies must be installed outside the input tree.
+src="$tmp/source"
+mkdir -p "$src/scripts" "$src/gen/skid/v1" "$src/web/src/gen"
+cp -R proto go.mod go.sum buf.yaml buf.gen.yaml "$src/"
+cp scripts/gen-proto "$src/scripts/"
+cp -R web/test web/gen.go web/bun.lock web/*.json "$src/web/"
+cp web/src/*.ts "$src/web/src/"
+echo stale > "$src/gen/skid/v1/skid.pb.go"
+echo stale > "$src/web/src/gen/skid.ts"
+cp -R "$src" "$tmp/before"
+"$src/scripts/gen-proto" "$tmp/rebuilt"
+diff -ru "$tmp/before" "$src"
+diff -ru "$tmp/gen" "$tmp/rebuilt/gen"
+diff -ru "$tmp/web" "$tmp/rebuilt/web"
+diff -ru "$tmp/internal" "$tmp/rebuilt/internal"
+echo 'protobuf lint, generated bindings and web bundle ok'
+
+bun test web/test/core.test.ts
+CGO_ENABLED=0 go build ./...
+go test -race ./...
+go test -race -count=1 -run '^TestLiveWebE2E$' ./e2e
+golangci-lint run
 
 sqlite3 -bail :memory: < internal/store/schema.sql > /dev/null
 # Seed valid rows before trying invalid updates.
@@ -101,19 +118,31 @@ reject 'second export' CHECK "INSERT INTO memory_export VALUES (2,0)"
 reject 'invalid cursor' CHECK "UPDATE memory_export SET through_seq=-1"
 
 python3 - <<'PY'
+import sys
 from pathlib import Path
 
 def loc(paths):
     return sum(bool(line.strip()) for path in paths for line in path.read_text().splitlines())
 
+def budget(name, count, lower, upper):
+    print(f'{name}: {count} ({lower}..{upper})')
+    if not lower <= count <= upper:
+        sys.exit(1)
+
 go = [p for root in ('cmd', 'internal', 'e2e') for p in Path(root).rglob('*.go')]
-print('production go loc:', loc(p for p in go if not p.name.endswith('_test.go')))
+static = Path('internal/server/static')
+client = list(Path('web/src').glob('*.ts')) + [
+    static / f for f in ('index.html', 'app.css', 'manifest.webmanifest', 'icon.svg')
+]
+production = loc(p for p in go if not p.name.endswith('_test.go'))
 tests = loc(p for p in go if p.name.endswith('_test.go'))
-recorder = loc([Path('testdata/record.go')])
+budget('production go loc', production, 7001, 7010)
+budget('generator go loc', loc([Path('web/gen.go')]), 80, 135)
+budget('build script line delta', sum(len(Path('scripts', f).read_text().splitlines())
+       for f in ('check', 'gen-proto')) - 123, 25, 65)
+budget('client loc', loc(client), 1750, 2300)
+budget('new go test loc', tests - (9063 - 296), 180, 350)
+budget('typescript test loc', loc(Path('web/test').glob('*.ts')), 450, 850)
 print('test go loc:', tests)
-print('recorder go loc:', recorder)
-print('production swift loc:', loc(p for p in Path('macos/Sources').rglob('*.swift') if 'Gen' not in p.parts))
-swift_tests = loc(Path('macos/Tests').rglob('*.swift'))
-print('test swift loc:', swift_tests)
-print('total test loc including recorder:', tests + recorder + swift_tests)
+print('recorder go loc:', loc([Path('testdata/record.go')]))
 PY

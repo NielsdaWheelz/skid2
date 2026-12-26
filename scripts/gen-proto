@@ -1,4 +1,28 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-exec buf generate --output "${1:-.}"
+out=${1:-.}
+buf generate --output "$out"
+fds=$(mktemp)
+trap 'rm -f "$fds"' EXIT
+buf build --as-file-descriptor-set -o "$fds"
+mkdir -p "$out/web/src/gen" "$out/internal/server/static"
+go run web/gen.go "$fds" > "$out/web/src/gen/skid.ts"
+
+stage=web
+if [ "$out" != . ]; then
+    out=$(cd "$out" && pwd)
+    stage="$out/_stage"
+    mkdir -p "$stage/src/gen" "$stage/test"
+    cp web/package.json web/bun.lock web/tsconfig.json "$stage/"
+    cp web/src/*.ts "$stage/src/"
+    cp web/test/*.ts "$stage/test/"
+    cp "$out/web/src/gen/skid.ts" "$stage/src/gen/"
+fi
+bundle=$(cd "$out/internal/server/static" && pwd)/app.js
+(
+    cd "$stage"
+    bun install --frozen-lockfile
+    ./node_modules/.bin/tsc --noEmit
+    bun build src/app.ts --target=browser --minify --outfile="$bundle"
+)

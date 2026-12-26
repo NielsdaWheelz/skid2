@@ -16,7 +16,7 @@ usage: scripts/deploy [--flag-day] --hub URL --hub-host SSH --worker ID:SSH:OS:/
       --worker pro:pro:darwin:/Users/me/src --worker air:air:darwin:/Users/me/src
 
   Requires a clean checkout, local go and python3, and hub sqlite3 and noninteractive sudo.
-  Upgrade together. Quit Skid.app and keep clients offline until rebuilt from this revision.
+  Upgrade the hub, workers and clients together.
 HELP
 }
 
@@ -302,13 +302,6 @@ stage "$hub_host" deploy/skid-hub.service skid-hub.service
 workers stage_worker
 
 [ "$flag_day" = 1 ] || control "$tmp/workers"
-if [ "$native" = Darwin:arm64 ]; then
-    if pgrep -x SkidApp >/dev/null; then
-        die 'quit Skid.app and rebuild it from this revision on the flag day'
-    else
-        [ "$?" -eq 1 ] || die 'cannot check whether Skid.app is running'
-    fi
-fi
 
 echo "cutover $sha-$run_id"
 trap 'rollback >&2; rm -rf "$tmp"' 0
@@ -332,4 +325,4 @@ workers start_worker on
 
 workers smoke
 trap 'rm -rf "$tmp"' 0
-echo "deployed $sha. rebuild Skid.app from this revision before connecting."
+echo "deployed $sha."

@@ -2,17 +2,89 @@
 <html lang="en" data-build="__BUILD__">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#faf9f6" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)">
   <title>skid</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/app.css">
   <script type="module" src="/app.js"></script>
 </head>
-<body>
-  <main><img src="/icon.svg" width="48" height="48" alt="skid"></main>
+<body data-connected="false">
+  <aside id="sidebar">
+    <header><img src="/icon.svg" alt="" width="30" height="30"><strong>skid</strong>
+      <button id="new">+ New</button><button class="mobile dismiss">Done</button>
+    </header>
+    <input id="filter" placeholder="Find session" aria-label="Find session">
+    <nav id="sessions"></nav>
+    <button id="usageButton" popovertarget="ledger">Account usage</button>
+    <div id="usage"></div>
+    <div id="ledger" popover="auto"></div>
+  </aside>
+  <main>
+    <header>
+      <button id="browse" class="mobile">Sessions</button>
+      <button id="need">0 need you</button>
+      <button id="unsent" popovertarget="outbox">0 unsent</button>
+      <button id="inspect" class="compact">Details</button>
+    </header>
+    <div id="offline" role="status">Disconnected · reconnecting</div>
+    <div id="outbox" popover="auto"></div>
+    <div class="heading">
+      <h1 id="title">New session</h1>
+      <button id="stop" hidden>Stop</button>
+      <button id="back" hidden>Back</button>
+    </div>
+    <div id="reading">
+      <div id="transcript" tabindex="0">
+        <button id="older" data-chrome hidden>Load older</button>
+        <div id="turns"></div>
+      </div>
+      <button id="jump" data-chrome hidden>↓ Jump to latest</button>
+      <div id="patch" tabindex="0" hidden></div>
+    </div>
+    <section id="dock" tabindex="-1"></section>
+    <div id="error" role="alert" hidden></div>
+    <section id="composer">
+      <div id="target">
+        <select id="hostId" aria-label="Host"></select>
+        <select id="profileKey" aria-label="Profile"></select>
+        <input id="cwd" placeholder="Working directory" aria-label="Working directory">
+        <details><summary>Options</summary>
+          <input id="manualTitle" placeholder="Session title" aria-label="Session title">
+          <select id="parentId" aria-label="Parent session"></select>
+        </details>
+      </div>
+      <textarea id="text" rows="3" placeholder="Write a prompt…" aria-label="Prompt"></textarea>
+      <div id="uploads"></div>
+      <footer>
+        <input type="file" id="picker" multiple hidden>
+        <button id="attach">Attach</button>
+        <select id="model" aria-label="Model"></select>
+        <select id="effort" aria-label="Effort"></select>
+        <button id="send" class="primary">Send</button>
+      </footer>
+    </section>
+  </main>
+  <aside id="inspector">
+    <header><strong>Session</strong><button class="compact dismiss">Done</button></header>
+    <div id="metadata"></div>
+    <div><button id="rename">Rename</button> <button id="close">Close</button></div>
+    <header><strong>Changes</strong><button id="refresh">Refresh</button></header>
+    <div id="files"></div>
+  </aside>
+  <dialog id="confirm">
+    <h2></h2>
+    <input id="name" aria-label="New title">
+    <p></p>
+    <footer><button id="dismiss">Cancel</button><button id="proceed" class="primary"></button></footer>
+  </dialog>
+  <dialog id="update">
+    <p>hub updated — reload to continue (unsent attached files will be cleared)</p>
+    <button id="reload" class="primary">Reload now</button>
+  </dialog>
 </body>
 </html>

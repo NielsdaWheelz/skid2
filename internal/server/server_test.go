@@ -553,6 +553,7 @@ func TestWebBoundary(t *testing.T) {
 	for route, media := range map[string]string{
 		"/": "text/html; charset=utf-8", "/app.css": "text/css; charset=utf-8", "/app.js": "text/javascript; charset=utf-8",
 		"/manifest.webmanifest": "application/manifest+json; charset=utf-8", "/icon.svg": "image/svg+xml",
+		"/icon.png": "image/png",
 	} {
 		for _, method := range []string{"GET", "HEAD"} {
 			res := admit(method, route, http.Header{"Sec-Fetch-Site": {"same-origin"}, "Origin": {origin}}, 200)
